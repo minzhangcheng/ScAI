@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.64.10 · **Last updated**: 2026-10-25
+**Version**: 0.65.1 · **Last updated**: 2026-11-12
 
 ## Architecture and source map
 

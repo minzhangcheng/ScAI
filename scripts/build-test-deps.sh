@@ -6,7 +6,6 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
-FIXED_HEAD="0c1edf479f7360dc80afa89cf7fc9534c1effce6"
 PUSH=0
 FORCE=0
 for arg in "$@"; do
@@ -22,10 +21,10 @@ mapfile -t IDENTITY < <(scripts/test-deps-fingerprint.sh)
 FINGERPRINT="${IDENTITY[0]#FINGERPRINT=}"
 TAG="${IDENTITY[1]#TAG=}"
 LOCK_SHA256="$(sha256sum docker/test-deps/requirements-test.lock | cut -d' ' -f1)"
-REVISION="$(git rev-parse HEAD)"
+REVISION="$(git rev-parse --verify HEAD^{commit})"
 LOCAL_IDENTITY=".scai-test-deps-image.json"
-[ "$REVISION" = "$FIXED_HEAD" ] || {
-    echo "error: build source HEAD must be $FIXED_HEAD (got $REVISION)" >&2
+[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "error: build source HEAD is not a commit SHA (got $REVISION)" >&2
     exit 1
 }
 

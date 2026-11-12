@@ -9,7 +9,6 @@ LOCK_DIR="docker/test-deps"
 MANIFEST="$LOCK_DIR/lock-manifest.json"
 BASE_DIGEST="sha256:77923445c077d8eb971b14b2b114a1d9cd4a87edb4c75654820ca4832ee8cb15"
 EXPECTED_SOURCE="https://github.com/minzhangcheng/scai"
-EXPECTED_REVISION="0c1edf479f7360dc80afa89cf7fc9534c1effce6"
 EXPECTED_VERSION="0.39.15"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -40,7 +39,10 @@ label() {
 [ "$(label io.scai.test-deps.platform)" = "linux/amd64" ] || fail "platform label mismatch"
 [ "$(label io.scai.test-deps.base-digest)" = "$BASE_DIGEST" ] || fail "base digest label mismatch"
 [ "$(label org.opencontainers.image.source)" = "$EXPECTED_SOURCE" ] || fail "source label mismatch"
-[ "$(label org.opencontainers.image.revision)" = "$EXPECTED_REVISION" ] || fail "revision label mismatch"
+# The dependency image is reusable across application commits. Its source
+# revision records where it was built; the fingerprint and embedded lock bytes
+# above/below establish whether its dependencies match this checkout.
+[[ "$(label org.opencontainers.image.revision)" =~ ^[0-9a-f]{40}$ ]] || fail "revision label is not a commit SHA"
 [ "$(label org.opencontainers.image.version)" = "$EXPECTED_VERSION" ] || fail "version label mismatch"
 ok "OCI labels match current inputs"
 
