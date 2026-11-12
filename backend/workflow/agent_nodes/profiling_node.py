@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from ..retry import with_retry
 from ...constants import PROFILED_OBJECTS_KEY
 from ...models.schemas import AgentType
+from ...services.working_memory import upsert_design_maps, verify_design_maps
 from .modality_nodes import append_modality_sample_counts
 
 if TYPE_CHECKING:
@@ -103,6 +104,26 @@ class ProfilingNodeMixin:
         sandbox_state = analysis_state.sandbox_state or {}
         sandbox_state[PROFILED_OBJECTS_KEY] = list(result.get("objects") or [])
         analysis_state.sandbox_state = sandbox_state
+
+        tentative_maps = list(result.get("design_maps") or [])
+        if tentative_maps:
+            try:
+                verified_maps = await verify_design_maps(
+                    analysis_state,
+                    records,
+                    tentative_maps,
+                    getattr(self.bioinformatics_agent, "sandbox", None),
+                )
+                upsert_design_maps(analysis_state, verified_maps)
+            except Exception as map_error:  # noqa: BLE001
+                logger.warning(
+                    "[%s] data_profiling: design-map verification failed open: %s",
+                    self.session_id, map_error,
+                )
+                for item in tentative_maps:
+                    item.verified = False
+                    item.evidence = "verification unavailable: host error"
+                upsert_design_maps(analysis_state, tentative_maps)
 
         # profile_data's own contract: it never raises for a modelling or
         # execution problem, it returns this shape instead. That must not be

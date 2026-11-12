@@ -9,6 +9,7 @@ from .ast import (  # noqa: F401
     has_direct_expression_contract_call,
     instrument_expression_contract_calls,
     mutates_expression_representation,
+    expression_representation_mutators,
     prepares_expression_before_sensitive_call,
 )
 from .constants import (  # noqa: F401

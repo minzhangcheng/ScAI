@@ -22,6 +22,7 @@ from datetime import datetime
 
 import aiofiles
 
+from ...services.working_memory import join_bounded_transcript
 from ..base import BaseAgent, AgentConfig
 from ...utils.settings_provider import AgentSettingsProvider
 from ...utils.sandbox import (
@@ -153,6 +154,10 @@ from .shared import (  # noqa: F401
 )
 
 
+def _bounded_transcript(transcript):
+    return join_bounded_transcript(list(transcript or []))
+
+
 class ValidationMixin:
     """Annotation validation cycle, species/gene checks, and swallowed-error lookup."""
 
@@ -235,9 +240,12 @@ class ValidationMixin:
                                 "warnings": ["timeout"], "execution_observations": list(transcript)}
                     prompt = self._build_validation_executor_prompt(
                         validation_plan, annotations, cluster_markers, tissue, organism,
-                        ctx, "\n\n".join(transcript[-3:]))
+                        ctx, _bounded_transcript(transcript))
                     parsed = self._safe_parse_json(
-                        await _asyncio.wait_for(self.chat(prompt, temperature=0.2), timeout=step_timeout),
+                        await _asyncio.wait_for(
+                            self.chat_without_history(prompt, temperature=0.2),
+                            timeout=step_timeout,
+                        ),
                         default={},
                     )
                     if not isinstance(parsed, dict):
@@ -340,7 +348,10 @@ PI consultation, or autonomous analysis.
 ## Preliminary annotations
 {_j.dumps({k: (v.get('cell_type') if isinstance(v, dict) else v) for k, v in annotations.items()}, ensure_ascii=False)[:2000]}
 
-## Prior execution transcript (recent)
+## Cluster markers (bounded metadata)
+{_j.dumps(cluster_markers or {}, ensure_ascii=False)[:3000]}
+
+## Prior execution transcript (bounded)
 {transcript_tail or '(none yet)'}
 
 Reply with STRICT JSON only:

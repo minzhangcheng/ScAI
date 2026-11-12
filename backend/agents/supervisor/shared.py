@@ -58,6 +58,8 @@ class SupervisorRecord:
     step_number: int
     step_type: str
     timestamp: datetime
+    analysis_step_id: Optional[str] = None
+    execution_id: Optional[str] = None
     technical_issues: List[str] = field(default_factory=list)
     checkpoint_type: Optional[str] = None
     llm_severity: Optional[str] = None  # "none"|"info"|"warning"|"critical"

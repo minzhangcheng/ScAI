@@ -21,6 +21,7 @@ from typing import Any, Dict, List
 from ...constants import NO_OUTPUT_TOKEN_CAP
 from ...models.schemas import SampleCountRecord
 from ...services.sample_design import canonical_modality
+from ...services.working_memory import build_design_maps, specimen_token
 from .shared import (
     _ensure_list, UpstreamExhaustedError, compact_traceback,
     mutates_expression_representation,
@@ -39,7 +40,13 @@ MAX_PROFILING_STEPS = 12
 
 _SYSTEM_PROMPT = """You are inspecting uploaded sequencing data to determine \
 how many biological replicates each experimental group actually contains. \
-This is a read-only pass. Do not normalize, filter, cluster, or analyze.
+This is a read-only pass. Do not normalize, filter, cluster, or analyze. \
+The one permitted exception is metadata-only: you may add an obs column that \
+records which uploaded file/specimen each cell came from when the loader did \
+not create one. Do not change X, layers, var, cell counts, or existing obs \
+values; never overwrite an existing origin column. For file-per-sample inputs, \
+use the exact host specimen tokens from the file listing (or copy them into a \
+separate metadata column) and never infer independent specimens from file count.
 
 Load every sequencing input with the appropriate reader and inspect it. What \
 you are looking for is the number of distinct biological specimens, which is \
@@ -66,8 +73,14 @@ pass runs before plan approval and cannot satisfy a plan requirement.
 
 When you have inspected everything, call register_sample_counts once with one \
 record per (group, data type) pair. Report what the data shows, not what the \
-stated design says it should show. If a count cannot be established, register \
-it with detected_count 0 and method 'undetermined' rather than guessing."""
+stated design says it should show. For every record with detected_count > 0, \
+also report object_name, sample_key, sample_to_group, and optional group_key. \
+sample_key MUST be an object with exactly "kind" and "value": \
+{"kind":"obs_column","value":"<column name>"}, \
+{"kind":"barcode_suffix","value":"<literal right-hand separator>"}, or \
+{"kind":"matrix_axis","value":"rows"|"columns"}. If a count cannot be \
+established, register it with detected_count 0 and method 'undetermined' \
+rather than guessing."""
 
 
 class ProfilingMixin:
@@ -90,6 +103,7 @@ class ProfilingMixin:
         ]
 
         records: List[SampleCountRecord] = []
+        design_maps: List[Any] = []
         objects: List[str] = []
         summary = ""
         # Counts consecutive register_sample_counts calls that produced zero
@@ -123,7 +137,8 @@ class ProfilingMixin:
             except Exception as exc:                      # noqa: BLE001
                 logger.warning("[Profiling] LLM call failed at step %d: %s", step, exc)
                 return {"status": "failed", "records": records,
-                        "objects": objects, "summary": f"LLM call failed: {exc}"}
+                        "design_maps": design_maps, "objects": objects,
+                        "summary": f"LLM call failed: {exc}"}
 
             tool_calls = list(getattr(response, "tool_calls", None) or [])
             if not tool_calls:
@@ -181,12 +196,16 @@ class ProfilingMixin:
                             call, await self._profiling_execute(args, objects)))
                     else:
                         raw_records = args.get("records")
-                        accepted = _to_records(state, _ensure_list(raw_records))
+                        raw_list = _ensure_list(raw_records)
+                        accepted = _to_records(state, raw_list)
                         coverage_error = _registration_coverage_error(
                             state, accepted,
                         ) if accepted else ""
                         if accepted and not coverage_error:
                             records = accepted
+                            design_maps = build_design_maps(
+                                state, raw_list, records, objects,
+                            )
                             messages.append(_tool_reply(
                                 call, f"Registered {len(records)} record(s)."))
                             done = True
@@ -222,12 +241,14 @@ class ProfilingMixin:
             # usable record -- a degraded pass, not a quiet success, so
             # _data_profiling's existing degraded branch must see it rather
             # than the resolver silently falling back to the declaration.
-            return {"status": "failed", "records": records, "objects": objects,
+            return {"status": "failed", "records": records,
+                    "design_maps": design_maps, "objects": objects,
                     "summary": summary or (
                         "register_sample_counts was called but no usable "
                         "records were ever accepted.")}
         return {"status": "completed", "records": records,
-                "objects": objects, "summary": summary}
+                "design_maps": design_maps, "objects": objects,
+                "summary": summary}
 
     async def _profiling_execute(self, args: Dict[str, Any],
                                  objects: List[str]) -> str:
@@ -320,9 +341,12 @@ def _file_listing(state: Any) -> str:
         if getattr(data_file, "section", "") != "sequencing":
             continue
         group = state.get_group_by_id(getattr(data_file, "group_id", None))
+        token = ""
+        if group is not None and getattr(data_file, "sample_number", None) is not None:
+            token = f" | specimen_token={specimen_token(group, int(data_file.sample_number))}"
         lines.append(
             f"  - {data_file.filename} | type={data_file.data_type} | "
-            f"group={getattr(group, 'name', '(ungrouped)')} | "
+            f"group={getattr(group, 'name', '(ungrouped)')}{token} | "
             f"path={_upload_reference(data_file.file_path, getattr(state, 'id', ''))}"
         )
     if len(lines) == 1:

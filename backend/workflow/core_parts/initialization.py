@@ -573,6 +573,7 @@ async def initialize(self):
         execution_intervention_callback=lambda error: self._wait_for_llm_intervention(
             error, "bioinformatics_analysis", self._current_analysis_state,
         ),
+        handoff_callback=self._supervisor_handoff_callback,
     )
     self.bioinformatics_agent.set_session(self.session_id)
     self.bioinformatics_agent._pause_event = self._pause_event

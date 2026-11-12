@@ -87,6 +87,9 @@ class ExecutorLoopContext:
     pending_dispatch: dict | None = None
     resolved_adata_source_context: dict | None = None
     adata_source: Any = None
+    supervisor_handoff_callback: Any = None
+    handoff_attempt_id: str | None = None
+    handoff_attempted: bool = False
 
     def __post_init__(self) -> None:
         if self.evidence_gate_findings is None:

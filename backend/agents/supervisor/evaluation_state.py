@@ -89,6 +89,8 @@ def restore_log_from_saved(self, records: List[Dict]):
             step_number=d.get("step_number", 0),
             step_type=d.get("step_type", ""),
             timestamp=timestamp,
+            analysis_step_id=d.get("analysis_step_id") or d.get("step_id"),
+            execution_id=d.get("execution_id"),
             technical_issues=d.get("technical_issues", []),
             checkpoint_type=d.get("checkpoint_type"),
             llm_severity=d.get("llm_severity"),

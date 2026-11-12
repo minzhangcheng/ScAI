@@ -72,6 +72,14 @@ from .schema_parts.analysis import (  # noqa: F401
     CrossModalEvidenceItem,
     CrossModalMechanismCandidate,
     CrossModalSynthesis,
+    DesignMap,
+    AnalysisJournal,
+    KernelDiff,
+    KernelObjectFingerprint,
+    KernelWriteEvent,
+    ObjectLineage,
+    HandoffItem,
+    HandoffRecord,
 )
 from .schema_parts.gate_decisions import (  # noqa: F401
     GateActor,
@@ -401,6 +409,12 @@ class AnalysisState(BaseModel):
     # (group, data_type). Supersedes TreatmentGroup.sample_count wherever a
     # record exists; consumers resolve these per modality.
     detected_sample_counts: List[SampleCountRecord] = Field(default_factory=list)
+    # Host-inferred sample/group designs from profiling. Persisted with the
+    # session; maps are used even when verification is incomplete.
+    design_maps: List[DesignMap] = Field(default_factory=list)
+    # Durable lineage, bounded Supervisor handoffs and idempotency records.
+    # Kernel state is never stored here.
+    analysis_journal: AnalysisJournal = Field(default_factory=AnalysisJournal)
     # How many execution-driven plan revisions each round+stage has already
     # spent, keyed "<round>:<stage>". The revision cycle bypasses
     # check_convergence, so this counter is the only thing bounding it; see

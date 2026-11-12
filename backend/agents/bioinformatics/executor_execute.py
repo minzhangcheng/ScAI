@@ -5,6 +5,16 @@ import ast
 import uuid
 
 from .executor_dispatch import ToolAction
+from ...services.working_memory import (
+    ProbeOutcome,
+    build_probe_spec,
+    compute_kernel_diff,
+    known_execution_warnings,
+    managed_names_for,
+    probe_kernel,
+    record_execution_lineage,
+)
+from ...utils.expression_contract_parts import expression_representation_mutators
 
 
 MAX_IDENTICAL_SUCCESSFUL_EXECUTIONS = 3
@@ -17,8 +27,17 @@ def bind_facade(facade) -> None:
 
 
 def build_execution_tool_result(code_execution, result) -> str:
+    warnings = list(getattr(code_execution, "technical_warnings", None) or [])
+    prefix = ""
+    if warnings:
+        prefix = (
+            "Known technical warnings:\n"
+            + "\n".join(f"- {warning}" for warning in warnings[:3])
+            + "\n"
+        )
     content = (
-        f"Execution {'successful' if not result.error else 'failed'}.\n"
+        prefix
+        + f"Execution {'successful' if not result.error else 'failed'}.\n"
         f"Evidence execution ID: {code_execution.id}\n"
         f"Plan binding: {code_execution.plan_binding_status}"
         + (
@@ -399,7 +418,7 @@ async def record_active_adata_var(agent, state, context, name) -> bool:
 def build_code_execution_receipt(
     state, code, result, execution_time, purpose, step_ids, cohort, profile_ids,
     binding_status, binding_reason, persistent_outputs, executor_context=None,
-    input_cohort=None, execution_id=None,
+    input_cohort=None, execution_id=None, kernel_diff=None, technical_warnings=None,
 ):
     """Build the schema-v2 receipt from host-observed execution facts."""
     source = _adata_source_provenance(state, executor_context)
@@ -462,6 +481,8 @@ def build_code_execution_receipt(
             for name in (persistent_outputs or [])
             if str(name).strip().isidentifier()
         ],
+        kernel_diff=kernel_diff,
+        technical_warnings=list(technical_warnings or []),
         realized_persistent_outputs=(
             [
                 str(name).strip()
@@ -510,6 +531,8 @@ async def record_execution_result(
         execution_purpose=code_exec.execution_purpose,
         execution_id=code_exec.id,
         saved_figure_filenames=saved_figures,
+        technical_warnings=list(getattr(code_exec, "technical_warnings", None) or []),
+        round_number=code_exec.round_number,
     ))
     if result.output:
         await agent._notify("result", result.output[:2000])
@@ -644,6 +667,14 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
     representation_will_change = mutates_expression_representation(
         code, derived_names=derived_names,
     )
+    try:
+        static_mutators = expression_representation_mutators(
+            code, derived_names=derived_names, include_derived=True,
+        )
+    except Exception:
+        static_mutators = []
+    memory_spec = build_probe_spec(state, managed_names=managed_names_for(self.sandbox))
+    before_probe = await probe_kernel(self.sandbox, memory_spec)
     # Representation changes retain prior artifacts; no file-stem snapshot is
     # needed because report/gallery eligibility is no longer revoked.
     preexisting_artifact_versions = {}
@@ -805,6 +836,11 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
             })
     except Exception:
         logger.debug("post-execution registry reconciliation failed", exc_info=True)
+    if dispatch_reached_kernel:
+        after_probe = await probe_kernel(self.sandbox, memory_spec)
+    else:
+        after_probe = ProbeOutcome("unknown", reason="execution did not reach the kernel")
+    kernel_diff = compute_kernel_diff(before_probe, after_probe)
     if dispatch_error is not None:
         raise dispatch_error
     try:
@@ -833,6 +869,7 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
     if expression_contracts:
         record_expression_contract(state, expression_contracts)
     result.output = strip_expression_contract_markers(result.output)
+    technical_warnings = known_execution_warnings(result.output)
     if result.output:
         result.output = truncate_for_llm(result.output)
     if result.error:
@@ -848,12 +885,27 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
         binding_warning, persistent_outputs, executor_context=context,
         input_cohort=binding_cohort_after or binding_cohort_before,
         execution_id=execution_id,
+        kernel_diff=kernel_diff,
+        technical_warnings=technical_warnings,
     )
     await record_execution_result(
         context, code_exec, result, code, description, step_type,
         execution_purpose, plan_step_ids,
         figure_analysis_metadata=args.get("figure_analysis_metadata"),
     )
+    try:
+        record_execution_lineage(
+            state,
+            code_exec,
+            before_probe,
+            after_probe,
+            mutators=static_mutators,
+            purpose_text=f"{execution_purpose}: {description}",
+        )
+    except Exception:
+        logger.warning(
+            "[Bioinformatics] Could not record kernel lineage", exc_info=True,
+        )
     swallowed_type, swallowed_doc_hint = (
         await self._detect_and_lookup_swallowed_error(result, code)
     )

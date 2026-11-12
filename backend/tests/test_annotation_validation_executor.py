@@ -45,7 +45,7 @@ def _agent(sandbox, chat_responses):
 
     async def fake_chat(prompt, temperature=None):
         return a._q.pop(0)
-    a.chat = fake_chat
+    a.chat_without_history = fake_chat
     return a
 
 
@@ -71,7 +71,7 @@ async def test_executor_timeout_releases_validation_copy(monkeypatch):
     async def slow_chat(prompt, temperature=None):
         await asyncio.sleep(1)
 
-    a.chat = slow_chat
+    a.chat_without_history = slow_chat
     original_wait_for = asyncio.wait_for
     observed_timeouts = []
 

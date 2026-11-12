@@ -298,7 +298,8 @@ def _scai_raise_expression_scale_error(_scai_invalid):
     )
 
 def _scai_validate_expression_contract(
-    _scai_obj, _scai_label, _scai_layer=None, emit=True
+    _scai_obj, _scai_label, _scai_layer=None, emit=True,
+    raise_on_invalid=True,
 ):
     if hasattr(_scai_obj, "X"):
         _scai_matrix = (
@@ -349,7 +350,7 @@ def _scai_validate_expression_contract(
         "scale": _scai_scale,
         "dtype_class": _scai_dtype_class,
     }}
-    if _scai_scale != "normalized_continuous":
+    if _scai_scale != "normalized_continuous" and raise_on_invalid:
         _scai_raise_expression_scale_error([_scai_contract])
     if emit:
         print(

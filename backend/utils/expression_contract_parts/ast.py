@@ -224,38 +224,27 @@ def _value_makes_fresh_object(value: ast.AST | None, local: set[str]) -> bool:
     return False
 
 
-def mutates_expression_representation(
-    code: str, *, derived_names: set[str] | None = None,
-) -> bool:
-    """Detect normalization/scaling or matrix replacement of the *canonical*
-    expression matrix.
+def _representation_mutation_scan(
+    code: str,
+    *,
+    derived_names: set[str] | None = None,
+    include_derived: bool = False,
+) -> tuple[bool, list[dict[str, str | None]]]:
+    """Return ``(canonical_mutation, active_events)`` for one code block.
 
-    Only mutations of the shared AnnData object invalidate previously generated
-    figures. Normalizing or replacing the matrix of a throwaway copy created
-    within the same execution (for example ``work = adata.copy();
-    sc.pp.log1p(work)``) leaves the canonical representation -- and every figure
-    derived from it -- intact, so it must not be treated as a representation
-    change. Small models routinely re-normalize such copies in nearly every
-    step; flagging those would invalidate the entire Results gallery.
+    The legacy boolean answer is ``canonical_mutation``. ``active_events`` is
+    the subset of canonical mutations usable for static lineage observations.
+    ``include_derived`` additionally exposes mutations of persistent derived
+    AnnData names supplied by the host; it never changes the canonical answer.
     """
     try:
         tree = ast.parse(code)
     except SyntaxError:
-        return False
+        return False, []
 
-    # Collect local-object assignments and mutation events, then replay them in
-    # source order so a copy created earlier in the block shields its own later
-    # mutations. Tie-break assignments (0) before mutations (1) at one position.
     events: list[tuple[tuple[int, int], int, str, Any]] = []
     for node in ast.walk(tree):
         pos = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
-        # Only plain assignment binds a name to local-copy status here. Other
-        # binding forms -- walrus ``(w := adata.copy())``, ``for w in ...``,
-        # ``with ... as w``, and tuple/list unpacking targets -- are NOT tracked,
-        # so a copy bound that way is later seen as the canonical object and its
-        # mutation is flagged. These forms are vanishingly rare in generated
-        # scanpy code, and the miss is a safe false positive (an extra figure
-        # refresh), never a stale-figure false negative.
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             names = [t.id for t in targets if isinstance(t, ast.Name)]
@@ -264,18 +253,12 @@ def mutates_expression_representation(
             for target in targets:
                 if isinstance(target, ast.Attribute) and target.attr == "X":
                     events.append((
-                        pos,
-                        1,
-                        "mutate",
-                        (_root_name(target), None, None),
+                        pos, 1, "mutate", (_root_name(target), None, None),
                     ))
         elif isinstance(node, ast.AugAssign):
             if isinstance(node.target, ast.Attribute) and node.target.attr == "X":
                 events.append((
-                    pos,
-                    1,
-                    "mutate",
-                    (_root_name(node.target), None, None),
+                    pos, 1, "mutate", (_root_name(node.target), None, None),
                 ))
         elif isinstance(node, ast.Call):
             name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
@@ -284,22 +267,21 @@ def mutates_expression_representation(
                 and _call_module_root(node) not in _NON_EXPRESSION_CALL_ROOTS
             ):
                 events.append((
-                    pos,
-                    1,
-                    "mutate",
+                    pos, 1, "mutate",
                     (_mutation_target_root(node), _call_module_root(node), name),
                 ))
 
     local: set[str] = set(derived_names or ())
+    persistent_derived = set(derived_names or ())
     table_names: set[str] = set()
+    canonical_mutation = False
+    active: list[dict[str, str | None]] = []
     for _pos, _tie, kind, data in sorted(events, key=lambda e: (e[0], e[1])):
         if kind == "assign":
             names, value = data
             if _value_makes_fresh_object(value, local):
                 local.update(names)
             else:
-                # Rebinding a name to the canonical object (or an unknown source)
-                # drops its local-copy status.
                 local.difference_update(names)
             is_table_result = (
                 isinstance(value, ast.Call)
@@ -317,10 +299,54 @@ def mutates_expression_representation(
             target, receiver, mutator = data
             if mutator == "scale" and receiver in table_names:
                 continue
-            if target is None or target not in local:
-                return True
-    return False
+            is_canonical = target is None or target not in local
+            is_persistent_derived = (
+                include_derived
+                and target is not None
+                and target in persistent_derived
+            )
+            if is_canonical:
+                canonical_mutation = True
+            if is_canonical or is_persistent_derived:
+                active.append({
+                    "target": target,
+                    "receiver": receiver,
+                    "mutator": mutator,
+                })
+    return canonical_mutation, active
 
+
+def mutates_expression_representation(
+    code: str, *, derived_names: set[str] | None = None,
+) -> bool:
+    """Detect normalization/scaling or matrix replacement of the *canonical*
+    expression matrix.
+
+    The lineage sibling below shares this walk. This wrapper preserves the
+    exact historical boolean answer, including local-copy shielding and the
+    ``table().scale`` exclusion.
+    """
+    canonical, _events = _representation_mutation_scan(
+        code, derived_names=derived_names, include_derived=False,
+    )
+    return canonical
+
+
+def expression_representation_mutators(
+    code: str, *, derived_names: set[str] | None = None,
+    include_derived: bool = False,
+) -> list[dict[str, str | None]]:
+    """Return static representation-mutator observations for lineage.
+
+    These are code observations, not proof that a branch executed. Canonical
+    mutations are always included; persistent derived AnnData names are only
+    included when ``include_derived`` is true. Local throwaway copies remain
+    shielded, matching the boolean detector.
+    """
+    _canonical, events = _representation_mutation_scan(
+        code, derived_names=derived_names, include_derived=include_derived,
+    )
+    return events
 
 def prepares_expression_before_sensitive_call(code: str) -> bool:
     """Return whether an explicit representation mutation precedes analysis.

@@ -388,6 +388,7 @@ class BioinformaticsAgent(
         species_validation_callback: Optional[Callable[[List[str], str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         marker_db_intervention_callback: Optional[Callable[[], Awaitable["LlmFailureAction"]]] = None,
         execution_intervention_callback: Optional[Callable[[UpstreamExhaustedError], Awaitable["LlmFailureAction"]]] = None,
+        handoff_callback: Optional[Callable] = None,
     ):
         super().__init__(
             agent_type=AgentType.BIOINFORMATICS,
@@ -405,6 +406,7 @@ class BioinformaticsAgent(
         self.species_validation_callback = species_validation_callback
         self.marker_db_intervention_callback = marker_db_intervention_callback
         self.execution_intervention_callback = execution_intervention_callback
+        self.handoff_callback = handoff_callback
 
         # Track execution history
         self.code_history: List[CodeExecution] = []
@@ -799,6 +801,7 @@ class BioinformaticsAgent(
         settlement_scope_id: Optional[str] = None,
         run_kind: Optional[str] = None,
         supplementary_request_id: Optional[str] = None,
+        supervisor_handoff_callback: Optional[Callable] = None,
     ) -> Dict[str, Any]:
         return await executor_controller.run_autonomous_analysis(
             self,
@@ -815,6 +818,7 @@ class BioinformaticsAgent(
             settlement_scope_id=settlement_scope_id,
             run_kind=run_kind,
             supplementary_request_id=supplementary_request_id,
+            supervisor_handoff_callback=supervisor_handoff_callback,
             bindings=ExecutorBindings.from_facade(),
         )
 

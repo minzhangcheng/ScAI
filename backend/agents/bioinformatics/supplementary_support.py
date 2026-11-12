@@ -13,6 +13,16 @@ from backend.services.sample_design import (
     samples_per_group_by_modality,
 )
 from backend.services.statistical_gates import run_gates as run_statistical_gates
+from backend.services.working_memory import (
+    build_probe_spec,
+    compute_kernel_diff,
+    join_bounded_transcript,
+    known_execution_warnings,
+    managed_names_for,
+    probe_kernel,
+    record_execution_lineage,
+)
+from backend.utils.expression_contract_parts import expression_representation_mutators
 from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
 
 from .shared import (
@@ -26,6 +36,10 @@ from .shared import (
 _VALID_STATUSES = ("completed", "partial", "failed")
 
 logger = logging.getLogger(__name__)
+
+
+def _bounded_transcript(transcript: List[str]) -> str:
+    return join_bounded_transcript(list(transcript or []))
 
 
 def _validated_supplementary_findings(
@@ -178,7 +192,7 @@ async def _execute_supplementary_pass(
                 warnings.append(warning)
         prompt = agent._build_supplementary_executor_prompt(
             clean_tasks, context_summary, direction, step_metadata,
-            "\n\n".join(transcript if report_only else transcript[-3:]),
+            _bounded_transcript(transcript),
             registered_data_files=registered_data_files,
         )
         if report_only:
@@ -190,7 +204,7 @@ async def _execute_supplementary_pass(
                 "their execution_ids and disclose any unfinished tasks."
             )
         parsed = agent._safe_parse_json(
-            await agent.chat(prompt, temperature=0.2),
+            await agent.chat_without_history(prompt, temperature=0.2),
             default={},
         )
         if not isinstance(parsed, dict):
@@ -218,12 +232,19 @@ async def _execute_supplementary_pass(
             return "continue"
 
         started = time.perf_counter()
+        memory_spec = build_probe_spec(state, managed_names=managed_names_for(agent.sandbox))
+        before_probe = await probe_kernel(agent.sandbox, memory_spec)
         exec_result = await agent.sandbox.execute(code)
+        after_probe = await probe_kernel(agent.sandbox, memory_spec)
+        kernel_diff = compute_kernel_diff(before_probe, after_probe)
         execution_time = time.perf_counter() - started
 
         # Cap at source so the record, the LLM transcript and the analysis
-        # log all share one truncated string.
-        output = truncate_for_llm(getattr(exec_result, "output", "") or "")
+        # log all share one truncated string. Extract known warnings before
+        # truncation so they cannot be lost.
+        raw_output = getattr(exec_result, "output", "") or ""
+        technical_warnings = known_execution_warnings(raw_output)
+        output = truncate_for_llm(raw_output)
         error = getattr(exec_result, "error", None)
         if error:
             error = compact_traceback(error, max_chars=3000)
@@ -266,7 +287,22 @@ async def _execute_supplementary_pass(
                 cohort.get("cohort_generation", 0) or 0
             ),
             cohort_digest=str(cohort.get("cohort_digest") or "") or None,
+            kernel_diff=kernel_diff,
+            technical_warnings=technical_warnings,
         )
+        try:
+            record_execution_lineage(
+                state,
+                record,
+                before_probe,
+                after_probe,
+                mutators=expression_representation_mutators(
+                    code, derived_names=set(), include_derived=True,
+                ),
+                purpose_text="supplementary repair execution",
+            )
+        except Exception:
+            logger.warning("Could not record supplementary lineage", exc_info=True)
         produced.append(record)
         agent.code_history.append(record)
         agent.last_result = exec_result
@@ -276,6 +312,7 @@ async def _execute_supplementary_pass(
             code_error=error if error else None,
             code_description=f"Supplementary execution {len(produced)}",
             code_step_type="technical", round_number=round_number,
+            technical_warnings=technical_warnings,
         ))
         if exec_figures and not any(
             "incidental inline figure" in warning for warning in warnings
@@ -289,7 +326,9 @@ async def _execute_supplementary_pass(
         # The execution id is shown so the model can cite the exact cell a
         # finding came from, which is what makes the findings auditable.
         transcript.append(
-            f"[execution_id {record.id}]\n[code]\n{code[:1500]}\n"
+            ("[Known technical warnings]\n" + "\n".join(technical_warnings) + "\n"
+             if technical_warnings else "")
+            + f"[execution_id {record.id}]\n[code]\n{code[:1500]}\n"
             f"[stdout]\n{output[:6000]}\n[error]\n{error or 'none'}")
 
         return "continue"
