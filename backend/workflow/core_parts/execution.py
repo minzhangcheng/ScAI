@@ -1,6 +1,7 @@
 """SingleCellAnalysisWorkflow execution method owners."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 
 
@@ -611,6 +612,12 @@ async def resume(
             retry_state.sandbox_state.pop("node_retry", None)
         analysis_state = retry_state
 
+    if analysis_state is not None and not retry_request:
+        from ..gate_recovery import needs_cold_gate_owner, resume_cold_gate_owner
+
+        if needs_cold_gate_owner(analysis_state, state):
+            return await resume_cold_gate_owner(self, analysis_state, state, config)
+
     # Graph already at END (no pending nodes) — nothing to resume.
     # Continuing would inject stale RUNNING status and ainvoke(None)
     # returns it unchanged, causing an infinite resume loop on every
@@ -759,6 +766,11 @@ async def pause(
     # Block waiters before doing anything else — once cleared, the next time
     # the agent loop or a node entry checks the event it will await here.
     self._pause_event.clear()
+    transition = getattr(self, "_pause_transition_event", None)
+    if transition is None:
+        transition = asyncio.Event()
+        self._pause_transition_event = transition
+    transition.set()
     # Also clear the HITL gate the workflow is actually blocked on, so
     # resume() can re-set the correct one.  Without this, resume() only
     # sets _pause_event but the workflow stays stuck on the HITL event.
@@ -782,6 +794,10 @@ async def pause(
             "status": TaskStatus.PAUSED.value,
             "still_blocked": False,
         }
+
+    from backend.services.escalations import suspend_open_timer
+
+    suspend_open_timer(analysis_state)
 
     # The tail lock covers workflow-owned review/follow-up work after the
     # autonomous loop; the turn lock covers one autonomous LLM/tool turn.

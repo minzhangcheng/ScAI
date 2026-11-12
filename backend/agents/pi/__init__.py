@@ -11,6 +11,7 @@ from .figures import FiguresMixin  # noqa: F401
 from .reports import ReportsMixin  # noqa: F401
 from .interaction import InteractionMixin  # noqa: F401
 from .execution_review import ExecutionReviewMixin  # noqa: F401
+from .gate_decisions import GateDecisionMixin  # noqa: F401
 
 __all__ = [
     "InstructionsMixin",
@@ -25,4 +26,5 @@ __all__ = [
     "ReportsMixin",
     "InteractionMixin",
     "ExecutionReviewMixin",
+    "GateDecisionMixin",
 ]

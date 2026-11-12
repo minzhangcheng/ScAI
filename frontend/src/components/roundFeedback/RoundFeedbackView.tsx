@@ -9,6 +9,8 @@ import {
 } from '../../utils/dataTypes'
 import { CustomTypeInput } from '../shared/CustomTypeInput'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
+import { EscalationBanner } from '../escalation/EscalationBanner'
+import { countdownSecondsFor } from '../../utils/escalations'
 import type { RoundFeedbackController } from './useRoundFeedbackController'
 
 interface RoundFeedbackViewProps {
@@ -218,7 +220,7 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
     isManualMode, isSupplementaryRunning, language, literatureFindings, onRequestSupplementary,
     onStopImmediate, onStopSummarize, pathologyFindings, roundNumber, roundSummary, sending,
     setShowSupplementaryInput, showSupplementaryInput, t, timerDisplay, timerPaused,
-    timerUrgent, toggleTimerPause,
+    timerUrgent, toggleTimerPause, escalation,
   } = controller
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
@@ -299,6 +301,15 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
         </div>
 
         {/* Content area — top 2/3 scrollable */}
+        {escalation && (
+          <div className="px-6 pt-4">
+            <EscalationBanner
+              escalation={escalation}
+              language={language === 'zh' ? 'zh' : 'en'}
+              countdown={countdownSecondsFor(escalation, -1)}
+            />
+          </div>
+        )}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4" style={{ minHeight: 0 }}>
 
           {reportUrl && (

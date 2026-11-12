@@ -1,5 +1,6 @@
 """Session configuration routes (prompts, models, temperatures, vision, rounds, literature, agent-server)."""
 import logging
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -13,7 +14,7 @@ from backend.config import (
 from backend.models.api_requests import (
     PromptUpdateRequest, ModelUpdateRequest, TemperatureUpdateRequest,
     VisionSettingUpdateRequest, LiteratureConfigRequest, AgentServerConfigRequest,
-    AgentSettingsUpdateRequest,
+    AgentSettingsUpdateRequest, MandateUpdateRequest,
 )
 from backend.models.schemas import (
     AnalysisState,
@@ -27,6 +28,7 @@ from backend.services.agent_default_secrets import (
     save_agent_default_secrets,
 )
 from backend.services.session_store import async_save_session, ensure_session_loaded, update_session_cache
+from backend.services.state_transaction import StateTransaction
 from backend.state import get_session_lock, workflows
 from backend.utils.auth import (
     get_db,
@@ -405,6 +407,66 @@ async def update_round_wait(session_id: str, request: Request, body: RoundWaitRe
         await async_save_session(session_id, state)
 
     return APIResponse(success=True, message=f"Round wait updated to {body.round_wait_seconds}s")
+
+
+_MANDATE_GATES = (
+    "plan_review", "annotation", "direction", "round_acceptance", "integration",
+)
+
+
+@router.get("/session/{session_id}/mandate")
+async def get_research_mandate(session_id: str, request: Request):
+    validate_session_id(session_id)
+    user_id = getattr(request.state, "user_id", "")
+    state = await require_session_read_ownership(
+        session_id=session_id, user_id=user_id,
+    )
+    return {"research_mandate": state.research_mandate.model_dump(mode="json")}
+
+
+@router.post("/session/{session_id}/mandate")
+async def update_research_mandate(
+    session_id: str, request: Request, body: MandateUpdateRequest,
+):
+    validate_session_id(session_id)
+    user_id = getattr(request.state, "user_id", "")
+    ids = [line.id for line in body.red_lines]
+    if len(set(ids)) != len(ids):
+        raise HTTPException(400, "red line ids must be unique")
+    reserved = []
+    for gate in body.reserved_decisions:
+        if gate not in _MANDATE_GATES:
+            raise HTTPException(400, f"{gate!r} is not a Phase 1 gate")
+        if gate not in reserved:
+            reserved.append(gate)
+    async with get_session_lock(session_id):
+        state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        transaction = StateTransaction(state)
+        updated = state.research_mandate.model_copy(deep=True)
+        updated.version = int(updated.version) + 1
+        updated.objective = body.objective
+        updated.constraints = list(body.constraints)
+        updated.red_lines = [line.model_copy(deep=True) for line in body.red_lines]
+        updated.reserved_decisions = reserved
+        updated.autonomy = body.autonomy
+        updated.soft_escalation_timeout_seconds = (
+            body.soft_escalation_timeout_seconds
+        )
+        updated.updated_at = datetime.now(timezone.utc)
+        state.research_mandate = updated
+        await state.increment_version()
+        try:
+            await update_session_cache(session_id, state)
+            await async_save_session(session_id, state, force=True)
+        except BaseException:
+            transaction.rollback()
+            await update_session_cache(session_id, state)
+            raise HTTPException(503, "Could not persist the research mandate")
+    return APIResponse(
+        success=True,
+        message="Research mandate updated; changes apply at the next gate",
+        data={"research_mandate": updated.model_dump(mode="json")},
+    )
 
 
 @router.post("/session/{session_id}/literature-config")

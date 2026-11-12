@@ -1,4 +1,5 @@
-import type { RawMessage, RawAgentError } from '../types'
+import type { RawMessage, RawAgentError, RawGateDecisionRecord } from '../types'
+import { transformGateDecisionRecord } from './transformLoadResponse'
 import type { Message, AgentType } from '../stores/appStore'
 import { useAppStore } from '../stores/appStore'
 
@@ -32,6 +33,18 @@ function generateId(): string {
  * Identical to the inline mapping code previously in useApi.ts at 3 locations.
  */
 export function transformRawMessage(msg: RawMessage): Message {
+  const rawRecord = (msg.content as { record?: RawGateDecisionRecord } | null)?.record
+  if (msg.type === 'co_pi_gate_decision' && rawRecord?.id) {
+    const record = transformGateDecisionRecord(rawRecord)
+    return {
+      id: `gate-decision:${record.id}`,
+      type: 'status',
+      content: `Co-PI recorded ${record.gate.replace(/_/g, ' ')}: ${
+        record.rationale || String(record.action.decision_outcome || '') || 'decision applied'
+      }`,
+      timestamp: msg.timestamp || record.createdAt,
+    }
+  }
   return {
     id: msg.id || generateId(),
     type: (msg.type || 'message') as Message['type'],

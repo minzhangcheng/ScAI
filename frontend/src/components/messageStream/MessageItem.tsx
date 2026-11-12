@@ -13,7 +13,7 @@ export const MessageItem = memo(function MessageItem({ message, language }: { me
   const { isDark } = useSystemTheme()
 
   const agentNames: Record<AgentType, string> = {
-    pi: 'PI Agent',
+    pi: 'Co-PI',
     pathology: language === 'zh' ? '病理 Agent' : 'Pathology Agent',
     bioinformatics: language === 'zh' ? '生信 Agent' : 'Bioinformatics Agent',
     biochemistry: language === 'zh' ? '生化 Agent' : 'Biochemistry Agent',

@@ -71,7 +71,7 @@ export function MessageStreamView() {
   }
 
   const agentNames: Record<AgentType, string> = {
-    pi: 'PI Agent',
+    pi: 'Co-PI',
     pathology: language === 'zh' ? '病理 Agent' : 'Pathology',
     bioinformatics: language === 'zh' ? '生信 Agent' : 'Bioinformatics',
     biochemistry: language === 'zh' ? '生化 Agent' : 'Biochemistry',

@@ -37,16 +37,17 @@ class MessagingMixin:
         change_type: str,
         *,
         raise_on_save_error: bool = False,
+        persist: bool = True,
     ):
         """Send unified state synchronization message after state changes"""
         # Increment version for synchronization
         from backend.constants import StateSyncChangeType
 
-        if change_type != StateSyncChangeType.RUNTIME_PERSISTENCE_COMMITTED.value:
+        if persist and change_type != StateSyncChangeType.RUNTIME_PERSISTENCE_COMMITTED.value:
             await analysis_state.increment_version()
 
         # Save state via callback first
-        if self.state_callback:
+        if persist and self.state_callback:
             try:
                 if raise_on_save_error:
                     saved = await self.state_callback(analysis_state, force=True)
@@ -58,11 +59,18 @@ class MessagingMixin:
                 logger.exception(f"[{self.session_id}] State callback failed")
                 if raise_on_save_error:
                     raise
-        elif raise_on_save_error:
+        elif persist and raise_on_save_error:
             raise RuntimeError("No state callback is available for persistence")
 
         # Then send sync message to frontend
         if self.message_callback:
+            open_row = next(
+                (
+                    row for row in (analysis_state.escalations or [])
+                    if row.status == "open"
+                ),
+                None,
+            )
             sync_msg = WebSocketMessage(
                 type="state_sync",
                 agent=None,
@@ -78,6 +86,18 @@ class MessagingMixin:
                     "llm_failure_info": analysis_state.llm_failure_info,
                     "agent_disabled_info": analysis_state.agent_disabled_info,
                     "species_input_info": analysis_state.species_input_info,
+                    "gate_protocol": analysis_state.public_gate_protocol(),
+                    "gate_decision_records": [
+                        record.model_dump(mode="json")
+                        for record in analysis_state.gate_decision_records
+                    ],
+                    "open_escalation": (
+                        open_row.model_dump(mode="json") if open_row else None
+                    ),
+                    "escalations": [
+                        row.model_dump(mode="json")
+                        for row in (analysis_state.escalations or [])[-50:]
+                    ],
                     "snapshot_failure": analysis_state.snapshot_failure,
                     "snapshot_transaction": analysis_state.snapshot_transaction,
                     "runtime_persistence": dict(

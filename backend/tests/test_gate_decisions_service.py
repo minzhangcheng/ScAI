@@ -136,7 +136,7 @@ def test_invalid_metadata_raises_instead_of_silently_dropping():
     assert state.gate_decision_records == []
 
 
-def test_new_state_fields_are_not_in_public_api_dict():
+def test_phase1_fields_are_in_public_api_dict():
     state = _state()
     record_gate_decision(
         state, gate="direction", actor="user", action={"selections": []},
@@ -144,5 +144,7 @@ def test_new_state_fields_are_not_in_public_api_dict():
     )
     payload = state.to_api_dict()
     json.dumps(payload)
-    assert "gate_decision_records" not in payload
+    assert payload["gate_decision_records"][0]["id"] == "d-api"
     assert "pending_gate_context" not in payload
+    assert "research_mandate" in payload
+    assert "escalations" in payload

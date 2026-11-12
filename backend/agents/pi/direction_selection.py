@@ -2,7 +2,7 @@
 
 Moved verbatim out of backend/agents/pi_agent.py; composed into PIAgent.
 """
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import json
 import logging
 
@@ -249,7 +249,9 @@ class DirectionSelectionMixin:
 
     async def select_best_directions(
         self,
-        state: AnalysisState
+        state: AnalysisState,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         PI autonomously selects the best research directions from exploration report candidates.
@@ -258,6 +260,10 @@ class DirectionSelectionMixin:
         Returns:
             DirectionSelectionDecision-shaped dict with selected_directions, rejected_directions, selection_rationale.
         """
+        if gate_context is not None:
+            return await self.gate_direction_decision(
+                state, gate_context=gate_context,
+            )
         logger.info(f"[PI] Selecting best research directions")
         self.reset_history()
 
@@ -447,6 +453,8 @@ Return JSON:
         state: "AnalysisState",
         scored_candidates: List[Dict[str, Any]],
         integration_report: str,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """PI selects directions from integration candidates after cross-direction synthesis.
 
@@ -457,6 +465,11 @@ Return JSON:
             DirectionSelectionDecision-shaped dict with selected_directions,
             rejected_directions, selection_rationale. selected_directions may be empty.
         """
+        if gate_context is not None:
+            return await self.gate_integration_decision(
+                state, scored_candidates, integration_report,
+                gate_context=gate_context,
+            )
         logger.info("[PI] Selecting integration directions")
         self.reset_history()
 

@@ -82,10 +82,20 @@ from .schema_parts.analysis import (  # noqa: F401
     HandoffRecord,
 )
 from .schema_parts.gate_decisions import (  # noqa: F401
+    EscalationOption,
+    EscalationQuestion,
     GateActor,
+    GateDecision,
     GateDecisionRecord,
     GateKind,
 )
+from .schema_parts.mandate import (  # noqa: F401
+    DEFAULT_AUTONOMY_MODE,
+    RedLine,
+    ResearchMandate,
+    RunBudget,
+)
+from .schema_parts.escalations import EscalationRequest  # noqa: F401
 from .schema_parts.session import (  # noqa: F401
     AnnotationCitation,
     ClusterAnnotation,
@@ -215,6 +225,16 @@ class AnalysisState(BaseModel):
     def _coerce_none_round_direction(cls, v):
         return "" if v is None else v
 
+    @model_validator(mode="after")
+    def _fill_mandate_objective(self):
+        if (
+            not self.research_mandate.objective
+            and self.initial_instruction
+            and int(getattr(self.research_mandate, "version", 1) or 1) <= 1
+        ):
+            self.research_mandate.objective = self.initial_instruction
+        return self
+
     # Multi-direction workflow
     user_chosen_directions: List[Dict[str, Any]] = Field(default_factory=list)
     # Each dict: {"direction": str, "notes": str, "is_custom": bool, "candidate_index": int|None}
@@ -235,6 +255,8 @@ class AnalysisState(BaseModel):
     # Both fields are serialized; neither is exposed through _API_KEY_MAP.
     gate_decision_records: List[GateDecisionRecord] = Field(default_factory=list)
     pending_gate_context: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    research_mandate: ResearchMandate = Field(default_factory=ResearchMandate)
+    escalations: List[EscalationRequest] = Field(default_factory=list)
     integration_gate_literature_evidence: List[Dict[str, Any]] = Field(default_factory=list)
     integration_reports: List[str] = Field(default_factory=list)
     final_report_requested: bool = False
@@ -590,7 +612,50 @@ class AnalysisState(BaseModel):
         "snapshot_transaction": "snapshot_transaction",
         "pending_required_snapshot": "pending_required_snapshot",
         "detailed_report_fallback_pending": "detailed_report_fallback_pending",
+        "research_mandate": "research_mandate",
+        "escalations": "escalations",
+        "gate_decision_records": "gate_decision_records",
     }
+
+    def public_gate_protocol(self) -> Dict[str, Any]:
+        """Computed, non-authoritative protocol readiness for UI controls."""
+        contexts = self.pending_gate_context or {}
+        pointer = contexts.get("_active") if isinstance(contexts, dict) else None
+        gate = None
+        context: Dict[str, Any] = {}
+        if isinstance(pointer, dict):
+            gate = pointer.get("gate")
+            candidate = contexts.get(gate) if gate else None
+            if isinstance(candidate, dict) and (
+                candidate.get("instance_id") == pointer.get("instance_id")
+            ):
+                context = candidate
+        if not context:
+            return {"gate": None, "instance_id": None, "mode": None,
+                    "ready": False, "question_revision": None}
+        instance_id = context.get("instance_id")
+        open_row = next(
+            (
+                row
+                for row in (self.escalations or [])
+                if row.status == "open"
+                and row.gate == gate
+                and row.gate_instance_id == instance_id
+            ),
+            None,
+        )
+        return {
+            "gate": gate,
+            "instance_id": instance_id,
+            "mode": context.get("mode", "legacy"),
+            "ready": (
+                open_row is not None
+                and bool(context.get("protocol_ready"))
+            ),
+            "question_revision": (
+                open_row.question_revision if open_row is not None else None
+            ),
+        }
 
     # --- Data helper methods ---
 
@@ -927,6 +992,7 @@ class AnalysisState(BaseModel):
             f"/api/session/{self.id}/detailed-report/html"
             if getattr(self, 'detailed_report_html_path', None) else None
         )
+        result["gate_protocol"] = self.public_gate_protocol()
         return result
 
     def _legacy_restore_source_lineage(self) -> Optional[str]:

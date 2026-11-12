@@ -224,9 +224,15 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       inputAccepted = true
       if (activeOwner() !== ownerKey) return
       options.setShowFeedbackDialog(false)
+      const escalationAnswer = typeof response?.data?.escalation_id === 'string'
       // An active workflow consumes this action directly. Only the cold
-      // fallback still needs /resume to recreate a workflow owner.
-      if (!response?.data?.continuation_started) await options.resumeAnalysis()
+      // fallback still needs /resume to recreate a workflow owner; a gate
+      // escalation answer is already durably acknowledged and must not be
+      // turned into a second generic resume.
+      if (
+        !escalationAnswer
+        && !response?.data?.continuation_started
+      ) await options.resumeAnalysis()
       if (activeOwner() === ownerKey && !options.wsConnected) {
         setTimeout(() => {
           if (activeOwner() === ownerKey) options.wsConnect?.()
@@ -266,6 +272,21 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
     options.setShowFeedbackDialog(false)
     try {
       if (activeOwner() !== ownerKey) return
+      const row = (useAppStore.getState().currentSession?.escalations || [])
+        .find(item => item.status === 'open' && item.gate === 'round_acceptance')
+      if (row) {
+        await apiFetch(
+          `/session/${session.id}/escalations/${row.id}/answer`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ action: { action: 'continue' } }),
+          },
+        )
+        if (activeOwner() === ownerKey && !options.wsConnected) {
+          options.wsConnect?.()
+        }
+        return
+      }
       await options.continueRound()
       if (activeOwner() === ownerKey && !options.wsConnected) {
         setTimeout(() => {

@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.4` — Adds mandate-driven gate escalation to orchestration waits.
+
 - `0.65.3` — Adds bounded working memory and lineage tracking to the
   bioinformatics workflow.
 

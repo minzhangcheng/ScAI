@@ -3,18 +3,36 @@ from __future__ import annotations
 
 import uuid
 
-from backend.constants import CONTINUE_SIGNAL, PI_DECIDE_SIGNAL, GATE_ROUND_WAIT
+from backend.constants import (
+    CONTINUE_SIGNAL, PI_DECIDE_SIGNAL, GATE_ROUND_WAIT,
+    GATE_INTEGRATION_SELECTION,
+)
 from backend.services.round_snapshots.gates import round_boundary_gate
 from backend.services.round_snapshots.writer import capture_decision_snapshot
 from backend.services.gate_decisions import (
     active_gate_context,
     begin_gate_context,
+    bind_gate_mandate,
+    effective_gate_mode,
     ensure_gate_context,
     gate_context,
     gate_decision_id,
     gate_kind_for_wait_gate,
     mark_gate_context,
+    mark_gate_protocol_ready,
     record_gate_decision,
+)
+from backend.services.gate_actions import GateActionError, apply_gate_action, validate_gate_action
+from backend.services.state_transaction import StateTransaction
+from backend.services.escalations import (
+    apply_expiry_checks, enqueue_escalation, escalation_for_gate,
+    promote_next_queued_escalation, recommended_timer_action,
+    record_resolution, rearm_paused_timer, timer_action_for_gate, utcnow,
+)
+from backend.workflow.gate_protocol import (
+    call_gate_model, decision_gate_context, early_stop_trigger,
+    escalation_for_decision, predecision_trigger, publish_gate_question, republish_gate_question,
+    send_decision_notice, wait_for_escalation_or_pause,
 )
 from backend.utils.bioinformatics_evidence import render_evidence_briefs
 
@@ -77,19 +95,18 @@ def _record_round_continue(analysis_state, actor: str, *, has_input: bool = Fals
     action = {"action": "continue"}
     if actor == "user":
         action["has_input"] = bool(has_input)
-    record_gate_decision(
-        analysis_state,
-        gate="round_acceptance",
-        actor=actor,
-        action=action,
-        round_number=context.get("round_number", analysis_state.current_round),
-        stage=str(context.get("stage") or ""),
-        decision_id=gate_decision_id(
-            analysis_state, "round_acceptance", "terminal",
-        ),
+    decision_id = gate_decision_id(
+        analysis_state, "round_acceptance", "terminal",
     )
-    mark_gate_context(
-        analysis_state, "round_acceptance", terminal_recorded=True,
+    apply_gate_action(
+        analysis_state,
+        "round_acceptance",
+        action,
+        actor=actor,
+        decision_id=decision_id,
+        effective_context=context or gate_context(
+            analysis_state, "round_acceptance",
+        ),
     )
 
 
@@ -842,6 +859,704 @@ async def _save_round_boundary_runtime(self, analysis_state) -> None:
             )
 
 
+async def _apply_delegated_wait_decision(
+    self, state, analysis_state, gate_kind, decision_gate, context, old_row,
+):
+    """Turn a nonlegacy user delegation into one policy-checked co-PI decision."""
+    from backend.services.escalations import record_resolution
+
+    trigger = predecision_trigger(analysis_state, gate_kind)
+    decision = None
+    if trigger is None:
+        decision = await call_gate_model(
+            self, analysis_state, gate_kind,
+            decision_gate_context(analysis_state, gate_kind),
+        )
+    if analysis_state.status == TaskStatus.PAUSED:
+        await self._pause_event.wait()
+    if context.get("stop_recorded") or context.get("terminal_recorded"):
+        return "applied"
+    mode = effective_gate_mode(analysis_state, gate_kind)
+    if (
+        mode == "tiered"
+        and trigger is None
+        and decision is not None
+        and decision.outcome == "decide"
+    ):
+        try:
+            validated = validate_gate_action(
+                analysis_state, gate_kind, decision.action, actor="co_pi",
+            )
+        except GateActionError:
+            validated = None
+        if (
+            validated is not None
+            and validated.get("decision_outcome") == "tooling_failure"
+        ):
+            decision = None
+            validated = None
+        if validated is not None:
+            if gate_kind in ("direction", "integration") and validated["action"] == "select":
+                from backend.workflow.planning_parts.shared import (
+                    _selected_directions_within_budget,
+                )
+
+                selected, deferred = _selected_directions_within_budget(
+                    {
+                        "selected_directions": validated["selections"],
+                        "rejected_directions": validated.get(
+                            "rejected_directions", [],
+                        ),
+                        "decision_outcome": validated.get(
+                            "decision_outcome", "selected",
+                        ),
+                    },
+                    analysis_state,
+                )
+                validated["selections"] = selected
+                validated["deferred_directions"] = deferred
+                if not selected:
+                    validated["decision_outcome"] = "none_selected"
+            early = early_stop_trigger(
+                analysis_state, gate_kind, validated,
+            )
+            if not early:
+                transaction = StateTransaction(analysis_state)
+                try:
+                    context.pop("delegation_requested", None)
+                    result = apply_gate_action(
+                        analysis_state, gate_kind, validated,
+                        actor="co_pi",
+                        decision_id=(
+                            None if validated["action"] == "supplementary"
+                            else gate_decision_id(
+                                analysis_state, gate_kind, "co_pi",
+                            )
+                        ),
+                        rationale=decision.rationale,
+                        effective_context=gate_context(
+                            analysis_state, gate_kind,
+                        ),
+                        escalation=old_row,
+                    )
+                    record_resolution(
+                        old_row, "consumed", old_row.result_summary or {},
+                    )
+                    self._set_status(analysis_state, TaskStatus.RUNNING)
+                    await self._send_state_sync(
+                        analysis_state, "gate_co_pi_decided",
+                        raise_on_save_error=True,
+                    )
+                except BaseException:
+                    transaction.rollback()
+                    raise
+                await send_decision_notice(self, result.record)
+                if result.supplementary_request_id:
+                    await self._run_supplementary_analysis(
+                        analysis_state, result.supplementary_request_id,
+                        "round" if gate_kind == "round_acceptance"
+                        else "direction",
+                    )
+                    return "continue"
+                return "applied"
+            trigger = {
+                "code": "selected_directions_incomplete",
+                "detail": early,
+            }
+    transaction = StateTransaction(analysis_state)
+    context.pop("delegation_requested", None)
+    new_row = escalation_for_decision(
+        analysis_state, gate_kind,
+        decision_gate_context(analysis_state, gate_kind),
+        decision, hard_trigger=trigger,
+        reason=f"{gate_kind}_delegation",
+    )
+    new_row = enqueue_escalation(analysis_state, new_row)
+    record_resolution(old_row, "consumed", old_row.result_summary)
+    mark_gate_protocol_ready(
+        analysis_state, gate_kind, ready=False,
+        escalation_id=new_row.id,
+        question_revision=new_row.question_revision,
+        instance_id=context.get("instance_id"),
+    )
+    self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+    await republish_gate_question(self, analysis_state, gate_kind, new_row, transaction)
+    if decision_gate == GATE_INTEGRATION_SELECTION:
+        from backend.workflow.helpers import build_integration_gate_payload
+
+        await self._send_message(
+            "integration_gate",
+            {
+                **build_integration_gate_payload(
+                    analysis_state, self.session_id,
+                ),
+                "escalation": new_row.model_dump(mode="json"),
+                "gate_protocol": analysis_state.public_gate_protocol(),
+            },
+            AgentType.PI,
+        )
+    return new_row
+
+
+async def _nonlegacy_wait_gate(
+    self,
+    state,
+    analysis_state,
+    decision_gate: str,
+    gate_kind: str,
+    *,
+    context,
+    active_resolved: bool,
+):
+    """Model-policy direction/round/integration gate; legacy path is separate."""
+    from backend.services.escalations import open_escalation
+
+    instance_id = context.get("instance_id")
+
+    async def consume_terminal_answers() -> None:
+        transaction = StateTransaction(analysis_state)
+        changed = False
+        for candidate in reversed(analysis_state.escalations):
+            if (
+                candidate.gate == gate_kind
+                and candidate.gate_instance_id == instance_id
+                and candidate.status in ("answered", "timed_out")
+                and candidate.resolution_phase != "consumed"
+            ):
+                record_resolution(
+                    candidate, "consumed", candidate.result_summary or {},
+                )
+                changed = True
+        if changed:
+            try:
+                await self._send_state_sync(analysis_state, "gate_decision_consumed", raise_on_save_error=True)
+            except BaseException:
+                transaction.rollback()
+                raise
+
+    row = escalation_for_gate(analysis_state, gate_kind, instance_id)
+    if row is None:
+        # recover an answered-but-unconsumed row from this instance
+        for candidate in reversed(analysis_state.escalations):
+            if (
+                candidate.gate == gate_kind
+                and candidate.gate_instance_id == instance_id
+                and candidate.status == "answered"
+                and candidate.resolution_phase != "consumed"
+            ):
+                row = candidate
+                break
+    if active_resolved or (
+        context.get("terminal_recorded") and row is None
+    ):
+        await consume_terminal_answers()
+        return _nonlegacy_wait_result(
+            analysis_state, state, decision_gate,
+        )
+
+    timed_out_row = None
+    for candidate in reversed(analysis_state.escalations):
+        if (
+            candidate.gate == gate_kind
+            and candidate.gate_instance_id == instance_id
+            and candidate.status == "timed_out"
+            and candidate.resolution_phase != "consumed"
+        ):
+            timed_out_row = candidate
+            break
+    if timed_out_row is not None:
+        action = timer_action_for_gate(gate_kind, timed_out_row.answer)
+        try:
+            validated = validate_gate_action(
+                analysis_state, gate_kind, action, actor="timer",
+            )
+        except (GateActionError, TypeError):
+            recovery_transaction = StateTransaction(analysis_state)
+            timed_out_row.status = "open"
+            timed_out_row.category = "hard"
+            timed_out_row.hard_trigger = "timer_recovery_invalid"
+            timed_out_row.deadline_at = None
+            timed_out_row.paused_remaining_seconds = None
+            timed_out_row.soft_timeout_seconds = None
+            timed_out_row.question.recommended = None
+            timed_out_row.question_revision += 1
+            row = timed_out_row
+            mark_gate_protocol_ready(
+                analysis_state, gate_kind, ready=False,
+                escalation_id=row.id,
+                question_revision=row.question_revision,
+                instance_id=instance_id,
+            )
+            self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+            await republish_gate_question(
+                self, analysis_state, gate_kind, timed_out_row, recovery_transaction,
+            )
+        else:
+            decision_id = gate_decision_id(
+                analysis_state, gate_kind,
+                "terminal" if gate_kind == "round_acceptance" else "timer",
+            )
+            transaction = StateTransaction(analysis_state)
+            try:
+                result = apply_gate_action(
+                    analysis_state, gate_kind, validated,
+                    actor="timer", decision_id=decision_id,
+                    effective_context=gate_context(analysis_state, gate_kind),
+                    escalation=timed_out_row,
+                )
+                timed_out_row.decision_id = (
+                    result.record.id if result.record else None
+                )
+                mark_gate_protocol_ready(
+                    analysis_state, gate_kind, ready=False,
+                )
+                promote_next_queued_escalation(analysis_state)
+                record_resolution(
+                    timed_out_row, "consumed",
+                    timed_out_row.result_summary or {},
+                )
+                self._set_status(analysis_state, TaskStatus.RUNNING)
+                await self._send_state_sync(
+                    analysis_state, "gate_timer_decided",
+                    raise_on_save_error=True,
+                )
+            except BaseException:
+                transaction.rollback()
+                raise
+            return _nonlegacy_wait_result(
+                analysis_state, state, decision_gate,
+            )
+
+    # A co-PI supplementary request has an audit/ledger but no user question.
+    # Recover it before asking the model for a second decision.
+    from backend.workflow.gate_recovery import pending_gate_supplementary
+    for request_id, request in pending_gate_supplementary(analysis_state, gate_kind, context):
+        await self._run_supplementary_analysis(analysis_state, request_id, request["target"])
+        transaction = StateTransaction(analysis_state)
+        try:
+            for answered in analysis_state.escalations:
+                if (answered.gate_instance_id == instance_id and answered.status == "answered"
+                        and (answered.result_summary or {}).get("supplementary_request_id") == request_id):
+                    record_resolution(answered, "consumed", answered.result_summary or {})
+            self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+            await self._send_state_sync(analysis_state, "supplementary_complete", raise_on_save_error=True)
+        except BaseException:
+            transaction.rollback()
+            raise
+        row = escalation_for_gate(analysis_state, gate_kind, instance_id)
+
+    while True:
+        if _boundary_resolved(analysis_state, state) or gate_context(
+            analysis_state, gate_kind,
+        ).get("terminal_recorded"):
+            await consume_terminal_answers()
+            return _nonlegacy_wait_result(
+                analysis_state, state, decision_gate,
+            )
+        captured = None
+        mode = effective_gate_mode(analysis_state, gate_kind)
+        if row is None:
+            gate_ctx = decision_gate_context(analysis_state, gate_kind)
+            trigger = predecision_trigger(analysis_state, gate_kind)
+            decision = None
+            if trigger is None:
+                decision = await call_gate_model(
+                    self, analysis_state, gate_kind, gate_ctx,
+                )
+            if analysis_state.status == TaskStatus.PAUSED:
+                await self._pause_event.wait()
+                continue
+            if _boundary_resolved(analysis_state, state) or gate_context(
+                analysis_state, gate_kind,
+            ).get("terminal_recorded"):
+                await consume_terminal_answers()
+                return _nonlegacy_wait_result(
+                    analysis_state, state, decision_gate,
+                )
+            # Analyse one potential automatic action.
+            auto_action = None
+            if (
+                mode == "tiered"
+                and trigger is None
+                and decision is not None
+                and decision.outcome == "decide"
+            ):
+                try:
+                    validated = validate_gate_action(
+                        analysis_state, gate_kind, decision.action,
+                        actor="co_pi",
+                    )
+                except GateActionError:
+                    validated = None
+                if (
+                    validated is not None
+                    and validated.get("decision_outcome") == "tooling_failure"
+                ):
+                    decision = None
+                    validated = None
+                if validated is not None:
+                    if gate_kind in ("direction", "integration") and validated["action"] == "select":
+                        from backend.workflow.planning_parts.shared import (
+                            _selected_directions_within_budget,
+                        )
+
+                        selection = {
+                            "selected_directions": validated["selections"],
+                            "rejected_directions": validated.get(
+                                "rejected_directions", [],
+                            ),
+                            "decision_outcome": validated.get(
+                                "decision_outcome", "selected",
+                            ),
+                        }
+                        selected, deferred = _selected_directions_within_budget(
+                            selection, analysis_state,
+                        )
+                        validated["selections"] = selected
+                        validated["deferred_directions"] = deferred
+                        if not selected:
+                            validated["decision_outcome"] = "none_selected"
+                    early = early_stop_trigger(
+                        analysis_state, gate_kind, validated,
+                    )
+                    if early:
+                        trigger = {
+                            "code": "selected_directions_incomplete",
+                            "detail": early,
+                        }
+                        auto_action = None
+                    else:
+                        auto_action = (validated, decision)
+            if auto_action is not None:
+                # Capture before apply, after any early resolution check.
+                if not _boundary_resolved(analysis_state, state):
+                    captured = await capture_decision_snapshot(
+                        self, analysis_state, gate=decision_gate,
+                        workflow_state=state,
+                    )
+                    mark_gate_context(
+                        analysis_state, gate_kind,
+                        instance_id=instance_id,
+                        snapshot_id=captured if isinstance(captured, str) else None,
+                    )
+                if _boundary_resolved(analysis_state, state):
+                    await consume_terminal_answers()
+                    return _nonlegacy_wait_result(
+                        analysis_state, state, decision_gate,
+                    )
+                if analysis_state.status == TaskStatus.PAUSED:
+                    await self._pause_event.wait()
+                    continue
+                validated, decision = auto_action
+                decision_id = (
+                    None if validated["action"] == "supplementary"
+                    else gate_decision_id(
+                        analysis_state, gate_kind, "co_pi",
+                    )
+                )
+                transaction = StateTransaction(analysis_state)
+                try:
+                    result = apply_gate_action(
+                        analysis_state, gate_kind, validated,
+                        actor="co_pi", decision_id=decision_id,
+                        rationale=decision.rationale,
+                        effective_context=gate_context(analysis_state, gate_kind),
+                    )
+                    self._set_status(analysis_state, TaskStatus.RUNNING)
+                    await self._send_state_sync(
+                        analysis_state, "gate_co_pi_decided",
+                        raise_on_save_error=True,
+                    )
+                except BaseException:
+                    transaction.rollback()
+                    raise
+                await send_decision_notice(self, result.record)
+                if result.supplementary_request_id:
+                    await self._run_supplementary_analysis(
+                        analysis_state, result.supplementary_request_id,
+                        "round" if gate_kind == "round_acceptance" else "direction",
+                    )
+                    row = None
+                    continue
+                return _nonlegacy_wait_result(
+                    analysis_state, state, decision_gate,
+                )
+            transaction = StateTransaction(analysis_state)
+            try:
+                row = escalation_for_decision(
+                    analysis_state, gate_kind, gate_ctx, decision,
+                    hard_trigger=trigger, reason=f"{gate_kind}_policy",
+                )
+                row = enqueue_escalation(analysis_state, row)
+                if not _boundary_resolved(analysis_state, state):
+                    captured = await capture_decision_snapshot(
+                        self, analysis_state, gate=decision_gate,
+                        workflow_state=state,
+                    )
+                    mark_gate_context(
+                        analysis_state, gate_kind,
+                        instance_id=instance_id,
+                        snapshot_id=(
+                            captured if isinstance(captured, str) else None
+                        ),
+                    )
+                if _boundary_resolved(analysis_state, state):
+                    await consume_terminal_answers()
+                    return _nonlegacy_wait_result(
+                        analysis_state, state, decision_gate,
+                    )
+                if analysis_state.status == TaskStatus.PAUSED:
+                    await self._pause_event.wait()
+                    if _boundary_resolved(analysis_state, state):
+                        await consume_terminal_answers()
+                        return _nonlegacy_wait_result(
+                            analysis_state, state, decision_gate,
+                        )
+                self._set_status(
+                    analysis_state, TaskStatus.WAITING_INPUT,
+                )
+                await publish_gate_question(
+                    self, analysis_state, gate_kind, row,
+                )
+            except BaseException:
+                transaction.rollback()
+                raise
+            await self._send_state_sync(
+                analysis_state, "gate_protocol_ready", persist=False,
+            )
+            if decision_gate == GATE_INTEGRATION_SELECTION:
+                from backend.workflow.helpers import build_integration_gate_payload
+
+                await self._send_message(
+                    "integration_gate",
+                    {
+                        **build_integration_gate_payload(
+                            analysis_state, self.session_id,
+                        ),
+                        "escalation": row.model_dump(mode="json"),
+                        "gate_protocol": analysis_state.public_gate_protocol(),
+                    },
+                    AgentType.PI,
+                )
+
+        if (
+            row is not None
+            and not gate_context(
+                analysis_state, gate_kind,
+            ).get("protocol_ready")
+        ):
+            transaction = StateTransaction(analysis_state)
+            try:
+                self._set_status(
+                    analysis_state, TaskStatus.WAITING_INPUT,
+                )
+                await publish_gate_question(
+                    self, analysis_state, gate_kind, row,
+                )
+            except BaseException:
+                transaction.rollback()
+                raise
+            await self._send_state_sync(
+                analysis_state, "gate_protocol_ready", persist=False,
+            )
+        outcome = await wait_for_escalation_or_pause(
+            self, self._continue_event, analysis_state, row,
+        )
+        if outcome == "paused":
+            await self._pause_event.wait()
+            rearm_paused_timer(row)
+            continue
+        if outcome == "timeout":
+            expiry_transaction = StateTransaction(analysis_state)
+            recommended = recommended_timer_action(row, gate_kind)
+            early = early_stop_trigger(
+                analysis_state, gate_kind, recommended or {},
+            )
+            hard = apply_expiry_checks(
+                analysis_state, row, early_stop_detail=early,
+            )
+            if hard or recommended is None:
+                if recommended is None:
+                    row.deadline_at = None
+                    row.paused_remaining_seconds = None
+                    row.soft_timeout_seconds = None
+                row.question_revision += 1
+                await republish_gate_question(
+                    self, analysis_state, gate_kind, row, expiry_transaction,
+                )
+                continue
+            try:
+                validated = validate_gate_action(
+                    analysis_state, gate_kind, recommended, actor="timer",
+                )
+            except GateActionError:
+                row.deadline_at = None
+                await republish_gate_question(
+                    self, analysis_state, gate_kind, row, expiry_transaction,
+                )
+                continue
+            transaction = StateTransaction(analysis_state)
+            try:
+                row.status = "timed_out"
+                row.answered_by = "timer"
+                row.answered_at = utcnow()
+                row.answer = dict(validated)
+                result = apply_gate_action(
+                    analysis_state, gate_kind, validated,
+                    actor="timer",
+                    decision_id=gate_decision_id(
+                        analysis_state, gate_kind,
+                        "terminal" if gate_kind == "round_acceptance" else "timer",
+                    ),
+                    effective_context=gate_context(analysis_state, gate_kind),
+                    escalation=row,
+                )
+                row.decision_id = result.record.id if result.record else None
+                mark_gate_protocol_ready(
+                    analysis_state, gate_kind, ready=False,
+                )
+                promote_next_queued_escalation(analysis_state)
+                record_resolution(
+                    row, "consumed", row.result_summary or {},
+                )
+                self._set_status(analysis_state, TaskStatus.RUNNING)
+                await self._send_state_sync(
+                    analysis_state, "gate_timer_decided",
+                    raise_on_save_error=True,
+                )
+            except BaseException:
+                transaction.rollback()
+                raise
+            return _nonlegacy_wait_result(
+                analysis_state, state, decision_gate,
+            )
+        # signaled / resolved answer
+        _consume_signal_then_clear(self._continue_event)
+        target = "round" if gate_kind == "round_acceptance" else "direction"
+        if (
+            self._supplementary_queue
+            and self._supplementary_queue[0][1] == target
+        ):
+            req_id, _ = self._supplementary_queue.popleft()
+            request_map = dict(
+                (getattr(analysis_state, "sandbox_state", None) or {}).get(
+                    "supplementary_requests_v1"
+                ) or {}
+            )
+            request_status = str(
+                (request_map.get(req_id) or {}).get("status") or ""
+            )
+            if request_status in {"settled", "failed"}:
+                if row is not None and row.status == "answered":
+                    record_resolution(
+                        row, "consumed", row.result_summary or {},
+                    )
+                row = None
+                continue
+            await self._run_supplementary_analysis(
+                analysis_state, req_id, target,
+            )
+            if row is not None and row.status == "answered":
+                record_resolution(
+                    row, "consumed", row.result_summary or {},
+                )
+            row = None
+            self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+            await self._send_state_sync(
+                analysis_state, "supplementary_complete",
+            )
+            continue
+        row = escalation_for_gate(
+            analysis_state, gate_kind, instance_id,
+        ) or row
+        if (
+            row.status == "answered"
+            and str((row.answer or {}).get("action")) == "let_pi_decide"
+            and context.get("delegation_requested")
+        ):
+            delegated = await self._apply_delegated_wait_decision(
+                state, analysis_state, gate_kind, decision_gate,
+                context, row,
+            )
+            if delegated == "applied":
+                return _nonlegacy_wait_result(
+                    analysis_state, state, decision_gate,
+                )
+            if delegated == "continue":
+                row = None
+                continue
+            row = delegated
+            continue
+        if row.status != "open":
+            if row.status == "answered":
+                summary = row.result_summary or {}
+                if summary.get("supplementary_request_id"):
+                    req_id = summary["supplementary_request_id"]
+                    await self._run_supplementary_analysis(
+                        analysis_state, req_id, target,
+                    )
+                    record_resolution(row, "consumed", summary)
+                    row = None
+                    self._set_status(
+                        analysis_state, TaskStatus.WAITING_INPUT,
+                    )
+                    await self._send_state_sync(
+                        analysis_state, "supplementary_complete",
+                    )
+                    continue
+                row.decision_id = row.decision_id or None
+                record_resolution(row, "consumed", row.result_summary)
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            await self._send_state_sync(analysis_state, "gate_decision_consumed")
+            return _nonlegacy_wait_result(
+                analysis_state, state, decision_gate,
+            )
+        continue
+
+
+def _nonlegacy_wait_result(analysis_state, state, decision_gate):
+    """Shared post-wait result for nonlegacy direction/round/integration."""
+    from backend.constants import GATE_INTEGRATION_SELECTION
+
+    if analysis_state.status == TaskStatus.STOPPED:
+        return {**state, "analysis_state": analysis_state, "should_continue": False}
+    if decision_gate == GATE_INTEGRATION_SELECTION:
+        if analysis_state.consume_final_report_request():
+            analysis_state.status = TaskStatus.RUNNING
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "should_continue": False,
+                "semantic_gate": None,
+            }
+        if analysis_state.user_chosen_direction == PI_DECIDE_SIGNAL:
+            analysis_state.analysis_phase = AnalysisPhase.INNOVATION
+        analysis_state.status = TaskStatus.RUNNING
+        return {
+            **state,
+            "analysis_state": analysis_state,
+            "should_continue": True,
+            "semantic_gate": None,
+        }
+    analysis_state.status = TaskStatus.RUNNING
+    has_real_text = (
+        analysis_state.pending_human_input
+        and analysis_state.pending_human_input.strip()
+        not in ("", "[CONTINUE]", "[PI_DECIDE]")
+    )
+    has_uploaded_files = bool(analysis_state.pending_uploaded_files)
+    max_rounds = (
+        analysis_state.max_rounds
+        if analysis_state.max_rounds > 0 else 2
+    )
+    if (
+        (has_real_text or has_uploaded_files)
+        and analysis_state.current_round >= max_rounds
+    ):
+        analysis_state.max_rounds = analysis_state.current_round + 1
+    return {**state, "analysis_state": analysis_state}
+
+
 async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     """Block between rounds, waiting for user input or continue signal from frontend.
 
@@ -899,6 +1614,13 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         )
         active_gate, active_context = gate_kind, context
     instance_id = context.get("instance_id") if active_gate == gate_kind else None
+    if gate_context(analysis_state, gate_kind):
+        bind_gate_mandate(analysis_state, gate_kind)
+    if effective_gate_mode(analysis_state, gate_kind) != "legacy":
+        return await self._nonlegacy_wait_gate(
+            state, analysis_state, decision_gate, gate_kind,
+            context=context, active_resolved=active_resolved,
+        )
 
     # Part B hook A. Before the gate acts -- before the dialog opens and before
     # an unattended run answers it for the user -- so a restored session lands

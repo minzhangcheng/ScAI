@@ -194,10 +194,16 @@ class AnnotationMixin:
         tissue: str,
         organism: str,
         triage: Optional[Dict[str, Any]] = None,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Dict[str, str]]:
         """
         PI reviews Literature Agent's cluster annotations and assigns confidence scores.
         """
+        if gate_context is not None:
+            return await self.gate_annotation_decision(
+                state, gate_context=gate_context,
+            )
         self.refresh_runtime_config_if_needed()
         logger.info(f"[PI] Reviewing cluster annotations for {organism} {tissue}")
 

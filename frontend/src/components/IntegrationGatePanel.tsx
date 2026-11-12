@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { useCountdownTimer } from '../hooks/useCountdownTimer'
+import { EscalationBanner } from './escalation/EscalationBanner'
+import { countdownSecondsFor } from '../utils/escalations'
+import type { EscalationRequest } from '../stores/domain'
 import { useTranslation } from '../i18n/translations'
 import { ErrorBanner } from './shared/ErrorBanner'
 
@@ -21,6 +24,8 @@ export interface IntegrationGatePanelProps {
   reportUrl?: string | null
   onClose: () => void
   open?: boolean
+  escalation?: EscalationRequest | null
+  autoSkipEnabled?: boolean
 }
 
 export function IntegrationGatePanel({
@@ -34,6 +39,8 @@ export function IntegrationGatePanel({
   reportUrl,
   onClose,
   open = true,
+  escalation = null,
+  autoSkipEnabled = true,
 }: IntegrationGatePanelProps) {
   const { t } = useTranslation(language === 'zh' ? 'zh' : 'en')
   const [sel, setSel] = useState<Record<string, boolean>>({})
@@ -88,6 +95,7 @@ export function IntegrationGatePanel({
     noWaitAttemptedRef.current = false
   }, [cycle, candidateKey])
   const handleAutoDecide = () => {
+    if (!autoSkipEnabled) return
     if (!submitting && !expiredRef.current) {
       expiredRef.current = true
       handleLetPiDecide()
@@ -106,11 +114,11 @@ export function IntegrationGatePanel({
   // No-wait mode: auto-trigger PI decide immediately (at most once per gate identity)
   const isNoWait = countdownSeconds === 0
   useEffect(() => {
-    if (isNoWait && !submitting && !noWaitAttemptedRef.current) {
+    if (autoSkipEnabled && isNoWait && !submitting && !noWaitAttemptedRef.current) {
       noWaitAttemptedRef.current = true
       void handleLetPiDecide()
     }
-  }, [isNoWait, submitting])
+  }, [autoSkipEnabled, isNoWait, submitting])
 
   useEffect(() => {
     if (open) {
@@ -178,6 +186,15 @@ export function IntegrationGatePanel({
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
+        {escalation && (
+          <div className="px-6 pt-4">
+            <EscalationBanner
+              escalation={escalation}
+              language={language === 'zh' ? 'zh' : 'en'}
+              countdown={countdownSecondsFor(escalation, -1)}
+            />
+          </div>
+        )}
         <div className="space-y-4 overflow-y-auto px-6 py-5">
           {reportUrl && (
             <a

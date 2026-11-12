@@ -18,6 +18,7 @@ class GateDecisionRecord(BaseModel):
     gate: GateKind
     round_number: int
     stage: str = ""
+    gate_instance_id: Optional[str] = None
     actor: GateActor
     delegated_by: Optional[Literal["user", "timer"]] = None
     mode: Literal["legacy", "manual", "tiered"] = "legacy"
@@ -31,3 +32,29 @@ class GateDecisionRecord(BaseModel):
     snapshot_id: Optional[str] = None
     reversed_by: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.now)
+
+
+class EscalationOption(BaseModel):
+    label: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2000)
+    action: Dict[str, Any] = Field(default_factory=dict)
+
+
+class EscalationQuestion(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    options: List[EscalationOption] = Field(min_length=1, max_length=4)
+    recommended: Optional[int] = 0
+    why_asking: str = Field(default="", max_length=2000)
+    impact_if_wrong: str = Field(default="", max_length=2000)
+
+
+class GateDecision(BaseModel):
+    """Transient output of one nonlegacy gate policy call."""
+
+    gate: GateKind
+    outcome: Literal["decide", "escalate"]
+    action: Dict[str, Any] = Field(default_factory=dict)
+    rationale: str = ""
+    claim_ids: List[str] = Field(default_factory=list)
+    question: Optional[EscalationQuestion] = None
+    proposed_category: Optional[Literal["authority", "judgement"]] = None

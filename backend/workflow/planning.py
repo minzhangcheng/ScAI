@@ -63,7 +63,7 @@ class PlanningMixin:
 
     async def _approve_plan(
         self, state, plan, analysis_state, action, *,
-        allow_legacy_approved: bool = False,
+        allow_legacy_approved: bool = False, escalation=None,
     ):
         planning_review.bind_facade(sys.modules[__name__])
         return await planning_review._approve_plan(
@@ -73,11 +73,21 @@ class PlanningMixin:
             analysis_state,
             action,
             allow_legacy_approved=allow_legacy_approved,
+            escalation=escalation,
         )
 
     async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         planning_review.bind_facade(sys.modules[__name__])
         return await planning_review._user_review_gate(self, state)
+
+    async def _nonlegacy_plan_review_gate(
+        self, state, plan, analysis_state, *, allow_legacy_approved: bool,
+    ):
+        planning_review.bind_facade(sys.modules[__name__])
+        return await planning_review._nonlegacy_plan_review_gate(
+            self, state, plan, analysis_state,
+            allow_legacy_approved=allow_legacy_approved,
+        )
 
     @staticmethod
     def _build_plan_dialogue_html(dialogue_history: List[Dict]) -> str:

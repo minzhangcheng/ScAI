@@ -1,6 +1,7 @@
+import { transformRawMessage } from '../../../utils/messageTransform'
 import { useAppStore, Message, Session, AgentType, RoundResult } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
-import { transformRoundResults } from '../../../utils/transformLoadResponse'
+import { transformRoundResults, transformEscalation, transformGateDecisionRecord, transformGateProtocol } from '../../../utils/transformLoadResponse'
 import { devLog } from '../../../utils/logger'
 import { resultIdentityKey } from '../../../utils/roundKey'
 import type { ChatMessage } from '../../../types'
@@ -185,6 +186,29 @@ function handleStateSync(data: any, context: MessageHandlerContext): void {
     if (syncContent.status !== undefined) sessionUpdate.status = syncContent.status
     if (syncContent.current_round !== undefined) sessionUpdate.currentRound = syncContent.current_round
     if (syncContent.analysis_phase) sessionUpdate.analysisPhase = syncContent.analysis_phase
+    if (syncContent.gate_protocol !== undefined) {
+      sessionUpdate.gateProtocol = transformGateProtocol(syncContent.gate_protocol)
+    }
+    if (Array.isArray(syncContent.gate_decision_records)) {
+      sessionUpdate.gateDecisionRecords = syncContent.gate_decision_records.map(
+        transformGateDecisionRecord,
+      )
+    }
+    if (Array.isArray(syncContent.escalations)) {
+      sessionUpdate.escalations = syncContent.escalations.map(
+        transformEscalation,
+      )
+    } else if (syncContent.open_escalation !== undefined) {
+      const current = useAppStore.getState().currentSession
+      const existing = current?.escalations || []
+      if (syncContent.open_escalation) {
+        const row = transformEscalation(syncContent.open_escalation)
+        const index = existing.findIndex(item => item.id === row.id)
+        sessionUpdate.escalations = index >= 0
+          ? existing.map(item => item.id === row.id ? row : item)
+          : [...existing, row]
+      }
+    }
     if (
       syncContent.runtime_persistence
       && typeof syncContent.runtime_persistence === 'object'
@@ -416,11 +440,29 @@ export function handleWebSocketMessage(
       handleExplorationReport(data)
     }
 
+    let messageType = data.type || 'message'
+    let messageContent = data.content
+    if (data.type === 'co_pi_gate_decision' && data.content?.record) {
+      const record = transformGateDecisionRecord(data.content.record)
+      const current = useAppStore.getState().currentSession
+      const existing = current?.gateDecisionRecords || []
+      if (!existing.some(item => item.id === record.id)) {
+        useAppStore.getState().updateSession({
+          gateDecisionRecords: [...existing, record],
+        })
+      }
+      const notice = transformRawMessage(data)
+      if (!useAppStore.getState().messages.some(item => item.id === notice.id)) {
+        useAppStore.getState().addMessage(notice)
+      }
+      return
+    }
+
     const message: Message = {
       id: data.id || generateId(),
-      type: data.type || 'message',
+      type: messageType,
       agent: data.agent as AgentType | undefined,
-      content: data.content,
+      content: messageContent,
       timestamp: data.timestamp || new Date().toISOString(),
     }
 

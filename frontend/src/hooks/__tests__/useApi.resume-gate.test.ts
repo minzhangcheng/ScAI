@@ -135,6 +135,23 @@ describe('resume refused by the backend', () => {
     expect(useAppStore.getState().currentSession?.status).toBe('paused')
   })
 
+  it('keeps a needs-decision gate parked and asks for a producer reconnect', async () => {
+    const wsConnect = vi.fn()
+    useAppStore.setState({ wsConnect, wsConnected: false })
+    mockFetch.mockResolvedValueOnce(resumeResponse({
+      needs_decision: true,
+      needs_reconnect: true,
+      status: 'waiting_annotation',
+    }))
+    const { result } = renderHook(() => useSession())
+    await act(async () => {
+      await result.current.continueRound()
+    })
+    expect(useAppStore.getState().currentSession?.status).toBe('paused')
+    await new Promise(resolve => setTimeout(resolve, 120))
+    expect(wsConnect).toHaveBeenCalled()
+  })
+
   it('still marks the session running on an ordinary resume', async () => {
     mockFetch.mockResolvedValueOnce(resumeResponse({ needs_reconnect: false }))
 

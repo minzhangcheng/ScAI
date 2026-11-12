@@ -625,6 +625,9 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
     )
     state.last_restored_snapshot_id = origin
     state.restore_provenance_snapshot_id = origin
+    from backend.services.escalations import rebuild_restored_gate_escalation
+
+    rebuild_restored_gate_escalation(state, capsule["gate"])
     state.status = TaskStatus(capsule["restored_status"])
     state.wait_input_reason = None
     state.waiting_input_started_at = datetime.now(timezone.utc)

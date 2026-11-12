@@ -21,9 +21,9 @@ describe('IntegrationGatePanel', () => {
     // Flush the state transition from rejection and verify it did not schedule another auto-call.
     await act(async () => {})
     expect(onLetPiDecide).toHaveBeenCalledTimes(1)
-    expect(screen.getByRole('button', { name: /let PI decide/i })).not.toBeDisabled()
+    expect(screen.getByRole('button', { name: /let co-PI decide/i })).not.toBeDisabled()
 
-    fireEvent.click(screen.getByRole('button', { name: /let PI decide/i }))
+    fireEvent.click(screen.getByRole('button', { name: /let co-PI decide/i }))
     await waitFor(() => {
       expect(onLetPiDecide).toHaveBeenCalledTimes(2)
     })

@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react'
+import { useState, type CSSProperties } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Clock, FolderOpen, Pencil, Plus, RefreshCw, Settings, Shield, Trash2 } from 'lucide-react'
 
@@ -10,6 +10,7 @@ import { DataConfigMenu } from '../DataConfigMenu'
 import { ScAIIcon } from '../ScAIIcon'
 import { UserMenu } from '../UserMenu'
 import { NewSessionForm } from './NewSessionForm'
+import { MandateDialog } from '../escalation/MandateDialog'
 import { ProgressModal } from './ProgressModal'
 import { SessionBrowserModal } from './SessionBrowserModal'
 import type { SidebarController } from './useSidebarSessions'
@@ -34,6 +35,7 @@ export function SidebarView({
     setRoundWaitSeconds, setSessionName, setShowNewSession, setShowSessionBrowser,
     showNewSession, showSessionBrowser, t, updateRoundWait, updateSessionInfo,
   } = controller
+  const [showMandate, setShowMandate] = useState(false)
   if (!isOpen) return null
 
   return (
@@ -48,6 +50,16 @@ export function SidebarView({
         t={t}
         language={language}
       />
+      {showMandate && currentSession && (
+        <MandateDialog
+          session={currentSession}
+          language={language}
+          onClose={() => setShowMandate(false)}
+          onSaved={mandate => {
+            useAppStore.getState().updateSession({ researchMandate: mandate })
+          }}
+        />
+      )}
 
       {/* Logo */}
       <div className="p-4 border-b border-surface-200 dark:border-surface-700">
@@ -162,6 +174,12 @@ export function SidebarView({
                       ))}
                     </select>
                   </div>
+                  <button
+                    onClick={() => setShowMandate(true)}
+                    className="w-full text-left text-xs text-accent-600 hover:underline"
+                  >
+                    {language === 'zh' ? '研究委托与自主模式' : 'Research mandate & autonomy'}
+                  </button>
                   <button
                     onClick={() => setEditingSession(false)}
                     className="text-xs text-accent-600 hover:underline"

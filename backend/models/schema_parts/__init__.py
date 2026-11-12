@@ -38,10 +38,20 @@ from .analysis import (  # noqa: F401
     HandoffRecord,
 )
 from .gate_decisions import (  # noqa: F401
+    EscalationOption,
+    EscalationQuestion,
     GateActor,
+    GateDecision,
     GateDecisionRecord,
     GateKind,
 )
+from .mandate import (  # noqa: F401
+    DEFAULT_AUTONOMY_MODE,
+    RedLine,
+    ResearchMandate,
+    RunBudget,
+)
+from .escalations import EscalationRequest  # noqa: F401
 from .session import (  # noqa: F401
     AnnotationCitation,
     ClusterAnnotation,

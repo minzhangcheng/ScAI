@@ -328,8 +328,11 @@ class TestAnalysisStateApiDictRoundTrip:
         assert restored.gate_decision_records[0].id == record.id
         assert restored.pending_gate_context["direction"]["snapshot_id"] == "snap-1"
         api = restored.to_api_dict()
-        assert "gate_decision_records" not in api
+        assert api["gate_decision_records"][0]["id"] == record.id
         assert "pending_gate_context" not in api
+        assert "research_mandate" in api
+        assert "escalations" in api
+        assert api["gate_protocol"]["gate"] == "direction"
 
     def test_runtime_warning_is_serialized(self):
         """to_api_dict() must include runtime_restore_warning when set, default to None."""

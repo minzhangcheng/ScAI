@@ -1,0 +1,348 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { EscalationRequest, GateDecisionRecord, Session } from '../../../stores/domain'
+import { DecisionLogPanel } from '../DecisionLogPanel'
+import { MandateDialog } from '../MandateDialog'
+import { NeedsDecisionPanel } from '../NeedsDecisionPanel'
+
+const apiMocks = vi.hoisted(() => ({
+  apiFetch: vi.fn(),
+  restoreSnapshot: vi.fn(),
+  getRestoreStatus: vi.fn(),
+}))
+
+vi.mock('../../../hooks/useApi', () => ({ apiFetch: apiMocks.apiFetch }))
+vi.mock('../../../hooks/api/snapshots', () => ({
+  restoreSnapshot: apiMocks.restoreSnapshot,
+  getRestoreStatus: apiMocks.getRestoreStatus,
+}))
+
+const escalation: EscalationRequest = {
+  id: 'row-1',
+  gate: 'round_acceptance',
+  gateInstanceId: 'gate-1',
+  roundNumber: 2,
+  stage: 'round',
+  question: {
+    text: 'Continue this direction?',
+    options: [
+      { label: 'Continue', action: { action: 'continue' } },
+      { label: 'Stop', action: { action: 'stop' } },
+    ],
+    recommended: 1,
+    whyAsking: 'Coverage is complete.',
+    impactIfWrong: 'A wrong stop wastes evidence.',
+  },
+  category: 'hard',
+  citedRedLines: [],
+  status: 'open',
+  freeTextFollowupCount: 0,
+  mode: 'manual',
+  mandateVersion: 3,
+  questionRevision: 1,
+  createdAt: '2026-11-12T00:00:00Z',
+}
+
+function session(overrides: Partial<Session> = {}): Session {
+  return {
+    id: 'session-1',
+    name: 'Phase 1',
+    status: 'waiting_input',
+    currentRound: 2,
+    createdAt: '2026-11-12T00:00:00Z',
+    instruction: 'Study X',
+    treatmentGroups: [],
+    dataFiles: [],
+    biochemistryIndicators: [],
+    roundResults: [],
+    gateProtocol: {
+      gate: 'round_acceptance',
+      instanceId: 'gate-1',
+      mode: 'manual',
+      ready: true,
+      questionRevision: 1,
+    },
+    ...overrides,
+  }
+}
+
+describe('NeedsDecisionPanel', () => {
+  it('renders the open question and posts listed actions', async () => {
+    const onAnswer = vi.fn().mockResolvedValue(undefined)
+    render(
+      <NeedsDecisionPanel
+        session={session({ escalations: [escalation] })}
+        onAnswer={onAnswer}
+        onReview={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('Continue this direction?')).toBeInTheDocument()
+    expect(screen.getByText(/Host hard trigger/)).toBeInTheDocument()
+    expect(screen.getByText(/Coverage is complete/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Stop/ })).toHaveTextContent('★')
+    fireEvent.click(screen.getByRole('button', { name: /^Continue/ }))
+    await waitFor(() => {
+      expect(onAnswer).toHaveBeenCalledWith({ action: 'continue' })
+    })
+  })
+
+  it('submits free text and shows a pending follow-up', async () => {
+    const onTextAnswer = vi.fn().mockResolvedValue(undefined)
+    render(
+      <NeedsDecisionPanel
+        session={session({
+          escalations: [{
+            ...escalation,
+            followupQuestion: 'Which direction did you mean?',
+          }],
+        })}
+        onAnswer={vi.fn()}
+        onTextAnswer={onTextAnswer}
+        onReview={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('Which direction did you mean?')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Text answer'), {
+      target: { value: 'direction A' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => {
+      expect(onTextAnswer).toHaveBeenCalledWith('direction A')
+    })
+  })
+
+  it('renders nothing without an open decision', () => {
+    const { container } = render(
+      <NeedsDecisionPanel
+        session={session({ escalations: [{ ...escalation, status: 'answered' }] })}
+        onAnswer={vi.fn()}
+        onReview={vi.fn()}
+      />,
+    )
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('stays hidden for a stale instance or before durable readiness', () => {
+    for (const gateProtocol of [
+      {
+        gate: 'round_acceptance', instanceId: 'other', mode: 'manual',
+        ready: true, questionRevision: 1,
+      },
+      {
+        gate: 'round_acceptance', instanceId: 'gate-1', mode: 'manual',
+        ready: false, questionRevision: null,
+      },
+    ] as const) {
+      const { container } = render(
+        <NeedsDecisionPanel
+          session={session({
+            escalations: [escalation],
+            gateProtocol: gateProtocol as any,
+          })}
+          onAnswer={vi.fn()}
+          onReview={vi.fn()}
+        />,
+      )
+      expect(container).toBeEmptyDOMElement()
+    }
+  })
+
+  it('guards double submission and keeps text after a rejected answer', async () => {
+    let reject: (reason: unknown) => void = () => undefined
+    const onTextAnswer = vi.fn().mockImplementation(
+      () => new Promise<void>((_, fail) => { reject = fail }),
+    )
+    render(
+      <NeedsDecisionPanel
+        session={session({ escalations: [escalation] })}
+        onAnswer={vi.fn()}
+        onTextAnswer={onTextAnswer}
+        onReview={vi.fn()}
+      />,
+    )
+    const input = screen.getByLabelText('Text answer')
+    fireEvent.change(input, { target: { value: 'keep this' } })
+    const send = screen.getByRole('button', { name: 'Send' })
+    fireEvent.click(send)
+    fireEvent.click(send)
+    expect(onTextAnswer).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      reject(new Error('503 unavailable'))
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent('503 unavailable')
+    expect(input).toHaveValue('keep this')
+  })
+
+  it.each(['resolve', 'reject'])('ignores a late %s after switching sessions', async outcome => {
+    let resolve!: () => void
+    let reject!: (error: Error) => void
+    const answer = vi.fn(() => new Promise<void>((ok, fail) => { resolve = ok; reject = fail }))
+    const props = { onAnswer: vi.fn(), onTextAnswer: answer, onReview: vi.fn() }
+    const { rerender } = render(<NeedsDecisionPanel {...props} session={session({ escalations: [escalation] })} />)
+    fireEvent.change(screen.getByLabelText('Text answer'), { target: { value: 'old input' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    rerender(<NeedsDecisionPanel {...props} session={session({ id: 'session-2', escalations: [escalation] })} />)
+    expect(screen.getByLabelText('Text answer')).toHaveValue('')
+    fireEvent.change(screen.getByLabelText('Text answer'), { target: { value: 'new input' } })
+    await act(async () => { if (outcome === 'resolve') resolve(); else reject(new Error('old failure')) })
+    expect(screen.getByLabelText('Text answer')).toHaveValue('new input')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+  })
+
+  it('ticks the persisted countdown without submitting locally', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-12T00:00:00Z'))
+    const onAnswer = vi.fn()
+    render(
+      <NeedsDecisionPanel
+        session={session({
+          escalations: [{
+            ...escalation,
+            deadlineAt: '2026-11-12T00:00:03Z',
+          }],
+        })}
+        onAnswer={onAnswer}
+        onReview={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('0:03')).toBeInTheDocument()
+    await act(async () => {
+      vi.advanceTimersByTime(1100)
+    })
+    expect(screen.getByText('0:02')).toBeInTheDocument()
+    expect(onAnswer).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+})
+
+describe('DecisionLogPanel', () => {
+  const record: GateDecisionRecord = {
+    id: 'decision-1',
+    gate: 'direction',
+    roundNumber: 1,
+    stage: 'exploration',
+    actor: 'co_pi',
+    mode: 'tiered',
+    action: {
+      pi_selected: [{ direction: 'A', notes: '' }],
+      decision_outcome: 'selected',
+    },
+    rationale: 'A is tractable',
+    claimIds: [],
+    escalationId: 'row-1',
+    mandateVersion: 2,
+    snapshotId: 'snap-1',
+    createdAt: '2026-11-12T00:00:00Z',
+  }
+
+  beforeEach(() => {
+    apiMocks.restoreSnapshot.mockReset()
+    apiMocks.getRestoreStatus.mockReset()
+  })
+
+  it('restores only records with a snapshot and opens the new session', async () => {
+    const onOpenSession = vi.fn()
+    apiMocks.restoreSnapshot.mockResolvedValue({ job_id: 'job-1' })
+    apiMocks.getRestoreStatus.mockResolvedValue({
+      status: 'completed', new_session_id: 'session-restored',
+    })
+    render(
+      <DecisionLogPanel
+        sessionId="session-1"
+        records={[
+          record,
+          { ...record, id: 'decision-2', snapshotId: null },
+        ]}
+        onOpenSession={onOpenSession}
+      />,
+    )
+    expect(screen.getAllByText(/A is tractable/).length).toBe(2)
+    expect(screen.getAllByText('Co-PI')).toHaveLength(2)
+    expect(screen.getAllByRole('button', { name: /Restore before/ })).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: /Restore before/ }))
+    await waitFor(() => {
+      expect(apiMocks.restoreSnapshot).toHaveBeenCalledWith('session-1', 'snap-1')
+      expect(onOpenSession).toHaveBeenCalledWith('session-restored')
+    })
+  })
+
+  it('does not expose restore controls without snapshots', () => {
+    render(
+      <DecisionLogPanel
+        sessionId="session-1"
+        records={[{ ...record, snapshotId: null }]}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: /Restore before/ })).toBeNull()
+  })
+})
+
+describe('MandateDialog', () => {
+  beforeEach(() => {
+    apiMocks.apiFetch.mockReset()
+    apiMocks.apiFetch.mockResolvedValue({
+      success: true,
+      data: {
+        research_mandate: {
+          version: 4,
+          objective_id: 'objective',
+          objective: 'Updated objective',
+          constraints: ['bounded'],
+          red_lines: [{ id: 'r1', text: 'no merge' }],
+          reserved_decisions: ['direction'],
+          autonomy: 'tiered',
+          soft_escalation_timeout_seconds: 30,
+          updated_at: '2026-11-12T01:00:00Z',
+        },
+      },
+    })
+  })
+
+  it('saves the edited mandate and updates the session projection', async () => {
+    const onSaved = vi.fn()
+    const onClose = vi.fn()
+    render(
+      <MandateDialog
+        session={session({
+          researchMandate: {
+            version: 3,
+            objectiveId: 'objective',
+            objective: 'Old objective',
+            constraints: [],
+            redLines: [],
+            reservedDecisions: [],
+            autonomy: 'manual',
+            softEscalationTimeoutSeconds: -1,
+            updatedAt: '2026-11-12T00:00:00Z',
+          },
+        })}
+        onClose={onClose}
+        onSaved={onSaved}
+      />,
+    )
+    fireEvent.change(screen.getByDisplayValue('Old objective'), {
+      target: { value: 'Updated objective' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(apiMocks.apiFetch).toHaveBeenCalledWith(
+        '/session/session-1/mandate',
+        expect.objectContaining({ method: 'POST' }),
+      )
+      expect(onSaved).toHaveBeenCalledWith(
+        expect.objectContaining({ version: 4, autonomy: 'tiered' }),
+      )
+      expect(onClose).toHaveBeenCalled()
+    })
+  })
+
+  it('disables save for an empty objective', () => {
+    render(
+      <MandateDialog session={session()} onClose={vi.fn()} onSaved={vi.fn()} />,
+    )
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '   ' } })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
+})

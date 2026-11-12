@@ -1,0 +1,330 @@
+"""Nonlegacy GateDecision policy calls composed into PIAgent."""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, Optional
+
+from ...models.schemas import (
+    AnalysisState,
+    EscalationOption,
+    EscalationQuestion,
+    GateDecision,
+)
+from ...utils.direction_payload import investigated_direction_texts
+from .gate_context import render_gate_context
+
+_ACTION_SCHEMA = {
+    "plan_review": (
+        '{"action":"approve"} or {"action":"skip"}'
+    ),
+    "annotation": (
+        '{"action":"accept_pi_labels"} or '
+        '{"action":"supplementary","request_text":"<bounded request>"}'
+    ),
+    "direction": (
+        '{"action":"select","selections":[{"direction":"<exact candidate text>",'
+        '"notes":"..."}],"rejected_directions":[],"decision_outcome":'
+        '"selected|none_selected"} or '
+        '{"action":"supplementary","request_text":"<bounded request>"}'
+    ),
+    "round_acceptance": (
+        '{"action":"continue"} or {"action":"stop"} or '
+        '{"action":"supplementary","request_text":"<bounded request>"}'
+    ),
+    "integration": (
+        '{"action":"select","selections":[{"direction":"<exact candidate text>",'
+        '"notes":"..."}],"rejected_directions":[]} or {"action":"finalize"}'
+    ),
+}
+
+_USER_OPTION_SCHEMA = {
+    "plan_review": (
+        '{"action":"approve"}, {"action":"skip"}, or '
+        '{"action":"modify","user_input":"<bounded instruction>"}'
+    ),
+    "annotation": (
+        '{"action":"confirm","overrides":[]} or '
+        '{"action":"supplementary","request_text":"<bounded request>"}'
+    ),
+    "direction": (
+        '{"action":"select","selections":[...],"decision_outcome":'
+        '"selected|none_selected"} or '
+        '{"action":"supplementary","request_text":"<bounded request>"}; '
+        'judgement questions may also offer {"action":"let_pi_decide"}'
+    ),
+    "round_acceptance": (
+        '{"action":"continue"} or {"action":"stop"} or '
+        '{"action":"supplementary","request_text":"<bounded request>"}'
+    ),
+    "integration": (
+        '{"action":"select","selections":[...]} or {"action":"finalize"}; '
+        'judgement questions may also offer {"action":"let_pi_decide"}'
+    ),
+}
+
+
+class GateDecisionMixin:
+    async def _gate_policy_decision(
+        self,
+        state: AnalysisState,
+        gate: str,
+        evidence: str,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[GateDecision]:
+        context = gate_context or {}
+        mandate = context.get("mandate")
+        prompt = f"""{render_gate_context(state, gate, mandate=mandate, gate_context=context)}
+
+## Gate evidence
+{evidence}
+
+## Decision
+Choose exactly one control action from the allowed schema:
+{_ACTION_SCHEMA[gate]}
+
+You may instead escalate one structured question to the PI. Escalation questions
+must have 2-4 actionable user options, an in-range recommended index (or null),
+why_asking, and impact_if_wrong. Each option.action must be one of the PI-facing
+actions for this gate:
+{_USER_OPTION_SCHEMA[gate]}
+Cite [red_line:<id>] or [objective:<objective_id>] in why_asking when authority
+is required. Do not offer let_pi_decide for a hard-trigger or authority
+question; the PI must answer concretely there.
+Do not claim a scientific result is valid or invalid; decide only what this gate
+should do next.
+
+Return JSON only:
+{{
+  "gate": "{gate}",
+  "outcome": "decide" | "escalate",
+  "action": {{...}},
+  "rationale": "short bounded explanation",
+  "claim_ids": [],
+  "question": {{
+    "text": "...", "options": [{{"label":"...","description":"","action":{{...}}}}],
+    "recommended": 0, "why_asking": "...", "impact_if_wrong": "..."
+  }} | null,
+  "proposed_category": "authority" | "judgement" | null
+}}
+"""
+        response = await self.chat(prompt, temperature=0.2)
+        data = self._safe_parse_json(response, default={})
+        if not isinstance(data, dict) or not data:
+            return None
+        try:
+            decision = GateDecision.model_validate(data)
+        except Exception:
+            return None
+        if decision.gate != gate:
+            return None
+        if decision.outcome == "decide":
+            if not isinstance(decision.action, dict) or not decision.action:
+                return None
+            decision.question = None
+            return decision
+        question = decision.question
+        if question is None or not (2 <= len(question.options) <= 4):
+            return None
+        if question.recommended is not None and not (
+            0 <= question.recommended < len(question.options)
+        ):
+            return None
+        for option in question.options:
+            if not isinstance(option.action, dict) or not option.action:
+                return None
+        return decision
+
+    async def gate_plan_decision(
+        self,
+        state: AnalysisState,
+        plan,
+        dialogue_round: int = 1,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[GateDecision]:
+        from ...utils.formatting import render_plan_steps
+
+        history = list(getattr(state, "plan_dialogue_history", None) or [])[-3:]
+        evidence = "\n".join([
+            f"Plan id: {getattr(plan, 'id', '')}",
+            f"Stage: {getattr(plan, 'stage', '')}",
+            f"Overview: {str(getattr(plan, 'overview', ''))[:1500]}",
+            f"Steps:\n{render_plan_steps(getattr(plan, 'steps', []), budget=12000)}",
+            "Recent dialogue: "
+            + json.dumps(history, ensure_ascii=False, sort_keys=True)[:5000],
+        ])
+        return await self._gate_policy_decision(
+            state, "plan_review", evidence, gate_context=gate_context,
+        )
+
+    async def gate_annotation_decision(
+        self,
+        state: AnalysisState,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[GateDecision]:
+        ann = getattr(state, "annotation_state", None)
+        if ann is None:
+            return None
+        rows = []
+        for cluster in (getattr(ann, "cluster_annotations", None) or [])[:100]:
+            rows.append({
+                "cluster_id": cluster.cluster_id,
+                "cell_type": cluster.cell_type,
+                "confidence": cluster.confidence,
+                "alternative_cell_types": list(cluster.alternative_cell_types)[:5],
+                "low_confidence_reason": str(cluster.low_confidence_reason)[:300],
+                "requires_reclustering": bool(cluster.requires_reclustering),
+            })
+        evidence = "\n".join([
+            f"Tissue: {ann.tissue}; organism: {ann.organism}",
+            f"Validation status: {ann.validation_status}",
+            f"Validation summary: {str(ann.validation_summary or '')[:1500]}",
+            "Final annotations: "
+            + json.dumps(rows, ensure_ascii=False, sort_keys=True)[:12000],
+        ])
+        return await self._gate_policy_decision(
+            state, "annotation", evidence, gate_context=gate_context,
+        )
+
+    async def gate_direction_decision(
+        self,
+        state: AnalysisState,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[GateDecision]:
+        report = getattr(state, "exploration_report", None)
+        candidates = list(
+            getattr(report, "research_direction_candidates", None) or []
+            if report else []
+        )
+        evidence = "\n".join([
+            f"Round: {state.current_round}",
+            f"Summary: {str(getattr(report, 'pi_direction_assessment', '') or '')[:2000]}",
+            "Candidates: "
+            + json.dumps(candidates[:20], ensure_ascii=False, sort_keys=True)[:14000],
+            "Prior committed directions: "
+            + json.dumps(
+                investigated_direction_texts(state)[-30:],
+                ensure_ascii=False,
+            )[:3000],
+        ])
+        return await self._gate_policy_decision(
+            state, "direction", evidence, gate_context=gate_context,
+        )
+
+    async def gate_integration_decision(
+        self,
+        state: AnalysisState,
+        scored_candidates,
+        integration_report: str,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[GateDecision]:
+        evidence = "\n".join([
+            f"Integration cycle: {state.integration_cycle}",
+            f"Report: {str(integration_report or '')[:5000]}",
+            "Candidates: "
+            + json.dumps(
+                list(scored_candidates or [])[:20],
+                ensure_ascii=False, sort_keys=True,
+            )[:12000],
+        ])
+        return await self._gate_policy_decision(
+            state, "integration", evidence, gate_context=gate_context,
+        )
+
+    async def review_round_acceptance(
+        self,
+        state: AnalysisState,
+        round_result=None,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[GateDecision]:
+        if round_result is None and state.round_results:
+            round_result = state.round_results[-1]
+        summary = str(getattr(round_result, "pi_summary", "") or "")[:2000]
+        new_findings = bool(
+            getattr(round_result, "new_findings", False)
+        )
+        findings = []
+        for name in (
+            "bioinformatics_findings",
+            "pathology_findings",
+            "literature_findings",
+        ):
+            values = getattr(round_result, name, None) or []
+            findings.append((name, list(values)[:20]))
+        from ...workflow.direction_coverage import (
+            active_batch_has_unattempted_directions,
+            active_batch_incomplete,
+            direction_coverage_status,
+        )
+
+        try:
+            coverage = direction_coverage_status(state)
+            coverage_text = (
+                f"selected={len(coverage.selected_keys)} "
+                f"completed={len(coverage.completed_keys)} "
+                f"missing={len(coverage.missing_keys)} "
+                f"active_incomplete={active_batch_incomplete(state)} "
+                f"unattempted={active_batch_has_unattempted_directions(state)}"
+            )
+        except Exception:
+            coverage_text = "coverage unavailable"
+        evidence = "\n".join([
+            f"Round: {getattr(round_result, 'round_number', state.current_round)}",
+            f"Summary: {summary}",
+            f"New findings: {new_findings}",
+            "Findings: " + json.dumps(
+                [(name, [str(item)[:500] for item in values]) for name, values in findings],
+                ensure_ascii=False,
+            )[:10000],
+            "Next steps: " + json.dumps(
+                [str(item)[:300] for item in (
+                    getattr(round_result, "next_steps", None) or []
+                )[:20]],
+                ensure_ascii=False,
+            ),
+            f"Coverage: {coverage_text}",
+            f"Current/max rounds: {state.current_round}/{state.max_rounds}",
+            f"Pending input/files: {bool(state.pending_human_input or state.pending_uploaded_files)}",
+        ])
+        return await self._gate_policy_decision(
+            state, "round_acceptance", evidence, gate_context=gate_context,
+        )
+
+    async def interpret_escalation_answer(
+        self,
+        state: AnalysisState,
+        escalation,
+        text: str,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        question = escalation.question
+        mandate = (
+            escalation.mandate_snapshot
+            or getattr(state, "research_mandate", None)
+        )
+        prompt = f"""{render_gate_context(state, escalation.gate or '', mandate=mandate, gate_context=gate_context)}
+
+## Open question
+{question.text}
+Why: {question.why_asking}
+Options:
+{json.dumps([{"index": i, "label": o.label, "action": o.action} for i, o in enumerate(question.options)], ensure_ascii=False)}
+
+## PI free-text answer
+{str(text or '')[:3000]}
+
+Interpret the answer as exactly one option_index, one action object, or one
+follow-up question. Do not invent a scientific choice. Return JSON:
+{{"option_index": int|null, "action": object|null, "followup_question": string|null}}
+"""
+        response = await self.chat(prompt, temperature=0.1)
+        data = self._safe_parse_json(response, default={})
+        if not isinstance(data, dict) or not data:
+            return None
+        return data

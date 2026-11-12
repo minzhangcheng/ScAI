@@ -97,8 +97,8 @@ export const en = {
     newSession: 'New',
     
     // Agent names
-    piAgent: 'PI Agent',
-    piAgentDesc: 'Principal Investigator, coordinates all',
+    piAgent: 'Co-PI Agent',
+    piAgentDesc: 'Co-PI; coordinates agents under the PI mandate',
     pathologyAgent: 'Pathology Agent',
     pathologyAgentDesc: 'Analyzes histological slides',
     bioinformaticsAgent: 'Bioinformatics Agent',
@@ -158,7 +158,7 @@ export const en = {
     clickToEnlarge: 'Click to enlarge',
     noFiguresYet: 'No figures yet',
     noTablesYet: 'No tables yet',
-    piReviewingFigure: 'PI reviewing figure...',
+    piReviewingFigure: 'Co-PI reviewing figure...',
     figureApprovedSuccess: 'Figure approved',
     figureNeedsRevision: 'Figure needs revision',
     qualityScore: 'Quality Score',
@@ -371,8 +371,8 @@ export const en = {
     // Chat Panel
     chatPlaceholder: 'Type a message...',
     chatSend: 'Send',
-    chatEmpty: 'Start a conversation with PI Agent',
-    chatEmptyDesc: 'PI Agent can answer questions based on analysis results or analyze data you upload',
+    chatEmpty: 'Start a conversation with the Co-PI',
+    chatEmptyDesc: 'The Co-PI can answer questions based on analysis results or analyze data you upload',
     chatNoSession: 'Please create or select an analysis session first',
     chatError: 'Failed to send, please try again',
     chatStop: 'Stop',
@@ -392,7 +392,7 @@ export const en = {
     supplementarySubmit: 'Submit',
     supplementaryPlaceholderAnnotation: 'e.g., Please analyze DEGs between cluster 3 and 5, and search relevant literature',
     supplementaryPlaceholderDirection: 'e.g., Please search for more literature about XXX pathway to help determine research direction',
-    supplementaryDesc: 'Describe the additional analysis you need. The PI Agent will coordinate agents to run the analysis and update the report.',
+    supplementaryDesc: 'Describe the additional analysis you need. The Co-PI will coordinate agents to run the analysis and update the report.',
 
     // Detailed Report
     viewDetailedReport: 'View Detailed Report',
@@ -428,7 +428,7 @@ export const en = {
     integrationGateTitle: 'Integration Analysis (Cycle {cycle}) — Select New Research Direction',
     integrationGateCountdown: 'Countdown:',
     integrationGateContinue: 'Continue with Selected',
-    integrationGateLetPiDecide: 'Let PI Decide',
+    integrationGateLetPiDecide: 'Let co-PI decide',
     integrationGateFinalize: 'Write Report',
     integrationGateSelectRequired: 'Select at least one research direction.',
     integrationGateActionFailed: 'Action failed: {message}',

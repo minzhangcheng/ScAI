@@ -3,6 +3,8 @@ import {
 } from 'lucide-react'
 
 import type { PlanReviewController } from './usePlanReviewController'
+import { EscalationBanner } from '../escalation/EscalationBanner'
+import { countdownSecondsFor } from '../../utils/escalations'
 
 interface PlanReviewViewProps {
   controller: PlanReviewController
@@ -13,7 +15,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
     expandedSteps, handleApprove, handleDownloadDialogue, handleSkip, handleSubmitModify,
     hasCountdown, isPaused, phaseLabel, plan, round, setShowModifyInput, setUserInput,
     showModifyInput, stageLabel, submitting, t, timerDisplay, timerUrgent, toggleStep,
-    toggleTimerPause, userInput,
+    toggleTimerPause, userInput, escalation,
   } = controller
   if (!plan) return null
   return (
@@ -58,6 +60,14 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
             </button>
           </div>
         </div>
+        {escalation && (
+          <div className="px-6 pt-4">
+            <EscalationBanner
+              escalation={escalation}
+              countdown={countdownSecondsFor(escalation, -1)}
+            />
+          </div>
+        )}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
           {plan.overview && (
             <div className="bg-blue-50 rounded-lg p-4">

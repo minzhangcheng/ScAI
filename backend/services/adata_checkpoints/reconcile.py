@@ -106,6 +106,34 @@ def scrub_runtime_dependent_state(state_payload: dict) -> dict:
                     record["error_summary"] = (
                         "Request was not carried into a results-only export."
                     )[:500]
+    escalations = payload.get("escalations")
+    if isinstance(escalations, list):
+        payload["escalations"] = [
+            row for row in escalations
+            if isinstance(row, dict)
+            and str(row.get("status") or "") not in {"open", "queued"}
+        ]
+        dropped_gates = {
+            row.get("gate") for row in escalations
+            if isinstance(row, dict)
+            and str(row.get("status") or "") in {"open", "queued"}
+        }
+        contexts = payload.get("pending_gate_context")
+        if isinstance(contexts, dict):
+            pointer = contexts.get("_active")
+            active_gate = (
+                pointer.get("gate") if isinstance(pointer, dict) else None
+            )
+            for gate in dropped_gates:
+                contexts.pop(gate, None)
+            if active_gate in dropped_gates:
+                contexts.pop("_active", None)
+        status = str(payload.get("status") or "")
+        if dropped_gates and status in {
+            "waiting_input", "waiting_annotation", "waiting_plan_review",
+        }:
+            payload["status"] = "paused"
+            payload["wait_input_reason"] = None
     return payload
 
 

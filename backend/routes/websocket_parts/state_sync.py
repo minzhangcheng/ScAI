@@ -142,6 +142,26 @@ async def _send_restore_state_sync(websocket, state, session_id: str) -> None:
         "restore_resume_gate": getattr(state, "restore_resume_gate", None),
         "restore_branch_id": branch_id,
         "restore_branch_label": getattr(state, "restore_branch_label", None) or "",
+        "gate_protocol": (
+            state.public_gate_protocol()
+            if hasattr(state, "public_gate_protocol") else {}
+        ),
+        "gate_decision_records": [
+            row.model_dump(mode="json")
+            for row in (getattr(state, "gate_decision_records", None) or [])
+        ],
+        "open_escalation": next(
+            (
+                row.model_dump(mode="json")
+                for row in (getattr(state, "escalations", None) or [])
+                if getattr(row, "status", None) == "open"
+            ),
+            None,
+        ),
+        "escalations": [
+            row.model_dump(mode="json")
+            for row in (getattr(state, "escalations", None) or [])[-50:]
+        ],
     }
     try:
         message = {
@@ -181,11 +201,24 @@ async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> No
         "species_input",
         "gene_species_mismatch",
     )
-    if reason not in _HITL_RESEND_REASONS:
+    protocol = (
+        state.public_gate_protocol()
+        if hasattr(state, "public_gate_protocol") else {}
+    )
+    open_row = next(
+        (
+            row for row in (getattr(state, "escalations", None) or [])
+            if getattr(row, "status", None) == "open"
+        ),
+        None,
+    )
+    if reason not in _HITL_RESEND_REASONS and not protocol.get("ready"):
         return
     change_type = (
         "llm_failure" if reason == "marker_db_missing" else reason
     )
+    if reason not in _HITL_RESEND_REASONS:
+        change_type = "gate_protocol_ready"
     payload = {
         "change_type": change_type,
         "version": getattr(state, "state_version", 0),
@@ -198,6 +231,18 @@ async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> No
         "llm_failure_info": getattr(state, "llm_failure_info", None),
         "agent_disabled_info": getattr(state, "agent_disabled_info", None),
         "species_input_info": getattr(state, "species_input_info", None),
+        "gate_protocol": protocol,
+        "gate_decision_records": [
+            row.model_dump(mode="json")
+            for row in (getattr(state, "gate_decision_records", None) or [])
+        ],
+        "open_escalation": (
+            open_row.model_dump(mode="json") if open_row is not None else None
+        ),
+        "escalations": [
+            row.model_dump(mode="json")
+            for row in (getattr(state, "escalations", None) or [])[-50:]
+        ],
     }
     try:
         message = {

@@ -553,7 +553,7 @@ function renderLegacyMessage(context: MessageRenderContext): ReactNode | undefin
             <div className="space-y-2">
               <div className="flex items-center gap-2 text-xs text-violet-600 dark:text-violet-400">
                 <HelpCircle className="w-3 h-3" />
-                <span>{language === 'zh' ? '咨询 PI Agent' : 'Consulting PI Agent'}</span>
+                <span>{language === 'zh' ? '咨询 Co-PI' : 'Consulting Co-PI'}</span>
               </div>
               <div className="bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 rounded-lg p-3">
                 <p className="text-sm text-violet-800 dark:text-violet-200 font-medium">{qd.question || (typeof message.content === 'string' ? message.content : JSON.stringify(message.content, null, 2))}</p>
@@ -577,7 +577,7 @@ function renderLegacyMessage(context: MessageRenderContext): ReactNode | undefin
             <div className="space-y-2">
               <div className="flex items-center gap-2 text-xs text-violet-600 dark:text-violet-400">
                 <Users className="w-3 h-3" />
-                <span>{language === 'zh' ? 'PI Agent 指导' : 'PI Agent Guidance'}</span>
+                <span>{language === 'zh' ? 'Co-PI 指导' : 'Co-PI guidance'}</span>
               </div>
               <div className="bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 rounded-lg p-3 text-sm text-violet-800 dark:text-violet-200">
                 <pre className="whitespace-pre-wrap text-xs">

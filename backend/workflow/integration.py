@@ -9,7 +9,11 @@ import logging
 from typing import List
 
 from ..models.schemas import AnalysisPhase, TaskStatus, RoundResult, AgentType
-from ..services.gate_decisions import begin_gate_context
+from ..services.gate_decisions import (
+    begin_gate_context,
+    bind_gate_mandate,
+    effective_gate_mode,
+)
 from ..utils.direction_payload import merge_unpursued_candidates
 from ..models.schema_parts.round_report import RoundReportBlock, RoundReportChapter
 from .helpers import build_integration_gate_payload
@@ -330,9 +334,23 @@ class IntegrationMixin:
             round_number=analysis_state.current_round,
             stage="integration",
         )
+        bind_gate_mandate(analysis_state, "integration")
         analysis_state.integration_gate_candidates = scored_candidates
         analysis_state.integration_gate_literature_evidence = list(literature_evidence or [])
         self._continue_event.clear()
+        mode = effective_gate_mode(analysis_state, "integration")
+        if mode != "legacy":
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            await self._send_message(
+                "status",
+                "Integration complete. The co-PI is reviewing the integration "
+                "gate before the PI is asked.",
+                AgentType.PI,
+            )
+            return {
+                **state, "analysis_state": analysis_state,
+                "integration_next": "gate",
+            }
         self._set_status(
             analysis_state,
             TaskStatus.RUNNING if no_wait else TaskStatus.WAITING_INPUT,

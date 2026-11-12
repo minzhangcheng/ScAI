@@ -13,6 +13,7 @@ import { StopDialog } from '../StopDialog'
 import { TextInputDialog } from '../TextInputDialog'
 import type { AnalysisPanelController } from './useAnalysisPanelController'
 import { withReportBranch } from '../../utils/reportBranch'
+import { isNonLegacy, countdownSecondsFor, escalationForGate } from '../../utils/escalations'
 
 interface AnalysisDialogsProps {
   controller: AnalysisPanelController
@@ -41,6 +42,12 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     t, timeRemaining,
   } = controller
 
+  const annotationEscalation = escalationForGate(currentSession, 'annotation')
+  const planEscalation = escalationForGate(currentSession, 'plan_review')
+  const directionEscalation = escalationForGate(currentSession, 'direction')
+  const integrationEscalation = escalationForGate(currentSession, 'integration')
+  const roundEscalation = escalationForGate(currentSession, 'round_acceptance')
+
   return (
     <>
       {/* Annotation Confirmation Dialog — shown during exploration when annotations need review */}
@@ -60,10 +67,12 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           proportionGroupLabels={annotationData.proportion_group_labels || []}
           proportionDimension={annotationData.proportion_dimension || 'group'}
           language={language}
-          countdownSeconds={roundWaitSeconds}
+          countdownSeconds={annotationEscalation ? countdownSecondsFor(annotationEscalation, -1) : roundWaitSeconds}
           onConfirm={handleConfirmAnnotations}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'annotation')}
           isSupplementaryRunning={isSupplementaryRunning}
+          escalation={annotationEscalation}
+          autoSkipEnabled={!isNonLegacy(currentSession)}
           onClose={() => setShowAnnotationDialog(false)}
         />
       )}
@@ -77,10 +86,12 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           phase={planReviewData.phase || ''}
           round={planReviewData.round || currentSession.currentRound || 1}
           stage={planReviewData.stage || 'full'}
-          countdownSeconds={planReviewData.wait_seconds != null ? planReviewData.wait_seconds : roundWaitSeconds}
+          countdownSeconds={planEscalation ? countdownSecondsFor(planEscalation, -1) : (planReviewData.wait_seconds != null ? planReviewData.wait_seconds : roundWaitSeconds)}
           onApprove={handlePlanApprove}
           onSkip={handlePlanSkip}
           onModify={handlePlanModify}
+          escalation={planEscalation}
+          autoSkipEnabled={!isNonLegacy(currentSession)}
         />
       )}
 
@@ -92,11 +103,13 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           explorationReportUrl={withReportBranch(explorationReportData.html_url || '', currentSession.restoreBranchId) || undefined}
           detailedReportUrl={withReportBranch(explorationReportData.detailed_report_url || '', currentSession.restoreBranchId) || undefined}
           language={language}
-          countdownSeconds={roundWaitSeconds}
+          countdownSeconds={directionEscalation ? countdownSecondsFor(directionEscalation, -1) : roundWaitSeconds}
           onChooseDirections={handleChooseDirections}
           onLetPiDecide={handleLetPiDecide}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'direction')}
           isSupplementaryRunning={isSupplementaryRunning}
+          escalation={directionEscalation}
+          autoSkipEnabled={!isNonLegacy(currentSession)}
           onClose={() => setShowExplorationDialog(false)}
         />
       )}
@@ -108,11 +121,13 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           onSubmit={submitIntegrationDirections}
           onFinalize={finalizeFromIntegration}
           onLetPiDecide={handleLetPiDecideIntegration}
-          countdownSeconds={roundWaitSeconds}
+          countdownSeconds={integrationEscalation ? countdownSecondsFor(integrationEscalation, -1) : roundWaitSeconds}
           language={language}
           reportUrl={withReportBranch(integrationGateData.html_url || '', currentSession?.restoreBranchId) || undefined}
           onClose={() => setShowIntegrationGateDialog(false)}
           open={showIntegrationGateDialog}
+          escalation={integrationEscalation}
+          autoSkipEnabled={!isNonLegacy(currentSession)}
         />
       )}
 
@@ -134,7 +149,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
               currentSession.restoreBranchId,
             ) : undefined}
           language={language}
-          countdownSeconds={roundWaitSeconds}
+          countdownSeconds={roundEscalation ? countdownSecondsFor(roundEscalation, -1) : roundWaitSeconds}
           treatmentGroups={currentSession.treatmentGroups || []}
           onSend={handleDialogSend}
           onSkip={handleDialogSkip}
@@ -142,6 +157,8 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           isSupplementaryRunning={isSupplementaryRunning}
           onStopImmediate={() => handleStop('immediate')}
           onStopSummarize={() => handleStop('summarize')}
+          escalation={roundEscalation}
+          autoSkipEnabled={!isNonLegacy(currentSession)}
         />
       )}
 
