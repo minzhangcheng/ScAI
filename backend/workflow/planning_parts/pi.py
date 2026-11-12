@@ -1,11 +1,93 @@
 """PI planning phases."""
 from __future__ import annotations
 
+import uuid
+
+from ...services.gate_decisions import (
+    ensure_gate_context,
+    gate_decision_id,
+    mark_gate_context,
+    record_gate_decision,
+)
+
 
 def bind_facade(facade) -> None:
     globals().update(
         {name: value for name, value in vars(facade).items() if not name.startswith("__")}
     )
+
+
+def _co_pi_decision_id(
+    analysis_state, gate: str, action: dict, *, round_number: int, stage: str,
+) -> str:
+    """Reuse the audit id for the same applied payload; never overwrite a
+    contradictory row after a retry selected something different."""
+    retained = gate_decision_id(analysis_state, gate, "co_pi")
+    existing = next(
+        (
+            record for record in analysis_state.gate_decision_records
+            if record.id == retained
+        ),
+        None,
+    )
+    if existing is None:
+        return retained
+    same_decision = (
+        existing.gate == gate
+        and existing.actor == "co_pi"
+        and existing.round_number == int(round_number)
+        and existing.stage == str(stage)
+        and existing.action == action
+    )
+    if same_decision:
+        return retained
+    replacement = uuid.uuid4().hex
+    mark_gate_context(
+        analysis_state, gate, decision_id=replacement, slot="co_pi",
+    )
+    return replacement
+
+
+def _record_selected_directions(analysis_state, rec, gate: str, *, finalize: bool = False):
+    """Write the co-PI selection against the originating gate instance."""
+    context = ensure_gate_context(
+        analysis_state,
+        gate,
+        round_number=rec.round_number,
+        stage=rec.phase,
+    )
+    action = {
+        "pi_selected": [dict(item) for item in rec.pi_selected],
+    }
+    if finalize:
+        action["finalize"] = True
+    decision_id = rec.decision_id or _co_pi_decision_id(
+        analysis_state,
+        gate,
+        action,
+        round_number=rec.round_number,
+        stage=rec.phase,
+    )
+    record = record_gate_decision(
+        analysis_state,
+        gate=gate,
+        actor="co_pi",
+        action=action,
+        round_number=rec.round_number,
+        stage=rec.phase,
+        delegated_by=context.get("delegated_by"),
+        snapshot_id=context.get("snapshot_id"),
+        decision_id=decision_id,
+    )
+    rec.decision_id = record.id
+    mark_gate_context(
+        analysis_state,
+        gate,
+        terminal_recorded=True,
+        decision_id=record.id,
+        slot="co_pi",
+    )
+    return record
 
 async def start_pi_planning(self, state):
     analysis_state = state["analysis_state"]
@@ -383,6 +465,12 @@ async def build_pi_instructions(self, ctx, state):
                     )
                     if _rec.decision_outcome == "tooling_failure":
                         _note_round_evidence(analysis_state, _rec.selection_rationale)
+                    _record_selected_directions(
+                        analysis_state,
+                        _rec,
+                        "integration",
+                        finalize=not selected_dirs,
+                    )
 
                     # Clear gate state now that PI has decided
                     analysis_state.integration_gate_candidates = []
@@ -451,6 +539,9 @@ async def build_pi_instructions(self, ctx, state):
                     )
                     if rec.decision_outcome == "tooling_failure":
                         _note_round_evidence(analysis_state, rec.selection_rationale)
+                    _record_selected_directions(
+                        analysis_state, rec, "direction",
+                    )
                     if analysis_state.exploration_report and isinstance(selection_decision, dict):
                         # What the gate committed, not what the model asked for:
                         # this summary is copied verbatim into the snapshot gate

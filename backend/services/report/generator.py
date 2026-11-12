@@ -50,7 +50,9 @@ from backend.services.report.artifacts import (
 )
 from backend.services.report.lineage import build_lineage_report_state
 from backend.services.report.interaction_records import (
+    build_annotation_decision_history,
     build_direction_selection_history,
+    build_gate_decision_history,
     write_interaction_record_files,
 )
 from backend.services.report.output_cleanup import reset_report_asset_directories

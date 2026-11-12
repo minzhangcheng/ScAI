@@ -1,12 +1,96 @@
 """PI synthesis, persistence, and wait-gate phases."""
 from __future__ import annotations
 
+import uuid
+
+from backend.constants import CONTINUE_SIGNAL, PI_DECIDE_SIGNAL, GATE_ROUND_WAIT
 from backend.services.round_snapshots.gates import round_boundary_gate
 from backend.services.round_snapshots.writer import capture_decision_snapshot
+from backend.services.gate_decisions import (
+    active_gate_context,
+    begin_gate_context,
+    ensure_gate_context,
+    gate_context,
+    gate_decision_id,
+    gate_kind_for_wait_gate,
+    mark_gate_context,
+    record_gate_decision,
+)
 from backend.utils.bioinformatics_evidence import render_evidence_briefs
 
 
 _PATHOLOGY_IMAGE_PROJECTION_LIMIT = 20
+
+
+def _round_boundary_stage(analysis_state, gate_kind: str) -> str:
+    """Stage that the eventual DirectionSelectionRecord will carry."""
+    if gate_kind == "direction":
+        return "exploration"
+    if gate_kind == "integration":
+        return "integration"
+    return str(getattr(analysis_state.analysis_phase, "value", "") or "")
+
+
+def _active_boundary_context(analysis_state, workflow_state):
+    """Only this round's published boundary can suppress its continuation row."""
+    gate, context = active_gate_context(analysis_state)
+    if gate not in ("direction", "integration", "round_acceptance"):
+        return None, {}
+    if context.get("round_number") != analysis_state.current_round:
+        return None, {}
+    declared = gate_kind_for_wait_gate(workflow_state.get("semantic_gate"))
+    if getattr(analysis_state, "restore_resume_kind", None) == "semantic_gate":
+        declared = gate_kind_for_wait_gate(analysis_state.restore_resume_gate) or declared
+    if declared and declared != gate:
+        return None, {}
+    return gate, context
+
+
+def _boundary_resolved(analysis_state, workflow_state) -> bool:
+    _, context = _active_boundary_context(analysis_state, workflow_state)
+    return bool(context.get("presentation_resolved") or context.get("stop_recorded"))
+
+
+def _has_real_pending_input(analysis_state) -> bool:
+    text = str(getattr(analysis_state, "pending_human_input", "") or "").strip()
+    has_text = bool(text and text not in (CONTINUE_SIGNAL, PI_DECIDE_SIGNAL))
+    return has_text or bool(getattr(analysis_state, "pending_uploaded_files", None))
+
+
+def _supplementary_decision_id(analysis_state, gate_kind: str, queue_key: str) -> str:
+    """One audit id per durable supplementary request; fresh id for raw text."""
+    sandbox_state = getattr(analysis_state, "sandbox_state", None) or {}
+    request_map = sandbox_state.get("supplementary_requests_v1") if isinstance(
+        sandbox_state, dict,
+    ) else None
+    if isinstance(request_map, dict) and str(queue_key) in request_map:
+        return gate_decision_id(
+            analysis_state, gate_kind, f"supplementary:{queue_key}",
+        )
+    return uuid.uuid4().hex
+
+
+def _record_round_continue(analysis_state, actor: str, *, has_input: bool = False) -> None:
+    context = gate_context(analysis_state, "round_acceptance")
+    if context.get("stop_recorded"):
+        return
+    action = {"action": "continue"}
+    if actor == "user":
+        action["has_input"] = bool(has_input)
+    record_gate_decision(
+        analysis_state,
+        gate="round_acceptance",
+        actor=actor,
+        action=action,
+        round_number=context.get("round_number", analysis_state.current_round),
+        stage=str(context.get("stage") or ""),
+        decision_id=gate_decision_id(
+            analysis_state, "round_acceptance", "terminal",
+        ),
+    )
+    mark_gate_context(
+        analysis_state, "round_acceptance", terminal_recorded=True,
+    )
 
 
 def _pathology_image_projection(detailed_results):
@@ -637,6 +721,20 @@ async def finalize_synthesis(self, ctx):
         wait_policy=wait_policy,
     )
 
+    # The round-boundary gate instance must exist before the first externally
+    # actionable wait announcement so a route can answer while the node is
+    # still entering the wait. `_wait_for_user_input` ensures/reuses this same
+    # instance; it never replaces it after an await.
+    boundary_gate = round_boundary_gate(analysis_state, state)
+    boundary_kind = gate_kind_for_wait_gate(boundary_gate)
+    if boundary_kind:
+        begin_gate_context(
+            analysis_state,
+            boundary_kind,
+            round_number=analysis_state.current_round,
+            stage=_round_boundary_stage(analysis_state, boundary_kind),
+        )
+
     await self._send_message(
         "round_summary",
         round_summary,
@@ -781,20 +879,53 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     # two predicates itself, forty lines apart; a capture that classified the
     # same boundary differently would restore a session onto the wrong dialog.
     decision_gate = round_boundary_gate(analysis_state, state)
+    active_gate, active_context = _active_boundary_context(analysis_state, state)
+    active_resolved = _boundary_resolved(analysis_state, state)
+    gate_kind = gate_kind_for_wait_gate(decision_gate)
+    if gate_kind is None:
+        raise ValueError(f"unmapped round-boundary gate: {decision_gate!r}")
+    if active_resolved:
+        # The published gate was already answered while this node was waiting
+        # (often during the round-boundary save). Keep the old routing and
+        # capture below, but do not create a second boundary context or audit
+        # row for a predicate that changed after the answer.
+        context = active_context
+    else:
+        context = ensure_gate_context(
+            analysis_state,
+            gate_kind,
+            round_number=analysis_state.current_round,
+            stage=_round_boundary_stage(analysis_state, gate_kind),
+        )
+        active_gate, active_context = gate_kind, context
+    instance_id = context.get("instance_id") if active_gate == gate_kind else None
 
     # Part B hook A. Before the gate acts -- before the dialog opens and before
     # an unattended run answers it for the user -- so a restored session lands
     # with the decision still to be made. The round-boundary save above has
     # just committed the generation this captures; the writer commits one
-    # itself only if a chat-delegated cell has run since.
-    await capture_decision_snapshot(
+    # itself only if a chat-delegated cell has run since. The returned id is
+    # attached only to the instance that existed before the await.
+    captured = await capture_decision_snapshot(
         self, analysis_state, gate=decision_gate, workflow_state=state,
     )
+    active_resolved = _boundary_resolved(analysis_state, state)
+    if instance_id:
+        mark_gate_context(
+            analysis_state,
+            gate_kind,
+            instance_id=instance_id,
+            snapshot_id=captured if isinstance(captured, str) else None,
+        )
 
     is_integration_gate = decision_gate == GATE_INTEGRATION_SELECTION
     if is_integration_gate:
         wait_seconds = analysis_state.round_wait_seconds
         if wait_seconds == 0:
+            if not active_resolved:
+                mark_gate_context(
+                    analysis_state, "integration", delegated_by="timer",
+                )
             analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
             analysis_state.pending_human_input = PI_DECIDE_SIGNAL
         else:
@@ -802,10 +933,15 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 self._continue_event, wait_seconds, self.session_id, "integration_gate",
             )
             if not signaled:
+                if not active_resolved:
+                    mark_gate_context(
+                        analysis_state, "integration", delegated_by="timer",
+                    )
                 analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
                 analysis_state.pending_human_input = PI_DECIDE_SIGNAL
             else:
                 _consume_signal_then_clear(self._continue_event)
+        active_resolved = _boundary_resolved(analysis_state, state)
 
         # User explicit finalize (via /finalize-from-integration API) takes priority.
         if analysis_state.consume_final_report_request():
@@ -827,6 +963,10 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         # the gate always resolves. An explicit selection clears the candidates
         # (at_integration_gate becomes False) and is left untouched here.
         if analysis_state.user_chosen_direction != PI_DECIDE_SIGNAL and at_integration_gate(analysis_state):
+            if not active_resolved:
+                mark_gate_context(
+                    analysis_state, "integration", delegated_by="user",
+                )
             analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
             analysis_state.pending_human_input = PI_DECIDE_SIGNAL
 
@@ -859,8 +999,18 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         # No-wait mode: proceed immediately (with let-PI-decide for direction gate)
         logger.info(f"[{self.session_id}] No-wait mode, proceeding immediately (round {analysis_state.current_round})")
         if is_direction_gate and not analysis_state.user_chosen_direction:
+            if not active_resolved:
+                mark_gate_context(
+                    analysis_state, "direction", delegated_by="timer",
+                )
             analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
             analysis_state.pending_human_input = PI_DECIDE_SIGNAL
+        elif (
+            not active_resolved
+            and not is_direction_gate
+            and decision_gate == GATE_ROUND_WAIT
+        ):
+            _record_round_continue(analysis_state, "timer")
         self._set_status(analysis_state, TaskStatus.RUNNING)
         await self._send_state_sync(analysis_state, "auto_continue")
     else:
@@ -882,12 +1032,23 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             if not signaled:
                 # Auto-skip on timeout
                 if is_direction_gate and not analysis_state.user_chosen_direction:
+                    if not active_resolved:
+                        mark_gate_context(
+                            analysis_state, "direction", delegated_by="timer",
+                        )
                     analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
                     analysis_state.pending_human_input = PI_DECIDE_SIGNAL
+                elif (
+                    not active_resolved
+                    and not is_direction_gate
+                    and decision_gate == GATE_ROUND_WAIT
+                ):
+                    _record_round_continue(analysis_state, "timer")
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 await self._send_state_sync(analysis_state, "auto_continue")
                 break
             _consume_signal_then_clear(self._continue_event)
+            active_resolved = _boundary_resolved(analysis_state, state)
 
             if self._supplementary_queue and self._supplementary_queue[0][1] == "direction":
                 req, _target = self._supplementary_queue.popleft()
@@ -898,6 +1059,32 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     integration_cycle=analysis_state.integration_cycle if _phase == "integration" else None,
                 )
                 _rec.supplementary_requests.append(req)
+                _supp_gate = "direction" if is_direction_gate else "round_acceptance"
+                if (
+                    active_gate in (
+                        "direction", "integration", "round_acceptance",
+                    )
+                ):
+                    _supp_gate = active_gate
+                    _supp_context = active_context
+                else:
+                    _supp_context = gate_context(analysis_state, _supp_gate)
+                record_gate_decision(
+                    analysis_state,
+                    gate=_supp_gate,
+                    actor="user",
+                    action={"action": "supplementary"},
+                    round_number=_supp_context.get(
+                        "round_number", analysis_state.current_round,
+                    ),
+                    stage=str(
+                        _supp_context.get("stage")
+                        or _round_boundary_stage(analysis_state, _supp_gate)
+                    ),
+                    decision_id=_supplementary_decision_id(
+                        analysis_state, _supp_gate, req,
+                    ),
+                )
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 await self._send_state_sync(analysis_state, "supplementary_running")
 
@@ -943,6 +1130,33 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 continue
             elif self._supplementary_queue and self._supplementary_queue[0][1] == "round":
                 req, _target = self._supplementary_queue.popleft()
+                _supp_gate = "round_acceptance"
+                _supp_context = gate_context(analysis_state, _supp_gate)
+                if (
+                    active_gate in (
+                        "direction", "integration", "round_acceptance",
+                    )
+                ):
+                    _supp_gate = active_gate
+                    _supp_context = active_context
+                record_gate_decision(
+                    analysis_state,
+                    gate=_supp_gate,
+                    actor="user",
+                    action={"action": "supplementary"},
+                    round_number=_supp_context.get(
+                        "round_number", analysis_state.current_round,
+                    ),
+                    stage=str(
+                        _supp_context.get("stage")
+                        or _round_boundary_stage(
+                            analysis_state, _supp_gate,
+                        )
+                    ),
+                    decision_id=_supplementary_decision_id(
+                        analysis_state, _supp_gate, req,
+                    ),
+                )
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 await self._send_state_sync(analysis_state, "supplementary_running")
 
@@ -952,6 +1166,18 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 await self._send_state_sync(analysis_state, "waiting_input")
                 continue
             else:
+                if not active_resolved:
+                    if is_direction_gate:
+                        if not analysis_state.user_chosen_direction:
+                            mark_gate_context(
+                                analysis_state, "direction", delegated_by="user",
+                            )
+                    elif decision_gate == GATE_ROUND_WAIT:
+                        _record_round_continue(
+                            analysis_state,
+                            "user",
+                            has_input=_has_real_pending_input(analysis_state),
+                        )
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 await self._send_state_sync(analysis_state, "continue")
                 logger.info(f"[{self.session_id}] Continue signal received")

@@ -429,17 +429,9 @@ async def _assemble_report(
             for hm in report_state.human_messages
         ],
         "user_interactions": {
-            "cluster_annotations": [
-                {
-                    "cluster_id": ca.cluster_id,
-                    "cell_type": ca.cell_type,
-                    "user_override": ca.user_override or "",
-                    "confirmed": ca.user_confirmed,
-                    "confidence": ca.confidence,
-                }
-                for ca in report_state.annotation_state.cluster_annotations
-            ] if report_state.annotation_state and report_state.annotation_state.cluster_annotations else [],
+            "cluster_annotations": bindings.build_annotation_decision_history(report_state),
             "direction_selection": bindings.build_direction_selection_history(report_state),
+            "gate_decisions": bindings.build_gate_decision_history(report_state),
         },
         "related_reports": related_reports,
         "notebook_filename": f"{report_state.id}.ipynb",

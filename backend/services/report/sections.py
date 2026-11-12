@@ -5,8 +5,12 @@ import json
 from backend.config import get_session_workspace
 from backend.services.report.literature_files import render_literature_download_li
 from backend.services.report.interaction_records import (
+    build_annotation_decision_history,
     build_direction_selection_history,
+    build_gate_decision_history,
+    render_annotation_decision_history_html,
     render_direction_selection_history_html,
+    render_gate_decision_history_html,
 )
 from backend.services.reproducibility import KEY_PACKAGES, REPRODUCIBILITY_DIR_NAME
 from backend.services.report.quality import build_quality_disclosures
@@ -540,37 +544,23 @@ Biochemistry: {json.dumps(findings['biochemistry'][:5], ensure_ascii=False)}
 
         # ── 6. User Interaction History ─────────────────────────────
         interaction_html = ""
-        annotation_items = ""
-        if state.annotation_state and state.annotation_state.cluster_annotations:
-            ann_title = "Cell Annotation Decisions"
-            lbl_cluster = "Cluster"
-            lbl_ct = "Cell Type"
-            lbl_override = "User Override"
-            lbl_confirmed = "Confirmed"
-            lbl_conf = "Confidence"
-            ann_rows = ""
-            for ca in state.annotation_state.cluster_annotations:
-                override = esc(ca.user_override or "-") if ca.user_override else "-"
-                confirmed = "✓" if ca.user_confirmed else "-"
-                ann_rows += (
-                    f"<tr><td>{esc(ca.cluster_id)}</td><td>{esc(ca.cell_type)}</td>"
-                    f"<td>{override}</td><td>{confirmed}</td><td>{esc(ca.confidence)}</td></tr>\n"
-                )
-            annotation_items = f"""
-            <h4>{ann_title}</h4>
-            <table>
-                <thead><tr><th>{lbl_cluster}</th><th>{lbl_ct}</th><th>{lbl_override}</th><th>{lbl_confirmed}</th><th>{lbl_conf}</th></tr></thead>
-                <tbody>{ann_rows}</tbody>
-            </table>
-            """
+        annotation_items = render_annotation_decision_history_html(
+            build_annotation_decision_history(state)
+        )
 
         direction_items = render_direction_selection_history_html(
             build_direction_selection_history(state)
         )
+        gate_items = render_gate_decision_history_html(
+            build_gate_decision_history(state)
+        )
 
-        if annotation_items or direction_items:
+        if annotation_items or direction_items or gate_items:
             interaction_title = "User Interaction History"
-            interaction_html = f"<h3>{interaction_title}</h3>{annotation_items}{direction_items}"
+            interaction_html = (
+                f"<h3>{interaction_title}</h3>"
+                f"{annotation_items}{direction_items}{gate_items}"
+            )
 
         # ── 7. Related Reports & Downloads ─────────────────────────
         from .interaction_records import direction_record_entries

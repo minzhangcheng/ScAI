@@ -29,6 +29,11 @@ from .analysis import (  # noqa: F401
     CrossModalMechanismCandidate,
     CrossModalSynthesis,
 )
+from .gate_decisions import (  # noqa: F401
+    GateActor,
+    GateDecisionRecord,
+    GateKind,
+)
 from .session import (  # noqa: F401
     AnnotationCitation,
     ClusterAnnotation,

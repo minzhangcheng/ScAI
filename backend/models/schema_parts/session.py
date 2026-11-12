@@ -144,6 +144,8 @@ class DirectionSelectionRecord(BaseModel):
         Literal["selected", "none_selected", "tooling_failure"]
     ] = None
     selection_rationale: str = ""
+    # Link to the GateDecisionRecord written when this gate was resolved.
+    decision_id: Optional[str] = None
 
 class AnnotationClusterEntry(BaseModel):
     """One cluster's final annotation state at confirm time."""
@@ -183,6 +185,8 @@ class AnnotationRecord(BaseModel):
     validation_status: Optional[str] = None
     validation_summary: Optional[str] = None
     validation_text_summary: Optional[str] = None
+    # Link to the GateDecisionRecord written when this record was confirmed.
+    decision_id: Optional[str] = None
 
 class AgentRoundCache(BaseModel):
     """Per-round agent-result cache for snapshot-restore idempotency.

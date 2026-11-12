@@ -139,19 +139,15 @@ class ReportHtmlMixin:
     def _build_appendix(self, state: AnalysisState, stats: Dict, record_files=None, reports_dir=None) -> Dict:
         """Build appendix metadata for the report."""
         # Build user interaction records
-        cluster_annotations_data = []
-        if state.annotation_state and state.annotation_state.cluster_annotations:
-            for ca in state.annotation_state.cluster_annotations:
-                cluster_annotations_data.append({
-                    "cluster_id": ca.cluster_id,
-                    "cell_type": ca.cell_type,
-                    "user_override": ca.user_override or "",
-                    "confirmed": ca.user_confirmed,
-                    "confidence": ca.confidence,
-                })
+        from ...services.report.interaction_records import (
+            build_annotation_decision_history,
+            build_direction_selection_history,
+            build_gate_decision_history,
+        )
 
-        from ...services.report.interaction_records import build_direction_selection_history
+        cluster_annotations_data = build_annotation_decision_history(state)
         direction_selection_data = build_direction_selection_history(state)
+        gate_decision_data = build_gate_decision_history(state)
 
         agent_names = ("pi", "bioinformatics", "pathology", "biochemistry",
                        "literature", "painter", "supervisor")
@@ -200,6 +196,7 @@ class ReportHtmlMixin:
             "user_interactions": {
                 "cluster_annotations": cluster_annotations_data,
                 "direction_selection": direction_selection_data,
+                "gate_decisions": gate_decision_data,
             },
             "related_reports": related_reports,
             "notebook_filename": f"{state.id}.ipynb",
@@ -297,39 +294,25 @@ class ReportHtmlMixin:
             parts.append('</tbody></table>')
 
         # User Interaction History
+        from ...services.report.interaction_records import (
+            render_annotation_decision_history_html,
+            render_direction_selection_history_html,
+            render_gate_decision_history_html,
+        )
+
         user_interactions = appendix.get("user_interactions", {})
         cluster_anns = user_interactions.get("cluster_annotations", [])
         dir_selections = user_interactions.get("direction_selection", [])
+        gate_decisions = user_interactions.get("gate_decisions", [])
 
-        if cluster_anns or dir_selections:
+        if cluster_anns or dir_selections or gate_decisions:
             parts.append('<h3>User Interaction History</h3>')
-
             if cluster_anns:
-                parts.append('<h4>Cell Annotation Decisions</h4>')
-                parts.append('<table>')
-                parts.append('<thead><tr>'
-                             '<th>Cluster</th>'
-                             '<th>Cell Type</th>'
-                             '<th>User Override</th>'
-                             '<th>Confirmed</th>'
-                             '<th>Confidence</th>'
-                             '</tr></thead><tbody>')
-                for ca in cluster_anns:
-                    confirmed_icon = "✓" if ca.get("confirmed") else "-"
-                    parts.append(
-                        f'<tr><td>{esc(str(ca.get("cluster_id", "-")))}</td>'
-                        f'<td>{esc(ca.get("cell_type", "-"))}</td>'
-                        f'<td>{esc(ca.get("user_override", "-") or "-")}</td>'
-                        f'<td>{confirmed_icon}</td>'
-                        f'<td>{esc(ca.get("confidence", "-"))}</td></tr>'
-                    )
-                parts.append('</tbody></table>')
-
+                parts.append(render_annotation_decision_history_html(cluster_anns))
             if dir_selections:
-                from ...services.report.interaction_records import (
-                    render_direction_selection_history_html,
-                )
                 parts.append(render_direction_selection_history_html(dir_selections))
+            if gate_decisions:
+                parts.append(render_gate_decision_history_html(gate_decisions))
 
         # Related Reports & Downloads
         from ...services.report.download_section import render_related_reports_downloads_html

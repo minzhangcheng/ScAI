@@ -197,6 +197,192 @@ def _direction_record_label(rec: DirectionSelectionRecord) -> str:
     )
 
 
+_GATE_LABELS = {
+    "plan_review": "Plan review",
+    "plan_revision": "Plan revision",
+    "annotation": "Annotation",
+    "direction": "Direction selection",
+    "round_acceptance": "Round acceptance",
+    "integration": "Integration selection",
+}
+
+
+def decided_by_label(actor: str, delegated_by: Optional[str]) -> str:
+    if actor == "user":
+        return "User"
+    if actor == "timer":
+        return "Timer"
+    if actor == "co_pi":
+        if delegated_by == "user":
+            return "co-PI (delegated by user)"
+        if delegated_by == "timer":
+            return "co-PI (on timeout)"
+        return "co-PI"
+    return str(actor or "")
+
+
+def _decision_map(state: AnalysisState) -> Dict[str, Any]:
+    return {
+        record.id: record
+        for record in getattr(state, "gate_decision_records", []) or []
+    }
+
+
+def _record_label(record: Any) -> str:
+    return decided_by_label(
+        getattr(record, "actor", ""), getattr(record, "delegated_by", None),
+    )
+
+
+def _direction_row_label(state: AnalysisState, rec: DirectionSelectionRecord,
+                         by_id: Dict[str, Any]) -> str:
+    linked = by_id.get(getattr(rec, "decision_id", None))
+    if linked is not None:
+        return _record_label(linked)
+    return "co-PI" if rec.event_type == "pi_decide" else "User"
+
+
+def _legacy_report_row_label(row: Dict[str, Any]) -> str:
+    mode = str(row.get("decision_mode") or "")
+    if mode == "PI-selected":
+        return "co-PI"
+    if mode in ("User-selected", "Legacy state"):
+        return "User"
+    return ""
+
+
+def _annotation_decided_by(state: AnalysisState, by_id: Dict[str, Any]) -> str:
+    annotation_record = getattr(state, "annotation_record", None)
+    if annotation_record is None:
+        return ""
+    linked = by_id.get(getattr(annotation_record, "decision_id", None))
+    if linked is not None:
+        return _record_label(linked)
+    return "Timer" if annotation_record.auto_confirmed else "User"
+
+
+def build_annotation_decision_history(state: AnalysisState) -> List[Dict[str, Any]]:
+    """Rows for the annotation appendix; mirrors the four legacy loops."""
+    annotation_state = getattr(state, "annotation_state", None)
+    if annotation_state is None or not annotation_state.cluster_annotations:
+        return []
+    label = _annotation_decided_by(state, _decision_map(state))
+    rows: List[Dict[str, Any]] = []
+    for cluster in annotation_state.cluster_annotations:
+        rows.append({
+            "cluster_id": cluster.cluster_id,
+            "cell_type": cluster.cell_type,
+            "user_override": cluster.user_override or "",
+            "confirmed": bool(cluster.user_confirmed),
+            "confidence": cluster.confidence,
+            "decided_by": label,
+        })
+    return rows
+
+
+def render_annotation_decision_history_html(rows: List[Dict[str, Any]]) -> str:
+    if not rows:
+        return ""
+    body = ""
+    for row in rows:
+        override = _esc(str(row.get("user_override") or "-"))
+        confirmed = "✓" if row.get("confirmed") else "-"
+        body += (
+            f"<tr><td>{_esc(str(row.get('cluster_id', '-')))}</td>"
+            f"<td>{_esc(str(row.get('cell_type', '-')))}</td>"
+            f"<td>{override}</td><td>{confirmed}</td>"
+            f"<td>{_esc(str(row.get('confidence', '-')))}</td>"
+            f"<td>{_esc(str(row.get('decided_by') or '-'))}</td></tr>\n"
+        )
+    return (
+        "<h4>Cell Annotation Decisions</h4>"
+        "<table><thead><tr>"
+        "<th>Cluster</th><th>Cell Type</th><th>User Override</th>"
+        "<th>Confirmed</th><th>Confidence</th><th>Decided by</th>"
+        f"</tr></thead><tbody>{body}</tbody></table>"
+    )
+
+
+def summarize_gate_action(gate: str, action: Dict[str, Any]) -> str:
+    action = action or {}
+    name = str(action.get("action") or "")
+
+    # These actions are gate-agnostic in Phase 0: Stop & Summarize,
+    # supplementary work, restored continuations and finalize can be recorded
+    # under different gates.
+    if action.get("reason") == "stop_and_summarize" or name == "stop":
+        return "Stop & Summarize"
+    if name == "supplementary":
+        return "Supplementary analysis"
+    if name == "continue":
+        return "Continue (with input)" if action.get("has_input") else "Continue"
+    if name == "finalize":
+        return "Finalize"
+
+    if gate in ("direction", "integration"):
+        if action.get("finalize"):
+            return "Finalize (no directions selected)"
+        selected = action.get("selections") or action.get("pi_selected") or []
+        directions = [
+            str(item.get("direction", "") or "").strip()
+            for item in selected
+            if isinstance(item, dict)
+        ]
+        directions = [item for item in directions if item]
+        if directions:
+            return ("Selected: " + "; ".join(directions))[:240]
+        return "No directions selected"
+    if gate == "annotation":
+        overrides = action.get("overrides")
+        if isinstance(overrides, list) and overrides:
+            return f"Overrides: {len(overrides)} cluster(s)"
+        return "Accepted PI labels"
+    if gate == "round_acceptance":
+        return name or "Recorded"
+    if gate in ("plan_review", "plan_revision"):
+        if name == "modify":
+            summary = "Modify → proceed"
+        else:
+            summary = name.capitalize() if name else "Recorded"
+        if action.get("applied") is False:
+            return f"{summary} (not applied)"
+        return summary
+    return str(action)[:240]
+
+
+def build_gate_decision_history(state: AnalysisState) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for record in getattr(state, "gate_decision_records", []) or []:
+        rows.append({
+            "record_id": record.id,
+            "round_number": record.round_number,
+            "gate": _GATE_LABELS.get(record.gate, record.gate),
+            "decided_by": _record_label(record),
+            "action": summarize_gate_action(record.gate, record.action),
+        })
+    return rows
+
+
+def render_gate_decision_history_html(rows: List[Dict[str, Any]]) -> str:
+    if not rows:
+        return ""
+    body = "".join(
+        "<tr>"
+        f"<td>{_esc(str(row.get('round_number', '-')))}</td>"
+        f"<td>{_esc(str(row.get('gate', '-')))}</td>"
+        f"<td>{_esc(str(row.get('decided_by', '-')))}</td>"
+        f"<td>{_esc(str(row.get('action', '-')))}</td>"
+        "</tr>"
+        for row in rows
+    )
+    return (
+        "<h4>Gate Decisions</h4>"
+        "<table><thead><tr>"
+        "<th>Round</th><th>Gate</th><th>Decided by</th><th>Action</th>"
+        f"</tr></thead><tbody>{body}</tbody></table>"
+    )
+
+
 def build_direction_selection_history(state: AnalysisState) -> List[Dict[str, str]]:
     """Return every completed direction choice in chronological record order.
 
@@ -206,6 +392,7 @@ def build_direction_selection_history(state: AnalysisState) -> List[Dict[str, st
     sessions created before interaction records were introduced.
     """
     rows: List[Dict[str, str]] = []
+    by_id = _decision_map(state)
     for rec in state.direction_selection_records:
         if rec.event_type == "pi_decide":
             selections = rec.pi_selected
@@ -217,6 +404,7 @@ def build_direction_selection_history(state: AnalysisState) -> List[Dict[str, st
             # "open" is unfinished and "finalize" adds no direction.
             continue
 
+        decided_by = _direction_row_label(state, rec, by_id)
         for selection in selections:
             if hasattr(selection, "model_dump"):
                 selection = selection.model_dump()
@@ -228,6 +416,7 @@ def build_direction_selection_history(state: AnalysisState) -> List[Dict[str, st
                 "decision_mode": decision_mode,
                 "direction": direction,
                 "notes": str(selection.get("notes", "") or ""),
+                "decided_by": decided_by,
             })
 
     if rows:
@@ -243,6 +432,7 @@ def build_direction_selection_history(state: AnalysisState) -> List[Dict[str, st
             "decision_mode": "Legacy state",
             "direction": direction,
             "notes": str(selection.get("notes", "") or ""),
+            "decided_by": "User",
         })
     return rows
 
@@ -255,6 +445,7 @@ def render_direction_selection_history_html(rows: List[Dict[str, str]]) -> str:
         "<tr>"
         f"<td>{_esc(str(row.get('selection_event', '-') or '-'))}</td>"
         f"<td>{_esc(str(row.get('decision_mode', '-') or '-'))}</td>"
+        f"<td>{_esc(str(row.get('decided_by') or _legacy_report_row_label(row) or '-'))}</td>"
         f"<td>{_esc(str(row.get('direction', '-') or '-'))}</td>"
         f"<td>{_esc(str(row.get('notes', '-') or '-'))}</td>"
         "</tr>"
@@ -263,7 +454,7 @@ def render_direction_selection_history_html(rows: List[Dict[str, str]]) -> str:
     return (
         "<h4>Research Direction Selections</h4>"
         "<table><thead><tr>"
-        "<th>Selection Event</th><th>Decision Mode</th>"
+        "<th>Selection Event</th><th>Decision Mode</th><th>Decided by</th>"
         "<th>Direction</th><th>Rationale / Notes</th>"
         f"</tr></thead><tbody>{body}</tbody></table>"
     )
@@ -325,12 +516,17 @@ def _supp_block(requests: List[str]) -> str:
     return f"<h3>Supplementary analysis requests</h3><ul>{lis}</ul>"
 
 
-def render_annotation_record_html(rec: AnnotationRecord) -> str:
+def render_annotation_record_html(
+    rec: AnnotationRecord, decided_by: str = "",
+) -> str:
     edited = sum(1 for c in rec.clusters if c.user_override)
     mode = "auto-accepted PI labels" if rec.auto_confirmed else "confirmed by user"
+    decided_by_text = (
+        f" · Decided by {_esc(decided_by)}" if decided_by else ""
+    )
     head = (f"<div class='hdr'><h1>Cell Annotation Record</h1>"
             f"<div class='sub'>{_esc(rec.organism)} — {_esc(rec.tissue)} · "
-            f"{rec.timestamp:%Y-%m-%d %H:%M} · {mode} · "
+            f"{rec.timestamp:%Y-%m-%d %H:%M} · {mode}{decided_by_text} · "
             f"{len(rec.clusters)} clusters, {edited} edited</div></div>")
 
     prop_header = ("Cell Proportion"
@@ -417,8 +613,13 @@ def write_interaction_record_files(
 
     if state.annotation_record is not None:
         fname = "annotation_record.html"
+        decided_by = _annotation_decided_by(state, _decision_map(state))
         (reports_dir / fname).write_text(
-            render_annotation_record_html(state.annotation_record), encoding="utf-8")
+            render_annotation_record_html(
+                state.annotation_record, decided_by=decided_by,
+            ),
+            encoding="utf-8",
+        )
         result["annotation_record"] = fname
 
     for rec, entry in record_entry_pairs:

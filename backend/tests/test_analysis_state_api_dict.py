@@ -304,6 +304,33 @@ class TestAnalysisStateApiDictRoundTrip:
             "branch-table"
         ]
 
+    def test_gate_decisions_round_trip_but_stay_out_of_api(self):
+        from backend.services.gate_decisions import (
+            begin_gate_context,
+            gate_decision_id,
+            record_gate_decision,
+        )
+
+        state = AnalysisState(user_id="test")
+        begin_gate_context(
+            state, "direction", round_number=1, stage="exploration",
+            snapshot_id="snap-1",
+        )
+        record = record_gate_decision(
+            state,
+            gate="direction",
+            actor="user",
+            action={"selections": [{"direction": "A", "notes": ""}]},
+            decision_id=gate_decision_id(state, "direction"),
+        )
+        assert record.snapshot_id == "snap-1"
+        restored = AnalysisState.model_validate_json(state.model_dump_json())
+        assert restored.gate_decision_records[0].id == record.id
+        assert restored.pending_gate_context["direction"]["snapshot_id"] == "snap-1"
+        api = restored.to_api_dict()
+        assert "gate_decision_records" not in api
+        assert "pending_gate_context" not in api
+
     def test_runtime_warning_is_serialized(self):
         """to_api_dict() must include runtime_restore_warning when set, default to None."""
         state = AnalysisState(user_id="test")
