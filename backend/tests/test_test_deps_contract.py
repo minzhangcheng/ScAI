@@ -281,6 +281,15 @@ def test_verifier_requires_exact_required_oci_label_values(tmp_path):
             )
 
 
+def test_verifier_reuses_matching_dependencies_from_another_source_commit(tmp_path):
+    with _image_contract_harness(tmp_path) as (repo, env, state_path):
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["labels"]["org.opencontainers.image.revision"] = "a" * 40
+        state_path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+        result = _run_copied_verifier(repo, env)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_pointer_is_null_or_a_complete_matching_registry_identity():
     pointer = json.loads((ROOT / "docker/test-deps-image.json").read_text(encoding="utf-8"))
     assert set(pointer) == {"schema", "image", "digest", "fingerprint", "lock_sha256", "selected_at_utc"}

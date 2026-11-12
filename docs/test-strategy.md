@@ -114,6 +114,10 @@ with its local
 tracked image pointer. Registry push and any tracked pointer update are
 separate reviewed actions.
 
+The image source revision records the build checkout's commit SHA. It need not
+match the application commit under test: reuse is validated by the dependency
+fingerprint, embedded lock bytes, and immutable image evidence.
+
 ## Frontend boundary
 
 Frontend testing uses the same repository source but an isolated installation

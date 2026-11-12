@@ -9,6 +9,10 @@ for the current architecture, maintenance guidance, and supported workflows.
 Version groups, release entries, and dates follow the original release record;
 some early versions are summarized together.
 
+## 0.65.x — (2026-11-12 onward)
+
+- `0.65.1` — Allows dependency image builds from the current revisions.
+
 ## 0.64.x — (2026-10-10 onward)
 
 - `0.64.10` — Adds a bilingual login-page hint for the demo account
