@@ -381,6 +381,7 @@ def signal_continue(self):
 
 def signal_resume(self):
     """Release the cooperative pause gate so blocked nodes/agent loops can proceed."""
+    self._pause_transition_event.clear()
     self._pause_event.set()
 
 def get_snapshot_workflow_state(self) -> dict[str, Any]:

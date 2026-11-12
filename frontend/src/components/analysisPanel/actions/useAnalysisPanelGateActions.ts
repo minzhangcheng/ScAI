@@ -3,6 +3,8 @@ import { useCallback, type MutableRefObject } from 'react'
 import { apiFetch } from '../../../hooks/useApi'
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
+import { escalationForGate, openEscalation } from '../../../utils/escalations'
+import { transformGateDecisionRecord } from '../../../utils/transformLoadResponse'
 import { useGateActionSubmission } from './useGateActionSubmission'
 
 export type { GateContinuationPending } from './useGateActionSubmission'
@@ -36,10 +38,84 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
   const { gateContinuationPending, reconnectIfNeeded, submitGateAction } =
     useGateActionSubmission(options)
 
+  const submitEscalationAnswer = useCallback(async (
+    payload: { action?: Record<string, unknown>; text?: string },
+  ) => {
+    const session = options.currentSession
+    const current = useAppStore.getState().currentSession
+    const row = openEscalation(current)
+    const protocol = current?.gateProtocol
+    if (!session || !current || !row || !protocol?.ready
+      || chatOwnerKey(current.id, current.restoreBranchId)
+        !== chatOwnerKey(session.id, session.restoreBranchId)
+      || protocol.gate !== row.gate || protocol.instanceId !== row.gateInstanceId
+      || current.status === 'paused') {
+      throw new Error('This decision is not ready or is no longer current.')
+    }
+    let data: any
+    const accepted = await submitGateAction('escalation_answer', async token => {
+      const response = await apiFetch<any>(
+        `/session/${token.sessionId}/escalations/${row.id}/answer`,
+        { method: 'POST', body: JSON.stringify(payload) },
+      )
+      if (response?.success === false) throw new Error(response.message || 'Answer failed')
+      data = response?.data
+    }, ownerKey => {
+      const latest = useAppStore.getState().currentSession
+      if (!latest) return
+      const updates: Partial<Session> = {
+        escalations: (latest.escalations || []).map(item => item.id === row.id ? {
+          ...item,
+          status: data?.status === 'answered' ? 'answered' : item.status,
+          decisionId: data?.decision_id ?? item.decisionId,
+          followupQuestion: data?.followup_question ?? item.followupQuestion,
+        } : item),
+      }
+      if (data?.record?.id) {
+        const record = transformGateDecisionRecord(data.record)
+        updates.gateDecisionRecords = [
+          ...(latest.gateDecisionRecords || []).filter(item => item.id !== record.id), record,
+        ]
+      }
+      if (data?.status === 'answered' && latest.gateProtocol?.instanceId === row.gateInstanceId) {
+        updates.gateProtocol = { ...latest.gateProtocol, ready: false }
+      }
+      useAppStore.getState().updateSession(updates)
+      reconnectIfNeeded(ownerKey)
+    })
+    if (!accepted) throw new Error('Another decision is pending or this session changed.')
+  }, [options.currentSession, submitGateAction, reconnectIfNeeded])
+
+  const answerEscalation = (
+    gate: string,
+    action: Record<string, unknown>,
+    onSent: () => void,
+  ) => {
+    const row = escalationForGate(options.currentSession, gate)
+    if (!row) return null
+    const ownerKey = chatOwnerKey(options.currentSession?.id, options.currentSession?.restoreBranchId)
+    return { row, run: submitEscalationAnswer({ action }).then(() => {
+      const current = useAppStore.getState().currentSession
+      if (chatOwnerKey(current?.id, current?.restoreBranchId) === ownerKey) onSent()
+    }).catch(error => {
+      const current = useAppStore.getState().currentSession
+      if (chatOwnerKey(current?.id, current?.restoreBranchId) === ownerKey) throw error
+    }) }
+  }
+
   const handleConfirmAnnotations = useCallback(async (
     annotations: Array<{ cluster_id: string; user_override?: string; user_confirmed: boolean }>,
   ) => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'annotation',
+      { action: 'confirm', overrides: annotations },
+      () => options.setShowAnnotationDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowAnnotationDialog(true))
+      return
+    }
     await submitGateAction(
       'annotation_confirmation',
       token => {
@@ -52,10 +128,18 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowAnnotationDialog(true))
-  }, [options.currentSession, options.setShowAnnotationDialog, reconnectIfNeeded, submitGateAction])
+  }, [options.currentSession, options.setShowAnnotationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
   const handlePlanApprove = useCallback(async () => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'plan_review', { action: 'approve' },
+      () => options.setShowPlanReviewDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowPlanReviewDialog(true))
+      return
+    }
     await submitGateAction(
       'plan_review',
       token => {
@@ -68,10 +152,18 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction])
+  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
   const handlePlanSkip = useCallback(async () => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'plan_review', { action: 'skip' },
+      () => options.setShowPlanReviewDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowPlanReviewDialog(true))
+      return
+    }
     await submitGateAction(
       'plan_review',
       token => {
@@ -84,10 +176,18 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction])
+  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
   const handlePlanModify = useCallback(async (userInput: string) => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'plan_review', { action: 'modify', user_input: userInput },
+      () => options.setShowPlanReviewDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowPlanReviewDialog(true))
+      return
+    }
     await submitGateAction(
       'plan_review',
       token => {
@@ -99,12 +199,25 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       },
       (ownerKey) => reconnectIfNeeded(ownerKey),
     ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction])
+  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
   const handleChooseDirections = useCallback(async (
     directions: Array<{ direction: string; notes: string; isCustom: boolean }>,
   ) => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'direction',
+      {
+        action: 'select',
+        selections: buildDirectionsPayload(directions),
+        decision_outcome: 'selected',
+      },
+      () => options.setShowExplorationDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowExplorationDialog(true))
+      return
+    }
     await submitGateAction(
       'direction_selection',
       token => {
@@ -117,10 +230,18 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowExplorationDialog(true))
-  }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction])
+  }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
   const handleLetPiDecide = useCallback(async () => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'direction', { action: 'let_pi_decide' },
+      () => options.setShowExplorationDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowExplorationDialog(true))
+      return
+    }
     await submitGateAction(
       'direction_selection',
       token => {
@@ -133,10 +254,27 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowExplorationDialog(true))
-  }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction])
+  }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
   const submitIntegrationDirections = async (selected: any[]) => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'integration',
+      {
+        action: 'select',
+        selections: buildDirectionsPayload(selected.map(item => ({
+          direction: item.direction,
+          notes: item.notes ?? '',
+          isCustom: !!item.isCustom,
+        }))),
+        decision_outcome: 'selected',
+      },
+      () => options.setShowIntegrationGateDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowIntegrationGateDialog(true))
+      return
+    }
     await submitGateAction(
       'integration_selection',
       token => {
@@ -161,6 +299,14 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
 
   const finalizeFromIntegration = async () => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'integration', { action: 'finalize' },
+      () => options.setShowIntegrationGateDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowIntegrationGateDialog(true))
+      return
+    }
     await submitGateAction(
       'finalize_integration',
       token => {
@@ -176,6 +322,14 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
 
   const handleLetPiDecideIntegration = async () => {
     if (!options.currentSession) return
+    const escalated = answerEscalation(
+      'integration', { action: 'let_pi_decide' },
+      () => options.setShowIntegrationGateDialog(false),
+    )
+    if (escalated) {
+      await escalated.run.catch(() => options.setShowIntegrationGateDialog(true))
+      return
+    }
     await submitGateAction(
       'integration_selection',
       token => {
@@ -205,6 +359,22 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ) return
     options.setIsSupplementaryRunning(true)
     if (target === 'round') options.roundSupplementaryPendingRef.current = true
+    const gate = target === 'annotation' ? 'annotation'
+      : target === 'round' ? 'round_acceptance' : 'direction'
+    const row = escalationForGate(session, gate)
+    if (row) {
+      try {
+        await submitEscalationAnswer({ action: { action: 'supplementary', request_text: requestText } })
+      } catch (error) {
+        console.error('Supplementary analysis error:', error)
+        const current = useAppStore.getState().currentSession
+        if (chatOwnerKey(current?.id, current?.restoreBranchId) === ownerKey) {
+          options.setIsSupplementaryRunning(false)
+          options.roundSupplementaryPendingRef.current = false
+        }
+      }
+      return
+    }
     try {
       await apiFetch(`/session/${session.id}/supplementary-analysis`, {
         method: 'POST', body: JSON.stringify({ request_text: requestText, target }),
@@ -217,9 +387,10 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         options.roundSupplementaryPendingRef.current = false
       }
     }
-  }, [options.currentSession, options.setIsSupplementaryRunning])
+  }, [options.currentSession, options.setIsSupplementaryRunning, submitEscalationAnswer])
 
   return {
+    submitEscalationAnswer,
     gateContinuationPending,
     handleConfirmAnnotations,
     handlePlanApprove,

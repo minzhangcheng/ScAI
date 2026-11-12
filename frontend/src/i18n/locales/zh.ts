@@ -97,8 +97,8 @@ export const zh = {
     newSession: '新建',
     
     // Agent names
-    piAgent: 'PI Agent',
-    piAgentDesc: '项目负责人，协调各方',
+    piAgent: 'Co-PI Agent',
+    piAgentDesc: '联合负责人（Co-PI），在 PI 委托下协调各 Agent',
     pathologyAgent: '病理 Agent',
     pathologyAgentDesc: '分析组织学切片',
     bioinformaticsAgent: '生信 Agent',
@@ -371,8 +371,8 @@ export const zh = {
     // Chat Panel
     chatPlaceholder: '输入消息...',
     chatSend: '发送',
-    chatEmpty: '开始与 PI Agent 对话',
-    chatEmptyDesc: 'PI Agent 可以根据分析结果回答问题，也可以分析您上传的数据',
+    chatEmpty: '开始与 Co-PI 对话',
+    chatEmptyDesc: 'Co-PI 可以根据分析结果回答问题，也可以分析您上传的数据',
     chatNoSession: '请先创建或选择一个分析会话',
     chatError: '发送失败，请重试',
     chatStop: '停止',
@@ -392,7 +392,7 @@ export const zh = {
     supplementarySubmit: '提交',
     supplementaryPlaceholderAnnotation: '例如：请进一步分析cluster 3和cluster 5的差异基因，并搜索相关文献',
     supplementaryPlaceholderDirection: '例如：请进一步搜索关于XXX通路在这个组织中的文献，以帮助判断研究方向',
-    supplementaryDesc: '请描述您希望进行的补充分析，PI Agent将组织各Agent执行分析后更新报告。',
+    supplementaryDesc: '请描述您希望进行的补充分析，Co-PI 将组织各 Agent 执行分析后更新报告。',
 
     // Detailed Report
     viewDetailedReport: '查看详细报告',
@@ -428,7 +428,7 @@ export const zh = {
     integrationGateTitle: '整合分析 (第 {cycle} 次) — 选择新的研究方向',
     integrationGateCountdown: '倒计时:',
     integrationGateContinue: '继续分析所选方向',
-    integrationGateLetPiDecide: '让 PI 决定',
+    integrationGateLetPiDecide: '让 Co-PI 决定',
     integrationGateFinalize: '进入报告撰写',
     integrationGateSelectRequired: '请至少选择一个研究方向。',
     integrationGateActionFailed: '操作失败：{message}',

@@ -497,6 +497,8 @@ class WebSocketMessage(BaseModel):
         # Integration (cross-direction) round: gate for direction selection, and
         # terminal completion when the PI selects no further directions / cap hit
         "integration_gate", "integration_complete",
+        # Phase 1 co-PI gate decisions
+        "co_pi_gate_decision",
     ]
     agent: Optional[AgentType] = None
     content: Any

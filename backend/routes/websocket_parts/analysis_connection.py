@@ -153,7 +153,27 @@ async def _handle_existing_or_held_connection(
     # The frontend will show the HITL dialog from data loaded via the /load endpoint.
     # When user confirms/chooses, the confirm/choose endpoint closes this WebSocket
     # with code 4000, triggering auto-reconnect which creates a new workflow.
-    if state.status in (TaskStatus.WAITING_ANNOTATION, TaskStatus.WAITING_INPUT):
+    # Nonlegacy gate questions need the owning workflow to exist so valid
+    # supplementary/modify/delegation actions have a producer; resume that
+    # producer while keeping the question parked.
+    from backend.services.gate_decisions import (
+        active_gate_context,
+        effective_gate_mode,
+    )
+
+    gate, gate_ctx = active_gate_context(state)
+    nonlegacy_parked = bool(
+        gate
+        and gate_ctx
+        and not gate_ctx.get("terminal_recorded")
+        and not gate_ctx.get("stop_recorded")
+    )
+    if nonlegacy_parked:
+        nonlegacy_parked = effective_gate_mode(state, gate) != "legacy"
+    if (
+        state.status in (TaskStatus.WAITING_ANNOTATION, TaskStatus.WAITING_INPUT)
+        and not nonlegacy_parked
+    ):
         logger.info(f"[{session_id}] HITL-hold: status={state.status.value}, waiting for user action")
         await _discard_captured_initializing()
         try:

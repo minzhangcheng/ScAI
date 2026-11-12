@@ -47,6 +47,8 @@ export interface PlanReviewDialogProps {
   onApprove: () => Promise<void>
   onSkip: () => Promise<void>
   onModify: (userInput: string) => Promise<void>
+  escalation?: import('../../stores/domain').EscalationRequest | null
+  autoSkipEnabled?: boolean
 }
 
 export function usePlanReviewController({
@@ -60,6 +62,8 @@ export function usePlanReviewController({
   onApprove,
   onSkip,
   onModify,
+  escalation = null,
+  autoSkipEnabled = true,
 }: PlanReviewDialogProps) {
   const [userInput, setUserInput] = useState('')
   const language = useAppStore(s => s.language)
@@ -74,11 +78,12 @@ export function usePlanReviewController({
     }
   }, [open, countdownSeconds])
   const handleAutoSkip = useCallback(() => {
+    if (!autoSkipEnabled) return
     if (!submitting && !expiredRef.current) {
       expiredRef.current = true
       onSkip()
     }
-  }, [onSkip, submitting])
+  }, [autoSkipEnabled, onSkip, submitting])
   const planFingerprint = plan
     ? `${plan.id}|${plan.status}|${plan.stage}|${plan.steps.map(s => `${s.id}:${s.status}`).join(',')}`
     : 'no-plan'
@@ -158,6 +163,7 @@ export function usePlanReviewController({
     handleSubmitModify, hasCountdown, isPaused, phaseLabel, plan, round,
     setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
     timerDisplay, timerUrgent, toggleStep, toggleTimerPause, userInput,
+    escalation,
   }
 }
 

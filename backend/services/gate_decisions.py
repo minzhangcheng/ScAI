@@ -20,6 +20,7 @@ from backend.models.schemas import (
     GateActor,
     GateDecisionRecord,
     GateKind,
+    ResearchMandate,
 )
 from backend.services.interaction_record_capture import build_annotation_record
 
@@ -68,6 +69,123 @@ def _contexts(state: AnalysisState) -> Dict[str, Dict[str, Any]]:
 def gate_context(state: AnalysisState, gate: GateKind) -> Dict[str, Any]:
     context = _contexts(state).get(gate)
     return context if isinstance(context, dict) else {}
+
+
+def bind_gate_mandate(
+    state: AnalysisState,
+    gate: GateKind,
+    *,
+    mandate: Optional[ResearchMandate] = None,
+) -> Dict[str, Any]:
+    """Freeze the complete effective mandate on this gate instance once."""
+    context = gate_context(state, gate)
+    if not context:
+        context = begin_gate_context(
+            state, gate, round_number=_state_round(state),
+            stage=_state_stage(state),
+        )
+    if not isinstance(context.get("mandate_snapshot"), dict):
+        instance_id = context.get("instance_id")
+        historical = any(
+            row.gate == gate
+            and row.gate_instance_id == instance_id
+            and row.status != "withdrawn"
+            for row in (getattr(state, "escalations", None) or [])
+        )
+        if historical and mandate is None:
+            return context
+        source = mandate or getattr(state, "research_mandate", None)
+        if source is None:
+            source = ResearchMandate()
+        context["mandate_snapshot"] = source.model_dump(mode="json")
+        context["mode"] = source.autonomy
+        context["mandate_version"] = int(source.version)
+        context["objective_id"] = source.objective_id
+    return context
+
+
+def _captured_mandate(context: Dict[str, Any]) -> Optional[ResearchMandate]:
+    snapshot = context.get("mandate_snapshot")
+    if not isinstance(snapshot, dict) or not set(ResearchMandate.model_fields) <= snapshot.keys():
+        return None
+    try:
+        return ResearchMandate.model_validate(snapshot)
+    except (ValueError, TypeError):
+        return None
+
+
+def has_captured_gate_mandate(state: AnalysisState, gate: GateKind) -> bool:
+    """Whether this presentation has a complete frozen policy."""
+    return _captured_mandate(gate_context(state, gate)) is not None
+
+
+def effective_gate_mandate(
+    state: AnalysisState, gate: GateKind,
+) -> ResearchMandate:
+    context = gate_context(state, gate)
+    captured = _captured_mandate(context)
+    if captured is not None:
+        return captured
+    current = getattr(state, "research_mandate", ResearchMandate())
+    if not context:
+        return current
+    # No reconstruction of automatic authority from the latest edited policy.
+    return ResearchMandate(
+        version=0, objective_id=current.objective_id, objective=current.objective,
+        autonomy=effective_gate_mode(state, gate),
+        soft_escalation_timeout_seconds=-1, updated_at=current.updated_at,
+    )
+
+
+def effective_gate_mode(state: AnalysisState, gate: GateKind) -> str:
+    context = gate_context(state, gate)
+    captured = _captured_mandate(context)
+    if captured is not None:
+        return captured.autonomy
+    historical_nonlegacy = context.get("mode") in ("manual", "tiered") or any(
+        row.gate == gate and row.gate_instance_id == context.get("instance_id")
+        and row.mode != "legacy"
+        for row in (getattr(state, "escalations", None) or [])
+    )
+    if context and historical_nonlegacy:
+        return "manual"
+    if context.get("mode") == "legacy":
+        return "legacy"
+    autonomy = getattr(getattr(state, "research_mandate", None), "autonomy", "legacy")
+    if context and autonomy != "legacy":
+        return "manual"
+    return autonomy if autonomy in ("legacy", "manual", "tiered") else "legacy"
+
+
+def co_pi_decision_id(
+    state: AnalysisState,
+    gate: GateKind,
+    action: Dict[str, Any],
+    *,
+    round_number: int,
+    stage: str,
+) -> str:
+    """Reuse the id for the same applied payload; do not duplicate retries."""
+    retained = gate_decision_id(state, gate, "co_pi")
+    existing = _record_by_id(state, retained)
+    if existing is None:
+        return retained
+    same_decision = (
+        existing.gate == gate
+        and existing.actor == "co_pi"
+        and existing.round_number == int(round_number)
+        and existing.stage == str(stage)
+        and existing.action == action
+    )
+    if same_decision:
+        return retained
+    if effective_gate_mode(state, gate) != "legacy":
+        raise ValueError("nonlegacy terminal decision already resolved")
+    replacement = uuid.uuid4().hex
+    mark_gate_context(
+        state, gate, decision_id=replacement, slot="co_pi",
+    )
+    return replacement
 
 
 def _set_active_gate(state: AnalysisState, gate: GateKind, context: Dict[str, Any]) -> None:
@@ -121,6 +239,8 @@ def begin_gate_context(
         "stop_recorded": False,
         "terminal_recorded": False,
         "presentation_resolved": False,
+        "protocol_ready": False,
+        "escalation_id": None,
     }
     _contexts(state)[gate] = context
     _set_active_gate(state, gate, context)
@@ -233,6 +353,7 @@ def mark_gate_context(
     presentation_resolved: Any = _UNSET,
     pending_actor: Any = _UNSET,
     pending_action: Any = _UNSET,
+    pending_rationale: Any = _UNSET,
 ) -> Dict[str, Any]:
     """Merge fields into the current gate instance; never touch another instance."""
     context = gate_context(state, gate)
@@ -264,11 +385,37 @@ def mark_gate_context(
         context["pending_actor"] = pending_actor
     if pending_action is not _UNSET:
         context["pending_action"] = pending_action
+    if pending_rationale is not _UNSET:
+        context["pending_rationale"] = pending_rationale
 
     if decision_id:
         decision_ids = context.setdefault("decision_ids", {})
         if isinstance(decision_ids, dict) and slot:
             decision_ids[slot] = decision_id
+    return context
+
+
+def mark_gate_protocol_ready(
+    state: AnalysisState,
+    gate: GateKind,
+    *,
+    ready: bool,
+    escalation_id: Optional[str] = None,
+    question_revision: Optional[int] = None,
+    instance_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    context = gate_context(state, gate)
+    if not context:
+        return {}
+    if instance_id is not None and context.get("instance_id") != instance_id:
+        return context
+    context["protocol_ready"] = bool(ready)
+    context["escalation_id"] = escalation_id or (
+        context.get("escalation_id") if ready else None
+    )
+    if question_revision is not None:
+        context["question_revision"] = int(question_revision)
+    _set_active_gate(state, gate, context)
     return context
 
 
@@ -338,6 +485,11 @@ def record_gate_decision(
     delegated_by: Optional[str] = None,
     snapshot_id: Optional[str] = None,
     decision_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    mandate_version: Optional[int] = None,
+    escalation_id: Optional[str] = None,
+    claim_ids: Optional[List[str]] = None,
+    gate_instance_id: Optional[str] = None,
 ) -> GateDecisionRecord:
     """Append and return one validated gate-decision record.
 
@@ -367,6 +519,30 @@ def record_gate_decision(
     if actor != "co_pi" or resolved_delegation not in ("user", "timer"):
         resolved_delegation = None
 
+    resolved_mode = mode or context.get("mode")
+    if resolved_mode not in ("legacy", "manual", "tiered"):
+        mandate = getattr(state, "research_mandate", None)
+        resolved_mode = getattr(mandate, "autonomy", "legacy")
+        if resolved_mode not in ("legacy", "manual", "tiered"):
+            resolved_mode = "legacy"
+    resolved_version = mandate_version
+    if resolved_mode == "legacy":
+        resolved_version = None
+    elif resolved_version is None:
+        raw_version = context.get("mandate_version")
+        if isinstance(raw_version, int):
+            resolved_version = raw_version
+    resolved_escalation = (
+        escalation_id
+        if escalation_id is not None
+        else context.get("answer_escalation_id")
+    )
+    resolved_instance = (
+        gate_instance_id
+        if gate_instance_id is not None
+        else context.get("instance_id")
+    )
+
     record = GateDecisionRecord(
         id=decision_id,
         gate=gate,
@@ -374,11 +550,15 @@ def record_gate_decision(
             _state_round(state) if round_number is None else int(round_number)
         ),
         stage=_state_stage(state) if stage is None else str(stage),
+        gate_instance_id=resolved_instance,
         actor=actor,
         delegated_by=resolved_delegation,
-        mode="legacy",
+        mode=resolved_mode,
         action=dict(action),
         rationale=rationale,
+        claim_ids=list(claim_ids or []),
+        escalation_id=resolved_escalation,
+        mandate_version=resolved_version,
         snapshot_id=resolved_snapshot,
     )
     state.gate_decision_records.append(record)
@@ -401,6 +581,11 @@ def apply_annotation_confirmation(
     *,
     actor: GateActor,
     decision_id: str,
+    rationale: str = "",
+    escalation_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    mandate_version: Optional[int] = None,
+    gate_instance_id: Optional[str] = None,
 ) -> Optional[GateDecisionRecord]:
     """Apply one annotation confirmation and record who decided it.
 
@@ -448,6 +633,11 @@ def apply_annotation_confirmation(
         round_number=_state_round(state),
         stage=_state_stage(state),
         decision_id=decision_id,
+        rationale=rationale,
+        escalation_id=escalation_id,
+        mode=mode,
+        mandate_version=mandate_version,
+        gate_instance_id=gate_instance_id,
     )
     state.annotation_record.decision_id = record.id
     mark_gate_context(

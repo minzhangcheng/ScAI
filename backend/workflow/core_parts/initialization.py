@@ -187,6 +187,7 @@ def __init__(
     # signal_resume(). Defaults to running so first run() is not blocked.
     self._pause_event = asyncio.Event()
     self._pause_event.set()
+    self._pause_transition_event = asyncio.Event()
     # Serializes pause persistence with the workflow-owned work that follows
     # the autonomous Bioinformatics loop (review, figure follow-up, PI summary).
     self._pause_bioinformatics_tail_lock = asyncio.Lock()
@@ -415,6 +416,14 @@ async def _rebuild_supplementary_queue(self) -> None:
                 and restored_gate == GATE_ROUND_WAIT
                 and request_round == int(getattr(state, "current_round", 0) or 0)
             )
+        if not match:
+            from backend.services.gate_decisions import active_gate_context, effective_gate_mode
+            from backend.workflow.gate_recovery import pending_gate_supplementary
+            gate, context = active_gate_context(state)
+            if (gate and effective_gate_mode(state, gate) != "legacy"
+                    and not context.get("terminal_recorded") and not context.get("stop_recorded")
+                    and state_status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}):
+                match = any(key == request_id for key, _ in pending_gate_supplementary(state, gate, context))
         if not match:
             record["status"] = "failed"
             record["error_summary"] = (

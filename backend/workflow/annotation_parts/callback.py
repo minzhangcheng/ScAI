@@ -9,11 +9,27 @@ from ...agents.literature.research import literature_technical_failure
 from ...services.gate_decisions import (
     apply_annotation_confirmation,
     begin_gate_context,
+    bind_gate_mandate,
+    effective_gate_mode,
     ensure_gate_context,
     gate_context,
     gate_decision_id,
     mark_gate_context,
+    mark_gate_protocol_ready,
 )
+from ...services.gate_actions import GateActionError, apply_gate_action, validate_gate_action
+from ...services.state_transaction import StateTransaction
+from ...services.escalations import (
+    apply_expiry_checks, enqueue_escalation, escalation_for_gate,
+    open_escalation, promote_next_queued_escalation, rearm_paused_timer,
+    recommended_timer_action, record_resolution, timer_action_for_gate, utcnow,
+)
+from ..gate_protocol import (
+    call_gate_model, decision_gate_context, escalation_for_decision,
+    predecision_trigger, publish_gate_question, republish_gate_question, send_decision_notice,
+    wait_for_escalation_or_pause,
+)
+from ...models.schemas import GateDecision
 
 #: What the model reads when a restored session resumes into this tool call.
 #: The call it made has no result yet -- the user is looking at the dialog --
@@ -81,6 +97,57 @@ def bind_facade(facade) -> None:
     globals().update(
         {name: value for name, value in vars(facade).items() if not name.startswith("__")}
     )
+
+
+async def _annotation_gate_action(self, state):
+    """Return the next nonlegacy annotation action for this presentation."""
+    context = gate_context(state, "annotation")
+    instance_id = context.get("instance_id")
+    row = escalation_for_gate(state, "annotation", instance_id)
+    if row is not None:
+        return {"kind": "escalation", "row": row}
+    if context.get("terminal_recorded"):
+        return {"kind": "terminal"}
+    gate_ctx = decision_gate_context(state, "annotation")
+    trigger = predecision_trigger(state, "annotation")
+    if getattr(state, "annotation_state", None) is None:
+        trigger = trigger or {
+            "code": "annotation_risk",
+            "detail": "annotation state is absent; confirmation is unavailable",
+        }
+    decision = None
+    if trigger is None:
+        decision = await call_gate_model(
+            self, state, "annotation", gate_ctx,
+        )
+    mode = effective_gate_mode(state, "annotation")
+    if (
+        mode == "tiered"
+        and trigger is None
+        and decision is not None
+        and decision.outcome == "decide"
+    ):
+        try:
+            validated = validate_gate_action(
+                state, "annotation", decision.action, actor="co_pi",
+            )
+        except GateActionError:
+            validated = None
+        if validated is not None:
+            if validated["action"] == "accept_pi_labels":
+                return {"kind": "auto_accept", "decision": decision}
+            if validated["action"] == "supplementary":
+                return {
+                    "kind": "supplementary",
+                    "validated": validated,
+                    "decision": decision,
+                }
+    row = escalation_for_decision(
+        state, "annotation", gate_ctx, decision,
+        hard_trigger=trigger, reason="annotation_policy",
+    )
+    return {"kind": "escalation", "row": row}
+
 
 
 def _sync_annotation_execution_receipts(state, agent) -> None:
@@ -336,178 +403,573 @@ async def match_annotations(
 
 async def review_and_confirm_annotations(
     self, ctx, cluster_markers, tissue, organism, analysis_log=None,
-    database_priors=None, annotation_source=None,
+    database_priors=None, annotation_source=None, *, resume_parked=False,
 ):
     state = ctx["state"]
     result = ctx["result"]
     annotations = ctx["annotations"]
     # --- PI review + user confirmation ---
     if not (state.annotation_state and state.annotation_state.confirmed):
-        for cid, info in annotations.items():
-            if isinstance(info, dict) and cid in cluster_markers:
-                existing = info.get("key_markers", [])
-                if len(existing) < 10:
-                    seen = set(existing)
-                    supplemented = list(existing)
-                    for gene in cluster_markers[cid]:
-                        if gene not in seen:
-                            supplemented.append(gene)
-                            seen.add(gene)
-                        if len(supplemented) >= 10:
-                            break
-                    info["key_markers"] = supplemented
+        from ...services.report.stage_reviews import build_stage_review
+        from ...agents.bioinformatics.annotation_preview import render_candidate_annotation_preview
 
-        await self._send_message(
-            "status",
-            "PI is reviewing cluster annotations and assigning confidence scores...",
-            AgentType.PI
-        )
-        try:
-            pi_review = await self.pi_agent.review_cluster_annotations(
-                state, annotations, tissue, organism, triage=result.get("triage", {})
+        if resume_parked:
+            ann_state = state.annotation_state
+            cluster_anns = ann_state.cluster_annotations
+            analysis_summary = ann_state.analysis_summary
+            report_html_url = None
+            detailed_report_url = (
+                f"/api/session/{self.session_id}/detailed-report/html"
+                if state.detailed_report_html_path else None
             )
-            for cid, review in pi_review.items():
-                if cid in annotations and isinstance(review, dict):
-                    annotations[cid].update(review)
-            result["annotations"] = annotations
-        except UpstreamExhaustedError:
-            raise
-        except Exception as e:
-            logger.warning(f"[{self.session_id}] PI annotation review failed: {e}")
+        else:
+            for cid, info in annotations.items():
+                if isinstance(info, dict) and cid in cluster_markers:
+                    existing = info.get("key_markers", [])
+                    if len(existing) < 10:
+                        seen = set(existing)
+                        supplemented = list(existing)
+                        for gene in cluster_markers[cid]:
+                            if gene not in seen:
+                                supplemented.append(gene)
+                                seen.add(gene)
+                            if len(supplemented) >= 10:
+                                break
+                        info["key_markers"] = supplemented
 
-        # Annotation validation round: data-grounded checks + PI revision before user sees them.
-        validation_meta = self._empty_validation_meta("not_run")
-        try:
-            annotations, validation_meta = await self._run_annotation_validation_round(
-                state, annotations, cluster_markers, tissue, organism,
-                triage=result.get("triage", {}), database_priors=database_priors,
-                focused_evidence=result.get("focused_evidence", {}),
-                literature_report=result.get("literature_report", ""),
-                annotation_source=annotation_source,
-            )
-            result["annotations"] = annotations
-        except Exception as e:
-            logger.warning(f"[{self.session_id}] annotation validation round failed (non-fatal): {e}")
-            validation_meta = self._empty_validation_meta(
-                "failed", f"Annotation validation failed: {e}"
-            )
-
-        try:
-            proportion_meta = await self.bioinformatics_agent.compute_cluster_group_proportions(state, annotation_source=annotation_source)
-        except Exception as e:
-            logger.warning(f"[{self.session_id}] cluster group proportion calculation failed (non-fatal): {e}")
-            proportion_meta = {"group_labels": [], "proportions": {}, "column_used": None, "dimension": "group"}
-
-        cluster_anns = self._build_cluster_annotations(annotations)
-        self._apply_group_proportions(cluster_anns, proportion_meta)
-
-        if state.annotation_state and state.annotation_state.confirmed:
-            logger.info(f"[{self.session_id}] Annotation already confirmed, applying overrides directly")
-            for ca in state.annotation_state.cluster_annotations:
-                if ca.user_override and ca.cluster_id in annotations:
-                    annotations[ca.cluster_id]["cell_type"] = ca.user_override
-                    logger.info(
-                        f"[{self.session_id}] User override (restored): cluster {ca.cluster_id} "
-                        f"→ {ca.user_override}"
-                    )
-            result["annotations"] = annotations
             await self._send_message(
                 "status",
-                "Annotation confirmed (restored), continuing analysis...",
-                AgentType.LITERATURE
+                "PI is reviewing cluster annotations and assigning confidence scores...",
+                AgentType.PI
             )
-            return result
+            try:
+                pi_review = await self.pi_agent.review_cluster_annotations(
+                    state, annotations, tissue, organism, triage=result.get("triage", {})
+                )
+                for cid, review in pi_review.items():
+                    if cid in annotations and isinstance(review, dict):
+                        annotations[cid].update(review)
+                result["annotations"] = annotations
+            except UpstreamExhaustedError:
+                raise
+            except Exception as e:
+                logger.warning(f"[{self.session_id}] PI annotation review failed: {e}")
 
-        original_log = state.analysis_log
-        if analysis_log:
-            state.analysis_log = analysis_log
+            # Annotation validation round: data-grounded checks + PI revision before user sees them.
+            validation_meta = self._empty_validation_meta("not_run")
+            try:
+                annotations, validation_meta = await self._run_annotation_validation_round(
+                    state, annotations, cluster_markers, tissue, organism,
+                    triage=result.get("triage", {}), database_priors=database_priors,
+                    focused_evidence=result.get("focused_evidence", {}),
+                    literature_report=result.get("literature_report", ""),
+                    annotation_source=annotation_source,
+                )
+                result["annotations"] = annotations
+            except Exception as e:
+                logger.warning(f"[{self.session_id}] annotation validation round failed (non-fatal): {e}")
+                validation_meta = self._empty_validation_meta(
+                    "failed", f"Annotation validation failed: {e}"
+                )
 
-        try:
-            analysis_summary = self._build_annotation_context_report(state, self._current_graph_state)
+            try:
+                proportion_meta = await self.bioinformatics_agent.compute_cluster_group_proportions(state, annotation_source=annotation_source)
+            except Exception as e:
+                logger.warning(f"[{self.session_id}] cluster group proportion calculation failed (non-fatal): {e}")
+                proportion_meta = {"group_labels": [], "proportions": {}, "column_used": None, "dimension": "group"}
 
-            from ...services.report.stage_reviews import build_stage_review
-            from ...agents.bioinformatics.annotation_preview import render_candidate_annotation_preview
-            _sync_annotation_execution_receipts(state, self.bioinformatics_agent)
-            preview = await render_candidate_annotation_preview(
-                getattr(self.bioinformatics_agent, "sandbox", None), annotation_source, cluster_anns,
+            cluster_anns = self._build_cluster_annotations(annotations)
+            self._apply_group_proportions(cluster_anns, proportion_meta)
+
+            if state.annotation_state and state.annotation_state.confirmed:
+                logger.info(f"[{self.session_id}] Annotation already confirmed, applying overrides directly")
+                for ca in state.annotation_state.cluster_annotations:
+                    if ca.user_override and ca.cluster_id in annotations:
+                        annotations[ca.cluster_id]["cell_type"] = ca.user_override
+                        logger.info(
+                            f"[{self.session_id}] User override (restored): cluster {ca.cluster_id} "
+                            f"→ {ca.user_override}"
+                        )
+                result["annotations"] = annotations
+                await self._send_message(
+                    "status",
+                    "Annotation confirmed (restored), continuing analysis...",
+                    AgentType.LITERATURE
+                )
+                return result
+
+            original_log = state.analysis_log
+            if analysis_log:
+                state.analysis_log = analysis_log
+
+            try:
+                analysis_summary = self._build_annotation_context_report(state, self._current_graph_state)
+
+                _sync_annotation_execution_receipts(state, self.bioinformatics_agent)
+                preview = await render_candidate_annotation_preview(
+                    getattr(self.bioinformatics_agent, "sandbox", None), annotation_source, cluster_anns,
+                )
+                report_html_url = await build_stage_review(
+                    state, self.pi_agent, "stage1", summary=analysis_summary,
+                    annotations=cluster_anns, graph_state=self._current_graph_state, validation=validation_meta,
+                    annotation_preview=preview,
+                )
+
+                await self._build_and_save_detailed_segment(
+                    state, "pre_annotation",
+                    "Analysis Summary Before Cell Annotation",
+                    graph_state=self._current_graph_state,
+                )
+                detailed_report_url = f"/api/session/{self.session_id}/detailed-report/html" if state.detailed_report_html_path else None
+            finally:
+                state.analysis_log = original_log
+
+            ann_state = AnnotationConfirmationState(
+                cluster_annotations=cluster_anns,
+                annotation_source=annotation_source,
+                tissue=tissue,
+                organism=organism,
+                tissue_summary=result.get("tissue_summary", ""),
+                analysis_summary=analysis_summary,
+                pending=True,
+                proportion_group_labels=proportion_meta.get("group_labels", []),
+                proportion_dimension=proportion_meta.get("dimension", "group"),
+                **validation_meta,
             )
-            report_html_url = await build_stage_review(
-                state, self.pi_agent, "stage1", summary=analysis_summary,
-                annotations=cluster_anns, graph_state=self._current_graph_state, validation=validation_meta,
-                annotation_preview=preview,
-            )
-
-            await self._build_and_save_detailed_segment(
-                state, "pre_annotation",
-                "Analysis Summary Before Cell Annotation",
-                graph_state=self._current_graph_state,
-            )
-            detailed_report_url = f"/api/session/{self.session_id}/detailed-report/html" if state.detailed_report_html_path else None
-        finally:
-            state.analysis_log = original_log
-
-        ann_state = AnnotationConfirmationState(
-            cluster_annotations=cluster_anns,
-            annotation_source=annotation_source,
-            tissue=tissue,
-            organism=organism,
-            tissue_summary=result.get("tissue_summary", ""),
-            analysis_summary=analysis_summary,
-            pending=True,
-            proportion_group_labels=proportion_meta.get("group_labels", []),
-            proportion_dimension=proportion_meta.get("dimension", "group"),
-            **validation_meta,
-        )
-        state.annotation_state = ann_state
+            state.annotation_state = ann_state
 
 
         # Step 3: Annotation confirmation loop
         original_status = state.status
+        attempted_supplementary = set()
         while True:
             self._annotation_event.clear()
-            # A fresh publication is a fresh decision instance.  The capture
-            # below ensures/reuses this same context and never replaces it
-            # after an await.
-            begin_gate_context(
-                state,
-                "annotation",
-                round_number=state.current_round,
-                stage=str(getattr(state.analysis_phase, "value", "") or ""),
+            terminal_context = gate_context(state, "annotation")
+            if (
+                terminal_context.get("terminal_recorded")
+                and (
+                    terminal_context.get("stop_recorded")
+                    or (
+                        state.annotation_state
+                        and state.annotation_state.confirmed
+                    )
+                )
+            ):
+                for candidate in state.escalations:
+                    if (
+                        candidate.gate == "annotation"
+                        and candidate.gate_instance_id == terminal_context.get(
+                            "instance_id",
+                        )
+                        and candidate.status in ("answered", "timed_out")
+                        and candidate.resolution_phase != "consumed"
+                    ):
+                        record_resolution(
+                            candidate, "consumed",
+                            candidate.result_summary or {},
+                        )
+                if not terminal_context.get("stop_recorded"):
+                    state.status = original_status
+                break
+            recovered_supplementary = None
+            context_now = gate_context(state, "annotation")
+            timed_out_row = next(
+                (
+                    candidate for candidate in reversed(state.escalations)
+                    if candidate.gate == "annotation"
+                    and candidate.gate_instance_id == context_now.get(
+                        "instance_id",
+                    )
+                    and candidate.status == "timed_out"
+                    and candidate.resolution_phase != "consumed"
+                ),
+                None,
             )
-
-            await self._send_message(
-                "annotation_confirmation",
-                self._build_annotation_confirmation_payload(
-                    state, cluster_anns, tissue, organism,
-                    result.get("tissue_summary", ""), analysis_summary,
-                    report_html_url, detailed_report_url),
-                AgentType.LITERATURE,
-            )
-
-            self._set_status(state, TaskStatus.WAITING_ANNOTATION)
-            await self._send_state_sync(state, "annotation_confirmation")
-
-            # Part B hook B, after the pending state is published and before
-            # the wait: a snapshot taken any later could not restore into the
-            # dialog, and one taken earlier would not carry it.
-            await _capture_annotation_snapshot(self, state)
-
-            signaled = await wait_with_skip_time(
-                self._annotation_event,
-                state.round_wait_seconds,
-                self.session_id,
-                "annotation_confirmation",
-            )
-            if not signaled:
-                # Auto-skip: accept PI annotations as-is, mark as confirmed
-                if state.annotation_state:
-                    apply_annotation_confirmation(
-                        state,
-                        [],
+            if timed_out_row is not None:
+                action = timer_action_for_gate(
+                    "annotation", timed_out_row.answer,
+                )
+                try:
+                    validated = validate_gate_action(
+                        state, "annotation", action, actor="timer",
+                    )
+                except (GateActionError, TypeError):
+                    recovery_transaction = StateTransaction(state)
+                    timed_out_row.status = "open"
+                    timed_out_row.category = "hard"
+                    timed_out_row.hard_trigger = "timer_recovery_invalid"
+                    timed_out_row.deadline_at = None
+                    timed_out_row.paused_remaining_seconds = None
+                    timed_out_row.soft_timeout_seconds = None
+                    timed_out_row.question.recommended = None
+                    timed_out_row.question_revision += 1
+                    mark_gate_protocol_ready(
+                        state, "annotation", ready=False,
+                        escalation_id=timed_out_row.id,
+                        question_revision=timed_out_row.question_revision,
+                        instance_id=context_now.get("instance_id"),
+                    )
+                    self._set_status(state, TaskStatus.WAITING_ANNOTATION)
+                    await republish_gate_question(
+                        self, state, "annotation", timed_out_row, recovery_transaction,
+                    )
+                    continue
+                transaction = StateTransaction(state)
+                try:
+                    result = apply_gate_action(
+                        state, "annotation", validated,
                         actor="timer",
                         decision_id=gate_decision_id(
                             state, "annotation", "timer",
                         ),
+                        effective_context=context_now,
+                        escalation=timed_out_row,
+                    )
+                    timed_out_row.decision_id = (
+                        result.record.id if result.record else None
+                    )
+                    mark_gate_protocol_ready(
+                        state, "annotation", ready=False,
+                    )
+                    promote_next_queued_escalation(state)
+                    record_resolution(
+                        timed_out_row, "consumed",
+                        timed_out_row.result_summary or {},
+                    )
+                    state.status = original_status
+                    await self._send_state_sync(
+                        state, "annotation_timer_decided",
+                        raise_on_save_error=True,
+                    )
+                except BaseException:
+                    transaction.rollback()
+                    raise
+                break
+            for candidate in reversed(state.escalations):
+                if (
+                    candidate.gate == "annotation"
+                    and candidate.gate_instance_id == context_now.get("instance_id")
+                    and candidate.status == "answered"
+                    and candidate.resolution_phase != "consumed"
+                ):
+                    summary = candidate.result_summary or {}
+                    if summary.get("supplementary_request_id"):
+                        recovered_supplementary = (
+                            candidate, summary["supplementary_request_id"],
+                        )
+                    break
+            if recovered_supplementary is None:
+                from backend.workflow.gate_recovery import pending_gate_supplementary
+                pending = [(key, value) for key, value in pending_gate_supplementary(state, "annotation", context_now)
+                           if key not in attempted_supplementary]
+                if pending:
+                    recovered_supplementary = (None, pending[0][0])
+            if recovered_supplementary is not None:
+                recovered_row, request_id = recovered_supplementary
+                ensure_gate_context(
+                    state, "annotation",
+                    round_number=state.current_round,
+                    stage=str(getattr(state.analysis_phase, "value", "") or ""),
+                )
+                bind_gate_mandate(state, "annotation")
+                self.signal_supplementary_analysis(
+                    request_id, "annotation", request_id=request_id,
+                )
+                signaled = True
+                pre_signaled = True
+                row = None
+                nonlegacy_action = {"kind": "recovered_supplementary"}
+            else:
+                pre_signaled = False
+                row = None
+                nonlegacy_action = None
+            existing_row = None
+            if recovered_supplementary is None:
+                existing_row = escalation_for_gate(
+                    state, "annotation",
+                    gate_context(state, "annotation").get("instance_id"),
+                )
+                if existing_row is None:
+                    current_context = gate_context(state, "annotation")
+                    if (
+                        current_context
+                        and not current_context.get("terminal_recorded")
+                    ):
+                        # A supplementary/nonterminal re-park keeps the same
+                        # presentation identity; only a genuinely new
+                        # annotation review starts a fresh instance.
+                        ensure_gate_context(
+                            state,
+                            "annotation",
+                            round_number=state.current_round,
+                            stage=str(
+                                getattr(state.analysis_phase, "value", "") or ""
+                            ),
+                        )
+                    else:
+                        begin_gate_context(
+                            state,
+                            "annotation",
+                            round_number=state.current_round,
+                            stage=str(
+                                getattr(state.analysis_phase, "value", "") or ""
+                            ),
+                        )
+                else:
+                    ensure_gate_context(
+                        state,
+                        "annotation",
+                        round_number=state.current_round,
+                        stage=str(getattr(state.analysis_phase, "value", "") or ""),
+                    )
+            bind_gate_mandate(state, "annotation")
+            mode = effective_gate_mode(state, "annotation")
+            if recovered_supplementary is None:
+                nonlegacy_action = None
+                row = None
+                pre_signaled = False
+            if mode != "legacy" and recovered_supplementary is None:
+                nonlegacy_action = await _annotation_gate_action(self, state)
+                if state.status == TaskStatus.PAUSED:
+                    await self._pause_event.wait()
+                    continue
+                if (
+                    gate_context(state, "annotation").get("stop_recorded")
+                    or gate_context(state, "annotation").get(
+                        "terminal_recorded",
+                    )
+                ):
+                    continue
+                publication_transaction = StateTransaction(state)
+                kind = nonlegacy_action["kind"]
+                if kind == "terminal":
+                    state.status = original_status
+                    break
+                if kind == "auto_accept":
+                    if not resume_parked:
+                        await _capture_annotation_snapshot(self, state)
+                    if state.status == TaskStatus.PAUSED:
+                        await self._pause_event.wait()
+                        continue
+                    if (
+                        gate_context(state, "annotation").get("stop_recorded")
+                        or gate_context(state, "annotation").get(
+                            "terminal_recorded",
+                        )
+                    ):
+                        continue
+                    decision_id = gate_decision_id(
+                        state, "annotation", "co_pi",
+                    )
+                    transaction = StateTransaction(state)
+                    try:
+                        result = apply_gate_action(
+                            state, "annotation",
+                            {"action": "accept_pi_labels"},
+                            actor="co_pi", decision_id=decision_id,
+                            rationale=nonlegacy_action["decision"].rationale,
+                            effective_context=gate_context(state, "annotation"),
+                        )
+                        state.status = original_status
+                        await self._send_state_sync(
+                            state, "annotation_co_pi_decided",
+                            raise_on_save_error=True,
+                        )
+                    except BaseException:
+                        transaction.rollback()
+                        raise
+                    await send_decision_notice(self, result.record)
+                    break
+                if kind == "supplementary":
+                    await _capture_annotation_snapshot(self, state)
+                    if state.status == TaskStatus.PAUSED:
+                        await self._pause_event.wait()
+                        continue
+                    if (
+                        gate_context(state, "annotation").get("stop_recorded")
+                        or gate_context(state, "annotation").get(
+                            "terminal_recorded",
+                        )
+                    ):
+                        continue
+                    transaction = StateTransaction(state)
+                    try:
+                        result = apply_gate_action(
+                            state, "annotation",
+                            nonlegacy_action["validated"],
+                            actor="co_pi", decision_id=None,
+                            rationale=nonlegacy_action["decision"].rationale,
+                            effective_context=gate_context(state, "annotation"),
+                        )
+                        await self._send_state_sync(
+                            state, "annotation_supplementary_queued",
+                            raise_on_save_error=True,
+                        )
+                    except BaseException:
+                        transaction.rollback()
+                        raise
+                    await send_decision_notice(self, result.record)
+                    if result.supplementary_request_id:
+                        self.signal_supplementary_analysis(
+                            result.supplementary_request_id, "annotation",
+                            request_id=result.supplementary_request_id,
+                        )
+                    pre_signaled = True
+                    signaled = True
+                else:
+                    row = enqueue_escalation(state, nonlegacy_action["row"])
+
+            if not pre_signaled:
+                if row is not None:
+                    if not gate_context(
+                        state, "annotation",
+                    ).get("protocol_ready"):
+                        try:
+                            self._set_status(
+                                state, TaskStatus.WAITING_ANNOTATION,
+                            )
+                            await publish_gate_question(
+                                self, state, "annotation", row,
+                            )
+                        except BaseException:
+                            publication_transaction.rollback()
+                            raise
+                        await self._send_state_sync(
+                            state, "gate_protocol_ready", persist=False,
+                        )
+                payload = self._build_annotation_confirmation_payload(
+                    state, cluster_anns, tissue, organism,
+                    result.get("tissue_summary", ""), analysis_summary,
+                    report_html_url, detailed_report_url)
+                if row is not None:
+                    payload = {
+                        **payload,
+                        "escalation": row.model_dump(mode="json"),
+                        "gate_protocol": state.public_gate_protocol(),
+                    }
+                    await self._send_message(
+                        "annotation_confirmation", payload, AgentType.LITERATURE,
+                    )
+                elif mode == "legacy":
+                    await self._send_message(
+                        "annotation_confirmation", payload, AgentType.LITERATURE,
+                    )
+                if mode == "legacy":
+                    self._set_status(state, TaskStatus.WAITING_ANNOTATION)
+                    await self._send_state_sync(
+                        state, "annotation_confirmation",
+                    )
+                if not resume_parked:
+                    await _capture_annotation_snapshot(self, state)
+                if mode == "legacy":
+                    signaled = await wait_with_skip_time(
+                        self._annotation_event,
+                        state.round_wait_seconds,
+                        self.session_id,
+                        "annotation_confirmation",
+                    )
+                else:
+                    outcome = await wait_for_escalation_or_pause(
+                        self, self._annotation_event, state, row,
+                    )
+                    if outcome == "paused":
+                        await self._pause_event.wait()
+                        rearm_paused_timer(row)
+                        continue
+                    if outcome == "timeout":
+                        expiry_transaction = StateTransaction(state)
+                        hard = apply_expiry_checks(state, row)
+                        recommended = recommended_timer_action(
+                            row, "annotation",
+                        )
+                        if hard or recommended is None:
+                            if recommended is None:
+                                row.deadline_at = None
+                                row.paused_remaining_seconds = None
+                                row.soft_timeout_seconds = None
+                            row.question_revision += 1
+                            await republish_gate_question(
+                                self, state, "annotation", row, expiry_transaction,
+                            )
+                            continue
+                        try:
+                            validated = validate_gate_action(
+                                state, "annotation", recommended,
+                                actor="timer",
+                            )
+                        except GateActionError:
+                            row.deadline_at = None
+                            await republish_gate_question(
+                                self, state, "annotation", row, expiry_transaction,
+                            )
+                            continue
+                        transaction = StateTransaction(state)
+                        try:
+                            row.status = "timed_out"
+                            row.answered_by = "timer"
+                            row.answered_at = utcnow()
+                            row.answer = dict(validated)
+                            result = apply_gate_action(
+                                state, "annotation",
+                                validated,
+                                actor="timer",
+                                decision_id=gate_decision_id(
+                                    state, "annotation", "timer",
+                                ),
+                                effective_context=gate_context(
+                                    state, "annotation",
+                                ),
+                                escalation=row,
+                            )
+                            row.decision_id = (
+                                result.record.id if result.record else None
+                            )
+                            mark_gate_protocol_ready(
+                                state, "annotation", ready=False,
+                            )
+                            promote_next_queued_escalation(state)
+                            record_resolution(
+                                row, "consumed", row.result_summary or {},
+                            )
+                            state.status = original_status
+                            await self._send_state_sync(
+                                state, "annotation_timer_decided",
+                                raise_on_save_error=True,
+                            )
+                        except BaseException:
+                            transaction.rollback()
+                            raise
+                        break
+                    if outcome == "resolved":
+                        row = escalation_for_gate(
+                            state, "annotation",
+                            gate_context(state, "annotation").get(
+                                "instance_id",
+                            ),
+                        )
+                    if state.annotation_state and state.annotation_state.confirmed:
+                        state.status = original_status
+                        await self._send_state_sync(state, "annotation_resumed")
+                        break
+                    signaled = outcome == "signaled"
+
+            # Auto-skip (legacy) or a resolved timer. A nonlegacy
+            # supplementary answer resolves the escalation nonterminally and
+            # queues its durable request; run that queue instead of treating
+            # the resolved wait as an auto-skip.
+            if not signaled and not (
+                self._supplementary_queue
+                and self._supplementary_queue[0][1] == "annotation"
+            ):
+                if mode == "legacy" and state.annotation_state:
+                    apply_gate_action(
+                        state, "annotation",
+                        {"action": "accept_pi_labels"},
+                        actor="timer",
+                        decision_id=gate_decision_id(
+                            state, "annotation", "timer",
+                        ),
+                        effective_context=gate_context(state, "annotation"),
                     )
                 state.status = original_status
                 await self._send_state_sync(state, "annotation_auto_skipped")
@@ -515,11 +977,44 @@ async def review_and_confirm_annotations(
 
             if self._supplementary_queue and self._supplementary_queue[0][1] == "annotation":
                 req, _target = self._supplementary_queue.popleft()
+                request_map = dict(
+                    (getattr(state, "sandbox_state", None) or {}).get(
+                        "supplementary_requests_v1"
+                    ) or {}
+                )
+                request_status = str(
+                    (request_map.get(req) or {}).get("status") or ""
+                )
+                supplementary_row = next(
+                    (
+                        candidate for candidate in reversed(state.escalations)
+                        if candidate.gate == "annotation"
+                        and str(
+                            (candidate.result_summary or {}).get(
+                                "supplementary_request_id",
+                            ) or ""
+                        ) == req
+                    ),
+                    None,
+                )
+                if request_status in {"settled", "failed"}:
+                    if supplementary_row is not None:
+                        record_resolution(
+                            supplementary_row, "consumed",
+                            supplementary_row.result_summary or {},
+                        )
+                    continue
                 state.annotation_supplementary_requests.append(req)
                 state.status = TaskStatus.RUNNING
                 await self._send_state_sync(state, "supplementary_running")
 
+                attempted_supplementary.add(req)
                 await self._run_supplementary_analysis(state, req, "annotation")
+                if supplementary_row is not None:
+                    record_resolution(
+                        supplementary_row, "consumed",
+                        supplementary_row.result_summary or {},
+                    )
 
                 analysis_summary = self._build_annotation_context_report(state, self._current_graph_state)
 
@@ -608,11 +1103,12 @@ async def review_and_confirm_annotations(
                     )
             result["annotations"] = annotations
 
-        await self._send_message(
-            "status",
-            "Annotation confirmed, continuing analysis...",
-            AgentType.LITERATURE
-        )
+        if effective_gate_mode(state, "annotation") == "legacy" or (confirmed and confirmed.confirmed):
+            await self._send_message(
+                "status",
+                "Annotation confirmed, continuing analysis...",
+                AgentType.LITERATURE
+            )
 
     return result
 

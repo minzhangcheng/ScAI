@@ -58,6 +58,7 @@ from .pi import (  # noqa: F401
     ReportsMixin,
     InteractionMixin,
     ExecutionReviewMixin,
+    GateDecisionMixin,
 )
 class PIAgent(
     InstructionsMixin,
@@ -72,6 +73,7 @@ class PIAgent(
     ReportsMixin,
     InteractionMixin,
     ExecutionReviewMixin,
+    GateDecisionMixin,
     BaseAgent,
 ):
     """

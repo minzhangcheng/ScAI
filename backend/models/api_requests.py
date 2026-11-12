@@ -7,7 +7,11 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, StringConstraints
 
-from backend.models.schemas import DEFAULT_ROUND_WAIT_SECONDS
+from backend.models.schemas import (
+    DEFAULT_ROUND_WAIT_SECONDS,
+    GateKind,
+    RedLine,
+)
 
 
 VALID_AGENTS = Literal["pi", "pathology", "bioinformatics", "biochemistry", "literature", "painter", "supervisor", "technique"]
@@ -209,3 +213,18 @@ class PlanReviewRequest(BaseModel):
 class SpeciesInputRequest(BaseModel):
     """Request body for species-related user input (inference or gene validation)."""
     input: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class MandateUpdateRequest(BaseModel):
+    objective: str = Field(min_length=1, max_length=4000)
+    constraints: List[str] = Field(default_factory=list, max_length=20)
+    red_lines: List[RedLine] = Field(default_factory=list, max_length=20)
+    reserved_decisions: List[GateKind] = Field(default_factory=list)
+    autonomy: Literal["legacy", "manual", "tiered"] = "legacy"
+    soft_escalation_timeout_seconds: int = Field(default=-1, ge=-1)
+
+
+class EscalationAnswerRequest(BaseModel):
+    option_index: Optional[int] = None
+    action: Optional[Dict[str, Any]] = None
+    text: Optional[str] = None

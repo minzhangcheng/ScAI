@@ -57,6 +57,8 @@ export interface AnnotationConfirmationDialogProps {
   onRequestSupplementary: (requestText: string) => Promise<void>
   onClose: () => void
   isSupplementaryRunning?: boolean
+  escalation?: import('../../stores/domain').EscalationRequest | null
+  autoSkipEnabled?: boolean
 }
 
 export function useAnnotationDialogController({
@@ -78,6 +80,8 @@ export function useAnnotationDialogController({
   onRequestSupplementary,
   onClose,
   isSupplementaryRunning = false,
+  escalation = null,
+  autoSkipEnabled = true,
 }: AnnotationConfirmationDialogProps) {
   const [annotations, setAnnotations] = useState(initialAnnotations)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
@@ -119,7 +123,7 @@ export function useAnnotationDialogController({
   const confirmAllRef = useRef(handleConfirmAll)
   useEffect(() => { confirmAllRef.current = handleConfirmAll }, [handleConfirmAll])
   useEffect(() => {
-    if (countdownSeconds <= 0 || hasLowConfidence) return
+    if (countdownSeconds <= 0 || hasLowConfidence || !autoSkipEnabled) return
     intervalRef.current = setInterval(() => {
       setCountdown(prev => {
         if (prev <= 1) {
@@ -133,7 +137,7 @@ export function useAnnotationDialogController({
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
-  }, [countdownSeconds, hasLowConfidence])
+  }, [countdownSeconds, hasLowConfidence, autoSkipEnabled])
   const stopCountdown = () => {
     setCountdown(0)
     if (intervalRef.current) {
@@ -179,6 +183,7 @@ export function useAnnotationDialogController({
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,
     toggleExpanded, validationResult, validationSummary, validationTextSummary,
+    escalation,
   }
 }
 

@@ -9,6 +9,8 @@ import type {
   ClusterAnnotation,
 } from './useAnnotationDialogController'
 import { StageReviewReportDownload } from '../report/StageReviewReportDownload'
+import { EscalationBanner } from '../escalation/EscalationBanner'
+import { countdownSecondsFor } from '../../utils/escalations'
 
 interface AnnotationDialogViewProps {
   controller: AnnotationDialogController
@@ -73,6 +75,7 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,
     toggleExpanded, validationResult, validationSummary, validationTextSummary,
+    escalation,
   } = controller
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
@@ -98,6 +101,15 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
             <X className="w-5 h-5 text-slate-400" />
           </button>
         </div>
+        {escalation && (
+          <div className="px-6 pt-4">
+            <EscalationBanner
+              escalation={escalation}
+              language={language}
+              countdown={countdownSecondsFor(escalation, -1)}
+            />
+          </div>
+        )}
         <div className="flex-1 flex overflow-hidden">
           <div className="flex-1 flex flex-col overflow-hidden relative">
             <div className="flex-1 overflow-y-auto px-6 py-4">

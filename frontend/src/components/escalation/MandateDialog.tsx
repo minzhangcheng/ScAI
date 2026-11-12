@@ -1,0 +1,175 @@
+import { useState } from 'react'
+
+import { apiFetch } from '../../hooks/useApi'
+import type { ResearchMandate, Session } from '../../stores/domain'
+import { transformResearchMandate } from '../../utils/transformLoadResponse'
+
+interface Props {
+  session: Session
+  language?: 'en' | 'zh'
+  onClose: () => void
+  onSaved: (mandate: ResearchMandate) => void
+}
+
+const GATES = [
+  ['plan_review', 'Plan review'],
+  ['annotation', 'Annotation'],
+  ['direction', 'Direction'],
+  ['round_acceptance', 'Round acceptance'],
+  ['integration', 'Integration'],
+]
+
+export function MandateDialog({
+  session, language = 'en', onClose, onSaved,
+}: Props) {
+  const current = session.researchMandate
+  const zh = language === 'zh'
+  const [objective, setObjective] = useState(current?.objective || session.instruction || '')
+  const [constraints, setConstraints] = useState(current?.constraints || [])
+  const [redLines, setRedLines] = useState(current?.redLines || [])
+  const [reserved, setReserved] = useState(current?.reservedDecisions || [])
+  const [autonomy, setAutonomy] = useState(current?.autonomy || 'legacy')
+  const [timeout, setTimeoutSeconds] = useState(
+    current?.softEscalationTimeoutSeconds ?? -1,
+  )
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const save = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const response = await apiFetch<any>(
+        `/session/${session.id}/mandate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            objective,
+            constraints,
+            red_lines: redLines,
+            reserved_decisions: reserved,
+            autonomy,
+            soft_escalation_timeout_seconds: timeout,
+          }),
+        },
+      )
+      const raw = response?.data?.research_mandate
+      if (raw) onSaved(transformResearchMandate(raw) as ResearchMandate)
+      onClose()
+    } catch (err) {
+      setError(String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-5 shadow-xl dark:bg-surface-900">
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-lg font-semibold">
+            {zh ? '研究委托' : 'Research mandate'}
+            {current && <span className="ml-2 text-xs text-gray-500">v{current.version}</span>}
+          </h2>
+          <button className="text-sm text-gray-500" onClick={onClose}>×</button>
+        </div>
+        <label className="mb-1 block text-sm font-medium">{zh ? '目标' : 'Objective'}</label>
+        <textarea
+          className="mb-3 w-full rounded-lg border p-2 text-sm dark:bg-surface-800"
+          rows={3}
+          value={objective}
+          onChange={event => setObjective(event.target.value)}
+        />
+        <label className="mb-1 block text-sm font-medium">{zh ? '约束' : 'Constraints'}</label>
+        {constraints.map((value, index) => (
+          <div key={index} className="mb-1 flex gap-2">
+            <input
+              className="flex-1 rounded border p-1.5 text-sm dark:bg-surface-800"
+              value={value}
+              onChange={event => setConstraints(prev =>
+                prev.map((item, i) => i === index ? event.target.value : item))}
+            />
+            <button onClick={() => setConstraints(prev => prev.filter((_, i) => i !== index))}>×</button>
+          </div>
+        ))}
+        <button className="mb-3 text-xs text-accent-600" onClick={() => setConstraints(prev => [...prev, ''])}>
+          + {zh ? '添加约束' : 'Add constraint'}
+        </button>
+        <label className="mb-1 block text-sm font-medium">{zh ? '红线' : 'Red lines'}</label>
+        {redLines.map((line, index) => (
+          <div key={index} className="mb-1 flex gap-2">
+            <input
+              className="w-28 rounded border p-1.5 text-sm dark:bg-surface-800"
+              placeholder="id"
+              value={line.id}
+              onChange={event => setRedLines(prev =>
+                prev.map((item, i) => i === index ? { ...item, id: event.target.value } : item))}
+            />
+            <input
+              className="flex-1 rounded border p-1.5 text-sm dark:bg-surface-800"
+              placeholder={zh ? '红线内容' : 'Red line text'}
+              value={line.text}
+              onChange={event => setRedLines(prev =>
+                prev.map((item, i) => i === index ? { ...item, text: event.target.value } : item))}
+            />
+            <button onClick={() => setRedLines(prev => prev.filter((_, i) => i !== index))}>×</button>
+          </div>
+        ))}
+        <button className="mb-3 text-xs text-accent-600" onClick={() => setRedLines(prev => [...prev, { id: `r${prev.length + 1}`, text: '' }])}>
+          + {zh ? '添加红线' : 'Add red line'}
+        </button>
+        <label className="mb-1 block text-sm font-medium">{zh ? '保留决定' : 'Reserved decisions'}</label>
+        <div className="mb-3 grid grid-cols-2 gap-1">
+          {GATES.map(([gate, label]) => (
+            <label key={gate} className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={reserved.includes(gate)}
+                onChange={event => setReserved(prev => event.target.checked
+                  ? [...prev, gate]
+                  : prev.filter(item => item !== gate))}
+              />
+              {label}
+            </label>
+          ))}
+        </div>
+        <label className="mb-1 block text-sm font-medium">{zh ? '自主模式' : 'Autonomy'}</label>
+        <select
+          className="mb-3 w-full rounded border p-2 text-sm dark:bg-surface-800"
+          value={autonomy}
+          onChange={event => setAutonomy(event.target.value as any)}
+        >
+          <option value="legacy">Legacy (unchanged)</option>
+          <option value="manual">Manual (always ask the PI)</option>
+          <option value="tiered">Tiered (co-PI decides within the mandate)</option>
+        </select>
+        <label className="mb-1 block text-sm font-medium">
+          {zh ? '判断类升级超时（秒，-1 永久）' : 'Judgement escalation timeout (seconds, -1 indefinite)'}
+        </label>
+        <input
+          type="number"
+          className="mb-3 w-full rounded border p-2 text-sm dark:bg-surface-800"
+          value={timeout}
+          min={-1}
+          onChange={event => setTimeoutSeconds(Number(event.target.value))}
+        />
+        <p className="mb-3 text-xs text-gray-500">
+          {zh ? '修改将在下一个决策点生效。' : 'Changes apply at the next gate.'}
+        </p>
+        {error && <div className="mb-2 text-sm text-red-600">{error}</div>}
+        <div className="flex justify-end gap-2">
+          <button className="rounded px-3 py-1.5 text-sm" onClick={onClose}>
+            {zh ? '取消' : 'Cancel'}
+          </button>
+          <button
+            className="rounded bg-accent-600 px-3 py-1.5 text-sm text-white disabled:opacity-50"
+            onClick={() => void save()}
+            disabled={busy || !objective.trim()}
+          >
+            {busy ? 'Saving…' : (zh ? '保存' : 'Save')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}

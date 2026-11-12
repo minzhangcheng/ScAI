@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Code2, Eye, FlaskConical, Microscope, Palette, Users, Wrench } from 'lucide-react'
 
 import { generateId, useConfig, useSession, useUserConfig } from '../../hooks/useApi'
+import { openEscalation } from '../../utils/escalations'
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation } from '../../i18n/translations'
 import { STRIPPED_FIGURE_PLACEHOLDER } from '../../constants/storage'
@@ -345,8 +346,29 @@ export function useAnalysisPanelController() {
     setIntegrationGateData, lastIntegrationMsgRef,
   })
 
+  const currentEscalation = openEscalation(store.currentSession)
+  const handleEscalationAnswer = useCallback(async (action: Record<string, unknown>) => {
+    await gateActions.submitEscalationAnswer({ action })
+  }, [gateActions.submitEscalationAnswer])
+  const handleEscalationTextAnswer = useCallback(async (text: string) => {
+    await gateActions.submitEscalationAnswer({ text: text.trim() })
+  }, [gateActions.submitEscalationAnswer])
+  const handleReviewGate = useCallback((gate: string) => {
+    if (gate === 'annotation') setShowAnnotationDialog(true)
+    else if (gate === 'plan_review') setShowPlanReviewDialog(true)
+    else if (gate === 'direction') setShowExplorationDialog(true)
+    else if (gate === 'integration') setShowIntegrationGateDialog(true)
+    else setShowFeedbackDialog(true)
+  }, [
+    setShowAnnotationDialog, setShowPlanReviewDialog,
+    setShowExplorationDialog, setShowIntegrationGateDialog,
+    setShowFeedbackDialog,
+  ])
+
   return {
     ...store, t, llmFailureInfo, showLlmTimeoutDialog, llmModifySaved,
+    currentEscalation, handleEscalationAnswer, handleEscalationTextAnswer,
+    handleReviewGate,
     roundWaitSeconds, llmWaitSeconds, maxRounds,
     annotationGateData, speciesInputInfo: ownedSpeciesInputInfo,
     showSpeciesInputDialog: ownedShowSpeciesInputDialog,

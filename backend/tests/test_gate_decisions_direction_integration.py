@@ -84,6 +84,9 @@ async def test_user_direction_selection_records(monkeypatch):
     assert record.action["selections"][0]["direction"] == "A"
     rec = state.direction_selection_records[-1]
     assert rec.decision_id == record.id
+    assert gate_context(state, "direction").get("decision_ids", {}).get(
+        "terminal",
+    ) is None
 
 
 @pytest.mark.asyncio
@@ -121,6 +124,43 @@ async def test_integration_finalize_route_records_user(monkeypatch):
     assert record.gate == "integration"
     assert record.actor == "user"
     assert record.action == {"action": "finalize"}
+    rec = state.direction_selection_records[-1]
+    assert rec.event_type == "finalize"
+    assert rec.decision_id == record.id
+    assert gate_context(state, "integration").get("decision_ids", {}).get(
+        "terminal",
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_parked_legacy_direction_ignores_mandate_edit_until_next_gate(monkeypatch):
+    from backend.routes import interaction
+    from backend.models.schemas import ResearchMandate
+    from backend.services.gate_decisions import bind_gate_mandate
+
+    state = AnalysisState(
+        user_id="owner", current_round=1,
+        analysis_phase=AnalysisPhase.INNOVATION,
+        status=TaskStatus.WAITING_INPUT,
+        research_mandate=ResearchMandate(
+            objective="old", autonomy="legacy",
+        ),
+    )
+    begin_gate_context(state, "direction", round_number=1, stage="exploration")
+    bind_gate_mandate(state, "direction")
+    state.research_mandate = ResearchMandate(
+        objective="new", autonomy="tiered",
+    )
+    _patch_route(monkeypatch, interaction, state, on_save=_requires_record)
+    await interaction._choose_direction_locked(
+        "s", "owner",
+        DirectionChoice(directions=[{"direction": "A", "notes": ""}]),
+    )
+    record = state.gate_decision_records[0]
+    assert record.actor == "user"
+    assert record.mode == "legacy"
+    assert record.mandate_version is None
+    assert state.directions_queue[0]["direction"] == "A"
 
 
 def _rec():

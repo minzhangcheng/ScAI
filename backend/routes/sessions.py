@@ -184,6 +184,15 @@ async def start_session(request: Request, body: StartRequest):
             503, "Encryption service unavailable; cannot load Agent defaults"
         ) from exc
     config = await resolve_config_for_user(user_id) or SystemConfig()
+    from backend.models.schemas import ResearchMandate
+
+    state.research_mandate = ResearchMandate(
+        objective=body.instruction,
+        autonomy=getattr(config, "default_autonomy_mode", "legacy"),
+        soft_escalation_timeout_seconds=int(
+            getattr(config, "default_soft_escalation_timeout_seconds", -1)
+        ),
+    )
     _new_session_agent_settings(state, body.agent_settings, secret_defaults, config)
 
     from backend.services.session_lifecycle import register_new_session_generation

@@ -4,7 +4,10 @@ import { ValidationDialog } from '../ValidationDialog'
 import { RuntimePersistenceBanner } from '../runtime/RuntimePersistenceBanner'
 import { RuntimeWarningBanner } from '../runtime/RuntimeWarningBanner'
 import { SnapshotList } from '../runtime/SnapshotList'
+import { DecisionLogPanel } from '../escalation/DecisionLogPanel'
+import { NeedsDecisionPanel } from '../escalation/NeedsDecisionPanel'
 import { chatOwnerKey } from '../../utils/chatOwnership'
+import { useSession } from '../../hooks/useApi'
 import type { AnalysisPanelController } from './useAnalysisPanelController'
 
 interface AnalysisControlsProps {
@@ -14,13 +17,15 @@ interface AnalysisControlsProps {
 export function AnalysisControls({ controller }: AnalysisControlsProps) {
   const {
     currentSession, gateContinuationPending,
-    handleIgnoreValidationError, handlePause, handleReconfigureFromValidation,
+    handleEscalationAnswer, handleEscalationTextAnswer, handleIgnoreValidationError,
+    handlePause, handleReconfigureFromValidation,
     handleReopenDialog, handleRerun, handleResume, handleStart, isForwardResumeBlocked,
     isRerunEnabled, language, llmFailureInfo, readMode, runtimeRestoreStatus,
     runtimeRestoreWarning, setShowLlmTimeoutDialog, setShowStopDialog,
     showValidationDialog, t, validating, validationMessage,
-    validationUncertain,
+    validationUncertain, handleReviewGate,
   } = controller
+  const { loadSession } = useSession()
   if (!currentSession) return null
   const failureBadgeKey = llmFailureInfo?.failureKind === 'annotation_tool_failure'
     ? 'annotationToolFailed'
@@ -63,6 +68,23 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
           language={language}
         />
       )}
+
+      {/* Phase 1 decision surfaces */}
+      <div className="space-y-2">
+        <NeedsDecisionPanel
+          session={currentSession}
+          language={language}
+          onAnswer={handleEscalationAnswer}
+          onTextAnswer={handleEscalationTextAnswer}
+          onReview={handleReviewGate}
+        />
+        <DecisionLogPanel
+          sessionId={currentSession.id}
+          records={currentSession.gateDecisionRecords || []}
+          language={language}
+          onOpenSession={sessionId => { void loadSession(sessionId) }}
+        />
+      </div>
 
       {/* Runtime safety banner (persists across reload). A session imported
           without its runtime, or one whose runtime could not be rehydrated,

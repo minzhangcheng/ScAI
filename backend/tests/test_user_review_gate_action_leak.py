@@ -55,7 +55,12 @@ def _make_state():
     plan = MagicMock()
     plan.status = "pi_reviewing"
     plan.model_dump.return_value = {"id": "plan-1"}
+    from backend.models.schemas import ResearchMandate
+
     analysis_state = MagicMock()
+    analysis_state.research_mandate = ResearchMandate(autonomy="legacy")
+    analysis_state.pending_gate_context = {}
+    analysis_state.escalations = []
     analysis_state.current_plan = plan
     analysis_state.plan_dialogue_history = []
     analysis_state.analysis_phase = SimpleNamespace(value="exploration")

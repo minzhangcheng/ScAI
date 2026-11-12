@@ -250,6 +250,25 @@ class SynthesisMixin:
         synthesis_phases.bind_facade(sys.modules[__name__])
         return await synthesis_phases._wait_for_user_input(self, state)
 
+    async def _nonlegacy_wait_gate(
+        self, state, analysis_state, decision_gate, gate_kind, *,
+        context, active_resolved,
+    ):
+        synthesis_phases.bind_facade(sys.modules[__name__])
+        return await synthesis_phases._nonlegacy_wait_gate(
+            self, state, analysis_state, decision_gate, gate_kind,
+            context=context, active_resolved=active_resolved,
+        )
+
+    async def _apply_delegated_wait_decision(
+        self, state, analysis_state, gate_kind, decision_gate, context, old_row,
+    ):
+        synthesis_phases.bind_facade(sys.modules[__name__])
+        return await synthesis_phases._apply_delegated_wait_decision(
+            self, state, analysis_state, gate_kind, decision_gate,
+            context, old_row,
+        )
+
     async def _check_convergence(self, state: WorkflowState) -> WorkflowState:
         """Check if analysis has converged.
 

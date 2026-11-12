@@ -1,0 +1,231 @@
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { AnalysisPanel } from '../AnalysisPanel'
+import { useAnalysisPanelGateActions } from '../analysisPanel/actions/useAnalysisPanelGateActions'
+import { RoundFeedbackDialog } from '../RoundFeedbackDialog'
+import { useAppStore, type Message, type Session } from '../../stores/appStore'
+
+const sessionMocks = vi.hoisted(() => ({
+  startAnalysis: vi.fn(),
+  resumeAnalysis: vi.fn(),
+  continueRound: vi.fn().mockResolvedValue(undefined),
+  pauseAnalysis: vi.fn(),
+  stopAnalysis: vi.fn(),
+  apiFetch: vi.fn(),
+  loadSession: vi.fn(),
+}))
+
+vi.mock('../../hooks/useApi', () => ({
+  apiFetch: sessionMocks.apiFetch,
+  generateId: () => 'test-id',
+  useConfig: () => ({
+    checkStatus: vi.fn(),
+    validateApiKey: vi.fn(),
+    validateSavedConfig: vi.fn(),
+    saveConfig: vi.fn(),
+  }),
+  useSession: () => sessionMocks,
+  useUserConfig: () => ({
+    getUserConfigStatus: vi.fn(),
+    validateSavedConfig: vi.fn(),
+  }),
+}))
+
+function makeSession(overrides: Partial<Session> = {}): Session {
+  return {
+    id: 'session-1',
+    name: 'Phase 1 gate',
+    status: 'waiting_input',
+    currentRound: 2,
+    analysisPhase: 'innovation',
+    createdAt: '2026-11-12T00:00:00Z',
+    instruction: 'test',
+    treatmentGroups: [],
+    dataFiles: [],
+    biochemistryIndicators: [],
+    roundResults: [],
+    gateProtocol: {
+      gate: 'round_acceptance',
+      instanceId: 'gate-1',
+      mode: 'manual',
+      ready: true,
+      questionRevision: 1,
+    },
+    escalations: [{
+      id: 'row-1',
+      gate: 'round_acceptance',
+      gateInstanceId: 'gate-1',
+      roundNumber: 2,
+      stage: 'round',
+      question: {
+        text: 'Continue?',
+        options: [
+          { label: 'Continue', action: { action: 'continue' } },
+          { label: 'Stop', action: { action: 'stop' } },
+        ],
+        recommended: 0,
+      },
+      category: 'judgement',
+      citedRedLines: [],
+      status: 'open',
+      freeTextFollowupCount: 0,
+      mode: 'manual',
+      mandateVersion: 1,
+      questionRevision: 1,
+      createdAt: '2026-11-12T00:00:00Z',
+    }],
+    ...overrides,
+  }
+}
+
+const waitingRound: Message = {
+  id: 'round-2',
+  type: 'round_summary',
+  agent: 'pi',
+  timestamp: '2026-11-12T01:00:00Z',
+  content: {
+    round: 2,
+    phase: 'innovation',
+    status: 'waiting_input',
+    summary: 'Round complete.',
+    findings: [],
+    data_requests: {},
+    maxRounds: 3,
+  },
+}
+
+describe('Phase 1 live gate consumers', () => {
+  beforeEach(() => {
+    sessionMocks.continueRound.mockClear()
+    sessionMocks.resumeAnalysis.mockClear()
+    sessionMocks.apiFetch.mockReset()
+    sessionMocks.apiFetch.mockResolvedValue({
+      success: true,
+      data: { escalation_id: 'row-1', status: 'answered' },
+    })
+    useAppStore.setState({
+      currentSession: null,
+      messages: [],
+      language: 'en',
+      wsConnected: true,
+      wsConnect: undefined,
+      readMode: false,
+      agentErrors: [],
+      authUser: { id: 'user-1', username: 'tester', role: 'admin', status: 'active' },
+      roundWaitSeconds: -1,
+    })
+  })
+
+  afterEach(() => vi.useRealTimers())
+
+  it('routes a ready round Skip to the escalation answer endpoint', async () => {
+    useAppStore.setState({
+      currentSession: makeSession(),
+      messages: [waitingRound],
+      roundWaitSeconds: 0,
+    })
+    render(<AnalysisPanel />)
+    const continueButtons = await screen.findAllByRole('button', { name: /^Continue$/i })
+    fireEvent.click(continueButtons[continueButtons.length - 1])
+    await waitFor(() => {
+      expect(sessionMocks.apiFetch).toHaveBeenCalledWith(
+        '/session/session-1/escalations/row-1/answer',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ action: { action: 'continue' } }),
+        }),
+      )
+    })
+    expect(sessionMocks.continueRound).not.toHaveBeenCalled()
+  })
+
+  it('does not run nonlegacy local expiry even when the persisted deadline is past', async () => {
+    const onSkip = vi.fn().mockResolvedValue(undefined)
+    render(
+      <RoundFeedbackDialog
+        roundNumber={2}
+        maxRounds={3}
+        roundSummary={waitingRound.content as any}
+        language="en"
+        countdownSeconds={0}
+        treatmentGroups={[]}
+        onSend={vi.fn()}
+        onSkip={onSkip}
+        onRequestSupplementary={vi.fn()}
+        autoSkipEnabled={false}
+        escalation={{
+          ...makeSession().escalations![0],
+          deadlineAt: '2026-11-12T00:00:00Z',
+        }}
+      />,
+    )
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(onSkip).not.toHaveBeenCalled()
+  })
+
+  it('closes actionable dialogs while a nonlegacy gate is still preparing', async () => {
+    useAppStore.setState({
+      currentSession: makeSession({
+        gateProtocol: {
+          gate: 'round_acceptance',
+          instanceId: 'gate-1',
+          mode: 'tiered',
+          ready: false,
+          questionRevision: null,
+        },
+        escalations: [],
+      }),
+      messages: [waitingRound],
+      roundWaitSeconds: 0,
+    })
+    render(<AnalysisPanel />)
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /^Continue$/i })).toBeNull()
+    })
+    expect(sessionMocks.continueRound).not.toHaveBeenCalled()
+    expect(sessionMocks.apiFetch).not.toHaveBeenCalled()
+  })
+
+  it('shares submission authority across native plan buttons and the decision panel, hydrating REST metadata', async () => {
+    const base = makeSession()
+    const session = makeSession({ status: 'waiting_plan_review',
+      gateProtocol: { ...base.gateProtocol!, gate: 'plan_review' },
+      escalations: [{ ...base.escalations![0], gate: 'plan_review',
+        question: { text: 'Approve?', options: [{ label: 'Approve', action: { action: 'approve' } }] } }],
+    })
+    useAppStore.setState({ currentSession: session })
+    let resolve!: (value: unknown) => void
+    sessionMocks.apiFetch.mockImplementation(() => new Promise(r => { resolve = r }))
+    const options = { currentSession: session, wsConnected: true, wsConnect: null,
+      setShowAnnotationDialog: vi.fn(), setShowPlanReviewDialog: vi.fn(),
+      setShowExplorationDialog: vi.fn(), setShowIntegrationGateDialog: vi.fn(),
+      setIntegrationGateData: vi.fn(), setIsSupplementaryRunning: vi.fn(),
+      roundSupplementaryPendingRef: { current: false },
+    }
+    const { result } = renderHook(() => useAnalysisPanelGateActions(options))
+    let native!: Promise<void>
+    await act(async () => {
+      native = result.current.handlePlanApprove()
+      await expect(result.current.submitEscalationAnswer({ action: { action: 'skip' } })).rejects.toThrow('pending')
+    })
+    expect(sessionMocks.apiFetch).toHaveBeenCalledTimes(1)
+    expect(options.setShowPlanReviewDialog).not.toHaveBeenCalled()
+    await act(async () => {
+      resolve({ success: true, data: { status: 'answered', decision_id: 'decision-1',
+        record: { id: 'decision-1', gate: 'plan_review', actor: 'user', action: { action: 'approve' },
+          round_number: 2, stage: 'full', mode: 'manual', mandate_version: 7,
+          snapshot_id: 'snapshot-1', gate_instance_id: 'gate-1', timestamp: '2026-11-12T00:00:00Z' },
+      } })
+      await native
+    })
+    expect(useAppStore.getState().currentSession?.gateDecisionRecords?.[0]).toMatchObject({
+      id: 'decision-1', roundNumber: 2, mandateVersion: 7, snapshotId: 'snapshot-1', gateInstanceId: 'gate-1',
+    })
+    expect(useAppStore.getState().currentSession?.gateProtocol?.ready).toBe(false)
+    expect(options.setShowPlanReviewDialog).toHaveBeenCalledWith(false)
+  })
+
+})

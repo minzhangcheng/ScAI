@@ -4,7 +4,10 @@ from __future__ import annotations
 from backend.constants import CONTINUE_SIGNAL, PI_DECIDE_SIGNAL
 from backend.models.schemas import TaskStatus
 from backend.services.gate_decisions import (
+    active_gate_context,
+    bind_gate_mandate,
     copy_restored_gate_snapshot,
+    effective_gate_mode,
     ensure_gate_context,
     gate_context,
     gate_decision_id,
@@ -13,6 +16,7 @@ from backend.services.gate_decisions import (
     record_gate_decision,
 )
 from backend.services.round_snapshots.gates import round_boundary_gate
+from backend.services.escalations import open_escalation, withdraw_escalations
 
 
 def _boundary_stage(state, gate_kind: str) -> str:
@@ -21,6 +25,17 @@ def _boundary_stage(state, gate_kind: str) -> str:
     if gate_kind == "integration":
         return "integration"
     return str(getattr(state.analysis_phase, "value", "") or "")
+
+
+def _unresolved_nonlegacy_gate(state) -> bool:
+    """A live nonlegacy presentation no generic lifecycle call may release."""
+    gate, context = active_gate_context(state)
+    if not gate or not context:
+        return False
+    if context.get("terminal_recorded") or context.get("stop_recorded"):
+        return False
+    bind_gate_mandate(state, gate)
+    return effective_gate_mode(state, gate) != "legacy"
 
 
 def _has_pending_input(state) -> bool:
@@ -147,6 +162,20 @@ async def _run_analysis_locked(session_id: str, user_id: str):
 
     if state.status == TaskStatus.RUNNING:
         raise HTTPException(status_code=400, detail="Analysis already running")
+
+    if state.status != TaskStatus.PAUSED and (
+        open_escalation(state) is not None
+        or _unresolved_nonlegacy_gate(state)
+    ):
+        return APIResponse(
+            success=True,
+            message="Answer the open decision before running the session.",
+            data={
+                "needs_decision": True,
+                "needs_reconnect": session_id not in bindings.workflows,
+                "status": state.status.value,
+            },
+        )
 
     try:
         bindings.assert_recovery_clear(state, session_id=session_id)
@@ -299,6 +328,9 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
         state.pre_pause_status = state.status
     else:
         state.pre_pause_status = None
+    from backend.services.escalations import suspend_open_timer
+
+    suspend_open_timer(state)
     # Grab workflow reference under lock to avoid race with cleanup_stale_sessions
     async with _state_lock:
         workflow = bindings.workflows.get(session_id)
@@ -498,6 +530,20 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
             success=True,
             message="Resolve the active error dialog with Retry, Skip, or Terminate.",
             data={"needs_reconnect": False, "status": state.status.value},
+        )
+
+    if state.status != TaskStatus.PAUSED and (
+        open_escalation(state) is not None
+        or _unresolved_nonlegacy_gate(state)
+    ):
+        return APIResponse(
+            success=True,
+            message="Answer the open decision before resuming.",
+            data={
+                "needs_reconnect": session_id not in bindings.workflows,
+                "needs_decision": True,
+                "status": state.status.value,
+            },
         )
 
     from backend.utils.runtime_pairing import refresh_runtime_availability
@@ -811,8 +857,20 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
 
     if state.status not in ({TaskStatus.RUNNING, TaskStatus.GENERATING_REPORT} | WAITING_HITL_STATUSES):
         if state.status == TaskStatus.PAUSED:
+            if state.escalations or (
+                (state.sandbox_state or {}).get("supplementary_requests_v1")
+            ):
+                withdraw_escalations(state, reason="stop")
+                await bindings._update_session_cache(session_id, state)
+                await bindings.async_save_session(session_id, state, force=True)
+                return APIResponse(
+                    success=True,
+                    message="Analysis is already paused; open decision withdrawn",
+                )
             return APIResponse(success=True, message="Analysis is already paused")
         return APIResponse(success=True, message=f"Analysis is {state.status.value}")
+
+    withdraw_escalations(state, reason="stop")
 
     # Handle GENERATING_REPORT state
     if state.status == TaskStatus.GENERATING_REPORT:

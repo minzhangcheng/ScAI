@@ -1,0 +1,84 @@
+"""Identity-preserving in-memory state transaction for gate operations."""
+from __future__ import annotations
+
+from typing import Any, Dict
+
+from pydantic import BaseModel
+
+
+def _snapshot(value: Any, seen: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
+    identity = id(value)
+    if identity in seen:
+        return seen[identity]
+    if isinstance(value, BaseModel):
+        node: Dict[str, Any] = {
+            "kind": "model", "object": value, "fields": {},
+        }
+        seen[identity] = node
+        for key, child in vars(value).items():
+            node["fields"][key] = _snapshot(child, seen)
+        return node
+    if isinstance(value, list):
+        node = {"kind": "list", "object": value, "items": []}
+        seen[identity] = node
+        node["items"] = [_snapshot(child, seen) for child in value]
+        return node
+    if isinstance(value, dict):
+        node = {"kind": "dict", "object": value, "items": []}
+        seen[identity] = node
+        node["items"] = [
+            (_snapshot(key, seen), _snapshot(child, seen))
+            for key, child in value.items()
+        ]
+        return node
+    if isinstance(value, set):
+        node = {"kind": "set", "object": value, "items": []}
+        seen[identity] = node
+        node["items"] = [_snapshot(child, seen) for child in value]
+        return node
+    return {"kind": "value", "value": value}
+
+
+def _restore(node: Dict[str, Any]) -> Any:
+    kind = node["kind"]
+    if kind == "value":
+        return node["value"]
+    target = node["object"]
+    if kind == "model":
+        fields = {
+            key: _restore(child)
+            for key, child in node["fields"].items()
+        }
+        target.__dict__.clear()
+        target.__dict__.update(fields)
+        return target
+    if kind == "list":
+        items = [_restore(child) for child in node["items"]]
+        target[:] = items
+        return target
+    if kind == "dict":
+        target.clear()
+        for key, child in node["items"]:
+            target[_restore(key)] = _restore(child)
+        return target
+    if kind == "set":
+        target.clear()
+        target.update(_restore(child) for child in node["items"])
+        return target
+    return target
+
+
+class StateTransaction:
+    """Rollback every mutable field while retaining object identities.
+
+    Producers (rows, contexts, plans, annotation state) held outside the root
+    state are restored in place, and removed/replaced list/dict members are
+    reinserted as the same objects.
+    """
+
+    def __init__(self, state: Any) -> None:
+        self._state = state
+        self._snapshot = _snapshot(state, {})
+
+    def rollback(self) -> None:
+        _restore(self._snapshot)

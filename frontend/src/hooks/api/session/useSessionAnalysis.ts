@@ -104,6 +104,13 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
       return
     }
     if (response?.success === false) return
+    if (response?.data?.needs_decision) {
+      if (response?.data?.needs_reconnect) {
+        const { wsConnect } = useAppStore.getState()
+        if (wsConnect) setTimeout(() => wsConnect(), 100)
+      }
+      return
+    }
     useAppStore.getState().updateSession({ status: 'running' })
     if (response?.data?.needs_reconnect) {
       const { wsConnect } = useAppStore.getState()

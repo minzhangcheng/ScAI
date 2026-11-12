@@ -6,9 +6,16 @@ import { resultIdentityKey } from '../../utils/roundKey'
 import type { Message, Session } from '../../stores/appStore'
 import { chatOwnerKey } from '../../utils/chatOwnership'
 import type { ExplorationReportData, PlanReviewData } from './types'
+import { escalationForGate, isNonLegacy } from '../../utils/escalations'
 
-interface AnalysisPanelEffectsOptions {
-  currentSession: Session | null
+function gateActionable(session: Session | null, gate: string): boolean {
+  if (!session || !isNonLegacy(session)) return true
+  return !!session.gateProtocol?.ready
+    && session.gateProtocol.gate === gate
+    && !!escalationForGate(session, gate)
+}
+
+interface AnalysisPanelEffectsOptions {  currentSession: Session | null
   messages: Message[]
   wsConnected: boolean
   wsConnect: (() => void) | null
@@ -79,13 +86,14 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
       if (latest.status === 'waiting_input'
         && options.currentSession?.status === 'waiting_input'
         && latest.phase !== 'integration'
+        && gateActionable(options.currentSession, 'round_acceptance')
         && latest.round !== options.lastDialogRoundRef.current) {
         options.lastDialogRoundRef.current = latest.round
         options.setFeedbackRoundData(latest)
         options.setShowFeedbackDialog(true)
       }
     }
-  }, [options.roundSummaries, options.currentSession?.status])
+  }, [options.roundSummaries, options.currentSession?.status, options.currentSession?.gateProtocol, options.currentSession?.escalations])
 
   useEffect(() => {
     if (options.currentSession?.status === 'running' && options.showFeedbackDialog) {
@@ -106,6 +114,7 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
       if (options.isSupplementaryRunning) options.setIsSupplementaryRunning(false)
       return
     }
+    if (!gateActionable(options.currentSession, 'annotation')) return
     let annotationMessage: Message | undefined
     for (let index = options.messages.length - 1; index >= 0; index -= 1) {
       if (options.messages[index].type === 'annotation_confirmation') {
@@ -122,10 +131,11 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
       options.setAnnotationData(options.annotationGateData)
       options.setShowAnnotationDialog(true)
     }
-  }, [options.messages, options.currentSession?.status, options.annotationGateData, options.annotationData])
+  }, [options.messages, options.currentSession?.status, options.annotationGateData, options.annotationData, options.currentSession?.gateProtocol, options.currentSession?.escalations])
 
   useEffect(() => {
     if (options.currentSession?.status !== 'waiting_plan_review') return
+    if (!gateActionable(options.currentSession, 'plan_review')) return
     let planMessage: Message | undefined
     for (let index = options.messages.length - 1; index >= 0; index -= 1) {
       if (options.messages[index].type === 'plan_review') {
@@ -138,7 +148,7 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
       options.setPlanReviewData(planMessage.content as PlanReviewData)
       if (!options.showPlanReviewDialog) options.setShowPlanReviewDialog(true)
     }
-  }, [options.messages, options.currentSession?.status, options.showPlanReviewDialog])
+  }, [options.messages, options.currentSession?.status, options.showPlanReviewDialog, options.currentSession?.gateProtocol, options.currentSession?.escalations])
 
   useEffect(() => {
     for (let index = options.messages.length - 1; index >= 0; index -= 1) {
@@ -171,6 +181,7 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
       && (explorationMessage.id !== options.lastExplorationMsgRef.current
         || options.currentSession?.explorationReportUrl !== lastExplorationUrlRef.current)
       && options.currentSession?.status === 'waiting_input') {
+      if (!gateActionable(options.currentSession, 'direction')) return
       if ((options.currentSession.currentRound ?? 0) > 1) {
         options.lastExplorationMsgRef.current = explorationMessage.id
         return
@@ -188,12 +199,16 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
         options.setShowFeedbackDialog(false)
       }
     }
-  }, [options.messages, options.currentSession?.status, options.currentSession?.currentRound, options.currentSession?.explorationReportUrl])
+  }, [options.messages, options.currentSession?.status, options.currentSession?.currentRound, options.currentSession?.explorationReportUrl, options.currentSession?.gateProtocol, options.currentSession?.escalations])
 
   useEffect(() => {
     if (!options.isCurrentIntegrationGate) {
       options.setShowIntegrationGateDialog(false)
       options.setIntegrationGateData((previous: any) => previous ? null : previous)
+      return
+    }
+    if (!gateActionable(options.currentSession, 'integration')) {
+      options.setShowIntegrationGateDialog(false)
       return
     }
     let message: Message | null = null
@@ -208,7 +223,28 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
       options.setIntegrationGateData(message.content)
       options.setShowIntegrationGateDialog(true)
     }
-  }, [options.messages, options.isCurrentIntegrationGate])
+  }, [options.messages, options.isCurrentIntegrationGate, options.currentSession?.gateProtocol, options.currentSession?.escalations])
+
+  useEffect(() => {
+    if (!options.currentSession || !isNonLegacy(options.currentSession)) return
+    if (options.currentSession.gateProtocol?.ready) return
+    if (options.showFeedbackDialog) options.setShowFeedbackDialog(false)
+    if (options.showAnnotationDialog) options.setShowAnnotationDialog(false)
+    if (options.showPlanReviewDialog) options.setShowPlanReviewDialog(false)
+    if (options.showExplorationDialog) options.setShowExplorationDialog(false)
+    if (options.isCurrentIntegrationGate) {
+      options.setShowIntegrationGateDialog(false)
+    }
+  }, [
+    options.currentSession?.id,
+    options.currentSession?.status,
+    options.currentSession?.gateProtocol,
+    options.showFeedbackDialog,
+    options.showAnnotationDialog,
+    options.showPlanReviewDialog,
+    options.showExplorationDialog,
+    options.isCurrentIntegrationGate,
+  ])
 
   useEffect(() => {
     if (options.currentSession?.status === 'running') {

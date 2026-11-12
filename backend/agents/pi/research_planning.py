@@ -242,6 +242,8 @@ Dynamic request:
         state: AnalysisState,
         plan: 'AnalysisPlan',
         dialogue_round: int = 1,
+        *,
+        gate_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Review bioinformatics agent's analysis plan.
 
@@ -249,6 +251,10 @@ Dynamic request:
             Dict with keys: decision ("approved"/"revise"/"reject"), feedback (str),
             modifications (List[Dict] with step_id + suggestion)
         """
+        if gate_context is not None:
+            return await self.gate_plan_decision(
+                state, plan, dialogue_round, gate_context=gate_context,
+            )
         # Shared with the bioinformatics planner so the two sides of the
         # dialogue read the same rendering, and so a long plan shrinks its
         # fields to fit rather than losing its tail.

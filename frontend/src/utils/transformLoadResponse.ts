@@ -8,6 +8,10 @@ import type {
   RawBiochemistryIndicator,
   RawPublicationFigure,
   RawPublicationTable,
+  RawResearchMandate,
+  RawEscalationRequest,
+  RawGateDecisionRecord,
+  RawGateProtocol,
 } from '../types'
 import { TASK_STATUSES } from '../stores/appStore'
 import type {
@@ -295,6 +299,87 @@ export function transformAgentSettings(data: AgentSettingsResponse): StoreUpdate
   }
 }
 
+export function transformResearchMandate(raw: RawResearchMandate) {
+  return {
+    version: raw.version,
+    objectiveId: raw.objective_id,
+    objective: raw.objective || '',
+    constraints: raw.constraints || [],
+    redLines: raw.red_lines || [],
+    reservedDecisions: raw.reserved_decisions || [],
+    autonomy: raw.autonomy || 'legacy',
+    softEscalationTimeoutSeconds:
+      raw.soft_escalation_timeout_seconds ?? -1,
+    updatedAt: raw.updated_at || '',
+  }
+}
+
+export function transformEscalation(raw: RawEscalationRequest) {
+  return {
+    id: raw.id,
+    gate: raw.gate ?? null,
+    gateInstanceId: raw.gate_instance_id ?? null,
+    roundNumber: raw.round_number || 0,
+    stage: raw.stage || '',
+    question: {
+      text: raw.question?.text || '',
+      options: (raw.question?.options || []).map(option => ({
+        label: option.label,
+        description: option.description || '',
+        action: option.action || {},
+      })),
+      recommended: raw.question?.recommended ?? null,
+      whyAsking: raw.question?.why_asking || '',
+      impactIfWrong: raw.question?.impact_if_wrong || '',
+    },
+    hardTrigger: raw.hard_trigger ?? null,
+    category: raw.category || 'judgement',
+    citedRedLines: raw.cited_red_lines || [],
+    status: raw.status,
+    decisionId: raw.decision_id ?? null,
+    answeredBy: raw.answered_by ?? null,
+    freeTextFollowupCount: raw.free_text_followup_count || 0,
+    followupQuestion: raw.followup_question ?? null,
+    mode: raw.mode || 'legacy',
+    mandateVersion: raw.mandate_version || 1,
+    questionRevision: raw.question_revision || 1,
+    softTimeoutSeconds: raw.soft_timeout_seconds ?? null,
+    deadlineAt: raw.deadline_at ?? null,
+    createdAt: raw.created_at || '',
+  }
+}
+
+export function transformGateDecisionRecord(raw: RawGateDecisionRecord) {
+  return {
+    id: raw.id,
+    gate: raw.gate,
+    roundNumber: raw.round_number,
+    stage: raw.stage || '',
+    gateInstanceId: raw.gate_instance_id ?? null,
+    actor: raw.actor,
+    delegatedBy: raw.delegated_by ?? null,
+    mode: raw.mode || 'legacy',
+    action: raw.action || {},
+    rationale: raw.rationale || '',
+    claimIds: raw.claim_ids || [],
+    escalationId: raw.escalation_id ?? null,
+    mandateVersion: raw.mandate_version ?? null,
+    snapshotId: raw.snapshot_id ?? null,
+    createdAt: raw.created_at || '',
+  }
+}
+
+export function transformGateProtocol(raw?: RawGateProtocol | null) {
+  if (!raw) return undefined
+  return {
+    gate: raw.gate ?? null,
+    instanceId: raw.instance_id ?? null,
+    mode: raw.mode ?? null,
+    ready: !!raw.ready,
+    questionRevision: raw.question_revision ?? null,
+  }
+}
+
 export function transformLoadResponse(data: SessionLoadResponse): TransformedLoadResponse {
   const status: Session['status'] = TASK_STATUSES.includes(data.status as Session['status'])
     ? data.status as Session['status']
@@ -387,6 +472,22 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
     ...opt('species', data.species),
     ...opt('speciesResolved', data.species_resolved),
     ...opt('speciesGenesValidated', data.species_genes_validated),
+    ...(data.research_mandate
+      ? { researchMandate: transformResearchMandate(data.research_mandate) }
+      : {}),
+    ...(Array.isArray(data.escalations)
+      ? { escalations: data.escalations.map(transformEscalation) }
+      : {}),
+    ...(Array.isArray(data.gate_decision_records)
+      ? {
+          gateDecisionRecords: data.gate_decision_records.map(
+            transformGateDecisionRecord,
+          ),
+        }
+      : {}),
+    ...(data.gate_protocol
+      ? { gateProtocol: transformGateProtocol(data.gate_protocol) }
+      : {}),
   }
 
   const storeUpdates: TransformedLoadResponse['storeUpdates'] = {

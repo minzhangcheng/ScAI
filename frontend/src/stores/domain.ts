@@ -255,6 +255,81 @@ export interface RoundResult {
   waitPolicy?: 'manual' | 'countdown' | 'no_wait'
 }
 
+export interface EscalationOption {
+  label: string
+  description?: string
+  action: Record<string, unknown>
+}
+
+export interface EscalationQuestion {
+  text: string
+  options: EscalationOption[]
+  recommended?: number | null
+  whyAsking?: string
+  impactIfWrong?: string
+}
+
+export interface EscalationRequest {
+  id: string
+  gate: string | null
+  gateInstanceId: string | null
+  roundNumber: number
+  stage: string
+  question: EscalationQuestion
+  hardTrigger?: string | null
+  category: 'hard' | 'authority' | 'judgement'
+  citedRedLines: string[]
+  status: 'queued' | 'open' | 'answered' | 'withdrawn' | 'timed_out'
+  decisionId?: string | null
+  answeredBy?: 'user' | 'timer' | null
+  freeTextFollowupCount: number
+  followupQuestion?: string | null
+  mode: 'legacy' | 'manual' | 'tiered'
+  mandateVersion: number
+  questionRevision: number
+  softTimeoutSeconds?: number | null
+  deadlineAt?: string | null
+  createdAt: string
+}
+
+export interface ResearchMandate {
+  version: number
+  objectiveId: string
+  objective: string
+  constraints: string[]
+  redLines: Array<{ id: string; text: string }>
+  reservedDecisions: string[]
+  autonomy: 'legacy' | 'manual' | 'tiered'
+  softEscalationTimeoutSeconds: number
+  updatedAt: string
+}
+
+export interface GateDecisionRecord {
+  id: string
+  gate: string
+  roundNumber: number
+  stage: string
+  gateInstanceId?: string | null
+  actor: 'user' | 'co_pi' | 'timer'
+  delegatedBy?: 'user' | 'timer' | null
+  mode: 'legacy' | 'manual' | 'tiered'
+  action: Record<string, unknown>
+  rationale: string
+  claimIds: string[]
+  escalationId?: string | null
+  mandateVersion?: number | null
+  snapshotId?: string | null
+  createdAt: string
+}
+
+export interface GateProtocol {
+  gate: string | null
+  instanceId: string | null
+  mode: 'legacy' | 'manual' | 'tiered' | null
+  ready: boolean
+  questionRevision: number | null
+}
+
 export interface Session {
   id: string
   name: string
@@ -288,6 +363,10 @@ export interface Session {
   species?: string
   speciesResolved?: boolean
   speciesGenesValidated?: boolean
+  researchMandate?: ResearchMandate
+  escalations?: EscalationRequest[]
+  gateDecisionRecords?: GateDecisionRecord[]
+  gateProtocol?: GateProtocol
 }
 
 export interface AgentPrompts {

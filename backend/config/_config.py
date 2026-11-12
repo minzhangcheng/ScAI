@@ -2,14 +2,14 @@
 Configuration for the Multi-Agent Single-Cell Analysis System
 """
 from pydantic import BaseModel, Field, field_validator
-from typing import Optional, Dict
+from typing import Optional, Dict, Literal
 from pathlib import Path
 import os
 import logging
 import logging.handlers
 from datetime import datetime
 from backend.config.agent_prompts import AgentPrompts  # noqa: F811
-from backend.models.schemas import AgentType
+from backend.models.schemas import AgentType, DEFAULT_AUTONOMY_MODE
 
 
 # Data directories - stored outside the code directory for better separation
@@ -598,6 +598,8 @@ class SystemConfig(BaseModel):
     # Session settings
     max_rounds: int = 3  # Maximum analysis rounds
     convergence_rounds: int = 2  # Rounds without new findings to stop
+    default_autonomy_mode: Literal["legacy", "manual", "tiered"] = DEFAULT_AUTONOMY_MODE
+    default_soft_escalation_timeout_seconds: int = -1
 
     enable_reproducibility: bool = Field(
         default=_ENABLE_REPRODUCIBILITY,

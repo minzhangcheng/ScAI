@@ -49,6 +49,12 @@
     ]
   ],
   [
+    "/api/admin/users/{uid}/username",
+    [
+      "PATCH"
+    ]
+  ],
+  [
     "/api/auth/api-keys",
     [
       "GET"
@@ -98,6 +104,12 @@
   ],
   [
     "/api/auth/profile/password",
+    [
+      "POST"
+    ]
+  ],
+  [
+    "/api/auth/profile/username",
     [
       "POST"
     ]
@@ -295,6 +307,12 @@
     ]
   ],
   [
+    "/api/session/{session_id}/escalations/{escalation_id}/answer",
+    [
+      "POST"
+    ]
+  ],
+  [
     "/api/session/{session_id}/exploration-report/html",
     [
       "GET"
@@ -443,6 +461,18 @@
     "/api/session/{session_id}/load",
     [
       "GET"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/mandate",
+    [
+      "GET"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/mandate",
+    [
+      "POST"
     ]
   ],
   [

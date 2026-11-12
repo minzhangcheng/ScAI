@@ -7,6 +7,8 @@ import DirectionEvidence from '../analysis/DirectionEvidence'
 import { StageReviewReportDownload } from '../report/StageReviewReportDownload'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import type { ExplorationReportController } from './useExplorationReportController'
+import { EscalationBanner } from '../escalation/EscalationBanner'
+import { countdownSecondsFor } from '../../utils/escalations'
 
 function ScoreBadge({ text }: { text?: string }) {
   if (!text) return <span className="text-xs text-slate-400">N/A</span>
@@ -207,7 +209,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
     formatTime, handlePiDecide, handleSubmit, hasCountdown, isSupplementaryRunning, isZh,
     language, onClose, onRequestSupplementary, removeCustomDirection, report, roundSummary,
     setShowFullReport, setShowSupplementaryInput, showFullReport, showSupplementaryInput,
-    submitting, timeRemaining, totalSelected, updateCustomDirection,
+    submitting, timeRemaining, totalSelected, updateCustomDirection, escalation,
   } = controller
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
@@ -230,6 +232,15 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             </button>
           </div>
         </div>
+        {escalation && (
+          <div className="px-6 pt-4">
+            <EscalationBanner
+              escalation={escalation}
+              language={isZh ? 'zh' : 'en'}
+              countdown={countdownSecondsFor(escalation, -1)}
+            />
+          </div>
+        )}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-5">
           {report.cluster_overview && (
             <div className="p-4 bg-slate-50 rounded-xl">
@@ -367,7 +378,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             >
               <div className="flex items-center gap-2">
                 <Brain className="w-4 h-4" />
-                {isZh ? '让 PI 决定' : 'Let PI Decide'}
+                {isZh ? '让 Co-PI 决定' : 'Let co-PI decide'}
               </div>
             </button>
           </div>

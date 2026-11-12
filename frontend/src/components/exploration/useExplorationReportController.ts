@@ -132,6 +132,8 @@ export interface ExplorationReportDialogProps {
   onRequestSupplementary: (requestText: string) => Promise<void>
   onClose: () => void
   isSupplementaryRunning?: boolean
+  escalation?: import('../../stores/domain').EscalationRequest | null
+  autoSkipEnabled?: boolean
 }
 
 export function useExplorationReportController({
@@ -146,6 +148,8 @@ export function useExplorationReportController({
   onRequestSupplementary,
   onClose,
   isSupplementaryRunning = false,
+  escalation = null,
+  autoSkipEnabled = true,
 }: ExplorationReportDialogProps) {
   const isZh = language === 'zh'
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set())
@@ -173,7 +177,7 @@ export function useExplorationReportController({
   }, [onLetPiDecide])
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
-    onExpire: handlePiDecide,
+    onExpire: autoSkipEnabled ? handlePiDecide : () => {},
   })
   const toggleCandidate = (index: number) => {
     setSelectedIndices(prev => {
@@ -242,7 +246,7 @@ export function useExplorationReportController({
     removeCustomDirection, report, roundSummary, selectedIndices, setShowFullReport,
     setShowSupplementaryInput, showFullReport, showSupplementaryInput, submitting,
     timeRemaining, toggleCandidate, toggleEvidence, totalSelected, updateCandidateNote,
-    updateCustomDirection,
+    updateCustomDirection, escalation,
   }
 }
 

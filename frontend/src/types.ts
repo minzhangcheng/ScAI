@@ -144,6 +144,10 @@ export interface SessionLoadResponse {
   }
   runtime_restore_status?: 'complete' | 'unavailable' | 'intentionally_kept'
   runtime_restore_warning?: string | null
+  research_mandate?: RawResearchMandate
+  escalations?: RawEscalationRequest[]
+  gate_decision_records?: RawGateDecisionRecord[]
+  gate_protocol?: RawGateProtocol
 }
 
 /** Authoritative per-session configuration displayed by the Agents page. */
@@ -588,4 +592,86 @@ export interface RoundSummary {
   lineageId?: string
   directionKey?: string
   resultIdentityKey?: string
+}
+
+export interface RawResearchMandate {
+  version: number
+  objective_id: string
+  objective: string
+  constraints: string[]
+  red_lines: Array<{ id: string; text: string }>
+  reserved_decisions: string[]
+  autonomy: 'legacy' | 'manual' | 'tiered'
+  soft_escalation_timeout_seconds: number
+  budget?: Record<string, unknown> | null
+  updated_at: string
+}
+
+export interface RawEscalationOption {
+  label: string
+  description?: string
+  action: Record<string, unknown>
+}
+
+export interface RawEscalationQuestion {
+  text: string
+  options: RawEscalationOption[]
+  recommended?: number | null
+  why_asking?: string
+  impact_if_wrong?: string
+}
+
+export interface RawEscalationRequest {
+  id: string
+  context: 'gate' | 'batch_review' | 'mid_batch'
+  gate: string | null
+  gate_instance_id: string | null
+  round_number: number
+  stage: string
+  question: RawEscalationQuestion
+  hard_trigger?: string | null
+  category: 'hard' | 'authority' | 'judgement'
+  cited_red_lines: string[]
+  cited_objective_id?: string | null
+  status: 'queued' | 'open' | 'answered' | 'withdrawn' | 'timed_out'
+  answer?: Record<string, unknown> | null
+  decision_id?: string | null
+  answered_by?: 'user' | 'timer' | null
+  free_text_followup_count: number
+  followup_question?: string | null
+  mode: 'legacy' | 'manual' | 'tiered'
+  mandate_version: number
+  question_revision: number
+  soft_timeout_seconds?: number | null
+  deadline_at?: string | null
+  created_at: string
+  answered_at?: string | null
+}
+
+export interface RawGateDecisionRecord {
+  id: string
+  gate: string
+  round_number: number
+  stage: string
+  gate_instance_id?: string | null
+  actor: 'user' | 'co_pi' | 'timer'
+  delegated_by?: 'user' | 'timer' | null
+  mode: 'legacy' | 'manual' | 'tiered'
+  action: Record<string, unknown>
+  rationale: string
+  claim_ids: string[]
+  dispatch_id?: string | null
+  escalation_id?: string | null
+  reviewer_verdict?: string | null
+  mandate_version?: number | null
+  snapshot_id?: string | null
+  created_at: string
+}
+
+export interface RawGateProtocol {
+  gate: string | null
+  instance_id: string | null
+  mode: 'legacy' | 'manual' | 'tiered' | null
+  ready: boolean
+  question_revision: number | null
 }

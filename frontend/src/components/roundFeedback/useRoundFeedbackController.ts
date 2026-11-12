@@ -32,6 +32,8 @@ export interface RoundFeedbackDialogProps {
   onStopImmediate?: () => void
   onStopSummarize?: () => void
   isSupplementaryRunning?: boolean
+  escalation?: import('../../stores/domain').EscalationRequest | null
+  autoSkipEnabled?: boolean
 }
 
 export function useRoundFeedbackController({
@@ -48,10 +50,13 @@ export function useRoundFeedbackController({
   onStopImmediate,
   onStopSummarize,
   isSupplementaryRunning = false,
+  escalation = null,
+  autoSkipEnabled = true,
 }: RoundFeedbackDialogProps) {
   const { t } = useTranslation(language)
   const isManualMode = countdownSeconds === -1
   const isNoWait = countdownSeconds === 0
+  const shouldAutoSkip = isNoWait && autoSkipEnabled
   const [userInput, setUserInput] = useState('')
   const [files, setFiles] = useState<UploadedFileWithAgent[]>([])
   const [sending, setSending] = useState(false)
@@ -71,10 +76,10 @@ export function useRoundFeedbackController({
   const onSkipRef = useRef(onSkip)
   onSkipRef.current = onSkip
   useEffect(() => {
-    if (isNoWait && !sending) {
+    if (shouldAutoSkip && !sending) {
       onSkipRef.current()
     }
-  }, [isNoWait, sending])
+  }, [shouldAutoSkip, sending])
   useEffect(() => {
     setTimerPaused(isPaused)
   }, [isPaused])
@@ -202,6 +207,7 @@ export function useRoundFeedbackController({
     roundSummary, sending, setCustomTypeError, setOpenDropdownIndex, setShowSupplementaryInput,
     showSupplementaryInput, t, timerDisplay, timerPaused, timerUrgent, toggleTimerPause,
     treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType, userInput,
+    escalation,
   }
 }
 

@@ -1,0 +1,741 @@
+"""Pure escalation queue, classification, and safe-question construction."""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from backend.models.schemas import (
+    AnalysisState,
+    EscalationOption,
+    EscalationQuestion,
+    EscalationRequest,
+    ResearchMandate,
+)
+from backend.services.research_mandate import classify_escalation
+
+TIMER_ACTIONS = {
+    "plan_review": {"approve", "skip"},
+    "annotation": {"accept_pi_labels"},
+    "direction": {"select"},
+    "round_acceptance": {"continue", "stop"},
+    "integration": {"select", "finalize"},
+}
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def timer_applicable(gate: str, action: Optional[Dict[str, Any]]) -> bool:
+    action = timer_action_for_gate(gate, action)
+    if not isinstance(action, dict):
+        return False
+    kind = str(action.get("action") or "")
+    if kind not in TIMER_ACTIONS.get(gate, set()):
+        return False
+    if gate == "integration" and kind == "select":
+        return bool(action.get("selections"))
+    return True
+
+
+def timer_action_for_gate(
+    gate: str, action: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Map a user-facing recommended option to its timer actor action.
+
+    Annotation questions present ``confirm`` to the PI. A timer must never
+    apply PI overrides, so the equivalent nonuser action is
+    ``accept_pi_labels`` and only when the confirmation carries none.
+    """
+    if not isinstance(action, dict):
+        return None
+    normalized = dict(action)
+    if (
+        gate == "annotation"
+        and normalized.get("action") == "confirm"
+        and not normalized.get("overrides")
+    ):
+        normalized = {"action": "accept_pi_labels"}
+    return normalized
+
+
+def answer_digest(value: Any) -> str:
+    if isinstance(value, dict):
+        payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    else:
+        payload = " ".join(str(value or "").split())
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def open_escalation(state: AnalysisState) -> Optional[EscalationRequest]:
+    for row in getattr(state, "escalations", None) or []:
+        if row.status == "open":
+            return row
+    return None
+
+
+def escalation_for_gate(
+    state: AnalysisState,
+    gate: str,
+    instance_id: Optional[str] = None,
+    *,
+    include_queued: bool = False,
+) -> Optional[EscalationRequest]:
+    allowed = {"open", "queued"} if include_queued else {"open"}
+    for row in reversed(getattr(state, "escalations", None) or []):
+        if row.gate != gate or row.status not in allowed:
+            continue
+        if instance_id is not None and row.gate_instance_id != instance_id:
+            continue
+        return row
+    return None
+
+
+def enqueue_escalation(
+    state: AnalysisState, escalation: EscalationRequest,
+) -> EscalationRequest:
+    for row in getattr(state, "escalations", None) or []:
+        if (
+            row.gate == escalation.gate
+            and row.gate_instance_id == escalation.gate_instance_id
+            and row.status in {"open", "queued"}
+        ):
+            if open_escalation(state) is None:
+                row.status = "open"
+            return row
+    escalation.status = "queued" if open_escalation(state) else "open"
+    state.escalations.append(escalation)
+    return escalation
+
+
+def promote_queued_escalation(
+    state: AnalysisState, gate: str, instance_id: str,
+) -> Optional[EscalationRequest]:
+    if open_escalation(state) is not None:
+        return None
+    for row in getattr(state, "escalations", None) or []:
+        if (
+            row.status == "queued"
+            and row.gate == gate
+            and row.gate_instance_id == instance_id
+        ):
+            row.status = "open"
+            return row
+    return None
+
+
+def promote_next_queued_escalation(
+    state: AnalysisState,
+) -> Optional[EscalationRequest]:
+    """Promote one queued question whose captured gate is still current."""
+    if open_escalation(state) is not None:
+        return None
+    contexts = getattr(state, "pending_gate_context", None) or {}
+    if not isinstance(contexts, dict):
+        return None
+    for row in sorted(
+        (item for item in (getattr(state, "escalations", None) or [])
+         if item.status == "queued"),
+        key=lambda item: (item.created_at, item.id),
+    ):
+        context = contexts.get(row.gate)
+        if not isinstance(context, dict):
+            continue
+        if context.get("instance_id") != row.gate_instance_id:
+            continue
+        if context.get("terminal_recorded") or context.get("stop_recorded"):
+            continue
+        row.status = "open"
+        return row
+    return None
+
+
+def recommended_timer_action(
+    row: EscalationRequest, gate: str,
+) -> Optional[Dict[str, Any]]:
+    index = row.question.recommended
+    if index is None or not (0 <= index < len(row.question.options)):
+        return None
+    action = row.question.options[index].action
+    converted = timer_action_for_gate(gate, action)
+    if (
+        isinstance(converted, dict)
+        and converted.get("decision_outcome") == "tooling_failure"
+    ):
+        return None
+    return converted
+
+
+def suspend_open_timer(state: AnalysisState) -> None:
+    row = open_escalation(state)
+    if row is None or row.deadline_at is None:
+        return
+    deadline = row.deadline_at
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    remaining = (deadline - utcnow()).total_seconds()
+    row.paused_remaining_seconds = max(0.0, remaining)
+    row.deadline_at = None
+
+
+def rearm_paused_timer(row: EscalationRequest) -> None:
+    if row.paused_remaining_seconds is None:
+        return
+    row.deadline_at = utcnow() + timedelta(
+        seconds=max(0.0, float(row.paused_remaining_seconds))
+    )
+    row.paused_remaining_seconds = None
+
+
+def timer_remaining_seconds(row: EscalationRequest) -> Optional[float]:
+    if row.paused_remaining_seconds is not None:
+        return max(0.0, float(row.paused_remaining_seconds))
+    if row.deadline_at is None:
+        return None
+    deadline = row.deadline_at
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    return max(0.0, (deadline - utcnow()).total_seconds())
+
+
+def apply_expiry_checks(
+    state: AnalysisState,
+    row: EscalationRequest,
+    *,
+    early_stop_detail: Optional[str] = None,
+) -> Optional[str]:
+    """Return a hard-trigger code if expiry may not apply, and mutate category."""
+    from backend.services.research_mandate import (
+        evaluate_predecision_triggers,
+        sample_count_conflict_details,
+    )
+
+    mandate = row.mandate_snapshot or state.research_mandate
+    from backend.services.gate_decisions import effective_gate_mode
+
+    if (
+        row.mandate_snapshot is None
+        and effective_gate_mode(state, row.gate or "") != "legacy"
+    ):
+        row.category = "hard"
+        row.hard_trigger = "missing_mandate_policy"
+        row.deadline_at = None
+        row.paused_remaining_seconds = None
+        row.soft_timeout_seconds = None
+        row.question.recommended = None
+        row.question.why_asking = (
+            str(row.question.why_asking or "")
+            + " The captured mandate policy is unavailable; human decision required."
+        )[:2000]
+        return "missing_mandate_policy"
+    trigger = evaluate_predecision_triggers(state, row.gate or "", mandate)
+    if trigger is None and row.gate == "annotation":
+        # annotation risk is part of evaluate; no extra path.
+        trigger = None
+    if trigger is None and early_stop_detail:
+        trigger = {
+            "code": "selected_directions_incomplete",
+            "detail": early_stop_detail,
+        }
+    if trigger is None:
+        return None
+    row.category = "hard"
+    row.hard_trigger = trigger["code"]
+    row.deadline_at = None
+    row.paused_remaining_seconds = None
+    row.question.why_asking = (
+        str(row.question.why_asking or "") + " " + trigger["detail"]
+    )[:2000]
+    return trigger["code"]
+
+
+def escalation_from_question(
+    state: AnalysisState,
+    gate: str,
+    question: EscalationQuestion,
+    *,
+    mandate: Optional[ResearchMandate] = None,
+    context: Optional[Dict[str, Any]] = None,
+    hard_trigger: Optional[str] = None,
+    proposed_category: Optional[str] = None,
+    recommendation: Optional[Dict[str, Any]] = None,
+) -> Optional[EscalationRequest]:
+    from backend.services.gate_actions import GateActionError, validate_gate_action
+
+    effective = mandate or getattr(state, "research_mandate", ResearchMandate())
+    context = context or {}
+    citations = classify_escalation(
+        effective, question.why_asking, proposed_category=proposed_category,
+    )
+    category = "hard" if hard_trigger else citations["category"]
+    delegation_disabled = (
+        category in {"hard", "authority"}
+        or citations["unknown_authority_reference"]
+    )
+    recommended = question.recommended
+    opts: List[EscalationOption] = []
+    for index, option in enumerate(question.options):
+        try:
+            validate_gate_action(state, gate, option.action, actor="user")
+        except GateActionError:
+            # A model-produced question is usable only if every option is a
+            # concrete, valid user action. Silently dropping one would shift
+            # the recommended index and present an incomplete question.
+            return None
+        if (
+            delegation_disabled
+            and str(option.action.get("action") or "") == "let_pi_decide"
+        ):
+            if recommended is not None:
+                if index == recommended:
+                    recommended = None
+                elif index < recommended:
+                    recommended -= 1
+            continue
+        opts.append(option)
+    if not (2 <= len(opts) <= 4):
+        return None
+    if recommended is not None and not (0 <= recommended < len(opts)):
+        recommended = None
+    if citations["unknown_authority_reference"]:
+        recommended = None
+    if recommendation is None and recommended is not None:
+        recommendation = opts[recommended].action
+    row = EscalationRequest(
+        context="gate",
+        gate=gate,
+        gate_instance_id=context.get("instance_id"),
+        round_number=int(context.get("round_number", state.current_round) or 0),
+        stage=str(context.get("stage") or ""),
+        question=EscalationQuestion(
+            text=question.text,
+            options=opts,
+            recommended=recommended,
+            why_asking=question.why_asking,
+            impact_if_wrong=question.impact_if_wrong,
+        ),
+        hard_trigger=hard_trigger,
+        category=category,
+        cited_red_lines=citations["cited_red_lines"],
+        cited_objective_id=citations["cited_objective_id"],
+        mode=effective.autonomy,
+        mandate_version=int(effective.version),
+        mandate_snapshot=effective.model_copy(deep=True),
+    )
+    if (
+        effective.autonomy == "tiered"
+        and category == "judgement"
+        and not citations["unknown_authority_reference"]
+        and recommended is not None
+    ):
+        timer_recommendation = (
+            opts[recommended].action
+            if recommended is not None
+            else recommendation
+        )
+        if (
+            timer_applicable(gate, timer_recommendation)
+            and effective.soft_escalation_timeout_seconds >= 0
+        ):
+            row.soft_timeout_seconds = int(
+                effective.soft_escalation_timeout_seconds
+            )
+            row.deadline_at = utcnow() + timedelta(
+                seconds=effective.soft_escalation_timeout_seconds
+            )
+    return row
+
+
+def rebuild_restored_gate_escalation(state: AnalysisState, gate_wait: str) -> None:
+    """Rebuild or preserve a parked escalation for a restored semantic gate."""
+    from backend.services.gate_decisions import (
+        begin_gate_context,
+        bind_gate_mandate,
+        effective_gate_mode,
+        gate_context,
+        gate_kind_for_wait_gate,
+        mark_gate_protocol_ready,
+    )
+
+    gate = gate_kind_for_wait_gate(str(gate_wait or ""))
+    if gate is None or gate == "plan_revision":
+        return
+    context = gate_context(state, gate)
+    matching = None
+    for row in state.escalations:
+        if row.gate == gate and row.status in {"open", "queued"}:
+            matching = row
+            break
+    if matching is not None:
+        matching.deadline_at = None
+        matching.paused_remaining_seconds = None
+        matching.soft_timeout_seconds = None
+        supersede_other_gate_rows(state, gate, matching.gate_instance_id or "")
+        if not context or context.get("instance_id") != matching.gate_instance_id:
+            begin_gate_context(
+                state, gate,
+                instance_id=matching.gate_instance_id,
+                round_number=matching.round_number,
+                stage=matching.stage,
+            )
+            bind_gate_mandate(
+                state, gate, mandate=matching.mandate_snapshot,
+            )
+        if matching.status == "queued":
+            matching.status = "open"
+        mark_gate_protocol_ready(
+            state, gate, ready=True,
+            escalation_id=matching.id,
+            question_revision=matching.question_revision,
+            instance_id=matching.gate_instance_id,
+        )
+        return
+    mode = effective_gate_mode(state, gate)
+    if mode == "legacy":
+        return
+    if not context:
+        begin_gate_context(
+            state, gate,
+            round_number=state.current_round,
+            stage=str(getattr(state.analysis_phase, "value", "") or ""),
+        )
+        bind_gate_mandate(state, gate)
+        context = gate_context(state, gate)
+    mandate = context.get("mandate_snapshot")
+    if isinstance(mandate, dict):
+        from backend.models.schemas import ResearchMandate
+
+        mandate_obj = ResearchMandate.model_validate(mandate)
+    else:
+        mandate_obj = state.research_mandate
+    withdraw_escalations(state, reason="restore")
+    row = build_safe_escalation(
+        state, gate,
+        reason="restored gate before a decision",
+        recommendation=None,
+        mandate=mandate_obj,
+        context=context,
+        why_asking=(
+            "This gate was restored from a snapshot taken before a decision. "
+            "Review the restored evidence and choose an action."
+        ),
+    )
+    enqueue_escalation(state, row)
+    mark_gate_protocol_ready(
+        state, gate, ready=True, escalation_id=row.id,
+        question_revision=row.question_revision,
+        instance_id=context.get("instance_id"),
+    )
+
+
+def withdraw_escalations(state: AnalysisState, *, reason: str = "stop") -> int:
+    count = cancel_pending_gate_continuations(state, reason=reason)
+    return count
+
+
+def cancel_pending_gate_continuations(
+    state: AnalysisState, *, reason: str = "stop",
+) -> int:
+    """Cancel every unresolved gate continuation and runnable supplement.
+
+    Open/queued questions are withdrawn. Answered/timed-out rows lose their
+    replay cursor but retain the audit status/result. Durable supplementary
+    requests that have not settled are failed so restart reconstruction cannot
+    execute pre-stop work.
+    """
+    count = 0
+    now = utcnow()
+    for row in getattr(state, "escalations", None) or []:
+        if row.status in {"open", "queued"}:
+            row.status = "withdrawn"
+            row.answered_at = now
+            row.answered_by = None
+            row.resolution_phase = "consumed"
+            row.deadline_at = None
+            row.paused_remaining_seconds = None
+            count += 1
+        elif (
+            row.status in {"answered", "timed_out"}
+            and row.resolution_phase != "consumed"
+        ):
+            row.resolution_phase = "consumed"
+            row.deadline_at = None
+            row.paused_remaining_seconds = None
+            count += 1
+    sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
+    request_map = sandbox_state.get("supplementary_requests_v1")
+    if isinstance(request_map, dict):
+        updated = False
+        for request_id, record in list(request_map.items()):
+            if not isinstance(record, dict):
+                continue
+            if str(record.get("status") or "") in {"settled", "failed"}:
+                continue
+            record["status"] = "failed"
+            record["error_summary"] = (
+                f"Supplementary request cancelled by {reason}."
+            )[:500]
+            record["updated_at"] = now.isoformat()
+            request_map[request_id] = record
+            updated = True
+        if updated:
+            sandbox_state["supplementary_requests_v1"] = request_map
+            state.sandbox_state = sandbox_state
+    return count
+
+
+def supersede_other_gate_rows(
+    state: AnalysisState, gate: str, instance_id: str,
+) -> None:
+    now = utcnow()
+    for row in getattr(state, "escalations", None) or []:
+        if row.status not in {"open", "queued"}:
+            continue
+        if row.gate == gate and row.gate_instance_id == instance_id:
+            continue
+        row.status = "withdrawn"
+        row.answered_at = now
+
+
+def record_resolution(
+    row: EscalationRequest,
+    phase: str,
+    summary: Optional[Dict[str, Any]] = None,
+) -> None:
+    row.resolution_phase = phase
+    if summary is not None:
+        row.result_summary = dict(summary)
+
+
+def _option(label: str, action: Dict[str, Any], description: str = "") -> EscalationOption:
+    return EscalationOption(
+        label=label, description=description, action=action,
+    )
+
+
+def _candidate_options(
+    state: AnalysisState, gate: str, limit: int = 2,
+) -> List[EscalationOption]:
+    if gate == "integration":
+        candidates = list(getattr(state, "integration_gate_candidates", None) or [])
+    else:
+        report = getattr(state, "exploration_report", None)
+        candidates = list(
+            getattr(report, "research_direction_candidates", None) or []
+            if report else []
+        )
+    options: List[EscalationOption] = []
+    for candidate in candidates:
+        text = str(candidate.get("direction") or "").strip()
+        if not text:
+            continue
+        options.append(_option(
+            text[:120],
+            {"action": "select", "selections": [
+                {"direction": text, "notes": str(candidate.get("notes") or "")}
+            ], "decision_outcome": "selected"},
+        ))
+        if len(options) >= limit:
+            break
+    return options
+
+
+def build_safe_escalation(
+    state: AnalysisState,
+    gate: str,
+    *,
+    reason: str,
+    recommendation: Optional[Dict[str, Any]] = None,
+    hard_trigger: Optional[str] = None,
+    mandate: Optional[ResearchMandate] = None,
+    context: Optional[Dict[str, Any]] = None,
+    proposed_category: Optional[str] = None,
+    why_asking: str = "",
+    question_text: str = "",
+    options: Optional[List[Dict[str, Any]]] = None,
+) -> EscalationRequest:
+    effective = mandate or getattr(state, "research_mandate", ResearchMandate())
+    context = context or {}
+    gate_value = gate
+    citations = classify_escalation(
+        effective, why_asking, proposed_category=proposed_category,
+    )
+    delegation_allowed = (
+        hard_trigger is None and citations["category"] != "authority"
+        and effective.autonomy in ("manual", "tiered")
+    )
+    if gate == "plan_review":
+        opts = [
+            _option("Approve the plan", {"action": "approve"}),
+            _option("Skip review", {"action": "skip"}),
+        ]
+    elif gate == "annotation":
+        if getattr(state, "annotation_state", None) is None:
+            opts = [_option(
+                "Re-run annotation and validation",
+                {
+                    "action": "supplementary",
+                    "request_text": (
+                        "Re-run cluster annotation and validation before confirmation."
+                    ),
+                },
+            )]
+        else:
+            opts = [_option(
+                "Accept the co-PI's labels",
+                {"action": "confirm", "overrides": []},
+            )]
+    elif gate in ("direction", "integration"):
+        opts = _candidate_options(state, gate)
+        if gate == "direction":
+            opts.append(_option(
+                "Finish without a new direction",
+                {"action": "select", "selections": [],
+                 "decision_outcome": "none_selected"},
+            ))
+        else:
+            opts.append(_option(
+                "Finalize the report", {"action": "finalize"},
+            ))
+        if delegation_allowed:
+            opts.append(_option(
+                "Ask the co-PI to decide", {"action": "let_pi_decide"},
+            ))
+    elif gate == "round_acceptance":
+        opts = [
+            _option("Continue analysis", {"action": "continue"}),
+            _option("Stop and report", {"action": "stop"}),
+        ]
+        if isinstance(recommendation, dict):
+            action = recommendation.get("action")
+            if action == "supplementary" and recommendation.get("request_text"):
+                opts.append(_option(
+                    "Request supplementary analysis",
+                    {"action": "supplementary",
+                     "request_text": recommendation["request_text"]},
+                ))
+    else:
+        opts = []
+    if options:
+        opts = [_option(
+            str(item.get("label") or "Choose"),
+            dict(item.get("action") or {}),
+            str(item.get("description") or ""),
+        ) for item in options]
+    if (
+        gate in ("direction", "integration")
+        and isinstance(recommendation, dict)
+        and recommendation.get("action") == "select"
+        and not any(option.action == recommendation for option in opts)
+    ):
+        selections = recommendation.get("selections") or []
+        labels = [
+            str(item.get("direction") or "").strip()[:60]
+            for item in selections if isinstance(item, dict)
+        ]
+        opts.insert(0, _option(
+            "Recommended selection"
+            + (f": {' + '.join(labels)}" if labels else ""),
+            dict(recommendation),
+        ))
+    opts = [
+        opt for opt in opts if isinstance(opt.action, dict)
+        and (delegation_allowed or opt.action.get("action") != "let_pi_decide")
+    ]
+    opts = opts[:4]
+    if not opts:
+        raise ValueError(f"no actionable options for {gate}")
+    single_host_fallback = (
+        len(opts) == 1
+        and (
+            gate == "annotation"
+            or (
+                gate in ("direction", "integration")
+                and not _candidate_options(state, gate)
+                and not delegation_allowed
+            )
+        )
+    )
+    if len(opts) < 2 and not single_host_fallback:
+        raise ValueError(f"fewer than two actionable options for {gate}")
+    no_timer_fallback = (
+        len(opts) == 1 and gate in ("direction", "integration")
+    )
+    recommended: Optional[int] = None
+    if isinstance(recommendation, dict):
+        for index, option in enumerate(opts):
+            if option.action == recommendation:
+                recommended = index
+                break
+            if (
+                gate == "annotation"
+                and recommendation.get("action") == "accept_pi_labels"
+                and option.action.get("action") == "confirm"
+            ):
+                recommended = index
+                break
+    citations = classify_escalation(
+        effective, why_asking, proposed_category=proposed_category,
+    )
+    category = "hard" if hard_trigger else citations["category"]
+    text = question_text or (
+        f"The {gate.replace('_', ' ')} gate needs the PI's decision."
+    )
+    why = why_asking or reason
+    question = EscalationQuestion(
+        text=text[:2000],
+        options=opts,
+        recommended=recommended,
+        why_asking=why[:2000],
+        impact_if_wrong=(
+            "The decision changes who proceeds and what is recorded for this gate."
+        ),
+    )
+    row = EscalationRequest(
+        context="gate",
+        gate=gate_value,
+        gate_instance_id=context.get("instance_id"),
+        round_number=int(context.get("round_number", state.current_round) or 0),
+        stage=str(context.get("stage") or ""),
+        question=question,
+        hard_trigger=hard_trigger,
+        category=category,
+        cited_red_lines=citations["cited_red_lines"],
+        cited_objective_id=citations["cited_objective_id"],
+        mode=effective.autonomy,
+        mandate_version=int(effective.version),
+        mandate_snapshot=effective.model_copy(deep=True),
+    )
+    if no_timer_fallback:
+        # Documented narrow exception: no candidate direction/integration
+        # action exists and authority/hard handling forbids delegation. Do not
+        # invent a choice or duplicate a terminal action to fill the question;
+        # this host question never times out.
+        row.soft_timeout_seconds = None
+        row.deadline_at = None
+        row.paused_remaining_seconds = None
+        return row
+    if (
+        effective.autonomy == "tiered"
+        and category == "judgement"
+        and not citations["unknown_authority_reference"]
+        and recommended is not None
+    ):
+        timer_recommendation = (
+            opts[recommended].action
+            if recommended is not None
+            else recommendation
+        )
+        if (
+            timer_applicable(gate, timer_recommendation)
+            and effective.soft_escalation_timeout_seconds >= 0
+        ):
+            row.soft_timeout_seconds = int(
+                effective.soft_escalation_timeout_seconds
+            )
+            row.deadline_at = utcnow() + timedelta(
+                seconds=effective.soft_escalation_timeout_seconds
+            )
+    return row
