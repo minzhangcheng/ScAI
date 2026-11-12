@@ -150,12 +150,6 @@ async def prepare_bioinformatics_instruction(self, state, analysis_state):
                 state=analysis_state,
             )
 
-    # Build previous findings and code history context for round 2+
-    previous_bio_findings = self._build_previous_findings_context(analysis_state, "bioinformatics")
-    code_history_context = ""
-    if analysis_state.current_round > 1:
-        code_history_context = self._build_code_history_summary(analysis_state)
-
     # Include current round pathology findings if available
     pathology_context = ""
     pathology_result = state.get("pathology_result")
@@ -238,8 +232,6 @@ PI's analysis goals for this round:
 {human_guidance}
 {pathology_context}
 {biochemistry_context}
-{previous_bio_findings}
-{code_history_context}
 
 This is Round {analysis_state.current_round}. The Jupyter kernel retains all variables from previous rounds.
 Follow PI's specific goals above. Reuse completed QC, clustering, and annotation unless the approved plan explicitly requests revision. Data changes alone do not require repetition.

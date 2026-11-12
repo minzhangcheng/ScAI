@@ -74,6 +74,35 @@ class ChatReviewCallbacks:
             self.supervisor_agent.set_sandbox(self._sandbox)
         return True
 
+    async def handoff(self, request):
+        if not self.ensure_agent_ready("supervisor"):
+            return None
+        try:
+            step_ids = {str(value) for value in (request.get("step_ids") or [])}
+            records = []
+            for record in self.supervisor_agent.supervision_log:
+                if not getattr(record, "analysis_step_id", None):
+                    continue
+                if str(record.analysis_step_id) not in step_ids:
+                    continue
+                records.append({
+                    "step_id": record.analysis_step_id,
+                    "execution_id": record.execution_id,
+                    "step_number": record.step_number,
+                    "step_type": record.step_type,
+                    "code": (record.code or "")[-2000:],
+                    "code_output": (record.code_output or "")[-2000:],
+                    "code_error": (record.code_error or "")[-1200:],
+                    "agent_reasoning": (record.agent_reasoning or "")[:1200],
+                    "technical_issues": list(record.technical_issues or [])[:12],
+                })
+            return await self.supervisor_agent.generate_run_handoff({
+                **request, "records": records,
+            })
+        except Exception:
+            logger.warning("Chat Supervisor handoff unavailable", exc_info=True)
+            return None
+
     async def supervise(self, step, figures):
         if not self.ensure_agent_ready("supervisor"):
             return SupervisorEvalResult()

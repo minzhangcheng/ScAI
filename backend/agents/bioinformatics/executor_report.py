@@ -108,6 +108,7 @@ async def handle_report_findings(context, tool_call) -> ToolAction:
         finding_records=context.accepted_finding_records,
         findings_suggestions=suggestions or [],
         evidence_execution_ids=context.reported_evidence_ids,
+        round_number=int(getattr(state, "current_round", 0) or 0),
     ))
     context.completed = True
     return ToolAction.BREAK

@@ -123,6 +123,8 @@ def _bio_agent(
 
     async def _execute(code, **kwargs):
         nonlocal result_index
+        if "__SCAI_WORKING_MEMORY_V1__" in code:
+            return SimpleNamespace(output="", error=None, figures=[])
         executed.append(code)
         if exec_results is not None and result_index < len(exec_results):
             output, error = exec_results[result_index]
@@ -144,7 +146,7 @@ def _bio_agent(
         reply = replies[min(len(calls) - 1, len(replies) - 1)]
         return reply(prompt) if callable(reply) else reply
 
-    agent.chat = _chat
+    agent.chat_without_history = _chat
     agent.refresh_runtime_config_if_needed = lambda *a, **k: None
 
     async def _introspect(_hint, **kwargs):
@@ -563,6 +565,8 @@ async def test_supplementary_reserves_reporting_after_execution_time_budget(monk
     original_execute = bio.sandbox.execute
 
     async def execute(code, **kwargs):
+        if "__SCAI_WORKING_MEMORY_V1__" in code:
+            return await original_execute(code, **kwargs)
         clock[0] += 900
         return await original_execute(code, **kwargs)
     bio.sandbox.execute = execute
@@ -597,6 +601,8 @@ async def test_a_slow_step_is_interrupted_and_the_pass_continues(monkeypatch):
     executed = []
 
     async def _slow_then_fast(code, **kwargs):
+        if "__SCAI_WORKING_MEMORY_V1__" in code:
+            return SimpleNamespace(output="", error=None, figures=[])
         executed.append(code)
         if len(executed) == 1:
             await asyncio.sleep(5)  # never completes within the step budget
@@ -672,3 +678,20 @@ async def test_supplementary_uses_exact_preparation_and_retains_source_receipt()
     assert result["active_object_selection"]["name"] == "scai_work_test"
     assert result["code_history"][0].adata_source_preparation_id == "prep_test"
     assert result["code_history"][0].adata_input_binding_id == "binding_test"
+
+
+@pytest.mark.asyncio
+async def test_supplementary_receipt_carries_known_warning():
+    bio = _bio_agent([
+        json.dumps({"code": "print('run')"}),
+        json.dumps({"done": True, "result": {"status": "completed", "summary": "ok"}}),
+    ], exec_output="x" * 20000 + "\nUserWarning: adata.X seems to be already log-transformed.")
+    bio._current_analysis_state = _state_and_plan()
+    await bio.run_supplementary_tasks(
+        tasks=["measure"], context_summary="", direction="test",
+        max_iterations=2,
+    )
+    assert bio.code_history[0].technical_warnings
+    prompt = bio.prompts_seen[-1]
+    assert "[Known technical warnings]" in prompt
+    assert "already log-transformed" in prompt

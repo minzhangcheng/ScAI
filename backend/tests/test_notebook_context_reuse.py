@@ -64,7 +64,7 @@ async def test_chat_prestarted_sandbox_supplies_history_without_new_receipts(
                 self, state, checkpoint=None, checkpoint_valid=False,
                 static_system_prompt="test",
                 dynamic_context_message={
-                    "role": "user", "content": self._build_notebook_context(),
+                    "role": "user", "content": "dynamic context",
                 },
                 initial_instruction=instruction, max_steps=max_steps,
                 bindings=SimpleNamespace(
@@ -103,9 +103,7 @@ async def test_chat_prestarted_sandbox_supplies_history_without_new_receipts(
     )
 
     context = result["messages"][1]["content"]
-    assert "(120, 30) ['cell_type', 'condition'] ['X_umap']" in context
-    assert "historical notebook cells" in context
-    assert "Notebook is empty" not in context
+    assert context == "dynamic context"
     assert result["code_history"] == []
     assert result["findings"] == []
     assert result["figures"] == []
@@ -137,3 +135,26 @@ def test_checkpoint_restore_replaces_history_and_preserves_receipt_identity(save
     assert restored.messages == messages
     assert restored.step_count == 3
     assert [record.id for record in agent.code_history] == [item["id"] for item in saved_history]
+
+
+def test_dynamic_context_no_longer_injects_prior_cells_or_reads_sandbox_history():
+    class _Context(ContextMixin):
+        def __init__(self):
+            self.code_history = []
+            self.analysis_context = {}
+            self.sandbox = SimpleNamespace(
+                get_code_history=lambda: (_ for _ in ()).throw(
+                    AssertionError("sandbox history must not be read")
+                )
+            )
+
+        def _build_data_context(self, state):
+            return "data context"
+
+        def _build_analysis_context(self):
+            return ""
+
+    text = _Context()._build_dynamic_context(AnalysisState(user_id="owner"))
+    assert "data context" in text
+    assert "Notebook" not in text
+    assert "last 5 cells" not in text

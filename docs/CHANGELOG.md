@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.3` — Adds bounded working memory and lineage tracking to the
+  bioinformatics workflow.
+
 - `0.65.2` — Records gate decisions and report actors in the orchestration
   layer.
 

@@ -13,6 +13,10 @@ logger = logging.getLogger(__name__)
 
 
 from .enums import AgentType, MessageRole
+from .working_memory import (
+    AnalysisJournal, DesignMap, HandoffItem, HandoffRecord, KernelDiff,
+    KernelObjectFingerprint, KernelWriteEvent, ObjectLineage,
+)
 
 
 class ContextBudgetObservation(BaseModel):
@@ -122,6 +126,10 @@ class CodeExecution(BaseModel):
     input_profile_ids: List[str] = Field(default_factory=list)
     declared_persistent_outputs: List[str] = Field(default_factory=list)
     realized_persistent_outputs: List[str] = Field(default_factory=list)
+    # Host-observed AnnData write effect for this execution. None means the
+    # receipt predates capacity to observe it, not "nothing changed".
+    kernel_diff: Optional[KernelDiff] = None
+    technical_warnings: List[str] = Field(default_factory=list)
     timestamp: datetime = Field(default_factory=datetime.now)
 
 
@@ -231,6 +239,9 @@ class AnalysisStep(BaseModel):
 
     # text_response fields
     text_content: Optional[str] = None
+
+    # Host-extracted known execution warnings, observed on this step.
+    technical_warnings: List[str] = Field(default_factory=list)
 
     round_number: int = 1
 

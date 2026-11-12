@@ -633,6 +633,7 @@ async def _execute_chat_agent_inner(
             annotate_clusters_callback=annotate_callback,
             message_callback=agent_msg_callback,
             supervisor_callback=reviews.supervise,
+            handoff_callback=reviews.handoff,
             figure_review_callback=reviews._figure_review_callback,
         )
         bio_agent.set_session(session_id)

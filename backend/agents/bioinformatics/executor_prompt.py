@@ -50,6 +50,10 @@ You are conducting {modality} analysis. You have access to tools:
 16. complete_figure_followup - In a restricted figure-follow-up run, close the
     assigned render tasks with their exact delivered/unresolved partition; do
     not use it to report scientific findings.
+17. recall_prior_work - Read retained session history (receipts with code and
+    output tail, findings, method decisions, scores, figures or journal
+    handoffs/lineage) by exact id or short query. Bounded and read-only; it
+    never executes code.
    IMPORTANT: Figure code MUST use actual analysis data from the sandbox (e.g., adata object).
    NEVER generate dummy/fabricated data. Only plot groups that exist in the experimental design.
    Inside the `code` parameter of THIS tool (generate_publication_figure): do NOT include plt.close(), plt.show(), or plt.savefig() — this tool wraps saving internally with its own filename. (Note: the separate execute_code tool DOES allow plt.savefig — the two tools have different conventions.)

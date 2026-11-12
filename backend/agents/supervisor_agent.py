@@ -67,7 +67,9 @@ from .supervisor import (  # noqa: F401
     DiagramsMixin,
     FigureBindingMixin,
 )
+from .supervisor.handoff import HandoffMixin
 class SupervisorAgent(
+    HandoffMixin,
     FigureBindingMixin,
     RuntimeMixin,
     EvaluationMixin,

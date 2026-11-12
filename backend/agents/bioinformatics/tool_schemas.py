@@ -1020,6 +1020,39 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_prior_work",
+            "description": (
+                "Read-only access to retained session history: execution "
+                "receipts, findings, method decisions, score definitions, "
+                "figures or journal handoffs/lineage. Use an exact ID when known "
+                "or a short query. Returns a bounded view; it never executes code."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "receipt", "finding", "method_decision", "score",
+                            "figure", "journal",
+                        ],
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Exact retained record ID.",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive text query when no exact ID is available.",
+                    },
+                },
+                "required": ["kind"],
+            },
+        },
+    },
 ]
 
 # Derived from TOOLS to keep the dispatch chain in
@@ -1103,6 +1136,45 @@ REGISTER_SAMPLE_COUNTS_TOOL = {
                                     "This is recorded on the session."
                                 ),
                             },
+                            "object_name": {
+                                "type": "string",
+                                "description": (
+                                    "Profiled reusable object that carries the sample "
+                                    "identity (required when detected_count > 0)."
+                                ),
+                            },
+                            "sample_key": {
+                                "type": "object",
+                                "description": (
+                                    "How sample identity is represented: kind is "
+                                    "obs_column, barcode_suffix, or matrix_axis; value is "
+                                    "the column name, literal right-hand barcode separator, "
+                                    "or rows/columns."
+                                ),
+                                "properties": {
+                                    "kind": {
+                                        "type": "string",
+                                        "enum": ["obs_column", "barcode_suffix", "matrix_axis"],
+                                    },
+                                    "value": {"type": "string"},
+                                },
+                                "required": ["kind", "value"],
+                            },
+                            "sample_to_group": {
+                                "type": "object",
+                                "description": (
+                                    "Sample value -> treatment-group name exactly as in the "
+                                    "design. Required when detected_count > 0."
+                                ),
+                                "additionalProperties": {"type": "string"},
+                            },
+                            "group_key": {
+                                "type": "string",
+                                "description": (
+                                    "Optional obs column or matrix annotation holding the "
+                                    "group value."
+                                ),
+                            },
                         },
                         "required": ["group_name", "data_type", "detected_count",
                                      "method", "evidence"],
@@ -1145,6 +1217,7 @@ PROFILING_TOOL_NAMES: frozenset[str] = frozenset(
 FIGURE_FOLLOWUP_TOOLS = [
     _TOOL_BY_NAME["generate_publication_figure"],
     _TOOL_BY_NAME["complete_figure_followup"],
+    _TOOL_BY_NAME["recall_prior_work"],
 ]
 FIGURE_FOLLOWUP_TOOL_NAMES: frozenset[str] = frozenset(
     tool["function"]["name"] for tool in FIGURE_FOLLOWUP_TOOLS

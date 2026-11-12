@@ -28,6 +28,14 @@ from .analysis import (  # noqa: F401
     CrossModalEvidenceItem,
     CrossModalMechanismCandidate,
     CrossModalSynthesis,
+    DesignMap,
+    AnalysisJournal,
+    KernelDiff,
+    KernelObjectFingerprint,
+    KernelWriteEvent,
+    ObjectLineage,
+    HandoffItem,
+    HandoffRecord,
 )
 from .gate_decisions import (  # noqa: F401
     GateActor,

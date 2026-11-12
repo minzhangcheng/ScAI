@@ -150,6 +150,15 @@ async def finalize_run(context) -> dict:
                     _scope_id,
                     exc,
                 )
+    from ...services.working_memory import maybe_record_handoff
+
+    try:
+        await maybe_record_handoff(context)
+    except Exception:
+        logger.warning(
+            "[Bioinformatics] Supervisor handoff attempt failed open",
+            exc_info=True,
+        )
     if context.completed:
         # Keep the exact transcript until the workflow has durably settled the
         # corresponding AnnData boundary.  `completed=True` prevents a retry

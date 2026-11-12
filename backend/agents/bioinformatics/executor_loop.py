@@ -16,6 +16,7 @@ from ...utils.llm_client_parts.prompt_cache import (
     PromptCachePlan,
 )
 from .executor_auxiliary import LoopExit, TurnEffects, TurnStart, finalize_run
+from . import executor_recall
 
 
 def bind_facade(facade) -> None:
@@ -29,6 +30,55 @@ def _supervisor_feedback_key(feedback: str) -> str:
     return "supervisor:" + hashlib.sha256(
         feedback.encode("utf-8", errors="replace")
     ).hexdigest()
+
+
+def _new_handoff_attempt_id() -> str:
+    from ...services.working_memory import new_handoff_attempt_id
+    return new_handoff_attempt_id()
+
+
+async def _build_memory_result(
+    agent,
+    state,
+    *,
+    initial_instruction,
+    static_system_prompt,
+    include_approved_plan,
+    base_dynamic_context,
+    figure_followup,
+):
+    from ...services.working_memory import build_memory_context_async, tool_schema_text
+    from .shared import build_approved_plan_context
+    from .tool_schemas import FIGURE_FOLLOWUP_TOOLS, TOOLS
+
+    approved_text = ""
+    if include_approved_plan and state.current_plan and state.current_plan.status == "approved":
+        source_context = dict(
+            (getattr(state, "sandbox_state", None) or {}).get(
+                "resolved_adata_source_context_v1"
+            ) or {}
+        )
+        approved_text = build_approved_plan_context(
+            state.current_plan,
+            source_context=source_context or None,
+        )
+    tools = FIGURE_FOLLOWUP_TOOLS if figure_followup else TOOLS
+    return await build_memory_context_async(
+        agent,
+        state,
+        instruction=initial_instruction,
+        static_prompt=static_system_prompt,
+        tool_schemas_json=tool_schema_text(tools),
+        include_approved_plan=include_approved_plan,
+        approved_plan_text=approved_text,
+        base_dynamic_context=base_dynamic_context,
+    )
+
+
+def _append_memory(base_dynamic_context: str, memory_result) -> str:
+    block = str(getattr(memory_result, "block", "") or "")
+    base = str(base_dynamic_context or "")
+    return f"{base}\n\n{block}" if block else base
 
 
 async def _wait_for_pause_gate(context) -> None:
@@ -629,6 +679,9 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
             "validate_species_genes": functools.partial(
                 handle_validate_species, tool_runtime
             ),
+            "recall_prior_work": functools.partial(
+                executor_recall.handle_recall_prior_work, tool_runtime
+            ),
         },
         propagate_exceptions=(UpstreamExhaustedError,),
         error_formatter=lambda exc: compact_traceback(str(exc), max_chars=3000),
@@ -933,6 +986,7 @@ async def prepare_loop_context(
     settlement_scope_id: Optional[str] = None,
     run_kind: Optional[str] = None,
     supplementary_request_id: Optional[str] = None,
+    supervisor_handoff_callback: Optional[Callable] = None,
 ) -> Dict[str, Any]:
     """
     Run analysis with autonomous technical steps, PI consultation, and step-level checkpointing.
@@ -952,6 +1006,10 @@ async def prepare_loop_context(
     # Use provided callback or fall back to instance callback
     review_callback = figure_review_callback or self.figure_review_callback
     _supervisor_callback = supervisor_callback or self.supervisor_callback
+    _handoff_callback = (
+        supervisor_handoff_callback
+        or getattr(self, "handoff_callback", None)
+    )
 
     logger.info(f"[Bioinformatics] Starting autonomous analysis with max_steps={max_steps}")
 
@@ -1358,7 +1416,32 @@ async def prepare_loop_context(
     # Build initial prompt — split into static prefix (cacheable) and dynamic context
     self._current_analysis_state = state
     static_system_prompt = self._static_system_prompt
-    dynamic_context = self._build_dynamic_context(state)
+    base_dynamic_context = self._build_dynamic_context(state)
+    memory_result = None
+    if not checkpoint_valid:
+        try:
+            memory_result = await _build_memory_result(
+                self,
+                state,
+                initial_instruction=initial_instruction,
+                static_system_prompt=static_system_prompt,
+                include_approved_plan=_run_kind != "chat",
+                base_dynamic_context=base_dynamic_context,
+                figure_followup=figure_followup,
+            )
+        except Exception:
+            logger.warning(
+                "[Bioinformatics] Working-memory construction failed open; "
+                "continuing without injected memory", exc_info=True,
+            )
+            memory_result = None
+        if memory_result is not None and not getattr(memory_result, "block", ""):
+            logger.info(
+                "[Bioinformatics] %s",
+                getattr(memory_result, "diagnostic", "")
+                or "working memory produced no injectable content",
+            )
+    dynamic_context = _append_memory(base_dynamic_context, memory_result)
     dynamic_ctx_msg = {"role": "user", "content": f"{_DYNAMIC_CONTEXT_PREFIX}\n{dynamic_context}"}
 
     restored = executor_restore.restore_executor_state(
@@ -1380,6 +1463,35 @@ async def prepare_loop_context(
     max_steps = restored.max_steps
     analysis_log = restored.analysis_log
     restored_messages_rebuilt = restored.messages_rebuilt
+    if restored_messages_rebuilt and memory_result is None:
+        try:
+            memory_result = await _build_memory_result(
+                self,
+                state,
+                initial_instruction=initial_instruction,
+                static_system_prompt=static_system_prompt,
+                include_approved_plan=_run_kind != "chat",
+                base_dynamic_context=base_dynamic_context,
+                figure_followup=figure_followup,
+            )
+        except Exception:
+            logger.warning(
+                "[Bioinformatics] Rebuilt-checkpoint memory failed open",
+                exc_info=True,
+            )
+            memory_result = None
+        if memory_result is not None and not getattr(memory_result, "block", ""):
+            logger.info(
+                "[Bioinformatics] %s",
+                getattr(memory_result, "diagnostic", "")
+                or "working memory produced no injectable content",
+            )
+        dynamic_context = _append_memory(base_dynamic_context, memory_result)
+        if len(messages) > 1:
+            messages[1] = {
+                "role": "user",
+                "content": f"{_DYNAMIC_CONTEXT_PREFIX}\n{dynamic_context}",
+            }
     if figure_followup and not checkpoint_valid:
         # Plotting existing results must still be able to cite their execution
         # receipts, which the ordinary fresh-run path clears from the agent.
@@ -1562,6 +1674,8 @@ async def prepare_loop_context(
         ) if checkpoint_valid else {},
         resolved_adata_source_context=dict(_resolved_source_context),
         adata_source=_source_selection,
+        supervisor_handoff_callback=_handoff_callback,
+        handoff_attempt_id=_new_handoff_attempt_id(),
     )
 
     if loop_context.pending_dispatch.get("status") == "pending_dispatch":

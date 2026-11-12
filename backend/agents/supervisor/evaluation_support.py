@@ -85,6 +85,8 @@ async def evaluate_step(
         step_number=step.step_number,
         step_type=step.step_type,
         timestamp=step.timestamp,
+        analysis_step_id=str(getattr(step, "id", "") or "") or None,
+        execution_id=str(getattr(step, "execution_id", "") or "") or None,
         code=step.code[-2000:] if step.code else None,
         code_output=step.code_output[-2000:] if step.code_output else None,
         code_error=compact_traceback(step.code_error, max_chars=1200) if step.code_error else None,
@@ -442,6 +444,11 @@ def _rule_check(self, step: AnalysisStep) -> List[str]:
                     issues.append("obs_names are not unique — call adata.obs_names_make_unique()")
                 elif "InvalidIndexError" in pat.pattern:
                     issues.append("InvalidIndexError — likely caused by duplicate obs_names")
+
+    for warning in (getattr(step, "technical_warnings", None) or []):
+        issue = "Known technical warning: " + str(warning)[:300]
+        if issue not in issues:
+            issues.append(issue)
 
     # Cell-type annotation is a mandatory biological checkpoint. If the
     # annotate_clusters tool returned an error summary, surface it as a

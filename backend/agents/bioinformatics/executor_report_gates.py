@@ -111,6 +111,7 @@ async def prepare_report_attempt(context, tool_call) -> ReportAttempt | None:
             agent_reasoning=agent_reasoning,
             findings=[],
             findings_summary="REJECTED: empty findings payload",
+            round_number=int(getattr(state, "current_round", 0) or 0),
         ))
         return None
     chat_run = getattr(context, "executor_run_kind", "ordinary") == "chat"

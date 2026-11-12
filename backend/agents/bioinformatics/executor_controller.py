@@ -10,6 +10,7 @@ from . import (
     executor_registration,
     executor_report,
     executor_report_gates,
+    executor_recall,
 )
 
 
@@ -28,6 +29,7 @@ async def run_autonomous_analysis(
     settlement_scope_id=None,
     run_kind=None,
     supplementary_request_id=None,
+    supervisor_handoff_callback=None,
     *,
     bindings,
 ):
@@ -44,6 +46,7 @@ async def run_autonomous_analysis(
     )
 
     executor_loop.bind_facade(bindings.facade)
+    executor_recall.bind_facade(bindings.facade)
     executor_collaboration.bind_facade(bindings.facade)
     executor_auxiliary.bind_facade(bindings.facade)
     executor_execute.bind_facade(bindings.facade)
@@ -80,6 +83,7 @@ async def run_autonomous_analysis(
             settlement_scope_id=settlement_scope_id,
             run_kind=effective_run_kind,
             supplementary_request_id=supplementary_request_id,
+            supervisor_handoff_callback=supervisor_handoff_callback,
         )
         return await executor_loop.run_turn_loop(context)
     except Exception as exc:
