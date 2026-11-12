@@ -6,6 +6,14 @@ import time
 
 from ...utils.llm_client import UpstreamExhaustedError
 from ...agents.literature.research import literature_technical_failure
+from ...services.gate_decisions import (
+    apply_annotation_confirmation,
+    begin_gate_context,
+    ensure_gate_context,
+    gate_context,
+    gate_decision_id,
+    mark_gate_context,
+)
 
 #: What the model reads when a restored session resumes into this tool call.
 #: The call it made has no result yet -- the user is looking at the dialog --
@@ -22,7 +30,7 @@ _ANNOTATION_RESUME_NOTE = (
 )
 
 
-async def _capture_annotation_snapshot(self, state) -> None:
+async def _capture_annotation_snapshot(self, state):
     """The restore point for the cell annotation decision. Never raises.
 
     Part B spec 1: this is the earliest decision an analysis makes and every
@@ -35,6 +43,14 @@ async def _capture_annotation_snapshot(self, state) -> None:
     from backend.constants import GATE_ANNOTATION_CONFIRMATION
     from backend.services.round_snapshots.writer import capture_decision_snapshot
 
+    context = ensure_gate_context(
+        state,
+        "annotation",
+        round_number=state.current_round,
+        stage=str(getattr(state.analysis_phase, "value", "") or ""),
+    )
+    instance_id = context.get("instance_id")
+
     pending = getattr(
         getattr(self, "bioinformatics_agent", None), "pending_tool_checkpoint", None,
     )
@@ -45,13 +61,20 @@ async def _capture_annotation_snapshot(self, state) -> None:
                 "pre_annotation_confirmation", result_text=_ANNOTATION_RESUME_NOTE,
             )
 
-    await capture_decision_snapshot(
+    captured = await capture_decision_snapshot(
         self,
         state,
         gate=GATE_ANNOTATION_CONFIRMATION,
         workflow_state=getattr(self, "_current_graph_state", None),
         prepare=prepare,
     )
+    mark_gate_context(
+        state,
+        "annotation",
+        instance_id=instance_id,
+        snapshot_id=captured if isinstance(captured, str) else None,
+    )
+    return captured
 
 
 def bind_facade(facade) -> None:
@@ -442,6 +465,15 @@ async def review_and_confirm_annotations(
         original_status = state.status
         while True:
             self._annotation_event.clear()
+            # A fresh publication is a fresh decision instance.  The capture
+            # below ensures/reuses this same context and never replaces it
+            # after an await.
+            begin_gate_context(
+                state,
+                "annotation",
+                round_number=state.current_round,
+                stage=str(getattr(state.analysis_phase, "value", "") or ""),
+            )
 
             await self._send_message(
                 "annotation_confirmation",
@@ -469,9 +501,14 @@ async def review_and_confirm_annotations(
             if not signaled:
                 # Auto-skip: accept PI annotations as-is, mark as confirmed
                 if state.annotation_state:
-                    state.annotation_state.confirmed = True
-                    state.annotation_state.pending = False
-                    state.annotation_record = build_annotation_record(state, auto_confirmed=True)
+                    apply_annotation_confirmation(
+                        state,
+                        [],
+                        actor="timer",
+                        decision_id=gate_decision_id(
+                            state, "annotation", "timer",
+                        ),
+                    )
                 state.status = original_status
                 await self._send_state_sync(state, "annotation_auto_skipped")
                 break

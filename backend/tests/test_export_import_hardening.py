@@ -42,6 +42,36 @@ def _session_json(session_id: str, **overrides) -> dict:
     return state.model_dump(mode="json")
 
 
+def test_results_only_scrub_keeps_gate_decision_records_and_context():
+    from backend.models.schemas import AnalysisState
+    from backend.services.adata_checkpoints import scrub_runtime_dependent_state
+    from backend.services.gate_decisions import (
+        begin_gate_context,
+        gate_decision_id,
+        record_gate_decision,
+    )
+
+    state = AnalysisState(id="gate-export", user_id="owner")
+    begin_gate_context(
+        state, "annotation", round_number=1, stage="exploration",
+        snapshot_id="snap-export",
+    )
+    record = record_gate_decision(
+        state,
+        gate="annotation",
+        actor="user",
+        action={"overrides": ["0"]},
+        decision_id=gate_decision_id(state, "annotation"),
+    )
+    payload = state.model_dump(mode="json")
+    scrubbed = scrub_runtime_dependent_state(payload)
+    assert scrubbed["gate_decision_records"][0]["id"] == record.id
+    assert scrubbed["pending_gate_context"]["annotation"]["snapshot_id"] == "snap-export"
+    restored = AnalysisState.model_validate(scrubbed)
+    assert restored.gate_decision_records[0].action == {"overrides": ["0"]}
+    assert "decision_ids" in restored.pending_gate_context["annotation"]
+
+
 def _build_archive(
     path: Path,
     session_id: str,
@@ -669,6 +699,59 @@ class TestFailedImportLeavesNothingListable:
 
 
 class TestExportProducesImportableArchives:
+    def test_gate_audit_survives_both_real_archive_modes(self, tmp_path):
+        import shutil
+
+        from backend.config import get_session_dir, get_session_metadata_path
+        from backend.models.schemas import AnalysisState, DirectionSelectionRecord
+        from backend.routes.export_import import _build_session_tar, _import_tar_gz
+        from backend.services.gate_decisions import (
+            begin_gate_context,
+            gate_decision_id,
+            record_gate_decision,
+        )
+
+        for include_runtime in (False, True):
+            session_id = str(uuid.uuid4())
+            get_session_dir(session_id).mkdir(parents=True, exist_ok=True)
+            state = AnalysisState(
+                id=session_id, name="gate export", user_id="owner",
+                current_round=1,
+            )
+            begin_gate_context(
+                state, "direction", round_number=1, stage="exploration",
+                snapshot_id="snap-export",
+            )
+            record = record_gate_decision(
+                state,
+                gate="direction",
+                actor="user",
+                action={"selections": [{"direction": "A", "notes": ""}]},
+                decision_id=gate_decision_id(state, "direction"),
+            )
+            state.direction_selection_records = [DirectionSelectionRecord(
+                round_number=1, phase="exploration", event_type="select",
+                decision_id=record.id,
+            )]
+            get_session_metadata_path(session_id).write_text(
+                json.dumps(state.model_dump(mode="json")), encoding="utf-8",
+            )
+            archive = tmp_path / f"gate-{include_runtime}.tar.gz"
+            _build_session_tar(
+                str(archive), session_id, include_runtime=include_runtime,
+            )
+            shutil.rmtree(get_session_dir(session_id))
+
+            imported = _import_tar_gz(str(archive), user_id="owner")
+            assert imported.gate_decision_records[0].id == record.id
+            assert imported.gate_decision_records[0].action == {
+                "selections": [{"direction": "A", "notes": ""}],
+            }
+            assert imported.pending_gate_context["direction"]["snapshot_id"] == (
+                "snap-export"
+            )
+            assert imported.direction_selection_records[0].decision_id == record.id
+
     def test_symlinks_and_hardlinks_become_regular_members(self, tmp_path):
         """Import rejects every link member, so export must not emit one."""
         from backend.config import get_session_workspace

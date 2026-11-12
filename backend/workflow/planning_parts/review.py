@@ -2,6 +2,13 @@
 from __future__ import annotations
 
 import uuid
+from ...services.gate_decisions import (
+    ensure_gate_context,
+    gate_context,
+    gate_decision_id,
+    mark_gate_context,
+    record_gate_decision,
+)
 from ..helpers import WorkflowTerminatedError
 
 
@@ -43,6 +50,42 @@ async def _report_direction_coverage_gaps(self, analysis_state) -> None:
         AgentType.PI,
     )
 
+def _record_plan_gate_decision(analysis_state, *, applied: bool):
+    """Record the consumed terminal review action for this gate instance.
+
+    Direct ``_approve_plan`` calls without a review context do not invent an
+    event.  A Stop & Summarize record written by the lifecycle route is the
+    authority for that instance and is never rewritten by approval.
+    """
+    context = gate_context(analysis_state, "plan_review")
+    if context.get("stop_recorded"):
+        return None
+    actor = context.get("pending_actor")
+    action = context.get("pending_action")
+    if actor not in ("user", "timer", "co_pi") or not isinstance(action, dict):
+        return None
+    payload = dict(action)
+    if not applied:
+        payload["applied"] = False
+    record = record_gate_decision(
+        analysis_state,
+        gate="plan_review",
+        actor=actor,
+        action=payload,
+        round_number=context.get("round_number", analysis_state.current_round),
+        stage=str(context.get("stage") or ""),
+        decision_id=gate_decision_id(analysis_state, "plan_review", "terminal"),
+    )
+    mark_gate_context(
+        analysis_state,
+        "plan_review",
+        pending_actor=None,
+        pending_action=None,
+        terminal_recorded=True,
+    )
+    return record
+
+
 async def _approve_plan(
     self,
     state: WorkflowState,
@@ -78,6 +121,7 @@ async def _approve_plan(
             AgentType.PI,
         )
         self._set_status(analysis_state, TaskStatus.RUNNING)
+        _record_plan_gate_decision(analysis_state, applied=False)
         await self._send_state_sync(analysis_state, "plan_scope_validation_failed")
         return False
 
@@ -99,6 +143,7 @@ async def _approve_plan(
     record_plan_figure_inheritance(analysis_state, plan)
     analysis_state.current_plan = plan
     self._set_status(analysis_state, TaskStatus.RUNNING)
+    _record_plan_gate_decision(analysis_state, applied=True)
     await self._send_state_sync(analysis_state, "plan_approved")
     await self._send_message("plan_approved", {
         "plan_id": plan.id,
@@ -167,6 +212,14 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
     dialogue_html = self._build_plan_dialogue_html(
         analysis_state.plan_dialogue_history
     )
+    ensure_gate_context(
+        analysis_state,
+        "plan_review",
+        round_number=analysis_state.current_round,
+        stage=str(state.get("planning_stage", "full") or ""),
+        plan_id=str(getattr(plan, "id", "") or ""),
+        fresh_on_terminal=True,
+    )
     while True:
         # Set plan status and notify frontend
         plan.status = "user_reviewing"
@@ -197,6 +250,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         prev_action = self._plan_review_action
         self._plan_review_event.clear()
         self._plan_review_action = None
+        injected_by_timer = False
         if not prev_action:
             wait_seconds = resolve_plan_review_wait(analysis_state)
             signaled = await wait_with_skip_time(
@@ -209,6 +263,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 # Auto-skip on timeout regardless of auto_approve_plans,
                 # since the user chose a finite wait via round_wait_seconds
                 # or plan_review_wait_seconds — same semantics as round-wait.
+                injected_by_timer = True
                 self._plan_review_action = {"action": "skip", "user_input": ""}
             action = self._plan_review_action or {}
         else:
@@ -224,10 +279,22 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         user_input = action.get("user_input", "")
 
         if action_type == "approve":
+            mark_gate_context(
+                analysis_state,
+                "plan_review",
+                pending_actor="user",
+                pending_action={"action": "approve"},
+            )
             await approve_reviewed_plan("approved")
             break
 
         elif action_type == "skip":
+            mark_gate_context(
+                analysis_state,
+                "plan_review",
+                pending_actor="timer" if injected_by_timer else "user",
+                pending_action={"action": "skip"},
+            )
             await approve_reviewed_plan("skipped")
             break
 
@@ -262,6 +329,15 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
 
             if pi_judgment["action"] == "proceed_to_execution":
                 state["user_plan_feedback"] = None
+                mark_gate_context(
+                    analysis_state,
+                    "plan_review",
+                    pending_actor="user",
+                    pending_action={
+                        "action": "modify",
+                        "outcome": "proceed",
+                    },
+                )
                 await approve_reviewed_plan("approved_after_clarification")
                 break
 

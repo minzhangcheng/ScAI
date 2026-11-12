@@ -80,7 +80,26 @@ async def test_the_fork_survives_losing_the_source_and_the_snapshot(captured):
     from backend.services.session_store import load_session_from_disk
     from backend.utils.sandbox import _integrity_dir, _verify_pkl_integrity
 
-    source, snapshot = await captured()
+    from backend.services.gate_decisions import (
+        begin_gate_context,
+        gate_decision_id,
+        record_gate_decision,
+    )
+
+    def _seed_gate_fields(state):
+        begin_gate_context(
+            state, "round_acceptance", round_number=3,
+            stage="innovation", snapshot_id="source-snapshot",
+        )
+        record_gate_decision(
+            state,
+            gate="round_acceptance",
+            actor="user",
+            action={"action": "continue", "has_input": False},
+            decision_id=gate_decision_id(state, "round_acceptance"),
+        )
+
+    source, snapshot = await captured(prepare_state=_seed_gate_fields)
     new_id = await restore_snapshot_into_new_session(
         source_session_id=source, snapshot=snapshot, user_id=OWNER,
     )
@@ -90,6 +109,12 @@ async def test_the_fork_survives_losing_the_source_and_the_snapshot(captured):
 
     restored = load_session_from_disk(new_id)
     assert restored is not None and restored.id == new_id
+    assert restored.gate_decision_records[0].action == {
+        "action": "continue", "has_input": False,
+    }
+    assert restored.pending_gate_context["round_acceptance"]["snapshot_id"] == (
+        "source-snapshot"
+    )
     states = get_session_states(new_id)
     assert _verify_pkl_integrity(states / f"{new_id}_session.pkl", _integrity_dir(new_id))
     assert (get_session_dir(new_id) / "workspace" / "table.csv").is_file()

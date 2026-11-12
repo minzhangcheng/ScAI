@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.2` — Records gate decisions and report actors in the orchestration
+  layer.
+
 - `0.65.1` — Allows dependency image builds from the current revisions.
 
 ## 0.64.x — (2026-10-10 onward)

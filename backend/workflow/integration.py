@@ -9,6 +9,7 @@ import logging
 from typing import List
 
 from ..models.schemas import AnalysisPhase, TaskStatus, RoundResult, AgentType
+from ..services.gate_decisions import begin_gate_context
 from ..utils.direction_payload import merge_unpursued_candidates
 from ..models.schema_parts.round_report import RoundReportBlock, RoundReportChapter
 from .helpers import build_integration_gate_payload
@@ -309,6 +310,26 @@ class IntegrationMixin:
             return {**state, "analysis_state": analysis_state,
                     "integration_next": "stop", "should_continue": False}
 
+        return await self._publish_integration_gate(
+            state, analysis_state, scored_candidates, literature_evidence,
+            no_wait=no_wait,
+        )
+
+    async def _publish_integration_gate(
+        self, state, analysis_state, scored_candidates, literature_evidence,
+        *, no_wait: bool,
+    ):
+        """Publish the integration gate after establishing its durable instance."""
+        session_id = self.session_id
+        # This publication is a gate presentation of its own; it does not run
+        # through _pi_synthesis. Establish the instance before status/message so
+        # a route that answers during publication joins the same instance.
+        begin_gate_context(
+            analysis_state,
+            "integration",
+            round_number=analysis_state.current_round,
+            stage="integration",
+        )
         analysis_state.integration_gate_candidates = scored_candidates
         analysis_state.integration_gate_literature_evidence = list(literature_evidence or [])
         self._continue_event.clear()

@@ -1,7 +1,112 @@
 """Lifecycle run resume action owners."""
 from __future__ import annotations
 
+from backend.constants import CONTINUE_SIGNAL, PI_DECIDE_SIGNAL
 from backend.models.schemas import TaskStatus
+from backend.services.gate_decisions import (
+    copy_restored_gate_snapshot,
+    ensure_gate_context,
+    gate_context,
+    gate_decision_id,
+    gate_kind_for_wait_gate,
+    mark_gate_context,
+    record_gate_decision,
+)
+from backend.services.round_snapshots.gates import round_boundary_gate
+
+
+def _boundary_stage(state, gate_kind: str) -> str:
+    if gate_kind == "direction":
+        return "exploration"
+    if gate_kind == "integration":
+        return "integration"
+    return str(getattr(state.analysis_phase, "value", "") or "")
+
+
+def _has_pending_input(state) -> bool:
+    text = str(getattr(state, "pending_human_input", "") or "").strip()
+    return bool(
+        (text and text not in (CONTINUE_SIGNAL, PI_DECIDE_SIGNAL))
+        or getattr(state, "pending_uploaded_files", None)
+    )
+
+
+def _record_stop_decision(state, gate_kind: str, action: dict) -> None:
+    if gate_kind == "plan_review":
+        existing = gate_context(state, "plan_review")
+        stage = str(existing.get("stage") or "") if existing else ""
+        plan = getattr(state, "current_plan", None)
+        plan_id = (
+            existing.get("plan_id")
+            if existing
+            else (str(getattr(plan, "id", "") or "") or None)
+        )
+    else:
+        stage = _boundary_stage(state, gate_kind)
+        plan_id = None
+    context = ensure_gate_context(
+        state,
+        gate_kind,
+        round_number=state.current_round,
+        stage=stage,
+        plan_id=plan_id,
+    )
+    copy_restored_gate_snapshot(state, gate_kind)
+    slot = "stop" if gate_kind == "annotation" else "terminal"
+    record_gate_decision(
+        state,
+        gate=gate_kind,
+        actor="user",
+        action=action,
+        round_number=context.get("round_number", state.current_round),
+        stage=str(
+            context.get("stage")
+            or _boundary_stage(state, gate_kind)
+        ),
+        decision_id=gate_decision_id(state, gate_kind, slot),
+    )
+    mark_gate_context(
+        state,
+        gate_kind,
+        stop_recorded=True,
+        terminal_recorded=True,
+        presentation_resolved=True,
+        delegated_by="user",
+    )
+
+
+def _record_restored_continuation(state) -> None:
+    gate_kind = gate_kind_for_wait_gate(
+        str(getattr(state, "restore_resume_gate", "") or "")
+    )
+    if gate_kind not in ("round_acceptance", "direction", "integration"):
+        return
+    context = ensure_gate_context(
+        state,
+        gate_kind,
+        round_number=state.current_round,
+        stage=_boundary_stage(state, gate_kind),
+    )
+    copy_restored_gate_snapshot(state, gate_kind)
+    if gate_kind in ("direction", "integration"):
+        mark_gate_context(state, gate_kind, delegated_by="user")
+    action = {"action": "continue", "has_input": _has_pending_input(state)}
+    record_gate_decision(
+        state,
+        gate=gate_kind,
+        actor="user",
+        action=action,
+        round_number=context.get("round_number", state.current_round),
+        stage=str(
+            context.get("stage")
+            or _boundary_stage(state, gate_kind)
+        ),
+        decision_id=gate_decision_id(state, gate_kind, "terminal"),
+    )
+    mark_gate_context(
+        state, gate_kind, terminal_recorded=True,
+        presentation_resolved=True,
+    )
 
 _OWNED_NAMES = frozenset({'resume_analysis', '_pause_analysis_locked', '_resume_analysis_locked', 'run_analysis', '_run_analysis_locked', 'stop_analysis', 'pause_analysis', '_stop_analysis_locked'})
 
@@ -550,6 +655,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
                     prepare_restored_semantic_action,
                 )
 
+                _record_restored_continuation(state)
                 target = prepare_restored_semantic_action(state)
                 if target is None:
                     raise HTTPException(
@@ -768,6 +874,13 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
                     state.original_max_rounds = state.max_rounds
                 state.max_rounds = state.current_round
                 state.status = TaskStatus.RUNNING
+                stop_gate = gate_kind_for_wait_gate(
+                    round_boundary_gate(state)
+                )
+                if stop_gate is not None:
+                    _record_stop_decision(
+                        state, stop_gate, {"action": "stop"},
+                    )
                 await _resume_workflow(session_id, state,
                     signal_fn=lambda w: w.signal_continue())
                 return APIResponse(success=True, message="Generating report...")
@@ -778,6 +891,13 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
                 state.original_max_rounds = state.max_rounds
             state.max_rounds = state.current_round
             state.status = TaskStatus.RUNNING
+            annotation_state = getattr(state, "annotation_state", None)
+            if annotation_state is not None and not annotation_state.confirmed:
+                _record_stop_decision(
+                    state,
+                    "annotation",
+                    {"reason": "stop_and_summarize"},
+                )
             await _resume_workflow(session_id, state,
                 signal_fn=lambda w: w.signal_annotation_confirmed())
             return APIResponse(success=True, message="Generating report...")
@@ -788,6 +908,11 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
                 state.original_max_rounds = state.max_rounds
             state.max_rounds = state.current_round
             state.status = TaskStatus.RUNNING
+            _record_stop_decision(
+                state,
+                "plan_review",
+                {"action": "skip", "reason": "stop_and_summarize"},
+            )
             await _resume_workflow(session_id, state,
                 signal_fn=lambda w: w.signal_plan_review("skip"))
             return APIResponse(success=True, message="Generating report...")

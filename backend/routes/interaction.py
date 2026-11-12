@@ -38,8 +38,18 @@ from backend.routes._helpers import (
     send_gate_action_received,
 )
 from backend.services.interaction_record_capture import (
-    get_or_open_direction_record, map_selections, build_annotation_record,
+    get_or_open_direction_record, map_selections,
     populate_direction_record_from_state, resolve_integration_gate,
+)
+from backend.services.gate_decisions import (
+    apply_annotation_confirmation,
+    begin_gate_context,
+    copy_restored_gate_snapshot,
+    ensure_gate_context,
+    gate_context,
+    gate_decision_id,
+    mark_gate_context,
+    record_gate_decision,
 )
 
 logger = logging.getLogger(__name__)
@@ -149,19 +159,27 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
             raise HTTPException(status_code=400, detail="Session is not waiting for annotation confirmation")
 
         if state.annotation_state:
+            prepared_overrides = []
             for ua in body.annotations:
-                cid = ua.get("cluster_id", "")
-                for ca in state.annotation_state.cluster_annotations:
-                    if ca.cluster_id == cid:
-                        if ua.get("user_override"):
-                            override = ua["user_override"].strip()
-                            override = _UNSAFE_PATTERN.sub('', override)
-                            ca.user_override = override[:200]
-                        ca.user_confirmed = True
-                        break
-            state.annotation_state.confirmed = True
-            state.annotation_state.pending = False
-            state.annotation_record = build_annotation_record(state, auto_confirmed=False)
+                cluster_id = ua.get("cluster_id", "")
+                entry = {"cluster_id": cluster_id}
+                matched = any(
+                    ca.cluster_id == cluster_id
+                    for ca in state.annotation_state.cluster_annotations
+                )
+                # The old route only read/sanitized an override after matching
+                # the raw cluster id; unmatched entries were ignored untouched.
+                if matched and ua.get("user_override"):
+                    override = ua["user_override"].strip()
+                    entry["user_override"] = _UNSAFE_PATTERN.sub('', override)[:200]
+                prepared_overrides.append(entry)
+            copy_restored_gate_snapshot(state, "annotation")
+            apply_annotation_confirmation(
+                state,
+                prepared_overrides,
+                actor="user",
+                decision_id=gate_decision_id(state, "annotation", "user"),
+            )
 
         async with _state_lock:
             workflow = workflows.get(session_id)
@@ -372,6 +390,41 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
         state.user_chosen_direction = body.direction
         state.pending_human_input = body.direction
 
+    gate_kind = "integration" if integration_gate else "direction"
+    ensure_gate_context(
+        state,
+        gate_kind,
+        round_number=rec.round_number,
+        stage=rec.phase,
+    )
+    copy_restored_gate_snapshot(state, gate_kind)
+    if body.let_pi_decide:
+        mark_gate_context(
+            state, gate_kind, delegated_by="user",
+            presentation_resolved=True,
+        )
+    else:
+        decision_id = rec.decision_id or uuid.uuid4().hex
+        record = record_gate_decision(
+            state,
+            gate=gate_kind,
+            actor="user",
+            action={
+                "selections": [
+                    selection.model_dump(mode="json")
+                    for selection in rec.selections
+                ],
+            },
+            round_number=rec.round_number,
+            stage=rec.phase,
+            decision_id=decision_id,
+        )
+        rec.decision_id = record.id
+        mark_gate_context(
+            state, gate_kind, terminal_recorded=True,
+            presentation_resolved=True,
+        )
+
     async with _state_lock:
         workflow = workflows.get(session_id)
     if not workflow:
@@ -440,6 +493,28 @@ async def finalize_from_integration(session_id: str, request: Request):
         # only place the fail-closed contract can still hold.
         state.final_report_requested = True
         rec = resolve_integration_gate(state, event_type="finalize")
+        ensure_gate_context(
+            state,
+            "integration",
+            round_number=rec.round_number,
+            stage=rec.phase,
+        )
+        copy_restored_gate_snapshot(state, "integration")
+        decision_id = rec.decision_id or uuid.uuid4().hex
+        record = record_gate_decision(
+            state,
+            gate="integration",
+            actor="user",
+            action={"action": "finalize"},
+            round_number=rec.round_number,
+            stage=rec.phase,
+            decision_id=decision_id,
+        )
+        rec.decision_id = record.id
+        mark_gate_context(
+            state, "integration", terminal_recorded=True,
+            presentation_resolved=True,
+        )
         async with _state_lock:
             workflow = workflows.get(session_id)
         if workflow:
@@ -520,6 +595,32 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         )
                     state.current_plan.status = "approved"
                     state.current_plan.approved_at = datetime.now()
+                context = gate_context(state, "plan_review")
+                if not context:
+                    begin_gate_context(
+                        state,
+                        "plan_review",
+                        round_number=state.current_round,
+                        stage="",
+                    )
+                    context = gate_context(state, "plan_review")
+                record_gate_decision(
+                    state,
+                    gate="plan_review",
+                    actor="user",
+                    action={"action": action},
+                    round_number=context.get(
+                        "round_number", state.current_round,
+                    ),
+                    stage=str(context.get("stage") or ""),
+                    decision_id=gate_decision_id(
+                        state, "plan_review", "terminal",
+                    ),
+                )
+                mark_gate_context(
+                    state, "plan_review", terminal_recorded=True,
+                    presentation_resolved=True,
+                )
                 await async_save_session(session_id, state)
                 await _pause_and_restart_ws(session_id, state)
                 return APIResponse(success=True, message="Plan review recorded, restarting")

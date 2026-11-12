@@ -73,6 +73,11 @@ from .schema_parts.analysis import (  # noqa: F401
     CrossModalMechanismCandidate,
     CrossModalSynthesis,
 )
+from .schema_parts.gate_decisions import (  # noqa: F401
+    GateActor,
+    GateDecisionRecord,
+    GateKind,
+)
 from .schema_parts.session import (  # noqa: F401
     AnnotationCitation,
     ClusterAnnotation,
@@ -217,6 +222,11 @@ class AnalysisState(BaseModel):
     direction_selection_records: List[DirectionSelectionRecord] = Field(default_factory=list)
     annotation_record: Optional[AnnotationRecord] = None
     annotation_supplementary_requests: List[str] = Field(default_factory=list)
+    # Durable audit trail for the five human/co-PI gates and internal
+    # correlation for the gate instance that is currently being presented.
+    # Both fields are serialized; neither is exposed through _API_KEY_MAP.
+    gate_decision_records: List[GateDecisionRecord] = Field(default_factory=list)
+    pending_gate_context: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     integration_gate_literature_evidence: List[Dict[str, Any]] = Field(default_factory=list)
     integration_reports: List[str] = Field(default_factory=list)
     final_report_requested: bool = False

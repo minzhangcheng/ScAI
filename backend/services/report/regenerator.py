@@ -23,7 +23,11 @@ from backend.utils.report_html import markdown_to_html, render_report_html
 from backend.utils.error_parsing import compact_traceback
 from backend.services.report.score_section import build_score_definitions_section_html, write_score_definitions_csv
 from backend.services.report.literature_files import render_literature_download_li
-from backend.services.report.interaction_records import render_direction_selection_history_html
+from backend.services.report.interaction_records import (
+    render_annotation_decision_history_html,
+    render_direction_selection_history_html,
+    render_gate_decision_history_html,
+)
 from backend.services.report.quality import (
     render_figure_reservation_notice_html,
     render_report_limitations_html,
@@ -522,35 +526,17 @@ def _build_appendix_from_report(report: dict, language: str, session_id: Optiona
     user_interactions = appendix.get("user_interactions", {})
     cluster_anns = user_interactions.get("cluster_annotations", [])
     dir_selections = user_interactions.get("direction_selection", [])
+    gate_decisions = user_interactions.get("gate_decisions", [])
 
-    if cluster_anns or dir_selections:
+    if cluster_anns or dir_selections or gate_decisions:
         interaction_title = "User Interaction History"
         interaction_html = f"<h3>{interaction_title}</h3>"
-
         if cluster_anns:
-            ann_title = "Cell Annotation Decisions"
-            ann_rows = ""
-            for ca in cluster_anns:
-                confirmed = "✓" if ca.get("confirmed") else "-"
-                ann_rows += (
-                    f"<tr><td>{esc(str(ca.get('cluster_id', '-')))}</td>"
-                    f"<td>{esc(ca.get('cell_type', '-'))}</td>"
-                    f"<td>{esc(ca.get('user_override', '-') or '-')}</td>"
-                    f"<td>{confirmed}</td>"
-                    f"<td>{esc(ca.get('confidence', '-'))}</td></tr>\n"
-                )
-            interaction_html += f"""
-            <h4>{ann_title}</h4>
-            <table>
-                <thead><tr><th>Cluster</th><th>Cell Type</th>
-                <th>User Override</th><th>Confirmed</th>
-                <th>Confidence</th></tr></thead>
-                <tbody>{ann_rows}</tbody>
-            </table>
-            """
-
+            interaction_html += render_annotation_decision_history_html(cluster_anns)
         if dir_selections:
             interaction_html += render_direction_selection_history_html(dir_selections)
+        if gate_decisions:
+            interaction_html += render_gate_decision_history_html(gate_decisions)
 
     # 7. Related Reports & Downloads
     from .download_section import render_related_reports_downloads_html
