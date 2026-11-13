@@ -272,6 +272,8 @@ export interface EscalationQuestion {
 export interface EscalationRequest {
   id: string
   context?: 'gate' | 'batch_review' | 'mid_batch'
+  subcontext?: string
+  publicationReady?: boolean
   gate: string | null
   gateInstanceId: string | null
   dispatchId?: string | null
@@ -304,6 +306,11 @@ export interface ResearchMandate {
   reservedDecisions: string[]
   autonomy: 'legacy' | 'manual' | 'tiered'
   softEscalationTimeoutSeconds: number
+  budget?: {
+    maxAdditionalCycles: number
+    maxDirectionRounds: number | null
+    maxWallClockMinutes: number | null
+  }
   cohortAuthorization?: {
     allowedExcludedSamples: string[]
     allowedExcludedGroups: string[]
@@ -383,6 +390,7 @@ export interface Session {
   roundLoopPublic?: RoundLoopPublic
   batchSummaries?: BatchSummary[]
   batchReviewPublic?: BatchReviewPublic | null
+  midBatchPublic?: MidBatchPublic | null
   currentPlan?: CurrentPlanSummary | null
   unifiedReviewHistory?: UnifiedReviewHistoryEntry[]
 }
@@ -407,6 +415,22 @@ export interface BatchReviewPublic {
   stage: string
   status: string
   questionRevision: number
+  question: EscalationQuestion
+  followupQuestion?: string | null
+  deadlineAt?: string | null
+}
+
+export interface MidBatchPublic {
+  ready: boolean
+  escalationId: string
+  parkId: string
+  dispatchId: string
+  roundNumber: number
+  stage: string
+  status: string
+  parkStatus: string
+  questionRevision: number
+  questionDigest: string
   question: EscalationQuestion
   followupQuestion?: string | null
   deadlineAt?: string | null

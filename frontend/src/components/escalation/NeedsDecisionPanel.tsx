@@ -38,7 +38,13 @@ export function NeedsDecisionPanel({
   }, [escalation?.id, escalation?.deadlineAt])
   if (!escalation) return null
   const isBatchReview = escalation.context === 'batch_review'
+  const isMidBatch = escalation.context === 'mid_batch'
+  const isHostQuestion = escalation.context === 'gate'
+    && ['run_budget', 'integration_conclusion_readiness'].includes(
+      escalation.subcontext || '',
+    )
   const batch = session?.batchReviewPublic
+  const midBatch = session?.midBatchPublic
   const ready = isBatchReview
     ? Boolean(
         batch?.ready
@@ -46,11 +52,21 @@ export function NeedsDecisionPanel({
         && batch.dispatchId === escalation.dispatchId
         && batch.reviewId === escalation.reviewId
       )
-    : Boolean(
-        session?.gateProtocol?.ready
-        && session.gateProtocol.gate === escalation.gate
-        && session.gateProtocol.instanceId === escalation.gateInstanceId
-      )
+    : isMidBatch
+      ? Boolean(
+          midBatch?.ready
+          && midBatch.escalationId === escalation.id
+          && midBatch.dispatchId === escalation.dispatchId
+          && midBatch.questionRevision === escalation.questionRevision
+          && midBatch.status === 'open'
+        )
+      : isHostQuestion
+        ? escalation.status === 'open' && escalation.publicationReady === true
+        : Boolean(
+            session?.gateProtocol?.ready
+            && session.gateProtocol.gate === escalation.gate
+            && session.gateProtocol.instanceId === escalation.gateInstanceId
+          )
   if (!ready) return null
   const zh = language === 'zh'
   const paused = session?.status === 'paused'
@@ -95,7 +111,7 @@ export function NeedsDecisionPanel({
         <div role="alert" className="text-xs text-red-600">{error}</div>
       )}
       <div className="flex flex-wrap gap-2">
-        {!isBatchReview && (
+        {!isBatchReview && !isMidBatch && !isHostQuestion && (
           <button
             className="rounded-lg bg-amber-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50"
             onClick={() => escalation.gate && onReview(escalation.gate)}

@@ -99,6 +99,58 @@ def bind_facade(facade) -> None:
     )
 
 
+def _annotation_review_clusters(annotation) -> list:
+    """Complete structurally bounded cluster material for independent review."""
+    return [
+        {
+            "cluster_id": str(getattr(cluster, "cluster_id", "") or ""),
+            "cell_type": str(getattr(cluster, "cell_type", "") or ""),
+            "subtypes": list(getattr(cluster, "subtypes", None) or [])[:12],
+            "confidence": str(getattr(cluster, "confidence", "") or ""),
+            "user_override": getattr(cluster, "user_override", None),
+            "key_markers": list(
+                getattr(cluster, "key_markers", None) or []
+            )[:40],
+            "evidence": str(getattr(cluster, "evidence", "") or "")[:1200],
+            "alternative_cell_types": list(
+                getattr(cluster, "alternative_cell_types", None) or []
+            )[:12],
+            "low_confidence_reason": str(
+                getattr(cluster, "low_confidence_reason", "") or ""
+            )[:800],
+            "citations": [
+                {
+                    "title": str(getattr(citation, "title", "") or "")[:300],
+                    "pmid": str(getattr(citation, "pmid", "") or ""),
+                    "url": str(getattr(citation, "url", "") or "")[:500],
+                }
+                for citation in (getattr(cluster, "citations", None) or [])[:6]
+            ],
+            "citation_status": str(
+                getattr(cluster, "citation_status", "") or ""
+            ),
+            "requires_reclustering": bool(
+                getattr(cluster, "requires_reclustering", False)
+            ),
+            "reclustering_reason": str(
+                getattr(cluster, "reclustering_reason", "") or ""
+            )[:800],
+        }
+        for cluster in (
+            getattr(annotation, "cluster_annotations", None) or []
+        )
+    ]
+
+
+def _annotation_review_owner_cursor(state, validated) -> dict:
+    annotation = getattr(state, "annotation_state", None)
+    return {
+        "validated": validated,
+        "annotation_source": getattr(annotation, "annotation_source", None),
+        "clusters": _annotation_review_clusters(annotation),
+    }
+
+
 async def _annotation_gate_action(self, state):
     """Return the next nonlegacy annotation action for this presentation."""
     context = gate_context(state, "annotation")
@@ -134,13 +186,141 @@ async def _annotation_gate_action(self, state):
         except GateActionError:
             validated = None
         if validated is not None:
+            review = None
+            # Capture the prospective policy boundary even while disabled. The
+            # service returns None and calls no provider for a disabled capture.
+            if validated is not None:
+                from backend.models.schema_parts.gate_decisions import (
+                    EscalationOption,
+                )
+                from backend.services.independent_review import (
+                    ledger_summary, review_decision, review_is_agreement,
+                    review_question,
+                )
+
+                annotation = getattr(state, "annotation_state", None)
+                # Every cluster is represented. Fields are bounded per item,
+                # not by silently dropping affected clusters; the reviewer
+                # service fails closed if the complete valid payload cannot
+                # fit its bounded input.
+                clusters = _annotation_review_clusters(annotation)
+                review = await review_decision(
+                    self,
+                    state,
+                    kind="annotation",
+                    proposal={
+                        "action": dict(validated),
+                        "rationale": decision.rationale,
+                    },
+                    rationale=decision.rationale,
+                    gate="annotation",
+                    gate_instance_id=instance_id,
+                    round_number=int(state.current_round or 0),
+                    stage=str(getattr(state.analysis_phase, "value", "") or ""),
+                    mandate=gate_ctx.get("mandate"),
+                    source_record_ids=[
+                        str(
+                            (getattr(annotation, "annotation_source", None) or {}).get(
+                                "partition_digest", ""
+                            )
+                        )
+                    ],
+                    ledger_summary=ledger_summary(state),
+                    extra={
+                        "annotation_source": getattr(
+                            annotation, "annotation_source", None,
+                        ),
+                        "annotation_clusters": clusters,
+                    },
+                    owner_cursor={
+                        "validated": validated,
+                        "annotation_source": getattr(
+                            annotation, "annotation_source", None,
+                        ),
+                        "clusters": clusters,
+                    },
+                )
+                if review is not None and not review_is_agreement(review):
+                    if validated["action"] == "supplementary":
+                        proposed = {
+                            "action": "supplementary",
+                            "request_text": validated["request_text"],
+                        }
+                        alternate_text = (
+                            "Address the reviewer's issues before confirming: "
+                            + "; ".join(list(review.issues or [])[:6])
+                        ).strip()
+                    else:
+                        proposed = {"action": "confirm", "overrides": []}
+                        alternate_text = (
+                            "Request annotation changes before confirming: "
+                            + "; ".join(list(review.issues or [])[:6])
+                        ).strip()
+                    question = review_question(
+                        text=(
+                            "The independent reviewer did not agree with the "
+                            "co-PI's annotation decision. How should the "
+                            "annotation gate proceed?"
+                        ),
+                        options=[
+                            EscalationOption(
+                                label="Apply the co-PI annotation decision",
+                                description=(
+                                    "Use the co-PI proposal recorded in this "
+                                    "question."
+                                ),
+                                action=proposed,
+                            ),
+                            EscalationOption(
+                                label="Request annotation changes",
+                                description=(
+                                    "Ask for a bounded annotation revision "
+                                    "before confirmation."
+                                ),
+                                action={
+                                    "action": "supplementary",
+                                    "request_text": alternate_text[:2000],
+                                },
+                            ),
+                        ],
+                        record=review,
+                        impact=(
+                            "Confirming fixes the labels used downstream; a "
+                            "change request delays the gate."
+                        ),
+                    )
+                    from backend.services.escalations import (
+                        escalation_from_question,
+                    )
+
+                    reviewer_row = escalation_from_question(
+                        state, "annotation", question,
+                        mandate=gate_ctx.get("mandate"), context=gate_ctx,
+                        proposed_category=decision.proposed_category,
+                    )
+                    if reviewer_row is None:
+                        raise RuntimeError(
+                            "The reviewer annotation question has no legal "
+                            "user action."
+                        )
+                    reviewer_row.result_summary = {
+                        **(reviewer_row.result_summary or {}),
+                        "independent_review_id": review.id,
+                        "reviewer_verdict": review.outcome,
+                    }
+                    review.escalation_id = reviewer_row.id
+                    return {"kind": "escalation", "row": reviewer_row}
             if validated["action"] == "accept_pi_labels":
-                return {"kind": "auto_accept", "decision": decision}
+                return {
+                    "kind": "auto_accept", "decision": decision,
+                    "review": review,
+                }
             if validated["action"] == "supplementary":
                 return {
                     "kind": "supplementary",
                     "validated": validated,
                     "decision": decision,
+                    "review": review,
                 }
     row = escalation_for_decision(
         state, "annotation", gate_ctx, decision,
@@ -758,6 +938,22 @@ async def review_and_confirm_annotations(
                         )
                     ):
                         continue
+                    review = nonlegacy_action.get("review")
+                    if review is not None:
+                        from backend.services.independent_review import (
+                            validate_review_for_application,
+                        )
+
+                        await validate_review_for_application(
+                            self, state, review,
+                            owner_cursor=_annotation_review_owner_cursor(
+                                state, nonlegacy_action["validated"],
+                            ),
+                            gate="annotation",
+                            gate_instance_id=gate_context(
+                                state, "annotation",
+                            ).get("instance_id"),
+                        )
                     decision_id = gate_decision_id(
                         state, "annotation", "co_pi",
                     )
@@ -770,6 +966,19 @@ async def review_and_confirm_annotations(
                             rationale=nonlegacy_action["decision"].rationale,
                             effective_context=gate_context(state, "annotation"),
                         )
+                        review = nonlegacy_action.get("review")
+                        if review is not None:
+                            from backend.services.independent_review import (
+                                attach_review_to_gate_record,
+                            )
+                            attach_review_to_gate_record(
+                                state, result.record, review.id,
+                                review.outcome,
+                                gate="annotation",
+                                gate_instance_id=gate_context(
+                                    state, "annotation",
+                                ).get("instance_id"),
+                            )
                         state.status = original_status
                         await self._send_state_sync(
                             state, "annotation_co_pi_decided",
@@ -792,6 +1001,22 @@ async def review_and_confirm_annotations(
                         )
                     ):
                         continue
+                    review = nonlegacy_action.get("review")
+                    if review is not None:
+                        from backend.services.independent_review import (
+                            validate_review_for_application,
+                        )
+
+                        await validate_review_for_application(
+                            self, state, review,
+                            owner_cursor=_annotation_review_owner_cursor(
+                                state, nonlegacy_action["validated"],
+                            ),
+                            gate="annotation",
+                            gate_instance_id=gate_context(
+                                state, "annotation",
+                            ).get("instance_id"),
+                        )
                     transaction = StateTransaction(state)
                     try:
                         result = apply_gate_action(
@@ -801,6 +1026,19 @@ async def review_and_confirm_annotations(
                             rationale=nonlegacy_action["decision"].rationale,
                             effective_context=gate_context(state, "annotation"),
                         )
+                        review = nonlegacy_action.get("review")
+                        if review is not None:
+                            from backend.services.independent_review import (
+                                attach_review_to_gate_record,
+                            )
+                            attach_review_to_gate_record(
+                                state, result.record, review.id,
+                                review.outcome,
+                                gate="annotation",
+                                gate_instance_id=gate_context(
+                                    state, "annotation",
+                                ).get("instance_id"),
+                            )
                         await self._send_state_sync(
                             state, "annotation_supplementary_queued",
                             raise_on_save_error=True,
@@ -862,16 +1100,58 @@ async def review_and_confirm_annotations(
                 if not resume_parked:
                     await _capture_annotation_snapshot(self, state)
                 if mode == "legacy":
-                    signaled = await wait_with_skip_time(
-                        self._annotation_event,
-                        state.round_wait_seconds,
-                        self.session_id,
-                        "annotation_confirmation",
+                    from ...services.run_budget import (
+                        park as budget_park, resume as budget_resume,
                     )
+
+                    annotation_wait_owner = str(
+                        gate_context(state, "annotation").get("instance_id")
+                        or state.current_round
+                    )
+                    budget_park(
+                        state, "native_gate",
+                        f"annotation:{annotation_wait_owner}",
+                    )
+                    try:
+                        signaled = await wait_with_skip_time(
+                            self._annotation_event,
+                            state.round_wait_seconds,
+                            self.session_id,
+                            "annotation_confirmation",
+                        )
+                    finally:
+                        budget_resume(
+                            state, "native_gate",
+                            f"annotation:{annotation_wait_owner}",
+                        )
                 else:
-                    outcome = await wait_for_escalation_or_pause(
-                        self, self._annotation_event, state, row,
+                    from ...services.run_budget import (
+                        park as budget_park, resume as budget_resume,
                     )
+
+                    annotation_wait_owner = str(
+                        gate_context(state, "annotation").get("instance_id")
+                        or getattr(row, "id", "")
+                    )
+                    budget_park(
+                        state, "native_gate",
+                        f"annotation:{annotation_wait_owner}",
+                    )
+                    if row is not None:
+                        budget_park(state, "escalation", str(row.id))
+                    try:
+                        outcome = await wait_for_escalation_or_pause(
+                            self, self._annotation_event, state, row,
+                        )
+                    finally:
+                        budget_resume(
+                            state, "native_gate",
+                            f"annotation:{annotation_wait_owner}",
+                        )
+                        if row is not None:
+                            budget_resume(
+                                state, "escalation", str(row.id),
+                            )
                     if outcome == "paused":
                         await self._pause_event.wait()
                         rearm_paused_timer(row)

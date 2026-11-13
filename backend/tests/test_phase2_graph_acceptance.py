@@ -689,7 +689,7 @@ def _add_stage1_annotation(state):
 
 
 @pytest.mark.asyncio
-async def test_stage1_end_analysis_continues_stage2_in_same_round():
+async def test_stage1_end_analysis_continues_stage2_in_same_round(monkeypatch):
     from backend.models.schemas import RoundResult
     from backend.workflow.synthesis_parts.phases import (
         _apply_text_synthesis_continuation,
@@ -753,6 +753,21 @@ async def test_stage1_end_analysis_continues_stage2_in_same_round():
             "_planning_dialogue": stop_planning,
         },
     )
+    # Phase 4 persists the disabled-review setting snapshot against the live
+    # session owner, even when Supervisor is not enabled.
+    from backend.state import sessions
+    from backend.services import session_store
+    monkeypatch.setitem(sessions, state.id, state)
+    async def save_owner(session_id, current, *, force=False):
+        assert session_id == state.id
+        return await harness._persist(current, force=force)
+    monkeypatch.setattr(session_store, "async_save_session", save_owner)
+    async def publish_owner(current, *, force=False):
+        # Match the application state callback: graph checkpoints may produce
+        # a new state object, which becomes current before review starts.
+        monkeypatch.setitem(sessions, current.id, current)
+        return await harness._persist(current, force=force)
+    harness.wf.state_callback = publish_owner
     result = await harness.run(state)
     final = result["analysis_state"]
 

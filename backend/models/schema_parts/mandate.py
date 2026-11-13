@@ -17,11 +17,28 @@ class RedLine(BaseModel):
 
 
 class RunBudget(BaseModel):
-    """Fields only in Phase 1; Phase 4 consumes them."""
+    """The one user-owned run-budget configuration."""
 
     max_additional_cycles: int = 3
     max_direction_rounds: Optional[int] = None
     max_wall_clock_minutes: Optional[int] = None
+
+
+class RunBudgetUsage(BaseModel):
+    """Portable active-time accounting; parked time is not accumulated."""
+
+    accumulated_active_seconds: float = 0.0
+    active_since: Optional[datetime] = None
+    parked_reasons: dict[str, datetime] = Field(default_factory=dict)
+    last_heartbeat_at: Optional[datetime] = None
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+    clock_warnings: List[str] = Field(default_factory=list, max_length=20)
+    report_frozen_active_seconds: Optional[float] = None
+    report_frozen_at: Optional[datetime] = None
+    report_frozen_source: Optional[str] = None
+    lineage_report_snapshots: dict[str, dict] = Field(default_factory=dict)
 
 
 class CohortAuthorization(BaseModel):

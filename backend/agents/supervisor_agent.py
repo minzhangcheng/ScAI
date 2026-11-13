@@ -82,6 +82,75 @@ class SupervisorAgent(
     def _resolve_context_window(self) -> int:
         return self._provider.get_context_window("supervisor")
 
+    async def review_independent_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """One fresh, bounded review of an already-formed co-PI decision.
+
+        This intentionally does not read supervision_log, message_history, or
+        any co-PI dialogue.  It returns parsed JSON only; the caller persists the
+        durable review record and applies (or escalates) the decision.
+        """
+        self.refresh_runtime_config_if_needed()
+        self._set_llm_context()
+        system = (
+            "You are an independent reviewer of one proposed co-PI decision in "
+            "a biomedical analysis workflow. You see only the bounded current "
+            "decision payload. Do not assume the proposal is correct. Host "
+            "source_valid fields are technical record-resolution diagnostics, "
+            "not scientific truth. Return strict JSON only."
+        )
+        serialized = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(serialized) > 60_000:
+            return {
+                "outcome": "malformed",
+                "reasoning": (
+                    "The complete bounded decision payload exceeds the reviewer "
+                    "input limit; no target may be silently omitted."
+                ),
+                "issues": ["review_payload_exceeds_bounded_limit"],
+            }
+        user = (
+            "Review the proposal for internal consistency, unsupported claims, "
+            "missing limitations, and decision-level errors. Do not invent "
+            "evidence or a replacement scientific action.\n"
+            "Return: {\"outcome\":\"agree\"|\"disagree\","
+            "\"reasoning\":\"...\",\"issues\":[\"...\"]}\n\n"
+            + serialized
+        )
+        response = await self._budgeted_text_call(
+            self.llm_client.chat,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            model=self.model,
+            temperature=0.1,
+            max_tokens=1200,
+            prefer_stream=False,
+        )
+        parsed = safe_parse_json(getattr(response, "content", "") or "", default={})
+        if not isinstance(parsed, dict):
+            return {"outcome": "malformed", "reasoning": "", "issues": []}
+        outcome = str(parsed.get("outcome") or "").strip().lower()
+        if outcome not in {"agree", "disagree"}:
+            return {
+                "outcome": "malformed",
+                "reasoning": str(parsed.get("reasoning") or "")[:4000],
+                "issues": [
+                    str(item)[:1000]
+                    for item in (parsed.get("issues") or [])[:20]
+                    if str(item).strip()
+                ],
+            }
+        return {
+            "outcome": outcome,
+            "reasoning": str(parsed.get("reasoning") or "")[:4000],
+            "issues": [
+                str(item)[:1000]
+                for item in (parsed.get("issues") or [])[:20]
+                if str(item).strip()
+            ],
+        }
+
     async def _budgeted_text_call(
         self,
         method,

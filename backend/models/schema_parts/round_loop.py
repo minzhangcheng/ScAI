@@ -6,12 +6,15 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .gate_decisions import EscalationQuestion
 from .mandate import ResearchMandate
 
 
 LoopPhase = Literal["executing", "reviewing", "discussing", "closed", "stopped"]
 DispatchKind = Literal["initial", "additional"]
-DispatchState = Literal["dispatched", "executing", "completed", "failed", "cancelled"]
+DispatchState = Literal[
+    "dispatched", "executing", "parked", "completed", "failed", "cancelled",
+]
 
 
 def _utcnow_iso() -> str:
@@ -89,6 +92,8 @@ class PendingBatchReview(BaseModel):
     claim_relations: List[Dict[str, Any]] = Field(default_factory=list)
     consultation_ids: List[str] = Field(default_factory=list)
     last_consultation_id: Optional[str] = None
+    independent_review_id: Optional[str] = None
+    reviewer_verdict: Optional[str] = None
     # Incremented once whenever a newly returned model proposal is durably
     # stored. User answers and replay do not increment it.
     proposal_revision: int = 0
@@ -115,6 +120,8 @@ class ReviewContinuation(BaseModel):
     review_id: str = ""
     dispatch_id: str = ""
     round_status_decision: Dict[str, Any] = Field(default_factory=dict)
+    remaining_limitations: List[str] = Field(default_factory=list)
+    withdrawal_reason: str = ""
     pi_recommends_stop: bool = False
     resume_stage: Optional[Literal["stage2"]] = None
     consumed: bool = False
@@ -156,6 +163,24 @@ class PendingDispatchIntent(BaseModel):
     )
 
 
+class DirectionRoundAdmission(BaseModel):
+    """Durable proof that one innovation direction round was admitted."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    id: str
+    origin_lineage_id: str = "main"
+    round_number: int
+    phase: str = "innovation"
+    admitted_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+    budget_policy_digest: str = ""
+    direction_label: str = ""
+    plan_id: str = ""
+    dispatch_id: str = ""
+
+
 class BudgetExtension(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
@@ -163,7 +188,13 @@ class BudgetExtension(BaseModel):
     budget_scope: str
     round_number: int = 0
     lineage_id: str = "main"
-    extra_cycles: int = Field(ge=1, le=3)
+    extra_cycles: int = Field(default=0, ge=0, le=3)
+    extra_direction_rounds: int = Field(default=0, ge=0, le=10)
+    extra_wall_clock_minutes: int = Field(default=0, ge=0, le=1440)
+    limit_kind: Literal["cycles", "direction_rounds", "wall_clock"] = "cycles"
+    mandate_version: int = 1
+    budget_policy_digest: str = ""
+    captured_base_limit: Optional[int] = None
     escalation_id: Optional[str] = None
     review_id: Optional[str] = None
     reason: str = ""
@@ -204,6 +235,10 @@ class BatchReview(BaseModel):
     claim_relations: List[Dict[str, Any]] = Field(default_factory=list)
     ledger_warnings: List[str] = Field(default_factory=list)
     literature_consultation_id: Optional[str] = None
+    independent_review_id: Optional[str] = None
+    reviewer_verdict: Optional[str] = None
+    remaining_limitations: List[str] = Field(default_factory=list)
+    withdrawal_reason: str = ""
     escalation_id: Optional[str] = None
     mandate_snapshot: ResearchMandate = Field(default_factory=ResearchMandate)
     mandate_version: int = 1
@@ -216,6 +251,47 @@ class BatchReview(BaseModel):
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
+
+
+class MidBatchPark(BaseModel):
+    """A durable executor park with an exact transcript/runtime binding."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    id: str
+    park_key: str
+    dispatch_id: str
+    round_number: int
+    stage: str = ""
+    lineage_id: str = "main"
+    question: EscalationQuestion
+    question_revision: int = 1
+    question_digest: str = ""
+    escalation_id: Optional[str] = None
+    checkpoint_name: str = ""
+    plan_id: str = ""
+    plan_version: str = ""
+    runtime_identity: Dict[str, Any] = Field(default_factory=dict)
+    answer_checkpoint_name: Optional[str] = None
+    checkpoint_answer_digest: Optional[str] = None
+    step_count: int = 0
+    tool_call_id: str = ""
+    executed_tool_ids: List[str] = Field(default_factory=list)
+    status: Literal[
+        "pending", "answering", "answered", "consumed", "cancelled", "uncertain",
+    ] = "pending"
+    resolution_phase: Optional[Literal["received", "applied", "consumed"]] = None
+    answer_option_index: Optional[int] = None
+    answer_action: Dict[str, Any] = Field(default_factory=dict)
+    answer_digest: Optional[str] = None
+    answer_text: str = ""
+    answered_by: Optional[Literal["user", "timer"]] = None
+    result_summary: Dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+    answered_at: Optional[datetime] = None
+    consumed_at: Optional[datetime] = None
 
 
 class RoundLoopState(BaseModel):
@@ -231,3 +307,8 @@ class RoundLoopState(BaseModel):
     user_summary_requested: bool = False
     additional_execution_dispatches: List[DispatchRecord] = Field(default_factory=list)
     budget_extensions: List[BudgetExtension] = Field(default_factory=list)
+    direction_round_admissions: List[DirectionRoundAdmission] = Field(
+        default_factory=list,
+    )
+    mid_batch_parks: List[MidBatchPark] = Field(default_factory=list)
+    pending_mid_batch_park_id: Optional[str] = None

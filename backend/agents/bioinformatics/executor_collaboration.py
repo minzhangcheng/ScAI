@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 from uuid import uuid4
 
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
+from ...models.schemas import AnalysisStep
+from ...utils.llm_client import UpstreamExhaustedError
+
+logger = logging.getLogger(__name__)
 from ...services.figure_contract import (
     audit_figure_contract,
     collect_plan_figure_requirements,
@@ -122,6 +128,25 @@ def _method_decision_guidance_enabled(agent) -> bool:
         return False
 
 
+def _typed_consult_error(context, tool_call, detail: str) -> ToolAction:
+    """Fail closed inside the typed path; never spend a second legacy call."""
+    text = (
+        "The typed co-PI response could not be used: "
+        f"{str(detail)[:1000]}. No PI judgment was applied; the question "
+        "remains unresolved."
+    )
+    context.messages.append({
+        "role": "tool", "tool_call_id": tool_call.id, "content": text,
+    })
+    context.analysis_log.append(AnalysisStep(
+        step_number=context.step_count,
+        step_type="tool_error",
+        agent_reasoning=context.agent_reasoning,
+        text_content=text[:2000],
+    ))
+    return ToolAction.CONTINUE
+
+
 async def handle_consult_pi(context, tool_call) -> ToolAction:
     context.has_substantive_work = True
     args = tool_call.arguments
@@ -134,6 +159,139 @@ async def handle_consult_pi(context, tool_call) -> ToolAction:
         "pi_question",
         json.dumps({"question": question, "context": pi_context, "options": options}),
     )
+
+    typed_callback = getattr(context.agent, "typed_pi_callback", None)
+    if (
+        callable(typed_callback)
+        and str(getattr(context.state, "plan_format", "") or "") == "text"
+    ):
+        try:
+            typed = await typed_callback(
+                question, pi_context, options or [],
+                mandate=getattr(context, "mandate_snapshot", None),
+            )
+        except UpstreamExhaustedError:
+            raise
+        except Exception as exc:
+            from ...workflow.helpers import (
+                WorkflowSupersededError, WorkflowTerminatedError,
+            )
+
+            if isinstance(exc, (WorkflowTerminatedError, WorkflowSupersededError)):
+                raise
+            logger.warning("Typed co-PI consultation failed technically", exc_info=True)
+            return _typed_consult_error(context, tool_call, "the typed consultation failed")
+        if isinstance(typed, dict) and typed.get("outcome") == "guidance":
+            guidance = str(typed.get("guidance") or "").strip()
+            if guidance:
+                consultation = AnalysisStep(
+                    step_number=context.step_count,
+                    step_type="consult_pi",
+                    tool_call_id=str(tool_call.id),
+                    agent_reasoning=context.agent_reasoning,
+                    pi_question=question,
+                    pi_context=pi_context[:1000],
+                    pi_options=options or [],
+                    pi_response=guidance[:2000],
+                )
+                context.analysis_log.append(consultation)
+                context.messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": (
+                        f"PI Response: {guidance}\n"
+                        f"PI consultation receipt: {consultation.id}"
+                    ),
+                })
+                await context.agent._notify("pi_response", guidance)
+                return ToolAction.CONTINUE
+        if isinstance(typed, dict) and typed.get("outcome") == "escalate":
+            from ...workflow.agent_nodes.mid_batch import (
+                normalize_mid_batch_action,
+            )
+            from ...models.schema_parts.gate_decisions import (
+                EscalationOption, EscalationQuestion,
+            )
+
+            raw_question = typed.get("question")
+            if not isinstance(raw_question, dict):
+                return _typed_consult_error(
+                    context, tool_call, "the typed question is malformed",
+                )
+            text = str(raw_question.get("text") or "").strip()
+            raw_options = raw_question.get("options")
+            if not text or not isinstance(raw_options, list) or not 2 <= len(raw_options) <= 4:
+                return _typed_consult_error(
+                    context, tool_call,
+                    "the typed question needs text and two to four options",
+                )
+            clean_options = []
+            for item in raw_options:
+                if not isinstance(item, dict):
+                    return _typed_consult_error(
+                        context, tool_call, "a typed option is malformed",
+                    )
+                label = str(item.get("label") or "").strip()
+                if not label:
+                    return _typed_consult_error(
+                        context, tool_call, "a typed option has no label",
+                    )
+                try:
+                    bounded_action = normalize_mid_batch_action(
+                        item.get("action")
+                    )
+                except ValueError as exc:
+                    return _typed_consult_error(context, tool_call, str(exc))
+                clean_options.append(EscalationOption(
+                    label=label[:200],
+                    description=str(item.get("description") or "")[:2000],
+                    action=bounded_action,
+                ))
+            recommended = raw_question.get("recommended")
+            if not isinstance(recommended, int) or isinstance(
+                recommended, bool
+            ) or not 0 <= recommended < len(clean_options):
+                recommended = None
+            typed_question = EscalationQuestion(
+                text=text[:2000],
+                options=clean_options,
+                recommended=recommended,
+                why_asking=str(
+                    raw_question.get("why_asking") or ""
+                )[:2000],
+                impact_if_wrong=str(
+                    raw_question.get("impact_if_wrong") or ""
+                )[:2000],
+            )
+            context.pending_mid_batch_escalation = {
+                "question": typed_question,
+                "proposed_category": str(
+                    typed.get("proposed_category") or "judgement"
+                ),
+                "executor_question": str(question or "")[:4000],
+                "executor_context": str(pi_context or "")[:8000],
+            }
+            context.park_tool_call_id = str(tool_call.id)
+            consultation = AnalysisStep(
+                step_number=context.step_count,
+                step_type="consult_pi",
+                tool_call_id=str(tool_call.id),
+                agent_reasoning=context.agent_reasoning,
+                pi_question=question,
+                pi_context=pi_context[:1000],
+                pi_options=options or [],
+                pi_response=(
+                    "Awaiting PI answer before this consultation "
+                    "can continue."
+                ),
+            )
+            context.analysis_log.append(consultation)
+            return ToolAction.PARK
+        if not isinstance(typed, dict) or typed.get("outcome") != "unsupported":
+            return _typed_consult_error(
+                context, tool_call, "the typed consultation returned no usable decision",
+            )
+
     if context.agent.pi_callback:
         pi_response = await context.agent.pi_callback(question, pi_context)
         await context.agent._notify("pi_response", pi_response)
@@ -146,6 +304,7 @@ async def handle_consult_pi(context, tool_call) -> ToolAction:
     consultation = AnalysisStep(
         step_number=context.step_count,
         step_type="consult_pi",
+        tool_call_id=str(tool_call.id),
         agent_reasoning=context.agent_reasoning,
         pi_question=question,
         pi_context=pi_context[:1000],

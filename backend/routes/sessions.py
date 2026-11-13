@@ -174,6 +174,7 @@ async def start_session(request: Request, body: StartRequest):
         initial_instruction=body.instruction,
         status=TaskStatus.PENDING,
         round_wait_seconds=body.round_wait_seconds,
+        independent_reviewer_enabled=body.independent_reviewer_enabled,
         artifact_registry_version=ARTIFACT_REGISTRY_VERSION,
     )
     from backend.services.agent_default_secrets import load_agent_default_secrets
@@ -252,6 +253,9 @@ async def list_sessions(request: Request):
             "current_round": state.current_round,
             "waiting_input_started_at": state.waiting_input_started_at.isoformat() if state.waiting_input_started_at else "",
             "round_wait_seconds": state.round_wait_seconds,
+            "independent_reviewer_enabled": bool(
+                state.independent_reviewer_enabled
+            ),
             "has_pathology": any(f.section == "pathology" for f in state.data_files),
             "has_sequencing": state.has_sequencing_data(),
             "has_biochemistry": any(f.section == "biochemistry" for f in state.data_files) or len(state.biochemistry_indicators) > 0,

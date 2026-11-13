@@ -16,6 +16,7 @@ class DispatchStatus(Enum):
 class ToolAction(Enum):
     CONTINUE = "continue"
     BREAK = "break"
+    PARK = "park"
 
 
 @dataclass
@@ -64,6 +65,9 @@ class ToolRuntime:
     resolved_adata_source_context: dict = field(default_factory=dict)
     figure_followup_scope: dict | None = None
     annotation_failure_reason: str = ""
+    pending_mid_batch_escalation: dict | None = None
+    park_tool_call_id: str = ""
+    park_tool_index: int = -1
 
 
 @dataclass(frozen=True)

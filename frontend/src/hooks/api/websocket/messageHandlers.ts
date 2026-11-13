@@ -1,7 +1,7 @@
 import { transformRawMessage } from '../../../utils/messageTransform'
 import { useAppStore, Message, Session, AgentType, RoundResult } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
-import { transformRoundResults, transformEscalation, transformGateDecisionRecord, transformGateProtocol, transformBatchSummary, transformRoundLoopPublic, transformBatchReviewPublic } from '../../../utils/transformLoadResponse'
+import { transformRoundResults, transformEscalation, transformGateDecisionRecord, transformGateProtocol, transformBatchSummary, transformRoundLoopPublic, transformBatchReviewPublic, transformMidBatchPublic } from '../../../utils/transformLoadResponse'
 import { devLog } from '../../../utils/logger'
 import { resultIdentityKey } from '../../../utils/roundKey'
 import type { ChatMessage } from '../../../types'
@@ -224,6 +224,11 @@ function handleStateSync(data: any, context: MessageHandlerContext): void {
     if (syncContent.batch_review_public !== undefined) {
       sessionUpdate.batchReviewPublic = transformBatchReviewPublic(
         syncContent.batch_review_public,
+      )
+    }
+    if (syncContent.mid_batch_public !== undefined) {
+      sessionUpdate.midBatchPublic = transformMidBatchPublic(
+        syncContent.mid_batch_public,
       )
     }
     if (Array.isArray(syncContent.plan_versions)) {

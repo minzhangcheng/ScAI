@@ -198,13 +198,54 @@ def promote_next_queued_escalation(
     if open_escalation(state) is not None:
         return None
     contexts = getattr(state, "pending_gate_context", None) or {}
-    if not isinstance(contexts, dict):
-        return None
     for row in sorted(
         (item for item in (getattr(state, "escalations", None) or [])
          if item.status == "queued"),
         key=lambda item: (item.created_at, item.id),
     ):
+        if row.context == "mid_batch":
+            loop = getattr(state, "round_loop", None)
+            park = next(
+                (
+                    item for item in (
+                        getattr(loop, "mid_batch_parks", None) or []
+                    )
+                    if str(item.id) == str(
+                        getattr(loop, "pending_mid_batch_park_id", "") or ""
+                    )
+                    and str(item.escalation_id or "") == str(row.id)
+                    and item.status in {"pending", "answering"}
+                ),
+                None,
+            )
+            if park is None:
+                continue
+            row.status = "open"
+            return row
+        summary = row.result_summary or {}
+        subcontext = str(summary.get("subcontext") or "")
+        if subcontext in {"run_budget", "integration_conclusion_readiness"}:
+            if row.context != "gate":
+                continue
+            if subcontext == "run_budget":
+                admission = summary.get("admission_identity") or {}
+                if (
+                    isinstance(admission, dict)
+                    and admission.get("round_number") is not None
+                    and int(admission.get("round_number") or 0)
+                    not in {
+                        int(getattr(state, "current_round", 0) or 0),
+                        int(getattr(state, "current_round", 0) or 0) + 1,
+                    }
+                ):
+                    continue
+            if subcontext == "integration_conclusion_readiness":
+                if not summary.get("fingerprint"):
+                    continue
+            row.status = "open"
+            return row
+        if not isinstance(contexts, dict):
+            continue
         if row.context == "batch_review":
             context = contexts.get(
                 batch_review_context_key(
@@ -877,3 +918,24 @@ def build_batch_review_escalation(
             seconds=mandate.soft_escalation_timeout_seconds
         )
     return row
+
+
+def host_question_ready(row) -> bool:
+    summary = row.result_summary or {}
+    return (
+        summary.get("phase") == "ready"
+        and summary.get("ready_question_revision") == int(row.question_revision or 1)
+    )
+
+
+def acknowledge_host_questions(state) -> None:
+    """Expose exact host questions only after a save or a verified disk load."""
+    for row in state.escalations or []:
+        if row.status != "open" or (row.result_summary or {}).get("subcontext") not in {
+            "run_budget", "integration_conclusion_readiness",
+        }:
+            continue
+        row.result_summary = {
+            **(row.result_summary or {}), "phase": "ready",
+            "ready_question_revision": int(row.question_revision or 1),
+        }

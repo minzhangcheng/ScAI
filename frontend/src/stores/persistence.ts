@@ -106,6 +106,7 @@ export function partialize(state: AppState) {
     temperatures: state.temperatures,
     maxRounds: state.maxRounds,
     roundWaitSeconds: state.roundWaitSeconds,
+    independentReviewerEnabled: state.independentReviewerEnabled,
     agentServerConfigs: scrubAgentServerConfigs(state.agentServerConfigs),
     agentVisionSettings: state.agentVisionSettings,
     literatureMode: state.literatureMode,

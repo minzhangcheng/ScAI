@@ -28,6 +28,7 @@ class GateDecisionRecord(BaseModel):
     claim_ids: List[str] = Field(default_factory=list)
     dispatch_id: Optional[str] = None
     escalation_id: Optional[str] = None
+    independent_review_id: Optional[str] = None
     reviewer_verdict: Optional[str] = None
     mandate_version: Optional[int] = None
     snapshot_id: Optional[str] = None
@@ -59,3 +60,5 @@ class GateDecision(BaseModel):
     claim_ids: List[str] = Field(default_factory=list)
     question: Optional[EscalationQuestion] = None
     proposed_category: Optional[Literal["authority", "judgement"]] = None
+    independent_review_id: Optional[str] = None
+    reviewer_verdict: Optional[str] = None

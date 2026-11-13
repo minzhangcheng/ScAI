@@ -212,6 +212,7 @@ class AnalysisStep(BaseModel):
     saved_figure_filenames: List[str] = Field(default_factory=list)  # disk PNG filenames, no base64
 
     # consult_pi fields
+    tool_call_id: Optional[str] = None
     pi_question: Optional[str] = None
     pi_context: Optional[str] = None
     pi_options: List[str] = Field(default_factory=list)

@@ -13,6 +13,8 @@ interface NewSessionFormProps {
   setInstruction: (value: string) => void
   roundWaitSeconds: number
   setRoundWaitSeconds: (value: number) => void
+  independentReviewerEnabled: boolean
+  setIndependentReviewerEnabled: (value: boolean) => void
   onCancel: () => void
   onCreate: () => void
   t: ReturnType<typeof useTranslation>['t']
@@ -42,6 +44,8 @@ export function NewSessionForm({
   setInstruction,
   roundWaitSeconds,
   setRoundWaitSeconds,
+  independentReviewerEnabled,
+  setIndependentReviewerEnabled,
   onCancel,
   onCreate,
   t,
@@ -107,6 +111,20 @@ export function NewSessionForm({
               : '💡 Wait time for user input between rounds, auto-continues on timeout'}
           </p>
         </div>
+
+        <label className="flex items-start gap-2 p-3 bg-surface-50 dark:bg-surface-950 rounded-lg border border-surface-200 dark:border-surface-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={independentReviewerEnabled}
+            onChange={(e) => setIndependentReviewerEnabled(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span className="text-xs text-surface-600 dark:text-surface-300 leading-relaxed">
+            {language === 'zh'
+              ? '启用独立的 Supervisor 审查（前瞻生效；已有决定不会追溯重审）'
+              : 'Enable independent Supervisor review (prospective only; settled decisions are never retroactively reviewed)'}
+          </span>
+        </label>
 
         <div className="flex gap-2">
           <button

@@ -32,6 +32,17 @@ export function MandateDialog({
   const [timeout, setTimeoutSeconds] = useState(
     current?.softEscalationTimeoutSeconds ?? -1,
   )
+  const [maxAdditionalCycles, setMaxAdditionalCycles] = useState(
+    String(current?.budget?.maxAdditionalCycles ?? 3),
+  )
+  const [maxDirectionRounds, setMaxDirectionRounds] = useState(
+    current?.budget?.maxDirectionRounds != null
+      ? String(current.budget.maxDirectionRounds) : '',
+  )
+  const [maxWallClockMinutes, setMaxWallClockMinutes] = useState(
+    current?.budget?.maxWallClockMinutes != null
+      ? String(current.budget.maxWallClockMinutes) : '',
+  )
   const [allowedSamples, setAllowedSamples] = useState(
     (current?.cohortAuthorization?.allowedExcludedSamples || []).join('\n'),
   )
@@ -59,6 +70,13 @@ export function MandateDialog({
             reserved_decisions: reserved,
             autonomy,
             soft_escalation_timeout_seconds: timeout,
+            budget: {
+              max_additional_cycles: parseInt(maxAdditionalCycles, 10),
+              max_direction_rounds: maxDirectionRounds.trim() === ''
+                ? null : parseInt(maxDirectionRounds, 10),
+              max_wall_clock_minutes: maxWallClockMinutes.trim() === ''
+                ? null : parseInt(maxWallClockMinutes, 10),
+            },
             cohort_authorization: {
               allowed_excluded_samples: allowedSamples.split('\n').map(v => v.trim()).filter(Boolean),
               allowed_excluded_groups: allowedGroups.split('\n').map(v => v.trim()).filter(Boolean),
@@ -198,6 +216,40 @@ export function MandateDialog({
           min={-1}
           onChange={event => setTimeoutSeconds(Number(event.target.value))}
         />
+        <div className="grid grid-cols-3 gap-2">
+          <label className="text-xs">
+            {zh ? '额外周期' : 'Extra cycles'}
+            <input
+              type="number"
+              min={0}
+              className="mt-1 w-full rounded border p-2 text-sm dark:bg-surface-800"
+              value={maxAdditionalCycles}
+              onChange={event => setMaxAdditionalCycles(event.target.value)}
+            />
+          </label>
+          <label className="text-xs">
+            {zh ? '方向轮次上限' : 'Direction-round limit'}
+            <input
+              type="number"
+              min={1}
+              placeholder={zh ? '不限' : 'Unlimited'}
+              className="mt-1 w-full rounded border p-2 text-sm dark:bg-surface-800"
+              value={maxDirectionRounds}
+              onChange={event => setMaxDirectionRounds(event.target.value)}
+            />
+          </label>
+          <label className="text-xs">
+            {zh ? '有效执行时限（分钟，不含等待用户）' : 'Active execution limit (min, excluding user waits)'}
+            <input
+              type="number"
+              min={1}
+              placeholder={zh ? '不限' : 'Unlimited'}
+              className="mt-1 w-full rounded border p-2 text-sm dark:bg-surface-800"
+              value={maxWallClockMinutes}
+              onChange={event => setMaxWallClockMinutes(event.target.value)}
+            />
+          </label>
+        </div>
         <p className="mb-3 text-xs text-gray-500">
           {zh ? '修改将在下一个决策点生效。' : 'Changes apply at the next gate.'}
         </p>

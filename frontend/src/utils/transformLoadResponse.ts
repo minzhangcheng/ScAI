@@ -247,6 +247,7 @@ export interface LiteratureConfigStoreUpdates {
 export type StoreUpdates = {
   stateVersion?: number
   roundWaitSeconds?: number
+  independentReviewerEnabled?: boolean
   /** Rebuilt from the authoritative annotation_state; null when no gate pending. */
   annotationGateData?: AnnotationData | null
   /** Pending LLM/disabled-agent intervention rebuilt from authoritative state. */
@@ -310,6 +311,22 @@ export function transformResearchMandate(raw: RawResearchMandate) {
     autonomy: raw.autonomy || 'legacy',
     softEscalationTimeoutSeconds:
       raw.soft_escalation_timeout_seconds ?? -1,
+    budget: {
+      maxAdditionalCycles: Number(
+        (raw.budget as Record<string, unknown> | null | undefined)
+          ?.max_additional_cycles ?? 3,
+      ),
+      maxDirectionRounds:
+        typeof (raw.budget as Record<string, unknown> | null | undefined)
+          ?.max_direction_rounds === 'number'
+          ? Number((raw.budget as Record<string, unknown>).max_direction_rounds)
+          : null,
+      maxWallClockMinutes:
+        typeof (raw.budget as Record<string, unknown> | null | undefined)
+          ?.max_wall_clock_minutes === 'number'
+          ? Number((raw.budget as Record<string, unknown>).max_wall_clock_minutes)
+          : null,
+    },
     cohortAuthorization: {
       allowedExcludedSamples:
         raw.cohort_authorization?.allowed_excluded_samples || [],
@@ -395,6 +412,42 @@ export function transformBatchReviewPublic(raw: unknown): import('../stores/appS
   }
 }
 
+export function transformMidBatchPublic(raw: unknown): import('../stores/appStore').MidBatchPublic | null {
+  const value = (raw && typeof raw === 'object' ? raw : null) as Record<string, unknown> | null
+  if (!value) return null
+  const question = (value.question && typeof value.question === 'object'
+    ? value.question : {}) as Record<string, unknown>
+  return {
+    ready: Boolean(value.ready),
+    escalationId: String(value.escalation_id ?? ''),
+    parkId: String(value.park_id ?? ''),
+    dispatchId: String(value.dispatch_id ?? ''),
+    roundNumber: Number(value.round_number ?? 0),
+    stage: String(value.stage ?? ''),
+    status: String(value.status ?? ''),
+    parkStatus: String(value.park_status ?? ''),
+    questionRevision: Number(value.question_revision ?? 1),
+    questionDigest: String(value.question_digest ?? ''),
+    question: {
+      text: String(question.text ?? ''),
+      options: (Array.isArray(question.options) ? question.options : []).map((item) => {
+        const option = item as Record<string, unknown>
+        return {
+          label: String(option.label ?? ''),
+          description: String(option.description ?? ''),
+          action: (option.action && typeof option.action === 'object'
+            ? option.action : {}) as Record<string, unknown>,
+        }
+      }),
+      recommended: (question.recommended as number | null | undefined) ?? null,
+      whyAsking: String(question.why_asking ?? ''),
+      impactIfWrong: String(question.impact_if_wrong ?? ''),
+    },
+    followupQuestion: (value.followup_question as string | null | undefined) ?? null,
+    deadlineAt: (value.deadline_at as string | null | undefined) ?? null,
+  }
+}
+
 export function transformRoundLoopPublic(raw: unknown): import('../stores/appStore').RoundLoopPublic {
   const value = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   return {
@@ -423,6 +476,9 @@ export function transformEscalation(raw: RawEscalationRequest) {
   return {
     id: raw.id,
     context: raw.context ?? 'gate',
+    subcontext: String(raw.result_summary?.subcontext ?? ''),
+    publicationReady: raw.result_summary?.phase === 'ready'
+      && raw.result_summary?.ready_question_revision === (raw.question_revision || 1),
     gate: raw.gate ?? null,
     gateInstanceId: raw.gate_instance_id ?? null,
     dispatchId: raw.dispatch_id ?? null,
@@ -716,11 +772,20 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
     ...(data.batch_review_public !== undefined
       ? { batchReviewPublic: transformBatchReviewPublic(data.batch_review_public) }
       : {}),
+    ...(data.mid_batch_public !== undefined
+      ? { midBatchPublic: transformMidBatchPublic(data.mid_batch_public) }
+      : {}),
   }
 
   const storeUpdates: TransformedLoadResponse['storeUpdates'] = {
     ...opt('stateVersion', data.state_version),
     ...opt('roundWaitSeconds', typeof data.round_wait_seconds === 'number' ? data.round_wait_seconds : undefined),
+    ...opt(
+      'independentReviewerEnabled',
+      typeof data.independent_reviewer_enabled === 'boolean'
+        ? data.independent_reviewer_enabled
+        : undefined,
+    ),
     annotationGateData: buildAnnotationDataFromState(data.annotation_state, {
       ...opt('annotation_report_url', data.annotation_report_url),
       ...opt('detailed_report_url', data.detailed_report_url),

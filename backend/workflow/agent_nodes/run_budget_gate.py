@@ -1,0 +1,260 @@
+"""Graph owner for the pre-admission run-budget question."""
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Dict
+
+from backend.models.schemas import TaskStatus
+from backend.services.escalations import record_resolution
+from backend.services.state_transaction import StateTransaction
+from backend.services.run_budget_gate import (
+    accepted_limitations,
+    apply_run_budget_grant,
+    run_budget_row,
+)
+
+
+async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any]:
+    analysis_state = state["analysis_state"]
+    captured_row = run_budget_row(analysis_state)
+    row = captured_row
+
+    async def _wait() -> None:
+        from backend.services.run_budget import (
+            park as budget_park, resume as budget_resume,
+        )
+
+        if row is not None and row.status in {"queued", "open"}:
+            budget_park(analysis_state, "escalation", str(row.id))
+            budget_park(
+                analysis_state, "native_gate",
+                f"run_budget:{row.gate_instance_id}",
+            )
+        try:
+            while row is not None and row.status in {"queued", "open"}:
+                from backend.state import sessions
+
+                owner = sessions.get(str(analysis_state.id))
+                if owner is not None and owner is not analysis_state:
+                    raise RuntimeError(
+                        "The run-budget gate owner changed while parked; the "
+                        "stale row was not mutated."
+                    )
+                if analysis_state.round_loop.user_summary_requested:
+                    return
+                if row.status == "queued":
+                    from backend.services.escalations import (
+                        promote_next_queued_escalation,
+                    )
+
+                    promoted = promote_next_queued_escalation(analysis_state)
+                    if promoted is row:
+                        from .text_plan_batch import persist_review_state
+
+                        analysis_state.status = TaskStatus.WAITING_INPUT
+                        if not await persist_review_state(self, analysis_state):
+                            raise RuntimeError(
+                                "The promoted run-budget question could not be saved"
+                            )
+                        from backend.services.escalations import acknowledge_host_questions
+
+                        acknowledge_host_questions(analysis_state)
+                        send_sync = getattr(self, "_send_state_sync", None)
+                        if callable(send_sync):
+                            await send_sync(
+                                analysis_state, "gate_protocol_ready",
+                                persist=False,
+                            )
+                        continue
+                    await asyncio.sleep(0.05)
+                    continue
+                pause_event = getattr(self, "_pause_event", None)
+                if (
+                    pause_event is not None
+                    and not pause_event.is_set()
+                ):
+                    await pause_event.wait()
+                    continue
+                event = getattr(self, "_batch_review_event", None)
+                if event is None:
+                    return
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                event.clear()
+                answer = getattr(self, "_batch_review_answer", None)
+                if (
+                    isinstance(answer, dict)
+                    and str(answer.get("escalation_id") or "") == str(row.id)
+                ):
+                    self._batch_review_answer = None
+        finally:
+            if row is not None:
+                budget_resume(analysis_state, "escalation", str(row.id))
+                budget_resume(
+                    analysis_state, "native_gate",
+                    f"run_budget:{row.gate_instance_id}",
+                )
+
+    await _wait()
+    from backend.state import sessions
+
+    current_owner = sessions.get(str(analysis_state.id))
+    if current_owner is not None and current_owner is not analysis_state:
+        raise RuntimeError(
+            "The run-budget gate owner changed while parked; the stale row "
+            "was not applied or saved."
+        )
+    row = run_budget_row(analysis_state) or captured_row
+    # Stop is authoritative even after the row was withdrawn/removed from the
+    # open-question projection. Never route to initialize_round first.
+    if bool(
+        getattr(analysis_state.round_loop, "user_summary_requested", False)
+    ):
+        stop_tx = StateTransaction(analysis_state)
+        try:
+            if row is not None and row.resolution_phase != "consumed":
+                record_resolution(row, "consumed", row.result_summary or {})
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            await self._send_state_sync(
+                analysis_state, "run_budget_gate_stopped",
+                raise_on_save_error=True,
+            )
+        except BaseException:
+            stop_tx.rollback()
+            raise
+        return {
+            **state,
+            "analysis_state": analysis_state,
+            "_resume_loop_target": "generate_final_report",
+            "should_continue": True,
+        }
+    if row is None:
+        return {
+            **state,
+            "analysis_state": analysis_state,
+            "_resume_loop_target": "initialize_round",
+            "should_continue": True,
+        }
+    if row.status == "withdrawn":
+        withdrawn_tx = StateTransaction(analysis_state)
+        try:
+            record_resolution(row, "consumed", row.result_summary or {})
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            await self._send_state_sync(
+                analysis_state, "run_budget_gate_withdrawn",
+                raise_on_save_error=True,
+            )
+        except BaseException:
+            withdrawn_tx.rollback()
+            raise
+        return {
+            **state,
+            "analysis_state": analysis_state,
+            "_resume_loop_target": "generate_final_report",
+            "should_continue": True,
+        }
+    if row.status not in {"answered", "timed_out"} or not row.answer:
+        raise RuntimeError(
+            "The run-budget gate has no durable answer; no new work was started."
+        )
+    summary = dict(row.result_summary or {})
+    if str(summary.get("subcontext") or "") != "run_budget":
+        raise RuntimeError("The run-budget row lost its exact subcontext")
+    target = str(summary.get("resume_target") or "")
+    if target not in {
+        "initialize_round", "bioinformatics_analysis", "integration_synthesis",
+    }:
+        raise RuntimeError(
+            "The run-budget row has no supported resume target; no new work "
+            "was started."
+        )
+    from backend.services.lineage_visibility import current_lineage_id
+    from backend.services.run_budget import budget_policy_digest
+
+    identity = dict(summary.get("admission_identity") or {})
+    if (
+        str(identity.get("origin_lineage_id") or "main")
+        != current_lineage_id(analysis_state)
+    ):
+        raise RuntimeError(
+            "The run-budget question belongs to a replaced lineage; no grant "
+            "or new work was applied."
+        )
+    if str(summary.get("policy_digest") or "") != budget_policy_digest(
+        analysis_state.research_mandate,
+    ):
+        raise RuntimeError(
+            "The run-budget policy changed while the question was parked; the "
+            "stale answer was not applied."
+        )
+    plan = getattr(analysis_state, "current_plan", None)
+    if (
+        str(summary.get("plan_id") or "")
+        and str(summary.get("plan_id") or "") != str(getattr(plan, "id", "") or "")
+    ):
+        raise RuntimeError("The run-budget question's plan changed")
+    if str(summary.get("budget_scope") or ""):
+        expected_scope = (
+            f"r{int(identity.get('round_number') or 0)}:"
+            f"{str(summary.get('stage') or getattr(plan, 'stage', '') or 'stage1')}"
+        )
+        if str(summary.get("budget_scope") or "") != expected_scope:
+            raise RuntimeError("The run-budget question's budget scope changed")
+    if (
+        str(summary.get("intent_dispatch_id") or "")
+        and getattr(
+            getattr(analysis_state.round_loop, "pending_text_revision_dispatch", None),
+            "dispatch_id", "",
+        ) not in {"", str(summary.get("intent_dispatch_id") or "")}
+    ):
+        raise RuntimeError("The run-budget question's dispatch intent changed")
+    if (
+        target == "initialize_round"
+        and list(summary.get("queue") or [])
+        != [dict(item) for item in (analysis_state.directions_queue or [])]
+    ):
+        raise RuntimeError(
+            "The run-budget question's queue changed while parked; no stale "
+            "round was started."
+        )
+    if (
+        str(summary.get("current_direction") or "")
+        and str(summary.get("current_direction") or "")
+        != str(analysis_state.current_round_direction or "")
+    ):
+        raise RuntimeError("The run-budget question's current direction changed")
+    action = dict(row.answer)
+    transaction = StateTransaction(analysis_state)
+    try:
+        if str(action.get("action") or "") == "extend_run_budget":
+            apply_run_budget_grant(analysis_state, row, action)
+        elif str(action.get("action") or "") == "accept_run_budget_limitations":
+            accepted_limitations(analysis_state, row)
+        record_resolution(
+            row, "consumed",
+            {
+                **summary,
+                "action": action,
+                "applied": True,
+            },
+        )
+        if str(action.get("action") or "") in {
+            "accept_run_budget_limitations", "stop_run_budget",
+        }:
+            analysis_state.final_report_requested = True
+            target = "generate_final_report"
+        self._set_status(analysis_state, TaskStatus.RUNNING)
+        await self._send_state_sync(
+            analysis_state, "run_budget_gate_consumed", raise_on_save_error=True,
+        )
+    except BaseException:
+        transaction.rollback()
+        raise
+    return {
+        **state,
+        "analysis_state": analysis_state,
+        "_resume_loop_target": target,
+        "should_continue": True,
+    }

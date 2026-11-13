@@ -241,7 +241,7 @@ describe('Phase 1 live gate consumers', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Close this batch' }))
     await waitFor(() => expect(sessionMocks.apiFetch).toHaveBeenCalledWith(
       '/session/session-1/escalations/row-1/answer', expect.objectContaining({
-        method: 'POST', body: JSON.stringify({ action: { control_action: 'close_review', continuation: 'end_analysis' } }),
+        method: 'POST', body: JSON.stringify({ action: { control_action: 'close_review', continuation: 'end_analysis' }, expected_question_revision: 1, expected_gate_instance_id: 'gate-1' }),
       }),
     ))
     await waitFor(() => expect(useAppStore.getState().currentSession?.batchReviewPublic?.ready).toBe(false))
@@ -265,7 +265,27 @@ describe('Phase 1 live gate consumers', () => {
     const { result } = renderHook(() => useAnalysisPanelGateActions(options))
     await act(async () => { await result.current.handlePlanApprove() })
     expect(sessionMocks.apiFetch).toHaveBeenCalledWith('/session/session-1/escalations/revision-row/answer',
-      expect.objectContaining({ method: 'POST', body: JSON.stringify({ action: { action: 'approve' } }) }))
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ action: { action: 'approve' }, expected_question_revision: 1, expected_gate_instance_id: 'revision-gate' }) }))
+  })
+
+  it('rejects an answer from a rendered question whose revision is now stale', async () => {
+    const session = makeSession()
+    useAppStore.setState({ currentSession: session })
+    const options = { currentSession: session, wsConnected: true, wsConnect: null,
+      setShowAnnotationDialog: vi.fn(), setShowPlanReviewDialog: vi.fn(),
+      setShowExplorationDialog: vi.fn(), setShowIntegrationGateDialog: vi.fn(),
+      setIntegrationGateData: vi.fn(), setIsSupplementaryRunning: vi.fn(),
+      roundSupplementaryPendingRef: { current: false },
+    }
+    const { result } = renderHook(() => useAnalysisPanelGateActions(options))
+    act(() => useAppStore.setState({ currentSession: {
+      ...session, escalations: session.escalations!.map(row => ({ ...row, questionRevision: 2 })),
+    } }))
+    await act(async () => {
+      await expect(result.current.submitEscalationAnswer({ action: { action: 'continue' } }))
+        .rejects.toThrow('no longer current')
+    })
+    expect(sessionMocks.apiFetch).not.toHaveBeenCalled()
   })
 
 })

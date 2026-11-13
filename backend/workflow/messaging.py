@@ -44,23 +44,50 @@ class MessagingMixin:
         from backend.constants import StateSyncChangeType
 
         if persist and change_type != StateSyncChangeType.RUNTIME_PERSISTENCE_COMMITTED.value:
+            from backend.services.run_budget import heartbeat, start_active_clock
+
+            # Publication/idle syncs are not execution. Starting the wall
+            # clock here charged completed, failed, paused and gate-waiting
+            # sessions for time in which no work ran.
+            if str(getattr(analysis_state.status, "value", analysis_state.status)) == "running":
+                start_active_clock(analysis_state)
+                heartbeat(analysis_state)
             await analysis_state.increment_version()
 
+        from backend.services.escalations import acknowledge_host_questions, host_question_ready
+
+        publishing_host_question = any(
+            row.status == "open"
+            and (row.result_summary or {}).get("subcontext") in {
+                "run_budget", "integration_conclusion_readiness",
+            }
+            and not host_question_ready(row)
+            for row in analysis_state.escalations or []
+        )
+        require_ack = raise_on_save_error or publishing_host_question
         # Save state via callback first
         if persist and self.state_callback:
             try:
-                if raise_on_save_error:
+                if require_ack:
                     saved = await self.state_callback(analysis_state, force=True)
                 else:
                     saved = await self.state_callback(analysis_state)
-                if raise_on_save_error and saved is not True:
+                if require_ack and saved is not True:
                     raise RuntimeError("State callback did not acknowledge persistence")
             except Exception as e:
                 logger.exception(f"[{self.session_id}] State callback failed")
-                if raise_on_save_error:
+                if require_ack:
                     raise
-        elif persist and raise_on_save_error:
+        elif persist and require_ack:
             raise RuntimeError("No state callback is available for persistence")
+
+        if persist and publishing_host_question:
+            from backend.state import sessions
+
+            current = sessions.get(str(analysis_state.id))
+            if current is not None and current is not analysis_state:
+                raise RuntimeError("The host-question owner changed during publication")
+            acknowledge_host_questions(analysis_state)
 
         # Then send sync message to frontend
         if self.message_callback:
@@ -98,6 +125,9 @@ class MessagingMixin:
                     "batch_summaries": analysis_state.batch_summaries(),
                     "batch_review_public": (
                         analysis_state.public_batch_review_projection()
+                    ),
+                    "mid_batch_public": (
+                        analysis_state.public_mid_batch_park_projection()
                     ),
                     "unified_activity": analysis_state.public_loop_projection().get(
                         "phase"

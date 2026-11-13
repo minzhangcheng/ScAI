@@ -257,8 +257,11 @@ def integrated_report_source_fingerprint(state: object, lineage_id: str) -> str:
         )
     ]
 
+    from backend.services.independent_review import report_material
+
     payload = {
         "lineage_id": target,
+        "phase4": report_material(state, target),
         "current_round": int(value(state, "current_round", 0) or 0),
         "integration_cycle": int(value(state, "integration_cycle", 0) or 0),
         "round_results": round_results,

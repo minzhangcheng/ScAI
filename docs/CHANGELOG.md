@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.7` — Adds independent review, readiness checks, and run budgets to
+  orchestration.
+
 - `0.65.6` — Adds a claim evidence ledger and bounded literature
   consultation.
 

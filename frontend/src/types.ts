@@ -109,6 +109,7 @@ export interface SessionLoadResponse {
   state_version?: number
   runtime_persistence?: Record<string, unknown>
   round_wait_seconds?: number
+  independent_reviewer_enabled?: boolean
   waiting_input_started_at?: string
   agent_errors?: RawAgentError[]
   messages?: RawMessage[]
@@ -157,6 +158,7 @@ export interface SessionLoadResponse {
   round_loop_public?: Record<string, unknown>
   batch_summaries?: Record<string, unknown>[]
   batch_review_public?: Record<string, unknown> | null
+  mid_batch_public?: Record<string, unknown> | null
   unified_review_history?: Record<string, unknown>[]
 }
 
@@ -640,6 +642,7 @@ export interface RawEscalationRequest {
   id: string
   context: 'gate' | 'batch_review' | 'mid_batch'
   gate: string | null
+  result_summary?: { subcontext?: string; [key: string]: unknown } | null
   gate_instance_id: string | null
   dispatch_id?: string | null
   review_id?: string | null

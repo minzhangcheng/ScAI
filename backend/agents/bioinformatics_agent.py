@@ -379,6 +379,7 @@ class BioinformaticsAgent(
         sandbox: LocalJupyterSandbox,
         literature_callback: Optional[Callable[[str], Awaitable[str]]] = None,
         pi_callback: Optional[Callable[[str, str], Awaitable[str]]] = None,
+        typed_pi_callback: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
         annotate_clusters_callback: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
         message_callback: Optional[Callable[[str, str], Awaitable[None]]] = None,
         figure_review_callback: Optional[Callable[[PublicationFigure], Awaitable[Dict[str, Any]]]] = None,
@@ -397,6 +398,7 @@ class BioinformaticsAgent(
         self.sandbox = sandbox
         self.literature_callback = literature_callback
         self.pi_callback = pi_callback
+        self.typed_pi_callback = typed_pi_callback
         self.annotate_clusters_callback = annotate_clusters_callback
         self.message_callback = message_callback
         self.figure_review_callback = figure_review_callback
@@ -803,6 +805,8 @@ class BioinformaticsAgent(
         supplementary_request_id: Optional[str] = None,
         supervisor_handoff_callback: Optional[Callable] = None,
         dispatch_id: Optional[str] = None,
+        mid_batch_resume: Optional[Dict[str, Any]] = None,
+        captured_mandate: Any = None,
     ) -> Dict[str, Any]:
         return await executor_controller.run_autonomous_analysis(
             self,
@@ -822,6 +826,8 @@ class BioinformaticsAgent(
             supervisor_handoff_callback=supervisor_handoff_callback,
             bindings=ExecutorBindings.from_facade(),
             dispatch_id=dispatch_id,
+            mid_batch_resume=mid_batch_resume,
+            captured_mandate=captured_mandate,
         )
 
     

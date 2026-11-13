@@ -14,7 +14,7 @@ from backend.config import (
 from backend.models.api_requests import (
     PromptUpdateRequest, ModelUpdateRequest, TemperatureUpdateRequest,
     VisionSettingUpdateRequest, LiteratureConfigRequest, AgentServerConfigRequest,
-    AgentSettingsUpdateRequest, MandateUpdateRequest,
+    AgentSettingsUpdateRequest, MandateUpdateRequest, IndependentReviewerRequest,
 )
 from backend.models.schemas import (
     AnalysisState,
@@ -395,6 +395,53 @@ async def get_max_directions_per_gate(session_id: str, request: Request):
     return {"max_directions_per_gate": state.max_directions_per_gate}
 
 
+@router.post("/session/{session_id}/independent-reviewer")
+async def update_independent_reviewer(
+    session_id: str, request: Request, body: IndependentReviewerRequest,
+):
+    """Enable prospective independent Supervisor review for this session."""
+    validate_session_id(session_id)
+    user_id = getattr(request.state, "user_id", "")
+    async with get_session_lock(session_id):
+        state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        transaction = StateTransaction(state)
+        try:
+            state.independent_reviewer_enabled = bool(body.enabled)
+            await state.increment_version()
+            await update_session_cache(session_id, state)
+            saved = await async_save_session(session_id, state, force=True)
+            if saved is False:
+                raise RuntimeError("session save refused")
+        except BaseException as exc:
+            transaction.rollback()
+            await update_session_cache(session_id, state)
+            raise HTTPException(
+                503, "The reviewer setting could not be saved",
+            ) from exc
+    return APIResponse(
+        success=True,
+        message=(
+            "Independent reviewer enabled"
+            if body.enabled else "Independent reviewer disabled"
+        ),
+        data={"independent_reviewer_enabled": body.enabled},
+    )
+
+
+@router.get("/session/{session_id}/independent-reviewer")
+async def get_independent_reviewer(session_id: str, request: Request):
+    validate_session_id(session_id)
+    user_id = getattr(request.state, "user_id", "")
+    state = await require_session_read_ownership(
+        session_id=session_id, user_id=user_id,
+    )
+    return {
+        "independent_reviewer_enabled": bool(
+            state.independent_reviewer_enabled
+        )
+    }
+
+
 @router.post("/session/{session_id}/round-wait")
 async def update_round_wait(session_id: str, request: Request, body: RoundWaitRequest):
     """Update round wait countdown seconds (-1=manual, 0=no wait, positive=countdown)"""
@@ -457,6 +504,36 @@ async def update_research_mandate(
             body.cohort_authorization.model_copy(deep=True)
             if body.cohort_authorization is not None else None
         )
+        if "budget" in body.model_fields_set:
+            from backend.models.schemas import RunBudget
+
+            if body.budget is None:
+                current = updated.budget or RunBudget()
+                updated.budget = RunBudget(
+                    max_additional_cycles=current.max_additional_cycles,
+                    max_direction_rounds=None,
+                    max_wall_clock_minutes=None,
+                )
+            else:
+                current = updated.budget or RunBudget()
+                supplied = body.budget.model_fields_set
+                updated.budget = RunBudget(
+                    max_additional_cycles=(
+                        body.budget.max_additional_cycles
+                        if "max_additional_cycles" in supplied
+                        else current.max_additional_cycles
+                    ),
+                    max_direction_rounds=(
+                        body.budget.max_direction_rounds
+                        if "max_direction_rounds" in supplied
+                        else current.max_direction_rounds
+                    ),
+                    max_wall_clock_minutes=(
+                        body.budget.max_wall_clock_minutes
+                        if "max_wall_clock_minutes" in supplied
+                        else current.max_wall_clock_minutes
+                    ),
+                )
         updated.updated_at = datetime.now(timezone.utc)
         state.research_mandate = updated
         await state.increment_version()

@@ -2,6 +2,7 @@
 
 Extracted from backend/main.py to decouple human-in-the-loop route handlers.
 """
+import hashlib
 import json
 import logging
 import re
@@ -333,6 +334,331 @@ async def _answer_integration_readiness_locked(
     )
 
 
+def _current_mid_batch_park(state, row):
+    """Validate the exact durable mid-batch owner and question material."""
+    from backend.services.execution_cycles import find_dispatch
+    from backend.services.lineage_visibility import (
+        current_lineage_id, record_visible_for_state,
+    )
+    from backend.workflow.agent_nodes.mid_batch import pending_mid_batch_park
+
+    park = pending_mid_batch_park(state)
+    if (
+        park is None
+        or str(park.escalation_id or "") != str(row.id)
+        or str(park.dispatch_id) != str(row.dispatch_id or "")
+    ):
+        raise HTTPException(409, "the mid-batch park is no longer current")
+    if str((row.result_summary or {}).get("phase") or "") != "ready":
+        raise HTTPException(409, "the mid-batch question is not durably published")
+    if str(current_lineage_id(state)) != str(park.lineage_id or "main"):
+        raise HTTPException(409, "the mid-batch park belongs to another lineage")
+    plan = getattr(state, "current_plan", None)
+    if (
+        not park.checkpoint_name
+        or str(park.plan_id or "") != str(getattr(plan, "id", "") or "")
+        or str(park.plan_version or "") != str(getattr(plan, "id", "") or "")
+        or int(park.round_number or 0) != int(state.current_round or 0)
+    ):
+        raise HTTPException(409, "the mid-batch park's execution owner changed")
+    if int(row.question_revision or 0) != int(park.question_revision or 0):
+        raise HTTPException(409, "the mid-batch question revision changed")
+    question_digest = hashlib.sha256(
+        row.question.model_dump_json().encode("utf-8")
+    ).hexdigest()
+    if int(row.question_revision or 1) == 1 and str(
+        park.question_digest or ""
+    ) != question_digest:
+        raise HTTPException(409, "the mid-batch question content changed")
+    if not str(park.question_digest or ""):
+        raise HTTPException(409, "the mid-batch checkpoint question is unbound")
+    dispatch = find_dispatch(state, str(park.dispatch_id or ""))
+    if (
+        dispatch is None
+        or str(dispatch.plan_id or "") != str(park.plan_id or "")
+        or int(dispatch.round_number or 0) != int(park.round_number or 0)
+        or not record_visible_for_state(dispatch, state)
+    ):
+        raise HTTPException(409, "the mid-batch dispatch is no longer current")
+    return park
+
+
+async def _answer_mid_batch_locked(
+    session_id: str, state, row, *, option_index=None, action=None,
+    text=None, answer_extra=None,
+):
+    """Persist one canonical mid-batch answer on the exact park before signal."""
+    from backend.workflow.agent_nodes.mid_batch import (
+        normalize_mid_batch_action,
+    )
+
+    _ensure_writable(state)
+    park = _current_mid_batch_park(state, row)
+    if action is not None and option_index is not None:
+        raise HTTPException(422, "choose one answer form")
+    if option_index is not None:
+        if not (0 <= option_index < len(row.question.options)):
+            raise HTTPException(422, "option_index is out of range")
+        action = dict(row.question.options[option_index].action)
+    if action is not None:
+        legal_actions = [
+            dict(option.action) for option in row.question.options
+        ]
+        if action not in legal_actions:
+            raise HTTPException(
+                422, "the answer is not one of the current published options",
+            )
+    if action is None and not str(text or "").strip():
+        raise HTTPException(422, "an answer is required")
+    try:
+        action = normalize_mid_batch_action(
+            action if action is not None
+            else {"action": "continue", "guidance": str(text or "")}
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    digest = answer_digest({
+        "action": action,
+        "text": str(text or ""),
+        "answer_extra": answer_extra or {},
+    })
+    if park.status in {"answered", "consumed"}:
+        if digest != park.answer_digest:
+            raise HTTPException(409, "conflicting answer")
+        return APIResponse(
+            success=True, message="Answer already applied",
+            data=park.result_summary or {},
+        )
+    if row.status != "open":
+        raise HTTPException(409, "the mid-batch question is not open")
+    if state.status != TaskStatus.WAITING_INPUT:
+        raise HTTPException(409, "session is not waiting at the mid-batch park")
+    if getattr(state.round_loop, "user_summary_requested", False):
+        raise HTTPException(409, "the user stopped this session")
+    transaction = StateTransaction(state)
+    park.status = "answered"
+    park.answered_by = "user"
+    park.answered_at = datetime.now(timezone.utc)
+    park.answer_option_index = (
+        int(option_index) if option_index is not None else None
+    )
+    park.answer_action = dict(action or {})
+    park.answer_text = str(text or "")
+    park.answer_digest = digest
+    park.resolution_phase = "received"
+    row.status = "answered"
+    row.answered_by = "user"
+    row.answered_at = park.answered_at
+    row.answer = {
+        **({"action": dict(action)} if action is not None else {}),
+        **({"text": str(text or "")} if text else {}),
+        **(answer_extra or {}),
+    }
+    row.answer_digest = digest
+    row.resolution_phase = "received"
+    row.result_summary = {
+        **(row.result_summary or {}),
+        "status": "answered",
+        "answered_by": "user",
+        "park_id": park.id,
+        "answer_digest": digest,
+        "answer_received": True,
+        "applied": False,
+    }
+    async with _state_lock:
+        workflow = workflows.get(session_id)
+    try:
+        await state.increment_version()
+        await _update_session_cache(session_id, state)
+        saved = await async_save_session(session_id, state, force=True)
+        if saved is False:
+            raise RuntimeError("session save refused")
+    except BaseException:
+        transaction.rollback()
+        await _update_session_cache(session_id, state)
+        raise HTTPException(503, "Could not persist the mid-batch answer")
+    await _send_gate_state_sync(
+        session_id, state, "mid_batch_answer_received",
+    )
+    if workflow is not None:
+        signal = getattr(workflow, "signal_batch_review_answer", None)
+        if callable(signal):
+            signal(str(row.id))
+    return APIResponse(
+        success=True, message="Answer received; the parked executor will apply it.",
+        data=park.result_summary or row.result_summary,
+    )
+
+
+async def _answer_integration_conclusion_readiness_locked(
+    session_id: str, state, row, *, option_index=None, action=None,
+    answer_extra=None,
+):
+    if row.status == "open":
+        await _validate_free_text_target(state, row)
+    else:
+        _ensure_writable(state)
+    if option_index is not None:
+        if not (0 <= option_index < len(row.question.options)):
+            raise HTTPException(422, "option_index is out of range")
+        action = dict(row.question.options[option_index].action)
+    if (
+        not isinstance(action, dict)
+        or action.get("action") not in {
+            "finalize_with_limitations", "stop_integration",
+        }
+    ):
+        raise HTTPException(422, "unsupported integration conclusion action")
+    digest = answer_digest({
+        "action": action, "answer_extra": answer_extra or {},
+    })
+    if row.status == "answered":
+        if digest != row.answer_digest:
+            raise HTTPException(409, "conflicting answer")
+        return APIResponse(
+            success=True, message="Answer already applied",
+            data=row.result_summary or {},
+        )
+    if row.status != "open":
+        raise HTTPException(409, "the integration readiness question is not open")
+    if state.status != TaskStatus.WAITING_INPUT:
+        raise HTTPException(409, "session is not waiting at the integration readiness gate")
+    if getattr(state.round_loop, "user_summary_requested", False):
+        raise HTTPException(409, "the user stopped this session")
+    transaction = StateTransaction(state)
+    row.status = "answered"
+    row.answered_by = "user"
+    row.answer = {**dict(action), **(answer_extra or {})}
+    row.answer_digest = digest
+    row.answered_at = datetime.now(timezone.utc)
+    row.resolution_phase = "received"
+    row.result_summary = {
+        **(row.result_summary or {}),
+        "status": "answered",
+        "answered_by": "user",
+        "action": dict(action),
+        "applied": False,
+    }
+    if action.get("action") == "finalize_with_limitations":
+        from backend.services.conclusion_readiness import (
+            record_user_limitation_acceptance,
+        )
+
+        record_user_limitation_acceptance(
+            state,
+            trigger_code="conclusion_not_ready",
+            trigger_detail=str(
+                (row.result_summary or {}).get("trigger_detail") or ""
+            ),
+            round_number=int(row.round_number or 0),
+            lineage_id=str(
+                (row.result_summary or {}).get("lineage_id") or "main"
+            ),
+        )
+    async with _state_lock:
+        workflow = workflows.get(session_id)
+    try:
+        await state.increment_version()
+        await _update_session_cache(session_id, state)
+        saved = await async_save_session(session_id, state, force=True)
+        if saved is False:
+            raise RuntimeError("session save refused")
+    except BaseException:
+        transaction.rollback()
+        await _update_session_cache(session_id, state)
+        raise HTTPException(503, "Could not persist the integration-readiness answer")
+    await _send_gate_state_sync(
+        session_id, state, "integration_conclusion_readiness_answer_received",
+    )
+    if workflow is not None:
+        signal = getattr(workflow, "signal_batch_review_answer", None)
+        if callable(signal):
+            signal(str(row.id))
+    return APIResponse(
+        success=True, message="Answer received; integration will consume it.",
+        data=row.result_summary,
+    )
+
+
+async def _answer_run_budget_locked(
+    session_id: str, state, row, *, option_index=None, action=None,
+    answer_extra=None,
+):
+    """Persist one canonical run-budget answer before signaling its owner."""
+    from backend.services.run_budget_gate import (
+        mark_answered, validate_run_budget_action,
+    )
+
+    if row.status == "open":
+        await _validate_free_text_target(state, row)
+    else:
+        _ensure_writable(state)
+    if option_index is not None:
+        if not (0 <= option_index < len(row.question.options)):
+            raise HTTPException(422, "option_index is out of range")
+        action = dict(row.question.options[option_index].action)
+    try:
+        validated = validate_run_budget_action(state, row, action)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    digest = answer_digest({
+        "action": validated,
+        "answer_extra": answer_extra or {},
+    })
+    if row.status == "answered":
+        if digest != row.answer_digest:
+            raise HTTPException(409, "conflicting answer")
+        return APIResponse(
+            success=True, message="Answer already applied",
+            data=row.result_summary or {},
+        )
+    if row.status == "queued":
+        raise HTTPException(409, "the run-budget question is not yet open")
+    if row.status != "open":
+        raise HTTPException(409, "run-budget question is not open")
+    if state.status != TaskStatus.WAITING_INPUT:
+        raise HTTPException(409, "session is not waiting at the run-budget gate")
+    if getattr(state.round_loop, "user_summary_requested", False):
+        raise HTTPException(409, "the user stopped this session")
+    transaction = StateTransaction(state)
+    mark_answered(row, validated)
+    row.answer_digest = digest
+    row.answer = {**validated, **(answer_extra or {})}
+    row.result_summary = {
+        **(row.result_summary or {}),
+        "status": "answered",
+        "action": dict(validated),
+        "remaining_limitations": list(
+            validated.get("remaining_limitations") or []
+        )[:20],
+        "answered_by": "user",
+        "applied": False,
+    }
+    async with _state_lock:
+        workflow = workflows.get(session_id)
+    try:
+        await state.increment_version()
+        await _update_session_cache(session_id, state)
+        saved = await async_save_session(session_id, state, force=True)
+        if saved is False:
+            raise RuntimeError("session save refused")
+    except BaseException:
+        transaction.rollback()
+        await _update_session_cache(session_id, state)
+        raise HTTPException(503, "Could not persist the run-budget answer")
+    await _send_gate_state_sync(
+        session_id, state, "run_budget_answer_received",
+    )
+    if workflow is not None:
+        signal = getattr(workflow, "signal_batch_review_answer", None)
+        if callable(signal):
+            signal(str(row.id))
+    return APIResponse(
+        success=True, message="Answer received; budget will consume it.",
+        data=row.result_summary,
+    )
+
+
 async def _answer_batch_review_locked(
     session_id: str,
     state,
@@ -532,11 +858,73 @@ async def _answer_escalation_locked(
                 else None
             )
             already_answered = row.status == "answered"
+            trigger_code = str(
+                (row.result_summary or {}).get("trigger_code") or ""
+            )
+            trigger_detail = str(
+                (row.result_summary or {}).get("trigger_detail") or ""
+            )
+            retained_review_id = str(
+                (row.result_summary or {}).get("independent_review_id") or ""
+            )
+            retained_review_verdict = str(
+                (row.result_summary or {}).get("reviewer_verdict") or ""
+            )
             summary = await _apply_structured_answer(
                 session_id, state, row, action,
                 coordinator={"workflow": workflow},
                 digest_override=intent_digest,
             )
+            if not already_answered and retained_review_id:
+                from backend.services.independent_review import (
+                    attach_review_audit_to_gate_record,
+                )
+
+                decision_record = next(
+                    (
+                        item for item in (state.gate_decision_records or [])
+                        if str(item.id) == str(summary.get("decision_id") or "")
+                    ),
+                    None,
+                )
+                retained = attach_review_audit_to_gate_record(
+                    state, decision_record, retained_review_id,
+                    retained_review_verdict,
+                )
+                if retained is not None:
+                    summary = {
+                        **summary,
+                        "independent_review_id": retained.id,
+                        "reviewer_verdict": retained.reviewer_verdict,
+                        "record": (
+                            decision_record.model_dump(mode="json")
+                            if decision_record is not None else summary.get("record")
+                        ),
+                    }
+                    row.result_summary = {
+                        **(row.result_summary or {}),
+                        **summary,
+                    }
+            if (
+                not already_answered
+                and str(action.get("action") or "") in {"continue", "finalize"}
+                and trigger_code
+            ):
+                from backend.services.conclusion_readiness import (
+                    record_user_limitation_acceptance,
+                )
+                from backend.services.lineage_visibility import (
+                    current_lineage_id,
+                )
+
+                record_user_limitation_acceptance(
+                    state,
+                    trigger_code=trigger_code,
+                    trigger_detail=trigger_detail,
+                    round_number=int(row.round_number or 0),
+                    lineage_id=current_lineage_id(state),
+                    decision_id=str(summary.get("decision_id") or ""),
+                )
             if already_answered:
                 await _send_gate_state_sync(
                     session_id, state, "gate_answer_idempotent",
@@ -639,6 +1027,76 @@ async def _validate_free_text_target(state, row) -> None:
     _ensure_writable(state)
     if row.status != "open":
         raise HTTPException(409, "escalation is not open")
+    subcontext = (row.result_summary or {}).get("subcontext")
+    if subcontext in {"run_budget", "integration_conclusion_readiness"}:
+        from backend.services.escalations import host_question_ready
+
+        if not host_question_ready(row):
+            raise HTTPException(409, "the host question is not durably published")
+    if subcontext == "run_budget":
+        from backend.services.lineage_visibility import current_lineage_id
+        from backend.services.run_budget import budget_policy_digest
+        from backend.services.run_budget_gate import run_budget_row
+
+        if state.status != TaskStatus.WAITING_INPUT:
+            raise HTTPException(
+                409, "session is not waiting at this durable question",
+            )
+        if run_budget_row(state) is not row or row.resolution_phase == "consumed":
+            raise HTTPException(409, "the run-budget question is no longer current")
+        summary = dict(row.result_summary or {})
+        identity = dict(summary.get("admission_identity") or {})
+        plan = getattr(state, "current_plan", None)
+        if (
+            str(identity.get("origin_lineage_id") or "main")
+            != current_lineage_id(state)
+            or (
+                str(summary.get("plan_id") or "")
+                and str(summary.get("plan_id") or "")
+                != str(getattr(plan, "id", "") or "")
+            )
+            or str(summary.get("policy_digest") or "")
+            != budget_policy_digest(state.research_mandate)
+        ):
+            raise HTTPException(409, "the run-budget question material changed")
+        return
+    if subcontext == "integration_conclusion_readiness":
+        if state.status != TaskStatus.WAITING_INPUT:
+            raise HTTPException(
+                409, "session is not waiting at this durable question",
+            )
+        from backend.services.lineage_visibility import current_lineage_id
+
+        summary = dict(row.result_summary or {})
+        if (
+            row.resolution_phase == "consumed"
+            or int(summary.get("round_number", row.round_number) or 0)
+            != int(state.current_round or 0)
+            or str(summary.get("lineage_id") or "main")
+            != current_lineage_id(state)
+        ):
+            raise HTTPException(409, "the integration conclusion question changed")
+        result = next(
+            (
+                item for item in reversed(state.round_results or [])
+                if int(getattr(item, "round_number", 0) or 0)
+                == int(state.current_round or 0)
+                and str(getattr(item, "phase", "") or "") == "integration"
+            ),
+            None,
+        )
+        if (
+            result is None
+            or str(summary.get("result_identity") or "")
+            != str(getattr(result, "result_identity_key", "") or "")
+        ):
+            raise HTTPException(409, "the integration result changed")
+        return
+    if row.context == "mid_batch":
+        _current_mid_batch_park(state, row)
+        if state.status != TaskStatus.WAITING_INPUT:
+            raise HTTPException(409, "session is not waiting at the mid-batch park")
+        return
     if row.context == "batch_review":
         pending = getattr(state.round_loop, "pending_execution_review", None)
         if pending is None or (
@@ -1684,6 +2142,24 @@ async def answer_escalation(
                     session_id, state, row,
                     option_index=body.option_index, action=body.action,
                 )
+            if (
+                (row.result_summary or {}).get("subcontext")
+                == "integration_conclusion_readiness"
+            ):
+                return await _answer_integration_conclusion_readiness_locked(
+                    session_id, state, row,
+                    option_index=body.option_index, action=body.action,
+                )
+            if (row.result_summary or {}).get("subcontext") == "run_budget":
+                return await _answer_run_budget_locked(
+                    session_id, state, row,
+                    option_index=body.option_index, action=body.action,
+                )
+            if row.context == "mid_batch":
+                return await _answer_mid_batch_locked(
+                    session_id, state, row,
+                    option_index=body.option_index, action=body.action,
+                )
             if row.context == "batch_review":
                 return await _answer_batch_review_locked(
                     session_id, state, row,
@@ -1747,7 +2223,19 @@ async def answer_escalation(
             )
         from backend.workflow.gate_protocol import decision_gate_context
 
-        gate_ctx = decision_gate_context(state, row.gate)
+        gate_ctx = (
+            decision_gate_context(state, row.gate)
+            if row.gate
+            and (row.result_summary or {}).get("subcontext")
+            not in {"run_budget", "integration_conclusion_readiness"}
+            else {
+                "gate": None,
+                "mandate": row.mandate_snapshot
+                or getattr(state, "research_mandate", None),
+                "round_number": int(row.round_number or 0),
+                "stage": str(row.stage or ""),
+            }
+        )
         captured = {
             "row_id": row.id,
             "question_revision": row.question_revision,
@@ -1851,6 +2339,235 @@ async def answer_escalation(
                 raise HTTPException(503, "Could not persist the gate answer")
             await _send_gate_state_sync(
                 session_id, state, "integration_readiness_followup",
+            )
+            return {
+                "success": True,
+                "data": {
+                    "status": "needs_followup",
+                    "escalation_id": row.id,
+                    "followup_question": row.followup_question,
+                },
+            }
+        if (
+            (row.result_summary or {}).get("subcontext")
+            == "integration_conclusion_readiness"
+        ):
+            if isinstance(interpreted, dict):
+                option_index = interpreted.get("option_index")
+                raw_action = interpreted.get("action")
+                raw_followup = interpreted.get("followup_question")
+                has_option = (
+                    isinstance(option_index, int)
+                    and not isinstance(option_index, bool)
+                )
+                has_action = isinstance(raw_action, dict) and bool(raw_action)
+                has_followup = (
+                    isinstance(raw_followup, str) and bool(raw_followup.strip())
+                )
+                malformed = sum((has_option, has_action, has_followup)) != 1
+                if has_option and 0 <= option_index < len(row.question.options):
+                    action = dict(row.question.options[option_index].action)
+                elif has_option:
+                    malformed = True
+                elif has_action:
+                    action = dict(raw_action)
+                elif has_followup:
+                    followup = raw_followup.strip()[:1000]
+            else:
+                malformed = True
+            if malformed:
+                action = None
+                followup = None
+            if action is not None:
+                return await _answer_integration_conclusion_readiness_locked(
+                    session_id, state, row,
+                    action=action,
+                    answer_extra={
+                        "text": text, "interpreted_by": "co_pi",
+                        "last_free_text_digest": text_digest,
+                    },
+                )
+            if row.free_text_followup_count >= 1:
+                raise HTTPException(
+                    422, "answer could not be interpreted after one follow-up",
+                )
+            transaction = StateTransaction(state)
+            row.free_text_followup_count = 1
+            row.question_revision = int(row.question_revision or 1) + 1
+            row.followup_question = (
+                followup
+                or "Choose finalize with limitations or stop and report."
+            )
+            row.last_free_text_digest = text_digest
+            await state.increment_version()
+            try:
+                await _update_session_cache(session_id, state)
+                saved = await async_save_session(session_id, state, force=True)
+                if saved is False:
+                    raise RuntimeError("session save refused")
+            except BaseException:
+                transaction.rollback()
+                await _update_session_cache(session_id, state)
+                raise HTTPException(503, "Could not persist the gate answer")
+            from backend.services.escalations import acknowledge_host_questions
+
+            acknowledge_host_questions(state)
+            await _send_gate_state_sync(
+                session_id, state,
+                "integration_conclusion_readiness_followup",
+            )
+            return {
+                "success": True,
+                "data": {
+                    "status": "needs_followup",
+                    "escalation_id": row.id,
+                    "followup_question": row.followup_question,
+                },
+            }
+        if (row.result_summary or {}).get("subcontext") == "run_budget":
+            if isinstance(interpreted, dict):
+                option_index = interpreted.get("option_index")
+                raw_action = interpreted.get("action")
+                raw_followup = interpreted.get("followup_question")
+                has_option = (
+                    isinstance(option_index, int)
+                    and not isinstance(option_index, bool)
+                )
+                has_action = isinstance(raw_action, dict) and bool(raw_action)
+                has_followup = (
+                    isinstance(raw_followup, str) and bool(raw_followup.strip())
+                )
+                malformed = sum((has_option, has_action, has_followup)) != 1
+                if has_option and 0 <= option_index < len(row.question.options):
+                    action = dict(row.question.options[option_index].action)
+                elif has_option:
+                    malformed = True
+                elif has_action:
+                    action = dict(raw_action)
+                elif has_followup:
+                    followup = raw_followup.strip()[:1000]
+            else:
+                malformed = True
+            if malformed:
+                action = None
+                followup = None
+            if action is not None:
+                return await _answer_run_budget_locked(
+                    session_id, state, row,
+                    action=action,
+                    answer_extra={
+                        "text": text, "interpreted_by": "co_pi",
+                        "last_free_text_digest": text_digest,
+                    },
+                )
+            if row.free_text_followup_count >= 1:
+                raise HTTPException(
+                    422, "answer could not be interpreted after one follow-up",
+                )
+            transaction = StateTransaction(state)
+            row.free_text_followup_count = 1
+            row.question_revision = int(row.question_revision or 1) + 1
+            row.followup_question = (
+                followup
+                or "Choose one of the run-budget options, or restate the answer."
+            )
+            row.last_free_text_digest = text_digest
+            await state.increment_version()
+            try:
+                await _update_session_cache(session_id, state)
+                saved = await async_save_session(session_id, state, force=True)
+                if saved is False:
+                    raise RuntimeError("session save refused")
+            except BaseException:
+                transaction.rollback()
+                await _update_session_cache(session_id, state)
+                raise HTTPException(503, "Could not persist the gate answer")
+            from backend.services.escalations import acknowledge_host_questions
+
+            acknowledge_host_questions(state)
+            await _send_gate_state_sync(
+                session_id, state, "run_budget_answer_followup",
+            )
+            return {
+                "success": True,
+                "data": {
+                    "status": "needs_followup",
+                    "escalation_id": row.id,
+                    "followup_question": row.followup_question,
+                },
+            }
+        if row.context == "mid_batch":
+            if isinstance(interpreted, dict):
+                option_index = interpreted.get("option_index")
+                raw_action = interpreted.get("action")
+                raw_followup = interpreted.get("followup_question")
+                has_option = (
+                    isinstance(option_index, int)
+                    and not isinstance(option_index, bool)
+                )
+                has_action = isinstance(raw_action, dict) and bool(raw_action)
+                has_followup = (
+                    isinstance(raw_followup, str) and bool(raw_followup.strip())
+                )
+                malformed = sum((has_option, has_action, has_followup)) != 1
+                if has_option and 0 <= option_index < len(row.question.options):
+                    action = dict(row.question.options[option_index].action)
+                elif has_option:
+                    malformed = True
+                elif has_action:
+                    action = dict(raw_action)
+                elif has_followup:
+                    followup = raw_followup.strip()[:1000]
+            else:
+                malformed = True
+            if malformed:
+                action = None
+                followup = None
+            if action is not None:
+                return await _answer_mid_batch_locked(
+                    session_id, state, row,
+                    action=action,
+                    text=text,
+                    answer_extra={
+                        "text": text, "interpreted_by": "co_pi",
+                        "last_free_text_digest": text_digest,
+                    },
+                )
+            if row.free_text_followup_count >= 1:
+                raise HTTPException(
+                    422, "answer could not be interpreted after one follow-up",
+                )
+            transaction = StateTransaction(state)
+            row.free_text_followup_count = 1
+            row.question_revision = int(row.question_revision or 1) + 1
+            row.followup_question = (
+                followup
+                or "Choose one of the mid-batch options, or restate the answer."
+            )
+            row.last_free_text_digest = text_digest
+            from backend.workflow.agent_nodes.mid_batch import (
+                pending_mid_batch_park,
+            )
+
+            exact_park = pending_mid_batch_park(state)
+            if exact_park is not None:
+                # Clarification UI revision only; the original immutable
+                # checkpoint question digest/runtime binding is unchanged.
+                exact_park.question_revision = int(
+                    exact_park.question_revision or 1
+                ) + 1
+            await state.increment_version()
+            try:
+                await _update_session_cache(session_id, state)
+                saved = await async_save_session(session_id, state, force=True)
+                if saved is False:
+                    raise RuntimeError("session save refused")
+            except BaseException:
+                transaction.rollback()
+                await _update_session_cache(session_id, state)
+                raise HTTPException(503, "Could not persist the gate answer")
+            await _send_gate_state_sync(
+                session_id, state, "mid_batch_answer_followup",
             )
             return {
                 "success": True,

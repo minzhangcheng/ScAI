@@ -24,6 +24,8 @@ class GraphMixin:
         # Add nodes
         self.graph.add_node("restore_entry", self._restore_entry)
         self.graph.add_node("initialize_round", self._initialize_round)
+        self.graph.add_node("run_budget_gate", self._run_budget_gate)
+        self.graph.add_node("mid_batch_park", self._mid_batch_park)
         self.graph.add_node("data_profiling", self._data_profiling)
         self.graph.add_node("pi_planning", self._pi_planning)
         self.graph.add_node("planning_dialogue", self._planning_dialogue)
@@ -50,6 +52,8 @@ class GraphMixin:
                 "continue": "data_profiling",
                 "stop": "generate_final_report",
                 "round_gate": "wait_for_user_input",
+                "route_run_budget_gate": "run_budget_gate",
+                "route_mid_batch_park": "mid_batch_park",
                 # Inert branch, kept on purpose -- see backend/workflow/initialize.py:262-277.
                 **{f"route_{n}": n for n in [
                     "initialize_round", "data_profiling", "pi_planning",
@@ -59,8 +63,21 @@ class GraphMixin:
                     "wait_for_user_input", "check_convergence",
                     "generate_final_report", "generate_graphic_abstract",
                     "generate_detailed_report", "integration_synthesis",
+                    "run_budget_gate", "mid_batch_park",
                 ]},
             }
+        )
+
+        self.graph.add_conditional_edges(
+            "run_budget_gate",
+            self._after_run_budget_gate,
+            {
+                "initialize_round": "initialize_round",
+                "bioinformatics_analysis": "bioinformatics_analysis",
+                "planning_dialogue": "planning_dialogue",
+                "integration_synthesis": "integration_synthesis",
+                "generate_final_report": "generate_final_report",
+            },
         )
 
         # Replicate counts are measured before anything plans against them:
@@ -125,7 +142,21 @@ class GraphMixin:
                 "continue_to_synthesis": "literature_research",
                 "stage2_planning": "planning_dialogue",
                 "plan_revision": "planning_dialogue",
+                "mid_batch_park": "mid_batch_park",
+                "run_budget_gate": "run_budget_gate",
             }
+        )
+
+        self.graph.add_conditional_edges(
+            "mid_batch_park",
+            self._after_run_budget_gate,
+            {
+                "initialize_round": "initialize_round",
+                "bioinformatics_analysis": "bioinformatics_analysis",
+                "planning_dialogue": "planning_dialogue",
+                "integration_synthesis": "integration_synthesis",
+                "generate_final_report": "generate_final_report",
+            },
         )
         self.graph.add_edge("literature_research", "pi_synthesis")
 
@@ -158,6 +189,7 @@ class GraphMixin:
             self._after_integration,
             {
                 "gate": "wait_for_user_input",
+                "budget_gate": "run_budget_gate",
                 "stop": "generate_final_report",
             }
         )
@@ -183,6 +215,7 @@ class GraphMixin:
                     "wait_for_user_input", "check_convergence",
                     "generate_final_report", "generate_graphic_abstract",
                     "generate_detailed_report", "integration_synthesis",
+                    "run_budget_gate", "mid_batch_park",
                 ]},
                 "hold": END,
             },

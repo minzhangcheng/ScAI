@@ -711,10 +711,15 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
         from backend.services.legacy_state_sanitizer import sanitize_legacy_state
         from backend.services.escalations import republish_batch_review_readiness
         from backend.services.gate_decisions import republish_integration_readiness
+        from backend.workflow.agent_nodes.mid_batch import (
+            republish_mid_batch_readiness,
+        )
 
         _sanitized = sanitize_legacy_state(cached, workflow_active=False)
         republish_batch_review_readiness(cached)
         republish_integration_readiness(cached)
+        if republish_mid_batch_readiness(cached):
+            _sanitized = True
         if _sanitized:
             await _persist_recovery_marker(session_id, cached)
             # The initial lifecycle check preceded the cache read and any
@@ -735,6 +740,15 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
     if state is None:
         return None
 
+    from backend.services.run_budget import reconcile_usage_on_load
+
+    # A disk load has no live executor. Freeze the active interval at its last
+    # durable heartbeat and keep offline time parked until an explicit resume
+    # revalidates the runtime.
+    reconcile_usage_on_load(state, has_open_user_wait=True)
+    from backend.services.escalations import acknowledge_host_questions
+
+    acknowledge_host_questions(state)
     await _recover_publication_transactions_on_load(session_id, state)
 
     # A delete may have committed while disk I/O was in flight.  This second
@@ -781,10 +795,15 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
     from backend.services.legacy_state_sanitizer import sanitize_legacy_state
     from backend.services.escalations import republish_batch_review_readiness
     from backend.services.gate_decisions import republish_integration_readiness
+    from backend.workflow.agent_nodes.mid_batch import (
+        republish_mid_batch_readiness,
+    )
 
     _sanitized = sanitize_legacy_state(state, workflow_active=False)
     republish_batch_review_readiness(state)
     republish_integration_readiness(state)
+    if republish_mid_batch_readiness(state):
+        _sanitized = True
     _continuation_changed = _reconcile_checkpoint_continuation_state(state)
     if _sanitized or _continuation_changed:
         await _persist_recovery_marker(session_id, state)

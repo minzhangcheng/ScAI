@@ -77,6 +77,14 @@ class RoutingMixin:
 
     def _after_bioinformatics(self, state: "WorkflowState") -> str:
         """Route after bioinformatics execution."""
+        analysis_state = state.get("analysis_state")
+        if analysis_state is not None and getattr(
+            getattr(analysis_state, "round_loop", None),
+            "pending_mid_batch_park_id", None,
+        ):
+            return "mid_batch_park"
+        if state.get("_resume_loop_target") == "run_budget_gate":
+            return "run_budget_gate"
         # Check for mid-execution plan revision
         if state.get("plan_revision_needed"):
             return "plan_revision"
@@ -87,6 +95,15 @@ class RoutingMixin:
                 return "continue_to_synthesis"
             return "stage2_planning"
         return "continue_to_synthesis"
+
+    def _after_run_budget_gate(self, state: "WorkflowState") -> str:
+        target = str(state.get("_resume_loop_target") or "initialize_round")
+        if target not in {
+            "initialize_round", "bioinformatics_analysis", "planning_dialogue",
+            "integration_synthesis", "generate_final_report",
+        }:
+            target = "initialize_round"
+        return target
 
     def _should_continue_after_init(self, state: "WorkflowState") -> str:
         """Route to report generation if user requested stop during round initialization.

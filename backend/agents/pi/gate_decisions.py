@@ -68,6 +68,117 @@ _USER_OPTION_SCHEMA["plan_revision"] = _USER_OPTION_SCHEMA["plan_review"]
 
 
 class GateDecisionMixin:
+    async def consult_bioinformatics_typed(
+        self,
+        state: AnalysisState,
+        *,
+        question: str,
+        context: str,
+        options: Any,
+        mandate: Any = None,
+    ) -> Dict[str, Any]:
+        """Typed mid-batch guidance/escalation decision by the co-PI.
+
+        This is used only by the supported text-plan executor path.  A prose
+        marker is never parsed as an escalation; malformed output degrades to
+        the ordinary string guidance callback path.
+        """
+        plan = getattr(state, "current_plan", None)
+        plan_body = str(getattr(plan, "body", "") or "")
+        mandate = mandate or getattr(state, "research_mandate", None)
+        mandate_text = ""
+        if mandate is not None:
+            mandate_text = json.dumps(
+                mandate.model_dump(mode="json"), ensure_ascii=False,
+            )[:12000]
+        prompt = f"""You are the co-PI advising the Bioinformatics executor during
+one approved text-plan batch. The user is the PI and retains final authority.
+
+Approved plan body:
+{plan_body[:24000]}
+
+Mandate:
+{mandate_text}
+
+Executor question:
+{str(question)[:4000]}
+
+Executor context:
+{str(context)[:8000]}
+
+Executor proposed options (bounded, may be empty):
+{json.dumps(options, ensure_ascii=False, default=str)[:6000]}
+
+Return strict JSON only, one of:
+1) {{"outcome":"guidance","guidance":"specific bounded guidance"}}
+2) {{"outcome":"escalate","proposed_category":"authority|judgement",
+     "question":{{"text":"...","options":[{{"label":"...",
+     "description":"...","action":{{...}}}}],"recommended":null,
+     "why_asking":"...","impact_if_wrong":"..."}}}}
+
+Escalation is for a genuine PI authority/judgement decision, not a routine
+method choice. Provide 2-4 concrete options. Cite [red_line:<id>] or
+[objective:<objective_id>] in why_asking when the mandate requires authority.
+Never propose a material plan change here; that follows the existing explicit
+plan-revision contract. Do not claim a scientific result is valid/invalid.
+"""
+        response = await self.chat_without_history(prompt, temperature=0.2)
+        data = self._safe_parse_json(response, default={})
+        if not isinstance(data, dict):
+            return {"outcome": "invalid"}
+        outcome = str(data.get("outcome") or "")
+        if outcome == "guidance":
+            guidance = str(data.get("guidance") or "").strip()
+            if not guidance:
+                return {"outcome": "invalid"}
+            return {"outcome": "guidance", "guidance": guidance[:8000]}
+        if outcome != "escalate":
+            return {"outcome": "invalid"}
+        raw_question = data.get("question")
+        if not isinstance(raw_question, dict):
+            return {"outcome": "invalid"}
+        raw_options = raw_question.get("options")
+        if not isinstance(raw_options, list) or not 2 <= len(raw_options) <= 4:
+            return {"outcome": "invalid"}
+        options_clean = []
+        for item in raw_options:
+            if not isinstance(item, dict):
+                return {"outcome": "invalid"}
+            label = str(item.get("label") or "").strip()
+            action = item.get("action")
+            if not label or not isinstance(action, dict) or not action:
+                return {"outcome": "invalid"}
+            options_clean.append({
+                "label": label[:200],
+                "description": str(item.get("description") or "")[:2000],
+                "action": action,
+            })
+        recommended = raw_question.get("recommended", None)
+        if recommended is not None and (
+            not isinstance(recommended, int)
+            or isinstance(recommended, bool)
+            or not 0 <= recommended < len(options_clean)
+        ):
+            recommended = None
+        category = str(data.get("proposed_category") or "judgement")
+        if category not in {"authority", "judgement"}:
+            category = "judgement"
+        return {
+            "outcome": "escalate",
+            "proposed_category": category,
+            "question": {
+                "text": str(raw_question.get("text") or "").strip()[:2000],
+                "options": options_clean,
+                "recommended": recommended,
+                "why_asking": str(
+                    raw_question.get("why_asking") or ""
+                )[:2000],
+                "impact_if_wrong": str(
+                    raw_question.get("impact_if_wrong") or ""
+                )[:2000],
+            },
+        }
+
     async def _gate_policy_decision(
         self,
         state: AnalysisState,

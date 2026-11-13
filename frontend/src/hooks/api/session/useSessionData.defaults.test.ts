@@ -104,3 +104,61 @@ describe('new-session Agent defaults', () => {
     expect(body.agent_settings).not.toHaveProperty('vision_settings')
   })
 })
+
+describe('independent reviewer session ownership', () => {
+  const session = (id: string) => ({
+    id, name: id, status: 'pending' as const, currentRound: 0,
+    createdAt: '', instruction: '', treatmentGroups: [], dataFiles: [],
+    biochemistryIndicators: [], roundResults: [], restoreBranchId: 'main',
+  })
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    useAppStore.setState({ currentSession: session('A'), independentReviewerEnabled: false })
+  })
+
+  it('persists the submitted reviewer choice in the single creation request', async () => {
+    let complete!: (value: unknown) => void
+    apiFetchMock.mockImplementation(() => new Promise(resolve => { complete = resolve }))
+    useAppStore.setState({ independentReviewerEnabled: true })
+    const store = { ...useAppStore.getState(), setLoading: vi.fn(), setError: vi.fn() }
+    const { result } = renderHook(() => useSessionData(store))
+    let pending!: Promise<unknown>
+    act(() => { pending = result.current.createSession('Study') })
+    const body = JSON.parse(String(apiFetchMock.mock.calls[0][1].body))
+    expect(body.independent_reviewer_enabled).toBe(true)
+    useAppStore.setState({ independentReviewerEnabled: false })
+    await act(async () => {
+      complete({ success: true, session_id: 'created', data: { name: 'Created' } })
+      await pending
+    })
+    expect(apiFetchMock).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState().currentSession?.id).toBe('created')
+    expect(useAppStore.getState().independentReviewerEnabled).toBe(true)
+  })
+
+  it('ignores an update response after switching to another session', async () => {
+    let complete!: (value: unknown) => void
+    apiFetchMock.mockImplementation(() => new Promise(resolve => { complete = resolve }))
+    const store = { ...useAppStore.getState(), setLoading: vi.fn(), setError: vi.fn() }
+    const { result } = renderHook(() => useSessionData(store))
+    let pending!: Promise<void>
+    act(() => { pending = result.current.updateIndependentReviewer(true) })
+    useAppStore.setState({ currentSession: session('B'), independentReviewerEnabled: false })
+    await act(async () => { complete({ success: true }); await pending })
+    expect(useAppStore.getState().currentSession?.id).toBe('B')
+    expect(useAppStore.getState().independentReviewerEnabled).toBe(false)
+  })
+
+  it('retains the previous setting and exposes a failed write', async () => {
+    apiFetchMock.mockRejectedValue(new Error('Save refused'))
+    const store = { ...useAppStore.getState(), setLoading: vi.fn(), setError: vi.fn() }
+    const { result } = renderHook(() => useSessionData(store))
+    await act(async () => {
+      await expect(result.current.updateIndependentReviewer(true)).rejects.toThrow('Save refused')
+    })
+    expect(useAppStore.getState().independentReviewerEnabled).toBe(false)
+    expect(store.setError).toHaveBeenCalledWith('Save refused')
+    expect(apiFetchMock).toHaveBeenCalledTimes(1)
+  })
+})

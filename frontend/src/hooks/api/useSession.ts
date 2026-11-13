@@ -27,6 +27,7 @@ export function useSession() {
     saveSession: data.saveSession,
     updateSessionInfo: data.updateSessionInfo,
     updateRoundWait: data.updateRoundWait,
+    updateIndependentReviewer: data.updateIndependentReviewer,
     addGroup: data.addGroup,
     updateGroup: data.updateGroup,
     deleteGroup: data.deleteGroup,
