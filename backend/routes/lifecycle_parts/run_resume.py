@@ -47,8 +47,8 @@ def _has_pending_input(state) -> bool:
 
 
 def _record_stop_decision(state, gate_kind: str, action: dict) -> None:
-    if gate_kind == "plan_review":
-        existing = gate_context(state, "plan_review")
+    if gate_kind in {"plan_review", "plan_revision"}:
+        existing = gate_context(state, gate_kind)
         stage = str(existing.get("stage") or "") if existing else ""
         plan = getattr(state, "current_plan", None)
         plan_id = (
@@ -159,6 +159,22 @@ async def _run_analysis_locked(session_id: str, user_id: str):
         state,
         workflow_active=session_id in bindings.workflows,
     )
+    from backend.services.plan_format import (
+        StructuredReadOnlyError, ensure_plan_writable,
+    )
+
+    try:
+        ensure_plan_writable(state)
+    except StructuredReadOnlyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    from backend.services.execution_cycles import clear_user_summary_stop
+
+    # A later explicit Start is the one action that clears a user stop.  It
+    # must not preserve the stopped round's plan as an idle-restore start.
+    summary_restart = clear_user_summary_stop(state)
+    if summary_restart:
+        state.restore_start_intent = None
 
     if state.status == TaskStatus.RUNNING:
         raise HTTPException(status_code=400, detail="Analysis already running")
@@ -266,9 +282,13 @@ async def _run_analysis_locked(session_id: str, user_id: str):
         checkpoint_sqlite_path(get_session_states(session_id)).exists()
         and _live_pkl(session_id).exists()
     )
-    if getattr(state, "restore_resume_kind", None) is None and (
-        getattr(state, "restore_branch_id", None)
-        or (not has_resumable_checkpoint and state.current_round > 0)
+    if (
+        not summary_restart
+        and getattr(state, "restore_resume_kind", None) is None
+        and (
+            getattr(state, "restore_branch_id", None)
+            or (not has_resumable_checkpoint and state.current_round > 0)
+        )
     ):
         state.restore_start_intent = "explicit_start"
 
@@ -562,6 +582,14 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
         state,
         workflow_active=session_id in bindings.workflows,
     )
+    from backend.services.plan_format import (
+        StructuredReadOnlyError, ensure_plan_writable,
+    )
+
+    try:
+        ensure_plan_writable(state)
+    except StructuredReadOnlyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     try:
         bindings.assert_recovery_clear(state, session_id=session_id)
@@ -902,6 +930,12 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
         return APIResponse(success=True, message="Analysis terminated")
 
     elif req.action == "summarize":
+        from backend.services.execution_cycles import record_user_summary_request
+
+        if not state.round_loop.user_summary_requested:
+            record_user_summary_request(
+                state, reason="User requested a stop and summary.",
+            )
         if state.status == TaskStatus.WAITING_INPUT:
             skip_target = resolve_hitl_skip_target(state)
             if skip_target is not None:
@@ -966,13 +1000,21 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
                 state.original_max_rounds = state.max_rounds
             state.max_rounds = state.current_round
             state.status = TaskStatus.RUNNING
+            plan_gate = (
+                "plan_revision"
+                if gate_context(state, "plan_revision")
+                and not gate_context(state, "plan_revision").get("terminal_recorded")
+                else "plan_review"
+            )
             _record_stop_decision(
                 state,
-                "plan_review",
-                {"action": "skip", "reason": "stop_and_summarize"},
+                plan_gate,
+                {"action": "stop", "reason": "stop_and_summarize"},
             )
+            # Distinct from Skip: the plan stays unapproved, no approval is
+            # fabricated, and the gate routes directly to the report exit.
             await _resume_workflow(session_id, state,
-                signal_fn=lambda w: w.signal_plan_review("skip"))
+                signal_fn=lambda w: w.signal_plan_review("summarize"))
             return APIResponse(success=True, message="Generating report...")
         elif state.status == TaskStatus.WAITING_SPECIES_INPUT:
             # Workflow is blocked at _species_event.wait() inside planning or

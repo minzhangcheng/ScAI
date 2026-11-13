@@ -110,8 +110,14 @@ class SynthesisMixin:
         # Build previous rounds context for redundancy avoidance
         previous_context = ""
         if state.round_results:
+            from ...services.lineage_visibility import (
+                records_for_current_lineage,
+            )
+
             prev_parts = []
-            for prev_round in state.round_results:
+            for prev_round in records_for_current_lineage(
+                state.round_results, state,
+            ):
                 all_findings = (
                     prev_round.pathology_findings[:3]
                     + prev_round.bioinformatics_findings[:3]

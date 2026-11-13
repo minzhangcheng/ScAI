@@ -82,7 +82,7 @@ async def call_gate_model(
         return None
     while True:
         try:
-            if gate == "plan_review":
+            if gate in {"plan_review", "plan_revision"}:
                 return await pi.review_bioinfo_plan(
                     state, state.current_plan,
                     int(context.get("round_number", state.current_round)),

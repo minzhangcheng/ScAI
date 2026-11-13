@@ -37,12 +37,21 @@ export function NeedsDecisionPanel({
     return () => clearInterval(timer)
   }, [escalation?.id, escalation?.deadlineAt])
   if (!escalation) return null
-  const protocol = session?.gateProtocol
-  if (
-    !protocol?.ready
-    || protocol.gate !== escalation.gate
-    || protocol.instanceId !== escalation.gateInstanceId
-  ) return null
+  const isBatchReview = escalation.context === 'batch_review'
+  const batch = session?.batchReviewPublic
+  const ready = isBatchReview
+    ? Boolean(
+        batch?.ready
+        && batch.escalationId === escalation.id
+        && batch.dispatchId === escalation.dispatchId
+        && batch.reviewId === escalation.reviewId
+      )
+    : Boolean(
+        session?.gateProtocol?.ready
+        && session.gateProtocol.gate === escalation.gate
+        && session.gateProtocol.instanceId === escalation.gateInstanceId
+      )
+  if (!ready) return null
   const zh = language === 'zh'
   const paused = session?.status === 'paused'
   const deadline = escalation.deadlineAt
@@ -86,15 +95,17 @@ export function NeedsDecisionPanel({
         <div role="alert" className="text-xs text-red-600">{error}</div>
       )}
       <div className="flex flex-wrap gap-2">
-        <button
-          className="rounded-lg bg-amber-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50"
-          onClick={() => escalation.gate && onReview(escalation.gate)}
-          disabled={paused || sending}
-        >
-          {paused
-            ? (zh ? '恢复后回答' : 'Resume to answer')
-            : (zh ? '查看并回答' : 'Review decision')}
-        </button>
+        {!isBatchReview && (
+          <button
+            className="rounded-lg bg-amber-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+            onClick={() => escalation.gate && onReview(escalation.gate)}
+            disabled={paused || sending}
+          >
+            {paused
+              ? (zh ? '恢复后回答' : 'Resume to answer')
+              : (zh ? '查看并回答' : 'Review decision')}
+          </button>
+        )}
         {!paused && escalation.question.options.map((option, index) => (
           <button
             key={`${index}-${option.label}`}

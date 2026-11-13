@@ -6,6 +6,17 @@ export function openEscalation(
   return (session?.escalations || []).find(row => row.status === 'open')
 }
 
+export function planGateName(session: Session | null | undefined): string {
+  const protocolGate = session?.gateProtocol?.gate
+  if (protocolGate === 'plan_revision') return 'plan_revision'
+  const row = openEscalation(session)
+  return row?.gate === 'plan_revision' ? 'plan_revision' : 'plan_review'
+}
+
+export function isPlanGate(gate: string | null | undefined): boolean {
+  return gate === 'plan_review' || gate === 'plan_revision'
+}
+
 export function escalationForGate(
   session: Session | null | undefined,
   gate: string,

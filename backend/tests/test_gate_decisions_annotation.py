@@ -25,6 +25,7 @@ from backend.services.gate_decisions import (
 
 def _state():
     state = AnalysisState(
+        plan_format="text",
         user_id="owner",
         current_round=1,
         analysis_phase=AnalysisPhase.EXPLORATION,

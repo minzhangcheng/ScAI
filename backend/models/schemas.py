@@ -73,6 +73,7 @@ from .schema_parts.analysis import (  # noqa: F401
     CrossModalMechanismCandidate,
     CrossModalSynthesis,
     DesignMap,
+    DesignObservation,
     AnalysisJournal,
     KernelDiff,
     KernelObjectFingerprint,
@@ -91,9 +92,25 @@ from .schema_parts.gate_decisions import (  # noqa: F401
 )
 from .schema_parts.mandate import (  # noqa: F401
     DEFAULT_AUTONOMY_MODE,
+    CohortAuthorization,
     RedLine,
     ResearchMandate,
     RunBudget,
+)
+from .schema_parts.cohort import (  # noqa: F401
+    CohortDeclaration,
+    CohortDeclarationDraft,
+    DirectionDiscoveryReadiness,
+)
+from .schema_parts.round_loop import (  # noqa: F401
+    BatchReview,
+    BudgetExtension,
+    DispatchRecord,
+    PendingBatchReview,
+    PendingDispatchIntent,
+    ReviewContinuation,
+    RoundLoopState,
+    RoundStopRecommendation,
 )
 from .schema_parts.escalations import EscalationRequest  # noqa: F401
 from .schema_parts.session import (  # noqa: F401
@@ -298,6 +315,11 @@ class AnalysisState(BaseModel):
     # Immediate source lineage captured before a decision snapshot restore
     # assigns the new child branch. Internal report provenance; not an API key.
     restore_source_lineage_id: Optional[str] = None
+    # Exact unfinished dispatch/review source identities captured before a
+    # restore changes the active lineage.  Preserved across later restores so a
+    # grandchild keeps precisely the inherited work (never a whole-parent
+    # whitelist).
+    inherited_record_bindings: List[Dict[str, Any]] = Field(default_factory=list)
 
     # Snapshot runtime consistency (Stage 1 foundation safety).
     # "complete": kernel runtime matches restored business state.
@@ -337,6 +359,14 @@ class AnalysisState(BaseModel):
     # Collaborative analysis planning
     current_plan: Optional[AnalysisPlan] = None
     plan_dialogue_history: List[Dict[str, Any]] = Field(default_factory=list)  # PI↔生信对话记录
+    # New sessions explicitly write "text"; the default is the legacy/read-only
+    # value so sessions saved before Phase 2 load without migration.
+    plan_format: Literal["structured", "text"] = "structured"
+    plan_versions: List[AnalysisPlan] = Field(default_factory=list)
+    cohort_declarations: List[CohortDeclaration] = Field(default_factory=list)
+    batch_reviews: List[BatchReview] = Field(default_factory=list)
+    round_loop: RoundLoopState = Field(default_factory=RoundLoopState)
+    direction_discovery_readiness: Optional[DirectionDiscoveryReadiness] = None
     accepted_foundation_inventories: List[AcceptedFoundationInventory] = Field(
         default_factory=list, max_length=8
     )
@@ -581,6 +611,10 @@ class AnalysisState(BaseModel):
         "last_sync_timestamp": "last_sync_timestamp",
         "current_plan": "current_plan",
         "plan_dialogue_history": "plan_dialogue_history",
+        "plan_format": "plan_format",
+        "plan_versions": "plan_versions",
+        "batch_reviews": "batch_reviews",
+        "cohort_declarations": "cohort_declarations",
         "agent_errors": "agent_errors",
         "runtime_persistence": "runtime_persistence",
         "evidence_gate_degraded": "evidence_gate_degraded",
@@ -917,6 +951,287 @@ class AnalysisState(BaseModel):
 
         return [_convert(entry) if isinstance(entry, dict) else entry for entry in history]
 
+    def _bounded_plan_version_projection(self) -> list[dict]:
+        from backend.models.plan_text import derive_overview, plan_body
+
+        result = []
+        for plan in list(self.plan_versions or [])[-20:]:
+            body = plan_body(plan)
+            result.append({
+                "id": plan.id,
+                "status": str(plan.status),
+                "stage": str(plan.stage),
+                "approved_by": plan.approved_by,
+                "revision_of": plan.revision_of,
+                "change_explanation": plan.change_explanation,
+                "revision_reason": plan.revision_reason,
+                "overview": (plan.overview or derive_overview(body))[:240],
+                "created_at": plan.created_at,
+                "approved_at": plan.approved_at,
+                "body_length": len(body),
+                "plan_format": "text" if body else "structured",
+            })
+        return result
+
+    def _bounded_batch_review_projection(self) -> list[dict]:
+        from backend.services.lineage_visibility import record_visible_for_state
+
+        result = []
+        visible_reviews = [
+            review for review in (self.batch_reviews or [])
+            if record_visible_for_state(review, self)
+        ]
+        for review in visible_reviews[-20:]:
+            result.append({
+                "id": review.id,
+                "review_attempt_id": review.review_attempt_id,
+                "dispatch_id": review.dispatch_id,
+                "round_number": review.round_number,
+                "plan_id": review.plan_id,
+                "plan_version": review.plan_version,
+                "actor": review.actor,
+                "control_action": review.control_action,
+                "reasoning": review.reasoning[:1200],
+                "requested_changes": (
+                    review.requested_changes[:1200]
+                    if review.requested_changes else None
+                ),
+                "continuation": review.continuation,
+                "round_status": review.round_status,
+                "escalation_id": review.escalation_id,
+                "review_status": review.review_status,
+                "review_available": review.review_available,
+                "lineage_id": review.lineage_id,
+                "created_at": review.created_at,
+            })
+        return result
+
+    def _bounded_cohort_projection(self) -> list[dict]:
+        result = []
+        for declaration in list(self.cohort_declarations or [])[-20:]:
+            result.append({
+                "id": declaration.id,
+                "plan_id": declaration.plan_id,
+                "plan_version": declaration.plan_version,
+                "scope": declaration.scope,
+                "excluded_samples": list(declaration.excluded_samples)[:200],
+                "excluded_groups": list(declaration.excluded_groups)[:100],
+                "regrouping": declaration.regrouping,
+                "subset_rule": declaration.subset_rule,
+                "mandate_version": declaration.mandate_version,
+                "accepted_by": declaration.accepted_by,
+                "created_at": declaration.created_at,
+            })
+        return result
+
+    def batch_summaries(self, *, round_number: Optional[int] = None) -> list[dict]:
+        """Compact per-round batch summaries shared by load, sync and routes."""
+        from backend.services.execution_cycles import (
+            additional_cycles_limit,
+            additional_cycles_used,
+            dispatch_records,
+        )
+        from backend.services.lineage_visibility import record_visible_for_state
+
+        target_round = (
+            int(round_number)
+            if round_number is not None
+            else int(self.current_round or 0)
+        )
+        reviews_by_dispatch: Dict[str, Any] = {}
+        for review in self.batch_reviews or []:
+            if int(review.round_number or 0) != target_round:
+                continue
+            if not record_visible_for_state(review, self):
+                continue
+            reviews_by_dispatch[str(review.dispatch_id or "")] = review
+        declarations = {
+            str(item.id): item for item in (self.cohort_declarations or [])
+        }
+        result = []
+        for record in dispatch_records(self, round_number=target_round):
+            if not record_visible_for_state(record, self):
+                continue
+            dispatch_id = str(record.dispatch_id or "")
+            review = reviews_by_dispatch.get(dispatch_id)
+            plan = next(
+                (
+                    item for item in [self.current_plan, *self.plan_versions]
+                    if item is not None and str(item.id) == str(record.plan_id)
+                ),
+                None,
+            )
+            declaration = None
+            if plan is not None and getattr(plan, "cohort_declaration_id", None):
+                declaration = declarations.get(str(plan.cohort_declaration_id))
+            result.append({
+                "dispatch_id": dispatch_id,
+                "round_number": record.round_number,
+                "budget_scope": record.budget_scope,
+                "stage": record.stage,
+                "plan_id": record.plan_id,
+                "plan_version": record.plan_version,
+                "kind": record.kind,
+                "origin": record.origin,
+                "state": record.state,
+                "result_status": record.result_status,
+                "review_status": record.review_status,
+                "review_action": review.control_action if review else None,
+                "review_actor": review.actor if review else None,
+                "review_continuation": review.continuation if review else None,
+                "review_reasoning": (
+                    review.reasoning[:600] if review else ""
+                ),
+                "declaration": (
+                    {
+                        "id": declaration.id,
+                        "scope": declaration.scope,
+                        "excluded_samples": list(declaration.excluded_samples)[:40],
+                        "excluded_groups": list(declaration.excluded_groups)[:20],
+                        "regrouping": declaration.regrouping,
+                    }
+                    if declaration else None
+                ),
+                "additional_execution_cycles_used": additional_cycles_used(
+                    self, budget_scope=record.budget_scope
+                ),
+                "additional_execution_cycles_limit": additional_cycles_limit(
+                    self, budget_scope=record.budget_scope,
+                    mandate=record.mandate_snapshot,
+                ),
+                "lineage_id": record.lineage_id,
+            })
+        return result
+
+    def public_batch_review_projection(self) -> Optional[Dict[str, Any]]:
+        """One owned batch-review question for the existing decision UI."""
+        from backend.services.escalations import (
+            batch_review_context_key, batch_review_row_for_pending,
+        )
+
+        pending = getattr(self.round_loop, "pending_execution_review", None)
+        row = batch_review_row_for_pending(self)
+        if pending is None or row is None:
+            return None
+        if row.status in {"answered", "timed_out"} and row.resolution_phase == "consumed":
+            return None
+        context = (self.pending_gate_context or {}).get(
+            batch_review_context_key(
+                str(row.dispatch_id or ""), str(row.review_id or ""),
+            )
+        )
+        if not isinstance(context, dict):
+            return None
+        if context.get("terminal_recorded") or context.get("stop_recorded"):
+            return None
+        return {
+            "ready": context.get("ready") is True,
+            "escalation_id": row.id,
+            "gate_instance_id": row.gate_instance_id,
+            "dispatch_id": str(row.dispatch_id or ""),
+            "review_id": str(row.review_id or ""),
+            "round_number": int(row.round_number or 0),
+            "stage": str(row.stage or ""),
+            "status": row.status,
+            "question_revision": row.question_revision,
+            "question": row.question.model_dump(mode="json"),
+            "followup_question": row.followup_question,
+            "deadline_at": (
+                row.deadline_at.isoformat() if row.deadline_at else None
+            ),
+        }
+
+    def public_loop_projection(self) -> Dict[str, Any]:
+        """Bounded loop display state; never exposes the full dossier."""
+        from backend.services.execution_cycles import (
+            additional_cycles_limit,
+            additional_cycles_used,
+            current_budget_scope,
+            dispatch_records,
+        )
+        from backend.services.plan_format import is_structured_read_only
+        from backend.services.lineage_visibility import (
+            current_lineage_id, record_visible_for_state,
+        )
+
+        loop = self.round_loop
+        pending = loop.pending_execution_review
+        scope = current_budget_scope(self)
+        lineage = current_lineage_id(self)
+        scope_records = [
+            record for record in dispatch_records(self, budget_scope=scope)
+            if record_visible_for_state(record, self)
+        ]
+        used = additional_cycles_used(self, budget_scope=scope)
+        revision = loop.pending_text_revision_dispatch
+        budget_mandate = self.research_mandate
+        budget_source = "current_mandate"
+        if revision is not None and str(revision.budget_scope) == scope:
+            budget_mandate = revision.mandate_snapshot
+            budget_source = "pending_intent"
+        elif scope_records:
+            budget_mandate = scope_records[-1].mandate_snapshot
+            budget_source = "captured_dispatch"
+        limit = additional_cycles_limit(
+            self, budget_scope=scope, mandate=budget_mandate,
+        )
+        has_dispatch = bool(scope_records)
+        plan = self.current_plan
+        stop = loop.round_stop_recommendation
+        read_only = is_structured_read_only(self)
+        return {
+            "round_number": int(self.current_round or 0),
+            "lineage_id": lineage,
+            "phase": loop.phase,
+            "pending_review_dispatch_id": (
+                pending.dispatch_id if pending is not None else None
+            ),
+            "pending_review_status": (
+                str((pending.review or {}).get("control_action") or "")
+                if pending is not None else None
+            ),
+            "pending_review_escalation_id": (
+                pending.escalation_id if pending is not None else None
+            ),
+            "additional_execution_cycles_used": used if has_dispatch else None,
+            "additional_execution_cycles_limit": limit if has_dispatch else None,
+            "budget_scope": scope if has_dispatch else None,
+            "budget_mandate_version": (
+                int(getattr(budget_mandate, "version", 0) or 0)
+                if has_dispatch else None
+            ),
+            "budget_source": budget_source if has_dispatch else None,
+            "current_plan_id": getattr(plan, "id", None),
+            "current_plan_stage": getattr(plan, "stage", None),
+            "current_plan_approved_by": getattr(plan, "approved_by", None),
+            "user_summary_requested": bool(loop.user_summary_requested),
+            "pending_revision": (
+                {
+                    "dispatch_id": revision.dispatch_id,
+                    "plan_id": revision.plan_id,
+                    "stage": revision.stage,
+                    "kind": revision.kind,
+                }
+                if revision is not None else None
+            ),
+            "round_stop_recommendation": (
+                {
+                    "action": stop.action,
+                    "resume_stage": stop.resume_stage,
+                    "reason": stop.reason[:600],
+                }
+                if stop is not None and not stop.consumed else None
+            ),
+            "read_only": read_only,
+            "structured_notice": (
+                "This session contains a legacy structured plan and cannot run "
+                "new analysis. Results, reports, exports and snapshots remain "
+                "available."
+                if read_only else None
+            ),
+            "batch_summaries": self.batch_summaries(),
+        }
+
     def to_api_dict(self, *, strip_message_base64=None, include_messages: bool = True) -> dict:
         """Serialize state for the load_session API response.
 
@@ -967,11 +1282,21 @@ class AnalysisState(BaseModel):
                     lineage_id=(self.restore_branch_id or "main"),
                 )
             elif field_name == "publication_tables":
-                result[api_key] = self._serialize_publication_tables(val, lineage_id=(self.restore_branch_id or "main"))
+                result[api_key] = self._serialize_publication_tables(
+                    val,
+                    lineage_id=(self.restore_branch_id or "main"),
+                    state=self,
+                )
             elif field_name == "graphic_abstract":
                 result[api_key] = self._serialize_graphic_abstract(val)
             elif field_name == "plan_dialogue_history":
                 result[api_key] = self._serialize_dialogue_history(self.plan_dialogue_history)
+            elif field_name == "plan_versions":
+                result[api_key] = self._bounded_plan_version_projection()
+            elif field_name == "batch_reviews":
+                result[api_key] = self._bounded_batch_review_projection()
+            elif field_name == "cohort_declarations":
+                result[api_key] = self._bounded_cohort_projection()
             elif field_name == "literature_config":
                 from backend.utils.settings_provider import AgentSettingsProvider
                 result[api_key] = AgentSettingsProvider.mask_literature_config(val)
@@ -993,6 +1318,17 @@ class AnalysisState(BaseModel):
             if getattr(self, 'detailed_report_html_path', None) else None
         )
         result["gate_protocol"] = self.public_gate_protocol()
+        from backend.services.plan_format import is_structured_read_only
+        result["plan_read_only"] = is_structured_read_only(self)
+        result["round_loop_public"] = self.public_loop_projection()
+        result["batch_summaries"] = self.batch_summaries()
+        result["batch_review_public"] = self.public_batch_review_projection()
+        from backend.services.review_history import bounded_review_projection
+        result["unified_review_history"] = bounded_review_projection(
+            self,
+            lineage_id=(self.restore_branch_id or "main"),
+            limit=8,
+        )
         return result
 
     def _legacy_restore_source_lineage(self) -> Optional[str]:
@@ -1150,6 +1486,7 @@ class AnalysisState(BaseModel):
              "round": f.get("round_number") or None,
              "plan_step_id": f.get("plan_step_id"),
              "plan_id": f.get("plan_id"),
+             "dispatch_id": f.get("dispatch_id"),
              "plan_requirement_key": f.get("plan_requirement_key"), "submitted_plan_step_id": f.get("submitted_plan_step_id"),
              "supervisor_binding_decision": f.get("supervisor_binding_decision"), "supervisor_binding_reason": f.get("supervisor_binding_reason"),
              "source_execution_id": f.get("source_execution_id"),
@@ -1179,7 +1516,12 @@ class AnalysisState(BaseModel):
         ]
 
     @staticmethod
-    def _serialize_publication_tables(tables, *, lineage_id: str = "main"):
+    def _serialize_publication_tables(
+        tables, *, lineage_id: str = "main", state: Any = None,
+    ):
+        from backend.services.lineage_visibility import (
+            record_visible_for_state,
+        )
         from backend.services.report.artifacts import (
             description_with_data_drift_warning,
         )
@@ -1190,8 +1532,15 @@ class AnalysisState(BaseModel):
              "csv_path": t["csv_path"], "columns": t["columns"],
              "preview_data": t["preview_data"],
              "review_status": t["review_status"],
+             "plan_id": t.get("plan_id"),
+             "dispatch_id": t.get("dispatch_id"),
              "pi_feedback": t["pi_feedback"], "created_at": t["created_at"]}
-            for t in tables if (t.get("lineage_id") or "main") == (lineage_id or "main")
+            for t in tables
+            if (
+                str(t.get("lineage_id") or "main") == (lineage_id or "main")
+                if state is None
+                else record_visible_for_state(t, state)
+            )
         ]
 
     @staticmethod

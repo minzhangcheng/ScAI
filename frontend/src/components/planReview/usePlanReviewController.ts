@@ -29,6 +29,10 @@ export interface AnalysisPlan {
   id: string
   phase: string
   stage: string
+  body?: string
+  change_explanation?: string | null
+  approved_by?: string | null
+  cohort_declaration_id?: string | null
   overview: string
   steps: PlanStep[]
   key_decision_points: string[]
@@ -39,6 +43,7 @@ export interface AnalysisPlan {
 export interface PlanReviewDialogProps {
   open: boolean
   plan: AnalysisPlan | null
+  cohortDeclaration?: import('../../stores/domain').CohortDeclarationSummary | null
   dialogueHtml: string
   phase: string
   round: number
@@ -51,9 +56,19 @@ export interface PlanReviewDialogProps {
   autoSkipEnabled?: boolean
 }
 
+function digestText(value: string): string {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16)
+}
+
 export function usePlanReviewController({
   open,
   plan,
+  cohortDeclaration = null,
   dialogueHtml,
   phase,
   round,
@@ -85,7 +100,7 @@ export function usePlanReviewController({
     }
   }, [autoSkipEnabled, onSkip, submitting])
   const planFingerprint = plan
-    ? `${plan.id}|${plan.status}|${plan.stage}|${plan.steps.map(s => `${s.id}:${s.status}`).join(',')}`
+    ? `${plan.id}|${plan.status}|${plan.stage}|${digestText(plan.body || '')}|${(plan.body || '').length}|${plan.steps.map(s => `${s.id}:${s.status}`).join(',')}`
     : 'no-plan'
   const { timeRemaining: countdown, isPaused, pause, resume, hasCountdown } = useCountdownTimer({
     countdownSeconds,
@@ -159,7 +174,7 @@ export function usePlanReviewController({
     }
   }
   return {
-    dialogueHtml, expandedSteps, handleApprove, handleDownloadDialogue, handleSkip,
+    cohortDeclaration, dialogueHtml, expandedSteps, handleApprove, handleDownloadDialogue, handleSkip,
     handleSubmitModify, hasCountdown, isPaused, phaseLabel, plan, round,
     setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
     timerDisplay, timerUrgent, toggleStep, toggleTimerPause, userInput,

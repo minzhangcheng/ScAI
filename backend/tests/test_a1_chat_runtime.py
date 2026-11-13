@@ -116,7 +116,7 @@ async def test_failed_sandbox_start_preserves_existing_notebook(monkeypatch):
     monkeypatch.setattr(figures, "get_session_states", lambda _sid: "/tmp/states")
     monkeypatch.setattr(figures, "get_session_workspace", lambda _sid: "/tmp/workspace")
 
-    await figures._generate_figures_in_chat(session_id, SimpleNamespace(user_id="u"), ["plot"])
+    await figures._generate_figures_in_chat(session_id, SimpleNamespace(user_id="u", plan_format="text"), ["plot"])
 
     assert session_id not in figures.chat_sandboxes
     assert session_id not in app_state.initializing_sessions
@@ -190,8 +190,8 @@ async def test_per_turn_clients_close_on_success_and_failure(monkeypatch, tmp_pa
         "rationale": "Use the existing atlas",
     }))
 
-    await figures._generate_figures_in_chat("a1-success", SimpleNamespace(user_id="u"), ["plot"])
-    await figures._generate_figures_in_chat("a1-failure", SimpleNamespace(user_id="u"), ["plot"])
+    await figures._generate_figures_in_chat("a1-success", SimpleNamespace(user_id="u", plan_format="text"), ["plot"])
+    await figures._generate_figures_in_chat("a1-failure", SimpleNamespace(user_id="u", plan_format="text"), ["plot"])
 
     assert len(clients) == 4
     for client in clients:

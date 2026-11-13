@@ -84,6 +84,14 @@ def plans_materially_equivalent(
     """Conservatively identify a revision that only rephrases the same plan."""
     if previous is None or current is None:
         return False
+    previous_body = str(getattr(previous, "body", "") or "")
+    current_body = str(getattr(current, "body", "") or "")
+    if previous_body or current_body:
+        # Text plans use exact normalized-body equality only. Fuzzy token
+        # similarity would hide a real content change.
+        before = " ".join(previous_body.split()).casefold()
+        after = " ".join(current_body.split()).casefold()
+        return bool(before and after and before == after)
     if len(previous.steps) != len(current.steps):
         return False
     before = _plan_semantic_text(previous)

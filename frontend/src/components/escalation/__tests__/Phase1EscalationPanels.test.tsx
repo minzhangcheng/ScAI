@@ -268,6 +268,37 @@ describe('DecisionLogPanel', () => {
     })
   })
 
+  it('renders unified batch-review history when gate records are empty', () => {
+    render(
+      <DecisionLogPanel
+        sessionId="session-1"
+        records={[]}
+        unifiedHistory={[{
+          id: 'review-1',
+          reviewAttemptId: 'attempt-1',
+          dispatchId: 'dispatch-1',
+          roundNumber: 2,
+          planId: 'plan-1',
+          planVersion: 'plan-1',
+          actor: 'co_pi',
+          controlAction: 'request_changes',
+          continuation: null,
+          reasoning: 'The clustering resolution is inconsistent.',
+          requestedChanges: 'Repeat clustering.',
+          roundStatus: null,
+          reviewStatus: 'completed',
+          reviewAvailable: true,
+          lineageId: 'main',
+          createdAt: '2026-11-12T00:00:00Z',
+          superseded: false,
+        }]}
+      />,
+    )
+    expect(screen.getByText(/Batch reviews/)).toBeInTheDocument()
+    expect(screen.getByText(/clustering resolution/)).toBeInTheDocument()
+    expect(screen.getByText(/Repeat clustering/)).toBeInTheDocument()
+  })
+
   it('does not expose restore controls without snapshots', () => {
     render(
       <DecisionLogPanel
@@ -342,7 +373,34 @@ describe('MandateDialog', () => {
     render(
       <MandateDialog session={session()} onClose={vi.fn()} onSaved={vi.fn()} />,
     )
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: '   ' } })
+    fireEvent.change(screen.getByLabelText('Objective'), { target: { value: '   ' } })
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
+
+  it('saves exact cohort authorization lists', async () => {
+    render(
+      <MandateDialog session={session()} onClose={vi.fn()} onSaved={vi.fn()} />,
+    )
+    fireEvent.change(screen.getByLabelText('Allowed excluded samples'), {
+      target: { value: 'S1\nS2' },
+    })
+    fireEvent.change(screen.getByLabelText('Allowed excluded groups'), {
+      target: { value: 'G1' },
+    })
+    fireEvent.change(screen.getByLabelText('Allowed regroupings'), {
+      target: { value: 'merge G2 into G1' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      const call = apiMocks.apiFetch.mock.calls.find(
+        ([path]) => path === '/session/session-1/mandate',
+      )
+      if (!call) throw new Error('mandate request was not sent')
+      expect(JSON.parse(call[1].body).cohort_authorization).toEqual({
+        allowed_excluded_samples: ['S1', 'S2'],
+        allowed_excluded_groups: ['G1'],
+        allowed_regroupings: ['merge G2 into G1'],
+      })
+    })
   })
 })

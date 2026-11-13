@@ -405,6 +405,16 @@ def signal_plan_review(self, action: str, user_input: Optional[str] = None) -> b
     self._plan_review_event.set()
     return True
 
+
+def signal_batch_review_answer(self, escalation_id: str) -> bool:
+    """Wake a parked batch-review owner after its durable answer is saved."""
+    target = str(escalation_id or "")
+    if not target:
+        return False
+    self._batch_review_answer = {"escalation_id": target}
+    self._batch_review_event.set()
+    return True
+
 def signal_species_input(self, user_input: str) -> bool:
     """Signal that user has submitted species-related input."""
     if self._species_event.is_set():

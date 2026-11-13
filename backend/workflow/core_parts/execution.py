@@ -102,6 +102,9 @@ async def run(
     from backend.services.legacy_state_sanitizer import sanitize_legacy_state
 
     sanitize_legacy_state(initial_state, workflow_active=True)
+    from backend.services.plan_format import ensure_plan_writable
+
+    ensure_plan_writable(initial_state)
 
     from ...utils.runtime_pairing import refresh_runtime_availability
     refresh_runtime_availability(initial_state)
@@ -296,8 +299,31 @@ async def generate_report(
             workflow_state["analysis_state"] = initial_state
             workflow_state.pop("report_blocked", None)
             if initial_state.current_round > len(initial_state.round_results):
-                logger.info(f"[{self.session_id}] Found incomplete round {initial_state.current_round}, running pi_synthesis before report")
-                workflow_state = await self._pi_synthesis(workflow_state)
+                from backend.services.plan_format import is_structured_read_only
+
+                if is_structured_read_only(initial_state):
+                    sandbox_state = dict(initial_state.sandbox_state or {})
+                    note = (
+                        "Report only: this legacy structured session was never "
+                        "fully settled, so current-round results are reported "
+                        "from stored records without analysis or PI synthesis."
+                    )
+                    sandbox_state["report_only_limitation"] = note
+                    initial_state.sandbox_state = sandbox_state
+                    initial_state.evidence_gate_findings = list(
+                        initial_state.evidence_gate_findings or []
+                    )
+                else:
+                    logger.info(f"[{self.session_id}] Found incomplete round {initial_state.current_round}, running report-only synthesis before report")
+                    sandbox_state = dict(initial_state.sandbox_state or {})
+                    sandbox_state["report_only_report"] = True
+                    initial_state.sandbox_state = sandbox_state
+                    try:
+                        workflow_state = await self._pi_synthesis(workflow_state)
+                    finally:
+                        sandbox_state = dict(initial_state.sandbox_state or {})
+                        sandbox_state.pop("report_only_report", None)
+                        initial_state.sandbox_state = sandbox_state
     except WorkflowSupersededError as e:
         return self._superseded_report_result(initial_state, e)
     except WorkflowTerminatedError:
@@ -448,6 +474,9 @@ async def resume(
         from backend.services.legacy_state_sanitizer import sanitize_legacy_state
 
         sanitize_legacy_state(analysis_state, workflow_active=True)
+        from backend.services.plan_format import ensure_plan_writable
+
+        ensure_plan_writable(analysis_state)
 
     from ...utils.runtime_pairing import refresh_runtime_availability
     live_continuation = (

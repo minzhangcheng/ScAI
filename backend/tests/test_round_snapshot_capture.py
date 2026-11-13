@@ -265,6 +265,7 @@ def _state(session_id: str, *, round_number: int = 3, name: str = "Liver atlas")
         user_id="owner-1",
         current_round=round_number,
         state_version=1189,
+        plan_format="text",
     )
 
 

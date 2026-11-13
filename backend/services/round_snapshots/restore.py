@@ -400,6 +400,13 @@ def _rebound_state(source_session_id: str, session_id: str, user_id: str):
     state.id = session_id
     state.user_id = user_id
     state.created_at = datetime.now(timezone.utc)
+    from backend.services.legacy_state_sanitizer import sanitize_legacy_state
+    from backend.services.escalations import republish_batch_review_readiness
+    from backend.services.gate_decisions import republish_integration_readiness
+
+    sanitize_legacy_state(state, workflow_active=False)
+    republish_batch_review_readiness(state)
+    republish_integration_readiness(state)
     return state
 
 
@@ -552,6 +559,43 @@ def _continuation_channels(
     return carried
 
 
+def _capture_inherited_execution_bindings(state, source_lineage_id: str) -> None:
+    """Bind retained source identities before the active branch changes."""
+    source = str(source_lineage_id or "main")
+    bindings = [dict(item) for item in (state.inherited_record_bindings or [])]
+    seen = {
+        (str(item.get("lineage_id") or ""), str(item.get("dispatch_id") or item.get("id") or ""))
+        for item in bindings
+    }
+    loop = state.round_loop
+    for kind, records in (
+        ("dispatch", loop.additional_execution_dispatches),
+        ("budget_extension", loop.budget_extensions),
+        ("gate_decision", state.gate_decision_records),
+    ):
+        for record in records:
+            lineage = str(getattr(record, "lineage_id", None) or "main")
+            if lineage != source:
+                continue
+            identity = str(record.dispatch_id if kind == "dispatch" else record.id)
+            if not identity or (lineage, identity) in seen:
+                continue
+            scope = str(getattr(record, "budget_scope", "") or "")
+            number = int(getattr(record, "round_number", 0) or 0)
+            if not number and scope.startswith("r"):
+                number = int(scope.split(":", 1)[0][1:])
+            bindings.append({
+                "kind": kind,
+                "dispatch_id" if kind == "dispatch" else "id": identity,
+                "lineage_id": lineage,
+                "round_number": number,
+                "budget_scope": scope,
+                "plan_id": str(getattr(record, "plan_id", "") or ""),
+            })
+            seen.add((lineage, identity))
+    state.inherited_record_bindings = bindings
+
+
 def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: dict) -> None:
     """Park the new session on the decision the snapshot precedes.
 
@@ -615,6 +659,9 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
     # candidate receipts. Reconstruct while those records still belong to the
     # source lineage, then clone the bounded inventory into the child.
     resolve_foundation_inventory(state, reconstruct=True)
+    # Capture exact unfinished dispatch/review identities while the records
+    # still name the source lineage; the binding survives later restores.
+    _capture_inherited_execution_bindings(state, source_lineage_id)
     state.restore_branch_id = branch_id
     state.restore_branch_label = branch_label
     revalidate_publication_figures(state)
@@ -626,11 +673,21 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
     state.last_restored_snapshot_id = origin
     state.restore_provenance_snapshot_id = origin
     from backend.services.escalations import rebuild_restored_gate_escalation
+    from backend.services.plan_format import (
+        apply_structured_read_only,
+        is_structured_read_only,
+    )
 
-    rebuild_restored_gate_escalation(state, capsule["gate"])
-    state.status = TaskStatus(capsule["restored_status"])
+    if is_structured_read_only(state):
+        # A restored structured copy stays read-only.  Do not let the
+        # capsule's historical status turn it into an executable/waiting
+        # session, and never rebuild a gate question for it.
+        apply_structured_read_only(state)
+    else:
+        rebuild_restored_gate_escalation(state, capsule["gate"])
+        state.status = TaskStatus(capsule["restored_status"])
+        state.waiting_input_started_at = datetime.now(timezone.utc)
     state.wait_input_reason = None
-    state.waiting_input_started_at = datetime.now(timezone.utc)
     state.runtime_restore_status = "complete"
     state.runtime_restore_warning = None
     state.runtime_recompute_pending = False

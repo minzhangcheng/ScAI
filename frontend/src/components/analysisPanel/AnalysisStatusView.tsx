@@ -1,8 +1,59 @@
+import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, Loader2, Pause } from 'lucide-react'
 import { MarkdownContent } from '../MarkdownContent'
+import { apiFetch } from '../../hooks/api/client'
+import type {
+  BatchSummary, CohortDeclarationSummary,
+} from '../../stores/domain'
 
 import { RoundSummaries } from '../analysis/RoundSummaries'
 import type { AnalysisPanelController } from './useAnalysisPanelController'
+
+function normalizeDeclaration(
+  value: unknown,
+): CohortDeclarationSummary | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  return {
+    id: String(record.id ?? ''),
+    planId: String(record.plan_id ?? ''),
+    planVersion: String(record.plan_version ?? ''),
+    scope: record.scope === 'subset' ? 'subset' : 'full',
+    excludedSamples: Array.isArray(record.excluded_samples)
+      ? record.excluded_samples.map(String) : [],
+    excludedGroups: Array.isArray(record.excluded_groups)
+      ? record.excluded_groups.map(String) : [],
+    regrouping: (record.regrouping as string | null | undefined) ?? null,
+    subsetRule: (record.subset_rule as string | null | undefined) ?? null,
+    mandateVersion: (record.mandate_version as number | null | undefined) ?? null,
+    acceptedBy: (record.accepted_by as string | null | undefined) ?? null,
+    createdAt: (record.created_at as string | undefined) ?? undefined,
+  }
+}
+
+function normalizeHistoricalBatch(value: Record<string, unknown>): BatchSummary {
+  return {
+    dispatchId: String(value.dispatch_id ?? ''),
+    roundNumber: Number(value.round_number ?? 0),
+    budgetScope: String(value.budget_scope ?? ''),
+    stage: String(value.stage ?? ''),
+    planId: String(value.plan_id ?? ''),
+    planVersion: String(value.plan_version ?? ''),
+    kind: String(value.kind ?? ''),
+    origin: String(value.origin ?? ''),
+    state: String(value.state ?? ''),
+    resultStatus: (value.result_status as string | null | undefined) ?? null,
+    reviewStatus: String(value.review_status ?? ''),
+    reviewAction: (value.review_action as string | null | undefined) ?? null,
+    reviewActor: (value.review_actor as string | null | undefined) ?? null,
+    reviewContinuation: (value.review_continuation as string | null | undefined) ?? null,
+    reviewReasoning: String(value.review_reasoning ?? ''),
+    declaration: normalizeDeclaration(value.declaration),
+    additionalExecutionCyclesUsed: Number(value.additional_execution_cycles_used ?? 0),
+    additionalExecutionCyclesLimit: Number(value.additional_execution_cycles_limit ?? 0),
+    lineageId: String(value.lineage_id ?? 'main'),
+  }
+}
 
 interface AnalysisStatusViewProps {
   controller: AnalysisPanelController
@@ -13,8 +64,85 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
     agents, currentSession, expandedRound, getAgentStatus, language, roundSummaries,
     setExpandedRound, t, unresolvedErrors,
   } = controller
+  const [historyRound, setHistoryRound] = useState<number | null>(null)
+  const [historyRoundInput, setHistoryRoundInput] = useState(1)
+  const [historyBatches, setHistoryBatches] = useState<BatchSummary[]>([])
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [viewedPlan, setViewedPlan] = useState<{
+    id: string; body: string; stage: string; status: string
+  } | null>(null)
+  const [planLoading, setPlanLoading] = useState<string | null>(null)
+  const requestSeq = useRef(0)
+  const planRequestSeq = useRef(0)
+  const maxHistoryRound = Math.max(
+    1, Number(currentSession?.currentRound || 1) - 1,
+  )
+  useEffect(() => {
+    // A session/branch/round change invalidates any in-flight or displayed
+    // historical response.  The sequence bump makes a late response a no-op.
+    requestSeq.current += 1
+    planRequestSeq.current += 1
+    setHistoryRound(null)
+    setHistoryRoundInput(Math.max(1, Number(currentSession?.currentRound || 1) - 1))
+    setHistoryBatches([])
+    setHistoryError(null)
+    setHistoryLoading(false)
+    setViewedPlan(null)
+    setPlanLoading(null)
+    return () => {
+      requestSeq.current += 1
+      planRequestSeq.current += 1
+    }
+  }, [currentSession?.id, currentSession?.currentRound, currentSession?.restoreBranchId])
   if (!currentSession) return null
   const isRunning = currentSession.status === 'running'
+  const loadBatchesForRound = async (target: number) => {
+    const seq = ++requestSeq.current
+    const sessionId = currentSession.id
+    setHistoryLoading(true)
+    setHistoryError(null)
+    try {
+      const payload = await apiFetch<{ batches: Record<string, unknown>[] }>(
+        `/session/${sessionId}/batches?round=${target}`,
+      )
+      if (seq !== requestSeq.current) return
+      setHistoryRound(target)
+      setHistoryBatches((payload.batches || []).map(normalizeHistoricalBatch))
+    } catch (error) {
+      if (seq !== requestSeq.current) return
+      setHistoryError(String(error))
+    } finally {
+      if (seq === requestSeq.current) setHistoryLoading(false)
+    }
+  }
+  const loadPreviousBatches = async () => {
+    const target = Math.min(
+      maxHistoryRound,
+      Math.max(1, Number(historyRoundInput || maxHistoryRound)),
+    )
+    await loadBatchesForRound(target)
+  }
+  const viewPlanVersion = async (versionId: string) => {
+    const seq = ++planRequestSeq.current
+    setPlanLoading(versionId)
+    try {
+      const payload = await apiFetch<{
+        id: string; body: string; stage: string; status: string
+      }>(`/session/${currentSession.id}/plans/${versionId}`)
+      if (seq === planRequestSeq.current) setViewedPlan(payload)
+    } catch (error) {
+      if (seq !== planRequestSeq.current) return
+      setViewedPlan({
+        id: versionId,
+        body: String(error),
+        stage: '',
+        status: 'unavailable',
+      })
+    } finally {
+      if (seq === planRequestSeq.current) setPlanLoading(null)
+    }
+  }
 
   return (
     <>
@@ -110,6 +238,14 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
 
       {/* Main Content Area - Scrollable */}
       <div className="flex-1 overflow-y-auto py-4 space-y-4">
+        {currentSession.planReadOnly && (
+          <div
+            role="status"
+            className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            {t('readOnlyLegacySession')}
+          </div>
+        )}
         <RoundSummaries
           roundSummaries={roundSummaries}
           currentSession={currentSession}
@@ -118,6 +254,218 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
           isRunning={isRunning}
           language={language}
         />
+
+        {currentSession.currentPlan && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-4">
+            <h3 className="mb-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {t('batchCurrentPlan')}
+            </h3>
+            <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+              <span className="font-mono">{currentSession.currentPlan.id.slice(0, 10)}</span>
+              <span>{currentSession.currentPlan.stage}</span>
+              <span>{currentSession.currentPlan.status}</span>
+              {currentSession.currentPlan.approvedBy && (
+                <span>· {currentSession.currentPlan.approvedBy}</span>
+              )}
+            </div>
+            {currentSession.currentPlan.changeExplanation && (
+              <p className="mb-2 text-xs text-amber-700 dark:text-amber-300">
+                {currentSession.currentPlan.changeExplanation}
+              </p>
+            )}
+            {currentSession.currentPlan.body && (
+              <div className="text-sm text-slate-700 dark:text-slate-200">
+                <MarkdownContent content={currentSession.currentPlan.body} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {!!(currentSession.planVersions?.length) && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-4">
+            <h3 className="mb-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {t('batchPlanVersion')}
+            </h3>
+            <div className="space-y-1">
+              {(currentSession.planVersions || []).map((version) => (
+                <div key={version.id} className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-mono text-slate-500">{version.id.slice(0, 10)}</span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-slate-800">
+                    {version.stage}
+                  </span>
+                  <span className="text-slate-500">{version.status}</span>
+                  {version.approvedBy && <span className="text-slate-500">· {version.approvedBy}</span>}
+                  {version.changeExplanation && (
+                    <span className="truncate text-slate-500">· {version.changeExplanation}</span>
+                  )}
+                  <button
+                    className="text-accent-600 hover:underline"
+                    onClick={() => void viewPlanVersion(version.id)}
+                    disabled={planLoading === version.id}
+                  >
+                    {planLoading === version.id ? '...' : 'View'}
+                  </button>
+                </div>
+              ))}
+            </div>
+            {viewedPlan && (
+              <div className="mt-3 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+                <div className="mb-2 flex items-center justify-between text-xs text-slate-500">
+                  <span>
+                    {viewedPlan.id.slice(0, 10)}
+                    {viewedPlan.stage ? ` · ${viewedPlan.stage}` : ''}
+                    {viewedPlan.status ? ` · ${viewedPlan.status}` : ''}
+                  </span>
+                  <button onClick={() => setViewedPlan(null)}>×</button>
+                </div>
+                {viewedPlan.body ? (
+                  <div className="max-h-80 overflow-auto text-sm">
+                    <MarkdownContent content={viewedPlan.body} />
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    {t('batchPlanBodyUnavailable')}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {!!(currentSession.batchSummaries?.length || currentSession.currentRound > 1) && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-4">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {t('batchViewTitle')}
+              </h3>
+              {currentSession.roundLoopPublic?.additionalExecutionCyclesUsed != null && (
+                <span className="text-xs text-slate-500">
+                  {currentSession.roundLoopPublic.additionalExecutionCyclesUsed}
+                  {' / '}
+                  {currentSession.roundLoopPublic.additionalExecutionCyclesLimit ?? 0}
+                </span>
+              )}
+              {currentSession.currentRound > 1 && (
+                <div className="flex items-center gap-1">
+                  <input
+                    aria-label={t('batchHistoryRound')}
+                    className="w-14 rounded border border-slate-300 bg-transparent px-1 py-0.5 text-xs dark:border-slate-600"
+                    type="number"
+                    min={1}
+                    max={maxHistoryRound}
+                    value={historyRoundInput}
+                    onChange={(event) => setHistoryRoundInput(
+                      Number(event.target.value) || 1,
+                    )}
+                  />
+                  <button
+                    className="text-xs text-accent-600 hover:underline"
+                    onClick={() => void loadPreviousBatches()}
+                    disabled={historyLoading}
+                  >
+                    {historyLoading ? '...' : t('batchLoadHistory')}
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="space-y-2">
+              {(currentSession.batchSummaries || []).map((batch) => (
+                <div
+                  key={batch.dispatchId}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      R{batch.roundNumber} · {batch.stage || 'full'}
+                    </span>
+                    <span className="text-xs text-slate-500">
+                      {t('batchPlanVersion')}: {batch.planVersion || batch.planId}
+                    </span>
+                    <span className="text-xs text-slate-500">
+                      {batch.resultStatus || batch.state}
+                    </span>
+                    {batch.reviewAction && (
+                      <span className="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-xs">
+                        {batch.reviewAction}{batch.reviewActor ? ` · ${batch.reviewActor}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  {batch.declaration && (
+                    <p className="mt-1 text-xs text-slate-500">
+                      {t('batchCohortDeclaration')}: {batch.declaration.scope}
+                      {batch.declaration.regrouping ? ` — ${batch.declaration.regrouping}` : ''}
+                    </p>
+                  )}
+                  {batch.reviewReasoning && (
+                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                      <span className="font-medium">{t('batchReviewReasoning')}: </span>
+                      {batch.reviewReasoning}
+                    </p>
+                  )}
+                  {batch.reviewContinuation && (
+                    <p className="mt-1 text-xs text-slate-500">
+                      {t('batchReviewContinuation')}: {batch.reviewContinuation}
+                    </p>
+                  )}
+                  <p className="mt-1 text-xs text-slate-500">
+                    {t('batchCycles')}: {batch.additionalExecutionCyclesUsed}
+                    {' / '}
+                    {batch.additionalExecutionCyclesLimit}
+                    {' · '}lineage: {batch.lineageId}
+                  </p>
+                </div>
+              ))}
+            </div>
+            {historyRound != null && (
+              <div className="mt-4 border-t border-slate-200 pt-3 dark:border-slate-700">
+                <h4 className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  {t('batchHistoryTitle')} · R{historyRound}
+                </h4>
+                <div className="space-y-2">
+                  {historyBatches.map((batch) => (
+                    <div
+                      key={batch.dispatchId}
+                      className="rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-700"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-700 dark:text-slate-200">
+                          {batch.stage || 'full'} · {batch.state}
+                        </span>
+                        <span className="text-slate-500">{batch.reviewStatus}</span>
+                        {batch.reviewAction && (
+                          <span className="rounded bg-slate-100 px-2 py-0.5 dark:bg-slate-800">
+                            {batch.reviewAction}
+                          </span>
+                        )}
+                      </div>
+                      {batch.declaration && (
+                        <p className="mt-1 text-slate-500">
+                          {t('batchCohortDeclaration')}: {batch.declaration.scope}
+                          {batch.declaration.excludedSamples.length > 0
+                            ? ` · excluded samples: ${batch.declaration.excludedSamples.join(', ')}`
+                            : ''}
+                          {batch.declaration.excludedGroups.length > 0
+                            ? ` · excluded groups: ${batch.declaration.excludedGroups.join(', ')}`
+                            : ''}
+                          {batch.declaration.regrouping
+                            ? ` — ${batch.declaration.regrouping}` : ''}
+                        </p>
+                      )}
+                      {batch.reviewReasoning && (
+                        <p className="mt-1 text-slate-600 dark:text-slate-300">
+                          {batch.reviewReasoning}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                {historyError && (
+                  <p className="mt-2 text-xs text-red-600">{historyError}</p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Brief Analysis Result */}
         {currentSession.finalSummary && (

@@ -26,6 +26,7 @@ from backend.workflow.planning_parts import pi as planning_pi
 
 def _restored_state(gate):
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=TaskStatus.WAITING_INPUT,

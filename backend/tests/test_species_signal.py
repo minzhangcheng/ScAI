@@ -27,7 +27,7 @@ async def test_resume_from_paused_restores_waiting_species_input(monkeypatch):
     from backend.state import workflows
 
     sid = "sess-species-paused"
-    st = AnalysisState(user_id="u1", session_id=sid)
+    st = AnalysisState(plan_format="text", user_id="u1", session_id=sid)
     st.status = TaskStatus.PAUSED
     st.pre_pause_status = TaskStatus.WAITING_SPECIES_INPUT
 

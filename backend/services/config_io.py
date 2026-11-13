@@ -119,7 +119,8 @@ def apply_config_to_session(config: ConfigV1, user_id: str = "") -> AnalysisStat
         if ov.vision is not None:
             agent_vision_settings[name] = ov.vision
 
-    state = AnalysisState(
+    from backend.services.session_factory import new_session_state
+    state = new_session_state(
         id=str(uuid.uuid4()),
         user_id=user_id,
         name=config.analysis.name,

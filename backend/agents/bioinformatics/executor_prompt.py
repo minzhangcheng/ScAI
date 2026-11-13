@@ -47,10 +47,7 @@ You are conducting {modality} analysis. You have access to tools:
     when you need a clean Stage 1 source or a prior round source. Listing is
     read-only; use only a PI-approved source in the current plan or durable
     supplementary request.
-16. complete_figure_followup - In a restricted figure-follow-up run, close the
-    assigned render tasks with their exact delivered/unresolved partition; do
-    not use it to report scientific findings.
-17. recall_prior_work - Read retained session history (receipts with code and
+16. recall_prior_work - Read retained session history (receipts with code and
     output tail, findings, method decisions, scores, figures or journal
     handoffs/lineage) by exact id or short query. Bounded and read-only; it
     never executes code.

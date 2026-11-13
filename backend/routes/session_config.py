@@ -410,7 +410,8 @@ async def update_round_wait(session_id: str, request: Request, body: RoundWaitRe
 
 
 _MANDATE_GATES = (
-    "plan_review", "annotation", "direction", "round_acceptance", "integration",
+    "plan_review", "plan_revision", "annotation", "direction",
+    "round_acceptance", "integration",
 )
 
 
@@ -451,6 +452,10 @@ async def update_research_mandate(
         updated.autonomy = body.autonomy
         updated.soft_escalation_timeout_seconds = (
             body.soft_escalation_timeout_seconds
+        )
+        updated.cohort_authorization = (
+            body.cohort_authorization.model_copy(deep=True)
+            if body.cohort_authorization is not None else None
         )
         updated.updated_at = datetime.now(timezone.utc)
         state.research_mandate = updated

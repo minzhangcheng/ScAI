@@ -17,7 +17,12 @@ from ...services.gate_actions import (
     apply_gate_action,
     validate_gate_action,
 )
-from ...services.plan_approval import PlanPreparationError, prepare_plan_approval
+from ...services.plan_approval import (
+    PlanCohortTriggerError,
+    PlanPreparationError,
+    complete_text_plan_approval,
+    prepare_plan_approval,
+)
 from ...services.state_transaction import StateTransaction
 from ...services.escalations import (
     apply_expiry_checks, escalation_for_gate, open_escalation,
@@ -36,6 +41,30 @@ def bind_facade(facade) -> None:
     globals().update(
         {name: value for name, value in vars(facade).items() if not name.startswith("__")}
     )
+
+def _plan_gate_name(analysis_state, plan=None, state=None) -> str:
+    """The UI reuses plan review; revision decisions keep their own gate."""
+    if isinstance(state, dict) and state.get("plan_revision_gate"):
+        return "plan_revision"
+    revision = gate_context(analysis_state, "plan_revision")
+    if (
+        revision
+        and not revision.get("terminal_recorded")
+        and (
+            plan is None
+            or not revision.get("plan_id")
+            or str(revision.get("plan_id")) == str(getattr(plan, "id", "") or "")
+        )
+    ):
+        return "plan_revision"
+    if (
+        getattr(plan, "revision_of", None)
+        and getattr(analysis_state.round_loop, "pending_execution_review", None)
+        is not None
+    ):
+        return "plan_revision"
+    return "plan_review"
+
 
 async def _report_direction_coverage_gaps(self, analysis_state) -> None:
     """Surface direction requirements the settled plan does not address.
@@ -70,14 +99,15 @@ async def _report_direction_coverage_gaps(self, analysis_state) -> None:
         AgentType.PI,
     )
 
-def _record_plan_gate_decision(analysis_state, *, applied: bool):
+def _record_plan_gate_decision(analysis_state, *, applied: bool, gate=None):
     """Record the consumed terminal review action for this gate instance.
 
     Direct ``_approve_plan`` calls without a review context do not invent an
     event.  A Stop & Summarize record written by the lifecycle route is the
     authority for that instance and is never rewritten by approval.
     """
-    context = gate_context(analysis_state, "plan_review")
+    gate = gate or _plan_gate_name(analysis_state)
+    context = gate_context(analysis_state, gate)
     if context.get("stop_recorded"):
         return None
     actor = context.get("pending_actor")
@@ -89,16 +119,16 @@ def _record_plan_gate_decision(analysis_state, *, applied: bool):
         payload["applied"] = False
     record = record_gate_decision(
         analysis_state,
-        gate="plan_review",
+        gate=gate,
         actor=actor,
         action=payload,
         round_number=context.get("round_number", analysis_state.current_round),
         stage=str(context.get("stage") or ""),
-        decision_id=gate_decision_id(analysis_state, "plan_review", "terminal"),
+        decision_id=gate_decision_id(analysis_state, gate, "terminal"),
     )
     mark_gate_context(
         analysis_state,
-        "plan_review",
+        gate,
         pending_actor=None,
         pending_action=None,
         terminal_recorded=True,
@@ -110,10 +140,11 @@ async def _approve_plan(
     self, state: WorkflowState, plan, analysis_state, action: str,
     *, allow_legacy_approved: bool = False, escalation=None,
 ) -> bool:
-    durable = effective_gate_mode(analysis_state, "plan_review") != "legacy"
+    gate = _plan_gate_name(analysis_state, plan, state)
+    durable = effective_gate_mode(analysis_state, gate) != "legacy"
     transaction = StateTransaction(state) if durable else None
     try:
-        context = gate_context(analysis_state, "plan_review")
+        context = gate_context(analysis_state, gate)
         if durable and context.get("terminal_recorded") and plan.status == "approved":
             # The durable action already prepared provenance and approved_at.
             if escalation is not None and escalation.resolution_phase != "consumed":
@@ -143,8 +174,9 @@ async def _approve_plan_impl(
     escalation=None,
 ) -> bool:
     """Mark plan as approved and notify frontend."""
-    context = gate_context(analysis_state, "plan_review")
-    durable = effective_gate_mode(analysis_state, "plan_review") != "legacy"
+    gate = _plan_gate_name(analysis_state, plan, state)
+    context = gate_context(analysis_state, gate)
+    durable = effective_gate_mode(analysis_state, gate) != "legacy"
     try:
         prepare_plan_approval(
             analysis_state, plan,
@@ -165,7 +197,7 @@ async def _approve_plan_impl(
                 AgentType.PI,
             )
         self._set_status(analysis_state, TaskStatus.RUNNING)
-        _record_plan_gate_decision(analysis_state, applied=False)
+        _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
         await self._send_state_sync(
             analysis_state, "plan_scope_validation_failed",
             **({"raise_on_save_error": True} if durable else {}),
@@ -181,20 +213,87 @@ async def _approve_plan_impl(
 
     actor = context.get("pending_actor")
     pending_action = context.get("pending_action")
+    approval_actor = actor if actor in ("user", "co_pi", "timer") else "user"
+    text_plan = str(getattr(analysis_state, "plan_format", "structured")) == "text"
+    prepared_apply_action = None
+    if text_plan:
+        from ...services.gate_decisions import effective_gate_mandate
+
+        decision_id = gate_decision_id(analysis_state, gate, "terminal")
+        mandate = effective_gate_mandate(analysis_state, gate)
+        if actor in ("user", "co_pi", "timer"):
+            prepared_apply_action = {
+                "action": "skip" if action == "skipped" else "approve",
+            }
+            try:
+                validate_gate_action(
+                    analysis_state, gate, prepared_apply_action,
+                    actor=actor,
+                )
+            except GateActionError:
+                if durable:
+                    raise
+                state["plan_approved"] = False
+                _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
+                self._set_status(analysis_state, TaskStatus.RUNNING)
+                await self._send_state_sync(
+                    analysis_state, "plan_scope_validation_failed",
+                )
+                return False
+        try:
+            complete_text_plan_approval(
+                analysis_state,
+                plan,
+                actor=approval_actor,
+                decision_id=decision_id,
+                mandate=mandate,
+                planning_stage=str(
+                    state.get("planning_stage")
+                    or getattr(plan, "stage", "")
+                    or "full"
+                ),
+                escalation_id=(
+                    getattr(escalation, "id", None)
+                    if escalation is not None else None
+                ),
+            )
+        except PlanCohortTriggerError as exc:
+            state["plan_approved"] = False
+            state["user_plan_feedback"] = str(exc)
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
+            await self._send_state_sync(
+                analysis_state, "plan_cohort_trigger",
+                **({"raise_on_save_error": True} if durable else {}),
+            )
+            return False
+        except PlanPreparationError as exc:
+            detail = str(exc)[:1200]
+            state["plan_approved"] = False
+            state["user_plan_feedback"] = (
+                "The plan's cohort declaration is invalid: " + detail
+            )
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
+            await self._send_state_sync(
+                analysis_state, "plan_scope_validation_failed",
+                **({"raise_on_save_error": True} if durable else {}),
+            )
+            return False
     if actor in ("user", "co_pi", "timer"):
         record_action = (
             dict(pending_action)
             if isinstance(pending_action, dict)
             else {"action": "skip" if action == "skipped" else "approve"}
         )
-        apply_action = {
+        apply_action = prepared_apply_action or {
             "action": "skip" if action == "skipped" else "approve",
         }
-        record_id = gate_decision_id(analysis_state, "plan_review", "terminal")
+        record_id = gate_decision_id(analysis_state, gate, "terminal")
         try:
             apply_gate_action(
                 analysis_state,
-                "plan_review",
+                gate,
                 apply_action,
                 actor=actor,
                 decision_id=record_id,
@@ -207,7 +306,7 @@ async def _approve_plan_impl(
             if durable:
                 raise
             state["plan_approved"] = False
-            _record_plan_gate_decision(analysis_state, applied=False)
+            _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
             self._set_status(analysis_state, TaskStatus.RUNNING)
             await self._send_state_sync(
                 analysis_state, "plan_scope_validation_failed",
@@ -218,9 +317,15 @@ async def _approve_plan_impl(
         # status-only behavior and do not invent an audit row.
         plan.status = "approved"
         plan.approved_at = datetime.now()
+        plan.approved_by = approval_actor
         analysis_state.current_plan = plan
+    if text_plan:
+        state["plan_revision_needed"] = False
+        state["plan_revision_resume"] = False
+        state["plan_revision_gate"] = False
+        state["plan_revision_gate_instance_id"] = None
     if durable and escalation is not None:
-        decision_id = gate_decision_id(analysis_state, "plan_review", "terminal")
+        decision_id = gate_decision_id(analysis_state, gate, "terminal")
         record = next((r for r in analysis_state.gate_decision_records if r.id == decision_id), None)
         escalation.decision_id = decision_id
         record_resolution(escalation, "consumed", {
@@ -228,7 +333,7 @@ async def _approve_plan_impl(
             "applied": True, "decision_id": decision_id,
             "record": record.model_dump(mode="json") if record else None,
         })
-        mark_gate_protocol_ready(analysis_state, "plan_review", ready=False)
+        mark_gate_protocol_ready(analysis_state, gate, ready=False)
     self._set_status(analysis_state, TaskStatus.RUNNING)
     await self._send_state_sync(
         analysis_state, "plan_approved",
@@ -252,8 +357,16 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
     """
     analysis_state = state["analysis_state"]
     plan = analysis_state.current_plan
+    gate = _plan_gate_name(analysis_state, plan, state)
 
-    if not plan or not plan.steps:
+    plan_has_required_content = bool(
+        plan is not None
+        and (
+            str(getattr(plan, "body", "") or "").strip()
+            or getattr(plan, "steps", None)
+        )
+    )
+    if not plan_has_required_content:
         logger.error(
             f"[{self.session_id}] No plan (or empty plan with {len(plan.steps) if plan else 0} "
             f"steps) to review; planning aborted, routing to final report"
@@ -279,9 +392,25 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         and getattr(plan, "scope_contract_version", None) is None
     )
 
-    retained = gate_context(analysis_state, "plan_review")
+    def _apply_summary_stop() -> None:
+        """Leave the plan unapproved and route to the report exit."""
+        state["plan_approved"] = False
+        state["should_continue"] = False
+        state["human_stop_requested"] = True
+        self._plan_review_action = None
+        self._plan_review_event.clear()
+
+    current_action = getattr(self, "_plan_review_action", None)
     if (
-        effective_gate_mode(analysis_state, "plan_review") != "legacy"
+        isinstance(current_action, dict)
+        and str(current_action.get("action") or "") == "summarize"
+    ):
+        _apply_summary_stop()
+        return state
+
+    retained = gate_context(analysis_state, gate)
+    if (
+        effective_gate_mode(analysis_state, gate) != "legacy"
         and retained.get("plan_id") == str(plan.id)
         and retained.get("round_number") == analysis_state.current_round
         and retained.get("stage") == str(state.get("planning_stage", "full") or "")
@@ -290,8 +419,11 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         transaction = StateTransaction(state)
         try:
             state["plan_approved"] = plan.status == "approved" and not retained.get("stop_recorded")
+            if retained.get("stop_recorded"):
+                state["should_continue"] = False
+                state["human_stop_requested"] = True
             pending = [row for row in analysis_state.escalations
-                       if row.gate == "plan_review" and row.gate_instance_id == retained.get("instance_id")
+                       if row.gate == gate and row.gate_instance_id == retained.get("instance_id")
                        and row.status in {"answered", "timed_out"} and row.resolution_phase != "consumed"]
             for row in pending:
                 record_resolution(row, "consumed", row.result_summary or {})
@@ -306,14 +438,18 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
 
     ensure_gate_context(
         analysis_state,
-        "plan_review",
+        gate,
         round_number=analysis_state.current_round,
         stage=str(state.get("planning_stage", "full") or ""),
         plan_id=str(getattr(plan, "id", "") or ""),
         fresh_on_terminal=True,
     )
-    bind_gate_mandate(analysis_state, "plan_review")
-    if effective_gate_mode(analysis_state, "plan_review") != "legacy":
+    revision_mandate = None
+    pending_review = getattr(analysis_state.round_loop, "pending_execution_review", None)
+    if gate == "plan_revision" and pending_review is not None:
+        revision_mandate = pending_review.revision_mandate_snapshot
+    bind_gate_mandate(analysis_state, gate, mandate=revision_mandate)
+    if effective_gate_mode(analysis_state, gate) != "legacy":
         return await self._nonlegacy_plan_review_gate(
             state, plan, analysis_state,
             allow_legacy_approved=allow_legacy_approved,
@@ -343,7 +479,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
     )
     ensure_gate_context(
         analysis_state,
-        "plan_review",
+        gate,
         round_number=analysis_state.current_round,
         stage=str(state.get("planning_stage", "full") or ""),
         plan_id=str(getattr(plan, "id", "") or ""),
@@ -386,7 +522,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 self._plan_review_event,
                 wait_seconds,
                 self.session_id,
-                "plan_review",
+                gate,
             )
             if not signaled:
                 # Auto-skip on timeout regardless of auto_approve_plans,
@@ -407,10 +543,16 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         action_type = action.get("action", "skip")
         user_input = action.get("user_input", "")
 
+        if action_type == "summarize" or gate_context(
+            analysis_state, gate,
+        ).get("stop_recorded"):
+            _apply_summary_stop()
+            break
+
         if action_type == "approve":
             mark_gate_context(
                 analysis_state,
-                "plan_review",
+                gate,
                 pending_actor="user",
                 pending_action={"action": "approve"},
             )
@@ -420,7 +562,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         elif action_type == "skip":
             mark_gate_context(
                 analysis_state,
-                "plan_review",
+                gate,
                 pending_actor="timer" if injected_by_timer else "user",
                 pending_action={"action": "skip"},
             )
@@ -460,7 +602,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 state["user_plan_feedback"] = None
                 mark_gate_context(
                     analysis_state,
-                    "plan_review",
+                    gate,
                     pending_actor="user",
                     pending_action={
                         "action": "modify",
@@ -499,9 +641,57 @@ async def _nonlegacy_plan_review_gate(
         enqueue_escalation, rearm_paused_timer,
     )
 
+    gate = _plan_gate_name(analysis_state, plan, state)
+    if gate_context(analysis_state, gate).get("stop_recorded"):
+        state["plan_approved"] = False
+        state["should_continue"] = False
+        state["human_stop_requested"] = True
+        self._plan_review_action = None
+        self._plan_review_event.clear()
+        return state
+
     dialogue_html = self._build_plan_dialogue_html(
         analysis_state.plan_dialogue_history
     )
+    if str(getattr(analysis_state, "plan_format", "structured")) == "text":
+        from ...services.cohort_design import (
+            evaluate_plan_cohort_trigger,
+            validate_declaration,
+        )
+        from ...services.gate_decisions import effective_gate_mandate
+        from ...services.plan_versions import cohort_declaration_for_plan
+
+        # Preview the declaration for the cohort trigger without binding it.
+        # The immutable declaration is persisted by the approval transaction
+        # itself, so a failed question publication cannot leave a declaration
+        # behind for a plan that was never approved or even asked about.
+        declaration = cohort_declaration_for_plan(analysis_state, plan)
+        if declaration is None:
+            try:
+                declaration = validate_declaration(
+                    analysis_state,
+                    plan,
+                    getattr(plan, "cohort_declaration_draft", None),
+                )
+            except Exception as exc:
+                state["plan_approved"] = False
+                state["user_plan_feedback"] = (
+                    "The plan's cohort declaration is invalid: " + str(exc)[:1200]
+                )
+                self._set_status(analysis_state, TaskStatus.RUNNING)
+                await self._send_state_sync(
+                    analysis_state, "plan_scope_validation_failed",
+                    raise_on_save_error=True,
+                )
+                return state
+        cohort_trigger = evaluate_plan_cohort_trigger(
+            analysis_state,
+            plan,
+            declaration,
+            mandate=effective_gate_mandate(analysis_state, gate),
+        )
+    else:
+        cohort_trigger = None
 
     async def consume_answer(row) -> str:
         answer = dict(row.answer or {})
@@ -510,7 +700,7 @@ async def _nonlegacy_plan_review_gate(
             transaction = StateTransaction(state)
             try:
                 mark_gate_context(
-                    analysis_state, "plan_review", pending_actor="user",
+                    analysis_state, gate, pending_actor="user",
                     pending_action={"action": action},
                 )
                 await self._approve_plan(
@@ -526,7 +716,7 @@ async def _nonlegacy_plan_review_gate(
             user_input = str(answer.get("user_input") or "")
             row.decision_id = None
             durable = (
-                effective_gate_mode(analysis_state, "plan_review") != "legacy"
+                effective_gate_mode(analysis_state, gate) != "legacy"
             )
             stored = dict(row.result_summary or {})
             if not (
@@ -560,7 +750,7 @@ async def _nonlegacy_plan_review_gate(
                                 "User terminated plan feedback processing"
                             ) from exc
                         break
-                context_now = gate_context(analysis_state, "plan_review")
+                context_now = gate_context(analysis_state, gate)
                 if (
                     analysis_state.status == TaskStatus.PAUSED
                 ):
@@ -608,12 +798,12 @@ async def _nonlegacy_plan_review_gate(
                     raise
             outcome = str(stored.get("outcome") or "")
             if outcome == "proceed":
-                context_now = gate_context(analysis_state, "plan_review")
+                context_now = gate_context(analysis_state, gate)
                 if not context_now.get("terminal_recorded"):
                     transaction = StateTransaction(state)
                     state["user_plan_feedback"] = None
                     mark_gate_context(
-                        analysis_state, "plan_review",
+                        analysis_state, gate,
                         pending_actor="user",
                         pending_action={
                             "action": "modify", "outcome": "proceed",
@@ -681,14 +871,14 @@ async def _nonlegacy_plan_review_gate(
 
     # Recovery before any new question.
     async def recover_timed_out(row) -> bool:
-        context_now = gate_context(analysis_state, "plan_review")
+        context_now = gate_context(analysis_state, gate)
         if context_now.get("terminal_recorded"):
             record_resolution(row, "consumed", row.result_summary or {})
             return True
-        action = timer_action_for_gate("plan_review", row.answer)
+        action = timer_action_for_gate(gate, row.answer)
         try:
             validated = validate_gate_action(
-                analysis_state, "plan_review", action,
+                analysis_state, gate, action,
                 actor="timer",
             )
         except (GateActionError, TypeError):
@@ -702,7 +892,7 @@ async def _nonlegacy_plan_review_gate(
             row.question.recommended = None
             row.question_revision += 1
             mark_gate_protocol_ready(
-                analysis_state, "plan_review", ready=False,
+                analysis_state, gate, ready=False,
                 escalation_id=row.id,
                 question_revision=row.question_revision,
                 instance_id=context_now.get("instance_id"),
@@ -711,19 +901,19 @@ async def _nonlegacy_plan_review_gate(
                 analysis_state, TaskStatus.WAITING_PLAN_REVIEW,
             )
             await republish_gate_question(
-                self, analysis_state, "plan_review", row, transaction,
+                self, analysis_state, gate, row, transaction,
             )
             return False
         context_now["answer_escalation_id"] = row.id
         transaction = StateTransaction(analysis_state)
         try:
             mark_gate_context(
-                analysis_state, "plan_review",
+                analysis_state, gate,
                 pending_actor="timer",
                 pending_action=validated,
             )
             mark_gate_protocol_ready(
-                analysis_state, "plan_review", ready=False,
+                analysis_state, gate, ready=False,
             )
             promote_next_queued_escalation(analysis_state)
             record_resolution(
@@ -736,7 +926,7 @@ async def _nonlegacy_plan_review_gate(
                 escalation=row,
             )
             row.decision_id = gate_decision_id(
-                analysis_state, "plan_review", "terminal",
+                analysis_state, gate, "terminal",
             )
         except BaseException:
             transaction.rollback()
@@ -744,14 +934,14 @@ async def _nonlegacy_plan_review_gate(
         return True
 
     row = escalation_for_gate(
-        analysis_state, "plan_review",
-        gate_context(analysis_state, "plan_review").get("instance_id"),
+        analysis_state, gate,
+        gate_context(analysis_state, gate).get("instance_id"),
     )
     if row is None:
-        context_now = gate_context(analysis_state, "plan_review")
+        context_now = gate_context(analysis_state, gate)
         for candidate in reversed(analysis_state.escalations):
             if (
-                candidate.gate == "plan_review"
+                candidate.gate == gate
                 and candidate.gate_instance_id == context_now.get("instance_id")
                 and candidate.status in ("answered", "timed_out")
                 and (
@@ -774,29 +964,39 @@ async def _nonlegacy_plan_review_gate(
             return state
 
     while True:
-        context = gate_context(analysis_state, "plan_review")
+        context = gate_context(analysis_state, gate)
         if context.get("terminal_recorded"):
+            if context.get("stop_recorded"):
+                state["plan_approved"] = False
+                state["should_continue"] = False
+                state["human_stop_requested"] = True
             return state
         row = escalation_for_gate(
-            analysis_state, "plan_review", context.get("instance_id"),
+            analysis_state, gate, context.get("instance_id"),
         )
-        mode = effective_gate_mode(analysis_state, "plan_review")
+        mode = effective_gate_mode(analysis_state, gate)
         if row is None:
-            gate_ctx = decision_gate_context(analysis_state, "plan_review")
-            trigger = predecision_trigger(analysis_state, "plan_review")
+            gate_ctx = decision_gate_context(analysis_state, gate)
+            trigger = predecision_trigger(analysis_state, gate)
+            if trigger is None and cohort_trigger is not None:
+                trigger = cohort_trigger
             decision = None
             if trigger is None:
                 decision = await call_gate_model(
-                    self, analysis_state, "plan_review", gate_ctx,
+                    self, analysis_state, gate, gate_ctx,
                 )
             if analysis_state.status == TaskStatus.PAUSED:
                 await self._pause_event.wait()
                 continue
-            current_context = gate_context(analysis_state, "plan_review")
+            current_context = gate_context(analysis_state, gate)
             if (
                 current_context.get("stop_recorded")
                 or current_context.get("terminal_recorded")
             ):
+                if current_context.get("stop_recorded"):
+                    state["plan_approved"] = False
+                    state["should_continue"] = False
+                    state["human_stop_requested"] = True
                 return state
             auto_applied = False
             if (
@@ -807,7 +1007,7 @@ async def _nonlegacy_plan_review_gate(
             ):
                 try:
                     validated = validate_gate_action(
-                        analysis_state, "plan_review", decision.action,
+                        analysis_state, gate, decision.action,
                         actor="co_pi",
                     )
                 except GateActionError:
@@ -816,7 +1016,7 @@ async def _nonlegacy_plan_review_gate(
                     transaction = StateTransaction(analysis_state)
                     try:
                         mark_gate_context(
-                            analysis_state, "plan_review",
+                            analysis_state, gate,
                             pending_actor="co_pi",
                             pending_action=validated,
                             pending_rationale=decision.rationale,
@@ -828,7 +1028,7 @@ async def _nonlegacy_plan_review_gate(
                         )
                         if ok:
                             aid = gate_decision_id(
-                                analysis_state, "plan_review", "terminal",
+                                analysis_state, gate, "terminal",
                             )
                             record = next(
                                 (
@@ -847,19 +1047,19 @@ async def _nonlegacy_plan_review_gate(
             transaction = StateTransaction(analysis_state)
             try:
                 row = escalation_for_decision(
-                    analysis_state, "plan_review", gate_ctx, decision,
+                    analysis_state, gate, gate_ctx, decision,
                     hard_trigger=trigger, reason="plan_review_policy",
                 )
                 row = enqueue_escalation(analysis_state, row)
                 mark_gate_context(
-                    analysis_state, "plan_review",
+                    analysis_state, gate,
                     presentation_resolved=False,
                 )
                 self._set_status(
                     analysis_state, TaskStatus.WAITING_PLAN_REVIEW,
                 )
                 await publish_gate_question(
-                    self, analysis_state, "plan_review", row,
+                    self, analysis_state, gate, row,
                 )
             except BaseException:
                 transaction.rollback()
@@ -881,7 +1081,7 @@ async def _nonlegacy_plan_review_gate(
         if (
             row is not None
             and not gate_context(
-                analysis_state, "plan_review",
+                analysis_state, gate,
             ).get("protocol_ready")
         ):
             transaction = StateTransaction(analysis_state)
@@ -890,7 +1090,7 @@ async def _nonlegacy_plan_review_gate(
                     analysis_state, TaskStatus.WAITING_PLAN_REVIEW,
                 )
                 await publish_gate_question(
-                    self, analysis_state, "plan_review", row,
+                    self, analysis_state, gate, row,
                 )
             except BaseException:
                 transaction.rollback()
@@ -908,13 +1108,13 @@ async def _nonlegacy_plan_review_gate(
         if outcome == "timeout":
             expiry_transaction = StateTransaction(analysis_state)
             early = early_stop_trigger(
-                analysis_state, "plan_review", row.answer or {},
+                analysis_state, gate, row.answer or {},
             )
             hard = apply_expiry_checks(
                 analysis_state, row, early_stop_detail=early,
             )
             recommended = recommended_timer_action(
-                row, "plan_review",
+                row, gate,
             )
             if hard or recommended is None:
                 if recommended is None:
@@ -923,17 +1123,17 @@ async def _nonlegacy_plan_review_gate(
                     row.soft_timeout_seconds = None
                 row.question_revision += 1
                 await republish_gate_question(
-                    self, analysis_state, "plan_review", row, expiry_transaction,
+                    self, analysis_state, gate, row, expiry_transaction,
                 )
                 continue
             try:
                 validated = validate_gate_action(
-                    analysis_state, "plan_review", recommended, actor="timer",
+                    analysis_state, gate, recommended, actor="timer",
                 )
             except GateActionError:
                 row.deadline_at = None
                 await republish_gate_question(
-                    self, analysis_state, "plan_review", row, expiry_transaction,
+                    self, analysis_state, gate, row, expiry_transaction,
                 )
                 continue
             transaction = StateTransaction(analysis_state)
@@ -942,16 +1142,16 @@ async def _nonlegacy_plan_review_gate(
                 row.answered_by = "timer"
                 row.answered_at = utcnow()
                 row.answer = dict(validated)
-                gate_context(analysis_state, "plan_review")[
+                gate_context(analysis_state, gate)[
                     "answer_escalation_id"
                 ] = row.id
                 mark_gate_context(
-                    analysis_state, "plan_review",
+                    analysis_state, gate,
                     pending_actor="timer",
                     pending_action=validated,
                 )
                 mark_gate_protocol_ready(
-                    analysis_state, "plan_review", ready=False,
+                    analysis_state, gate, ready=False,
                 )
                 promote_next_queued_escalation(analysis_state)
                 record_resolution(
@@ -964,7 +1164,7 @@ async def _nonlegacy_plan_review_gate(
                     escalation=row,
                 )
                 row.decision_id = gate_decision_id(
-                    analysis_state, "plan_review", "terminal",
+                    analysis_state, gate, "terminal",
                 )
             except BaseException:
                 transaction.rollback()
@@ -972,8 +1172,8 @@ async def _nonlegacy_plan_review_gate(
             return state
         if outcome == "resolved":
             row = escalation_for_gate(
-                analysis_state, "plan_review",
-                gate_context(analysis_state, "plan_review").get("instance_id"),
+                analysis_state, gate,
+                gate_context(analysis_state, gate).get("instance_id"),
             ) or row
             if row is None or row.status != "answered":
                 return state
@@ -981,8 +1181,8 @@ async def _nonlegacy_plan_review_gate(
         self._plan_review_event.clear()
         self._plan_review_action = None
         row = escalation_for_gate(
-            analysis_state, "plan_review",
-            gate_context(analysis_state, "plan_review").get("instance_id"),
+            analysis_state, gate,
+            gate_context(analysis_state, gate).get("instance_id"),
         ) or row
         if row is None:
             continue
@@ -1025,6 +1225,23 @@ def _build_plan_dialogue_html(dialogue_history: List[Dict]) -> str:
         html_parts.append(f"<p><strong>PI Feedback:</strong> {_html_escape(entry.get('pi_feedback', ''))}</p>")
 
         plan = entry.get("plan", {})
+        body = str(plan.get("body") or "")
+        if body.strip():
+            html_parts.append("<h3>Plan Document:</h3>")
+            html_parts.append(
+                f"<pre style='white-space:pre-wrap'>{_html_escape(body)}</pre>"
+            )
+            change_explanation = str(plan.get("change_explanation") or "")
+            if change_explanation.strip():
+                html_parts.append(
+                    "<p><strong>Change explanation:</strong> "
+                    f"{_html_escape(change_explanation)}</p>"
+                )
+            approved_by = str(plan.get("approved_by") or "")
+            if approved_by.strip():
+                html_parts.append(
+                    f"<p><strong>Approved by:</strong> {_html_escape(approved_by)}</p>"
+                )
         curr_steps = plan.get("steps", [])
         step_diffs = _diff_plan_steps(prev_steps, curr_steps) if prev_steps else {}
 

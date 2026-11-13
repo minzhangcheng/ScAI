@@ -145,7 +145,10 @@ def sanitize_legacy_state(state: Any, *, workflow_active: bool = False) -> bool:
             state.sandbox_state = sandbox_state
 
     if not failure_gate and not recovery_gate:
-        return foundation_changed
+        from backend.services.plan_format import apply_structured_read_only
+
+        read_only_changed = apply_structured_read_only(state)
+        return foundation_changed or read_only_changed
 
     recovery_marked = False
     if journal_pending and not getattr(state, "recovery_blocked", False):
@@ -164,7 +167,10 @@ def sanitize_legacy_state(state: Any, *, workflow_active: bool = False) -> bool:
     if not failure_gate:
         # A recovery block says nothing about where the run was, so the status
         # is left alone.
-        return recovery_marked or recovery_cleared
+        from backend.services.plan_format import apply_structured_read_only
+
+        read_only_changed = apply_structured_read_only(state)
+        return recovery_marked or recovery_cleared or read_only_changed
 
     retry_context = failure.get("retry_context", {}) if isinstance(failure, dict) else {}
     if not isinstance(retry_context, dict):
@@ -198,4 +204,7 @@ def sanitize_legacy_state(state: Any, *, workflow_active: bool = False) -> bool:
     if getattr(state, "status", None) != next_status:
         setattr(state, "status", next_status)
         changed = True
-    return changed or foundation_changed
+    from backend.services.plan_format import apply_structured_read_only
+
+    read_only_changed = apply_structured_read_only(state)
+    return changed or foundation_changed or read_only_changed

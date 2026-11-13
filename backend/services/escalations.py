@@ -93,13 +93,77 @@ def escalation_for_gate(
     return None
 
 
+def _row_identity(row: EscalationRequest) -> tuple:
+    if row.context == "batch_review":
+        return (
+            "batch_review",
+            str(row.dispatch_id or ""),
+            str(row.review_id or ""),
+            str(row.gate_instance_id or ""),
+        )
+    return ("gate", str(row.gate or ""), str(row.gate_instance_id or ""))
+
+
+def batch_review_context_key(dispatch_id: str, review_id: str) -> str:
+    return f"batch:{dispatch_id}:{review_id}"
+
+
+def batch_review_row_for_pending(
+    state: AnalysisState,
+) -> Optional[EscalationRequest]:
+    pending = getattr(getattr(state, "round_loop", None), "pending_execution_review", None)
+    if pending is None:
+        return None
+    for row in reversed(getattr(state, "escalations", None) or []):
+        if row.context != "batch_review":
+            continue
+        if str(row.dispatch_id or "") != str(pending.dispatch_id or ""):
+            continue
+        if str(row.review_id or "") != str(pending.review_id or ""):
+            continue
+        return row
+    return None
+
+
+def republish_batch_review_readiness(state: AnalysisState) -> bool:
+    """Restore the in-memory ready projection for an already-saved batch row.
+
+    Readiness is the acknowledgement of the pre-ready durable save, not a new
+    pending write.  A restart reloads the batch context with ``ready=False``;
+    this republishes the same exact row so the answer route and UI can see it.
+    """
+    pending = getattr(getattr(state, "round_loop", None), "pending_execution_review", None)
+    row = batch_review_row_for_pending(state)
+    if pending is None or row is None:
+        return False
+    if row.status not in {"open", "answered", "timed_out"}:
+        return False
+    if row.status in {"answered", "timed_out"} and row.resolution_phase == "consumed":
+        return False
+    contexts = getattr(state, "pending_gate_context", None)
+    if not isinstance(contexts, dict):
+        return False
+    context = contexts.get(
+        batch_review_context_key(str(row.dispatch_id or ""), str(row.review_id or ""))
+    )
+    if not isinstance(context, dict):
+        return False
+    if context.get("terminal_recorded") or context.get("stop_recorded"):
+        return False
+    if context.get("ready") is True:
+        return False
+    context["ready"] = True
+    context["escalation_id"] = row.id
+    return True
+
+
 def enqueue_escalation(
     state: AnalysisState, escalation: EscalationRequest,
 ) -> EscalationRequest:
+    identity = _row_identity(escalation)
     for row in getattr(state, "escalations", None) or []:
         if (
-            row.gate == escalation.gate
-            and row.gate_instance_id == escalation.gate_instance_id
+            _row_identity(row) == identity
             and row.status in {"open", "queued"}
         ):
             if open_escalation(state) is None:
@@ -118,6 +182,7 @@ def promote_queued_escalation(
     for row in getattr(state, "escalations", None) or []:
         if (
             row.status == "queued"
+            and row.context == "gate"
             and row.gate == gate
             and row.gate_instance_id == instance_id
         ):
@@ -129,7 +194,7 @@ def promote_queued_escalation(
 def promote_next_queued_escalation(
     state: AnalysisState,
 ) -> Optional[EscalationRequest]:
-    """Promote one queued question whose captured gate is still current."""
+    """Promote one queued question whose captured owner is still current."""
     if open_escalation(state) is not None:
         return None
     contexts = getattr(state, "pending_gate_context", None) or {}
@@ -140,6 +205,18 @@ def promote_next_queued_escalation(
          if item.status == "queued"),
         key=lambda item: (item.created_at, item.id),
     ):
+        if row.context == "batch_review":
+            context = contexts.get(
+                batch_review_context_key(
+                    str(row.dispatch_id or ""), str(row.review_id or ""),
+                )
+            )
+            if not isinstance(context, dict):
+                continue
+            if context.get("terminal_recorded") or context.get("stop_recorded"):
+                continue
+            row.status = "open"
+            return row
         context = contexts.get(row.gate)
         if not isinstance(context, dict):
             continue
@@ -738,4 +815,65 @@ def build_safe_escalation(
             row.deadline_at = utcnow() + timedelta(
                 seconds=effective.soft_escalation_timeout_seconds
             )
+    return row
+
+
+def build_batch_review_escalation(
+    state: AnalysisState,
+    *,
+    dispatch_id: str,
+    review_id: str,
+    batch_id: str,
+    question: EscalationQuestion,
+    mandate: ResearchMandate,
+    hard_trigger: Optional[str] = None,
+    proposed_category: Optional[str] = None,
+    context_extra: Optional[Dict[str, Any]] = None,
+    round_number: Optional[int] = None,
+    stage: str = "",
+) -> EscalationRequest:
+    """Build one batch-review question with the review's captured policy."""
+    citations = classify_escalation(
+        mandate, question.why_asking, proposed_category=proposed_category,
+    )
+    category = "hard" if hard_trigger else citations["category"]
+    row = EscalationRequest(
+        context="batch_review",
+        gate=None,
+        gate_instance_id=batch_review_context_key(dispatch_id, review_id),
+        dispatch_id=dispatch_id,
+        review_id=review_id,
+        round_number=(
+            int(state.current_round or 0)
+            if round_number is None else int(round_number)
+        ),
+        stage=str(stage or ""),
+        question=question,
+        hard_trigger=hard_trigger,
+        category=category,
+        cited_red_lines=citations["cited_red_lines"],
+        cited_objective_id=citations["cited_objective_id"],
+        mode=mandate.autonomy,
+        mandate_version=int(mandate.version),
+        mandate_snapshot=mandate.model_copy(deep=True),
+        result_summary={
+            "batch_id": batch_id,
+            "dispatch_id": dispatch_id,
+            "review_id": review_id,
+            "phase": "published",
+            **(context_extra or {}),
+        },
+    )
+    if (
+        mandate.autonomy == "tiered"
+        and category == "judgement"
+        and not citations["unknown_authority_reference"]
+        and question.recommended is not None
+        and 0 <= question.recommended < len(question.options)
+        and mandate.soft_escalation_timeout_seconds >= 0
+    ):
+        row.soft_timeout_seconds = int(mandate.soft_escalation_timeout_seconds)
+        row.deadline_at = utcnow() + timedelta(
+            seconds=mandate.soft_escalation_timeout_seconds
+        )
     return row

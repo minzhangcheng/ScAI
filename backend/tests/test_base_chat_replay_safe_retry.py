@@ -129,7 +129,8 @@ async def test_planning_spends_one_replay_budget_not_two():
     provider.get_vision_setting.return_value = False
     with pytest.raises(UpstreamExhaustedError):
         await agent.generate_analysis_plan(
-            state=AnalysisState(user_id="owner"), pi_tasks=["QC"],
+            state=AnalysisState(user_id="owner", plan_format="text"),
+            pi_tasks=["QC"],
             overview="overview", phase="exploration",
         )
     assert client.chat.await_count == 4

@@ -20,7 +20,7 @@ from backend.models.schemas import AnalysisState, TaskStatus
 async def test_resume_from_pause_preserves_gate_without_auto_signals(monkeypatch, waiting_status):
     from backend.routes import lifecycle
 
-    state = AnalysisState(user_id="u", initial_instruction="x")
+    state = AnalysisState(plan_format="text", user_id="u", initial_instruction="x")
     state.status = TaskStatus.PAUSED
     state.pre_pause_status = waiting_status
     state.user_chosen_direction = None
@@ -61,7 +61,7 @@ async def test_resume_from_pause_preserves_gate_without_auto_signals(monkeypatch
 async def test_generic_resume_preserves_active_error_gate(monkeypatch, reason):
     from backend.routes import lifecycle
 
-    state = AnalysisState(user_id="u", status=TaskStatus.WAITING_INPUT,
+    state = AnalysisState(plan_format="text", user_id="u", status=TaskStatus.WAITING_INPUT,
                           wait_input_reason=reason)
     before = state.model_dump(mode="json")
     workflow = MagicMock()
@@ -85,7 +85,7 @@ async def test_retry_api_rejects_skip_without_node_skip_handler(monkeypatch):
     from backend.models.api_requests import RetryNodeRequest
     from fastapi import HTTPException
 
-    state = AnalysisState(user_id="u", status=TaskStatus.FAILED)
+    state = AnalysisState(plan_format="text", user_id="u", status=TaskStatus.FAILED)
     monkeypatch.setattr(lifecycle, "require_session_ownership", AsyncMock(return_value=state))
     with pytest.raises(HTTPException, match="") as exc:
         await lifecycle.retry_node("s1", SimpleNamespace(state=SimpleNamespace(user_id="u")),

@@ -226,6 +226,8 @@ class FiguresMixin:
                 ),
                 "plan_step_id": getattr(pf, "plan_step_id", None),
                 "plan_id": getattr(pf, "plan_id", None),
+                "dispatch_id": getattr(pf, "dispatch_id", None),
+                "source_execution_id": getattr(pf, "source_execution_id", None),
                 "purpose": getattr(pf, "purpose", "result") or "result",
                 "logical_figure_id": getattr(pf, "logical_figure_id", None),
                 "render_attempt_id": getattr(pf, "render_attempt_id", None),
@@ -296,6 +298,8 @@ class FiguresMixin:
                 ),
                 "plan_step_id": candidate.get("plan_step_id"),
                 "plan_id": candidate.get("plan_id"),
+                "dispatch_id": candidate.get("dispatch_id"),
+                "source_execution_id": candidate.get("source_execution_id"),
                 "purpose": candidate.get("purpose") or "result",
                 "logical_figure_id": candidate.get("logical_figure_id"),
                 "render_attempt_id": candidate.get("render_attempt_id"),
@@ -400,6 +404,7 @@ class FiguresMixin:
                     ),
                     "plan_step_id": (metadata or {}).get("plan_step_id"),
                     "plan_id": (metadata or {}).get("plan_id"),
+                    "dispatch_id": (metadata or {}).get("dispatch_id"),
                     "purpose": (metadata or {}).get("purpose") or "result",
                     "review_status": (metadata or {}).get("review_status") or "",
                     "review_unavailable": bool((metadata or {}).get("review_unavailable")),
@@ -484,6 +489,7 @@ class FiguresMixin:
                 "interpretation": getattr(record, "interpretation", None),
                 "table_id": getattr(record, "id", None),
                 "plan_id": getattr(record, "plan_id", None),
+                "dispatch_id": getattr(record, "dispatch_id", None),
                 "plan_step_ids": list(
                     getattr(record, "plan_step_ids", None) or []
                 ),

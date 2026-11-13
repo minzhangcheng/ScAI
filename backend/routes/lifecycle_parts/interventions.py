@@ -39,6 +39,14 @@ async def llm_failure_action(session_id: str, request: Request, req: LlmFailureA
 
 async def _llm_failure_action_locked(session_id: str, user_id: str, req: LlmFailureActionRequest):
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+    from backend.services.plan_format import (
+        StructuredReadOnlyError, ensure_plan_writable,
+    )
+
+    try:
+        ensure_plan_writable(state)
+    except StructuredReadOnlyError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
     if state.status != TaskStatus.WAITING_INPUT:
         raise HTTPException(
@@ -94,6 +102,14 @@ async def _retry_node_locked(session_id: str, request: Request, body: RetryNodeR
 
     user_id = getattr(request.state, "user_id", "")
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+    from backend.services.plan_format import (
+        StructuredReadOnlyError, ensure_plan_writable,
+    )
+
+    try:
+        ensure_plan_writable(state)
+    except StructuredReadOnlyError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
     if state.status != TaskStatus.FAILED:
         raise HTTPException(status_code=400, detail="Session is not in failed state")
@@ -165,6 +181,14 @@ async def resume_bioinformatics(session_id: str, request: Request):
     bindings.validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+    from backend.services.plan_format import (
+        StructuredReadOnlyError, ensure_plan_writable,
+    )
+
+    try:
+        ensure_plan_writable(state)
+    except StructuredReadOnlyError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
     # Check for any recognized legacy/scoped executor transcript.  Scoped
     # runs deliberately coexist, so this endpoint only reports the newest

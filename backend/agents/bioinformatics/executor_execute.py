@@ -370,6 +370,24 @@ def _apply_registry_reconciliation_to_state(state, payload):
     return bool(payload.get("changed")) or changed
 
 
+def _design_observations(state, before_probe, after_probe):
+    from ...services.working_memory.design import compute_design_observation
+
+    try:
+        return compute_design_observation(
+            getattr(state, "design_maps", None) or [],
+            before_probe,
+            after_probe,
+            state=state,
+        )
+    except Exception:
+        logger.warning(
+            "[Bioinformatics] Could not compute design observations",
+            exc_info=True,
+        )
+        return []
+
+
 def _resolved_input_binding_name(state, executor_context=None):
     """Return the plan's resolved working binding name, if any."""
     planning = getattr(state, "current_plan", None)
@@ -419,6 +437,7 @@ def build_code_execution_receipt(
     state, code, result, execution_time, purpose, step_ids, cohort, profile_ids,
     binding_status, binding_reason, persistent_outputs, executor_context=None,
     input_cohort=None, execution_id=None, kernel_diff=None, technical_warnings=None,
+    design_observations=None,
 ):
     """Build the schema-v2 receipt from host-observed execution facts."""
     source = _adata_source_provenance(state, executor_context)
@@ -438,6 +457,7 @@ def build_code_execution_receipt(
             if supplementary
             else str(getattr(state.current_plan, "id", "") or "").strip() or None
         ),
+        dispatch_id=getattr(executor_context, "dispatch_id", None),
         plan_step_ids=[] if supplementary else step_ids,
         execution_purpose="supplementary" if supplementary else purpose,
         plan_binding_status="supplementary" if supplementary else binding_status,
@@ -482,6 +502,7 @@ def build_code_execution_receipt(
             if str(name).strip().isidentifier()
         ],
         kernel_diff=kernel_diff,
+        design_observations=list(design_observations or []),
         technical_warnings=list(technical_warnings or []),
         realized_persistent_outputs=(
             [
@@ -527,6 +548,7 @@ async def record_execution_result(
         code_description=description,
         code_step_type=step_type,
         plan_id=code_exec.plan_id,
+        dispatch_id=code_exec.dispatch_id,
         plan_step_ids=list(code_exec.plan_step_ids or []),
         execution_purpose=code_exec.execution_purpose,
         execution_id=code_exec.id,
@@ -887,6 +909,9 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
         execution_id=execution_id,
         kernel_diff=kernel_diff,
         technical_warnings=technical_warnings,
+        design_observations=(
+            _design_observations(state, before_probe, after_probe)
+        ),
     )
     await record_execution_result(
         context, code_exec, result, code, description, step_type,

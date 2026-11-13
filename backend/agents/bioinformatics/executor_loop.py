@@ -655,8 +655,13 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
             "generate_publication_figure": functools.partial(
                 handle_publication_figure, tool_runtime
             ),
-            "complete_figure_followup": functools.partial(
-                handle_complete_figure_followup, tool_runtime
+            **(
+                {
+                    "complete_figure_followup": functools.partial(
+                        handle_complete_figure_followup, tool_runtime
+                    ),
+                }
+                if figure_followup else {}
             ),
             "fetch_gene_set": functools.partial(
                 handle_fetch_gene_set, tool_runtime
@@ -987,6 +992,7 @@ async def prepare_loop_context(
     run_kind: Optional[str] = None,
     supplementary_request_id: Optional[str] = None,
     supervisor_handoff_callback: Optional[Callable] = None,
+    dispatch_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Run analysis with autonomous technical steps, PI consultation, and step-level checkpointing.
@@ -1676,6 +1682,8 @@ async def prepare_loop_context(
         adata_source=_source_selection,
         supervisor_handoff_callback=_handoff_callback,
         handoff_attempt_id=_new_handoff_attempt_id(),
+        dispatch_id=str(dispatch_id or "") or None,
+        defer_handoff_to_dispatch=bool(dispatch_id),
     )
 
     if loop_context.pending_dispatch.get("status") == "pending_dispatch":

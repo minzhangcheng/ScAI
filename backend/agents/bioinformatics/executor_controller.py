@@ -30,6 +30,7 @@ async def run_autonomous_analysis(
     run_kind=None,
     supplementary_request_id=None,
     supervisor_handoff_callback=None,
+    dispatch_id=None,
     *,
     bindings,
 ):
@@ -84,6 +85,7 @@ async def run_autonomous_analysis(
             run_kind=effective_run_kind,
             supplementary_request_id=supplementary_request_id,
             supervisor_handoff_callback=supervisor_handoff_callback,
+            dispatch_id=dispatch_id,
         )
         return await executor_loop.run_turn_loop(context)
     except Exception as exc:

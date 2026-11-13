@@ -56,6 +56,40 @@ from ...utils.direction_payload import (
 # Configure logger
 logger = logging.getLogger(__name__)
 
+
+def _parse_text_plan_json(response: Any) -> Dict[str, Any]:
+    """Extract one complete JSON object from a text-plan response."""
+    text = str(response or "")
+    start = text.find("{")
+    if start < 0:
+        return {}
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and in_string:
+            escaped = True
+            continue
+        if char == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if char in "{[":
+            stack.append(char)
+        elif char in "}]":
+            if not stack or stack.pop() != {"}": "{", "]": "["}[char]:
+                return {}
+            if not stack:
+                parsed = safe_parse_json(text[start:index + 1], default={})
+                return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
 # Prompt budgets for rendered plan steps. Generous on purpose: a revision that
 # cannot see what a step consumed and why will regenerate those fields from the
 # title alone, which is how a plan's biology decays into pure methodology over
@@ -199,6 +233,61 @@ class PlanGenerationFailure(RuntimeError):
             f"the bounded JSON repair attempt (phase={self.phase}, "
             f"stage={self.stage}): {self.detail}"
         )
+
+
+def _substantive_text_plan_body(body: str) -> bool:
+    """True for a real plan document, not a generated header-only envelope."""
+    text = str(body or "").strip()
+    if not text:
+        return False
+    content_lines = [
+        line.strip() for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    return any(
+        sum(character.isalnum() for character in line) >= 12
+        for line in content_lines
+    )
+
+
+def _validate_text_plan_envelope(payload: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    from ...models.plan_text import structured_payload_as_text
+
+    if any(
+        key in payload and payload.get(key) not in (None, "")
+        for key in ("id", "plan_id", "plan_version")
+    ):
+        raise PlanGenerationFailure(
+            "the model may not supply host plan identity",
+        )
+    body = str(payload.get("body") or "").strip()
+    if not body and isinstance(payload.get("steps"), list):
+        if not payload.get("steps"):
+            raise PlanGenerationFailure(
+                "the plan response contained an empty step envelope",
+            )
+        body = structured_payload_as_text(payload).strip()
+    if not _substantive_text_plan_body(body):
+        raise PlanGenerationFailure(
+            "the text plan body is empty or only a header",
+        )
+    raw_draft = payload.get("cohort_declaration")
+    if not isinstance(raw_draft, dict):
+        raise PlanGenerationFailure(
+            "the plan response did not include a cohort declaration draft",
+        )
+    if any(
+        key in raw_draft and raw_draft.get(key) not in (None, "")
+        for key in ("plan_id", "plan_version", "id")
+    ):
+        raise PlanGenerationFailure(
+            "the model may not supply host plan identity on the cohort declaration",
+        )
+    if raw_draft.get("scope") not in {"full", "subset"}:
+        raise PlanGenerationFailure(
+            "the cohort declaration must declare scope full or subset",
+        )
+    return body, raw_draft
 
 
 def _plan_scope_prompt(state: Any, phase: str) -> dict[str, Any]:
@@ -580,280 +669,308 @@ in key_decision_points for PI review.
         Returns:
             AnalysisPlan with method-level steps
         """
-        from ...models.schemas import AnalysisPlan, PlanStep, AdataSourceSelection
+        from ...services.plan_format import ensure_plan_writable
+
+        ensure_plan_writable(state)
+        return await self._generate_text_analysis_plan(
+            state,
+            pi_tasks=pi_tasks,
+            overview=overview,
+            phase=phase,
+            planning_stage=planning_stage,
+            previous_results=previous_results,
+            existing_plan=existing_plan,
+        )
+
+    async def _generate_text_analysis_plan(
+        self,
+        state: AnalysisState,
+        *,
+        pi_tasks: List[str],
+        overview: str,
+        phase: str,
+        planning_stage: PlanStage,
+        previous_results: Optional[Dict[str, Any]],
+        existing_plan: Optional['AnalysisPlan'],
+    ) -> 'AnalysisPlan':
+        from ...models.plan_text import structured_payload_as_text
+        from ...models.schemas import AdataSourceSelection, AnalysisPlan
+        from ...services.plan_scope import render_innovation_text_context
 
         tasks_text = truncate_for_llm(
-            "\n".join(f"- {t}" for t in pi_tasks),
+            "\n".join(f"- {item}" for item in (pi_tasks or [])),
             max_chars=8_000,
         )
-        bounded_overview = truncate_for_llm(str(overview), max_chars=4_000)
-
-        previous_context = ""
-        if previous_results:
-            prev_text = truncate_for_llm(
-                json.dumps(previous_results, indent=2, default=str),
-                max_chars=4_000,
-            )
-            previous_context = f"""
-## Previous Stage Results
-{prev_text}
-
-Use these results to plan the downstream analysis steps."""
-
-        revision_context = ""
-        if existing_plan:
-            if existing_plan.status == "rejected":
-                revision_context = f"""
-## Previous Plan was REJECTED by PI
-
-{REJECTED_PLAN_POLICY}
-
-Rejected plan overview: {existing_plan.overview}
-Rejected plan steps (DO NOT COPY the structure):
-""" + render_plan_steps(
-                    existing_plan.steps, "REJECTED", budget=_AFFECTED_STEPS_BUDGET
-                )
-            else:
-                # No tag: each step is labelled with its own status, which is
-                # what "completed steps MUST NOT be changed" below refers to.
-                completed_text = render_plan_steps(
-                    existing_plan.steps, budget=_COMPLETED_STEPS_BUDGET
-                )
-                revision_context = f"""
-## Existing Plan (for incremental revision)
-Completed steps MUST NOT be changed:
-{completed_text}
-
-You are REVISING the remaining steps based on new findings."""
-
-        stage_guidance = _stage_guidance_text(planning_stage)
-        scope_prompt = _plan_scope_prompt(state, phase)
-
-        data_desc = truncate_for_llm(
-            state.build_experimental_design_summary(),
-            max_chars=8_000,
+        previous_text = truncate_for_llm(
+            json.dumps(previous_results or {}, indent=2, default=str),
+            max_chars=6_000,
         )
-        sample_design_facts = sequencing_design_instruction(state)
-        if sample_design_facts:
-            sample_design_facts = (
-                "\n\n## Measured Sequencing-Design Facts\n"
-                + sample_design_facts
-            )
-        bulk_profile_block = ""
-        if state.bulk_input_profiles:
-            profile_lines = [
-                (
-                    f"- {item.id}: shape={item.shape}; annotation_columns="
-                    f"{item.annotation_columns}; candidate_sample_columns="
-                    f"{item.candidate_sample_columns}; integer_like_fraction="
-                    f"{item.integer_like_fraction}; negative_values="
-                    f"{item.negative_value_count}; declared_scale="
-                    f"{item.declared_scale}; profile_status="
-                    f"{item.profile_status}; rows_scanned={item.rows_scanned}"
-                )
-                for item in state.bulk_input_profiles[:12]
-            ]
-            bulk_profile_block = (
-                "\n\n## Host-observed bulk input facts\n"
-                "These facts do not select a statistical method. Resolve material "
-                "claim-level ambiguity with the PI and let Bioinformatics select "
-                "and justify a compatible method.\n" + "\n".join(profile_lines)
-            )
-
-        # The pre-planning profiling pass already read these files and left the
-        # objects in the kernel. Without this note the planner writes a load
-        # step that re-reads them, and -- worse -- an acceptance condition that
-        # restates the declared sample count, which is exactly the condition the
-        # data could not satisfy. Empty when no profiling pass ran, which is
-        # every session already on disk.
-        #
-        # Gated to a genuine first plan of round 1: this function also serves
-        # round 2+ and mid-round revisions, and neither should see it. The
-        # profiling pass runs once, in round 1, but its sandbox_state entry is
-        # never cleared, so `profiled` alone stays truthy in every later round
-        # too -- current_round has to gate it. And existing_plan is only ever
-        # None on the very first call for a round (see the three branches in
-        # _planning_dialogue); a revision already carries "Completed steps
-        # MUST NOT be changed" from revision_context, which this note's "the
-        # first step should verify the loaded object" directly contradicts.
-        profiled = (getattr(state, "sandbox_state", None) or {}).get(
-            PROFILED_OBJECTS_KEY
-        ) or []
-        is_first_plan_of_round_one = (
-            existing_plan is None
-            and int(getattr(state, "current_round", 0) or 0) == 1
+        revision = existing_plan is not None
+        existing_text = (
+            truncate_for_llm(str(getattr(existing_plan, "body", "") or ""), 24_000)
+            if existing_plan is not None else ""
         )
-        loaded_objects_block = ""
-        if profiled and is_first_plan_of_round_one:
-            loaded_objects_block = (
-                "\n\nThe sequencing data is ALREADY LOADED in the analysis "
-                f"kernel as: {', '.join(profiled)}. Replicate counts per group "
-                "and data type were established by reading it and appear above."
-                "\nDo NOT plan a step that re-reads these files from disk. Do "
-                "NOT plan a step whose acceptance condition restates how many "
-                "samples are expected -- the counts above are the measurement, "
-                "not a target. The first step should verify the loaded object: "
-                "its dimensions, its obs columns, and the group labels it "
-                "carries."
-            )
+        prompt = f"""You are writing the scientific analysis plan for one Bioinformatics batch.
 
-        research_context = self._research_context_block(state)
-        modality_line = _planner_modality_line(state)
-        decision_query = build_planning_guidance_query(
-            overview=bounded_overview,
-            tasks=tasks_text,
-            stage=planning_stage,
-            modality=modality_line,
+Research context:
+{self._research_context_block(state)}
+
+{render_innovation_text_context(state, plan=existing_plan, phase=phase, planning_stage=planning_stage)}
+
+Stage: {planning_stage}
+Phase: {phase}
+PI overview: {truncate_for_llm(str(overview or ''), 4_000)}
+PI tasks:
+{tasks_text or '(none beyond the research context)'}
+
+Previous results available at this boundary:
+{previous_text or '(none)'}
+
+The approved scientific plan is a complete Markdown document. Headings, tables,
+numbering and section order are your choice. It must explain the stage, the
+objective, the selected direction intent when present, reuse of prior
+foundation/results, the analytical steps, expected outputs, and limitations.
+Do not emit a step schema or a JSON plan-step array. A tolerated JSON envelope
+with `steps` is not an executable plan; if you use JSON, put the full Markdown
+document in `body`.
+
+Every plan version must also include a host-owned cohort declaration draft:
+- scope: "full" or "subset"
+- excluded_samples: exact sample labels (usually empty)
+- excluded_groups: group names or ids (usually empty)
+- regrouping: exact description of merged/redefined groups, or null
+- subset_rule: cell-type/cluster subset of the same samples, or null
+Do not invent plan ids or plan versions; the host binds them.
+
+Return strict JSON:
+{{"body": "<complete Markdown plan document>",
+  "change_explanation": {"required for a revision" if revision else "null for an initial plan"},
+  "cohort_declaration": {{"scope":"full", "excluded_samples":[],
+    "excluded_groups":[], "regrouping":null, "subset_rule":null}}}}
+"""
+        if revision:
+            prompt += f"""
+## Plan being revised
+{existing_text}
+
+Return the complete revised document, not a patch. Record a non-empty
+change_explanation describing what changed and why.
+"""
+        payload = await self._call_text_plan_json(
+            prompt,
+            phase=phase,
+            planning_stage=planning_stage,
+            revision=revision,
         )
-        decision_guidance = self._method_decision_guidance_block(decision_query)
+        from ...models.schema_parts.cohort import CohortDeclarationDraft
+        from ...models.plan_text import derive_overview
 
-        prompt = f"""You are planning a single-cell RNA-seq bioinformatics analysis. Generate a method-level analysis plan.
-{modality_line}
-
-## Data Context
-{data_desc}{sample_design_facts}{bulk_profile_block}{loaded_objects_block}
-{research_context}{decision_guidance}
-
-## PI's Analysis Goals
-Overview: {bounded_overview}
-
-Tasks:
-{tasks_text}
-{stage_guidance}{scope_prompt["context"]}{previous_context}
-{revision_context}
-
-## Evidence Policy
-{MECHANISM_EVIDENCE_POLICY}
-
-## Instructions
-Generate a detailed, method-level analysis plan. For each step specify:
-- **title**: Short, descriptive name
-- **method**: The specific Python library/method to use, named concretely enough to run
-  (library.function plus the parameters that matter; choose values from the data rather
-  than copying a fixed example)
-- **input**: What data/result this step consumes
-- **expected_output**: What this step produces
-- **figure_requirements**: A JSON list of publication figure deliverables. Each
-  item has ``figure_type``, ``description``, and ``minimum_count``. Result-bearing
-  analytical steps should normally have at least one; use multiple entries for
-  complementary views such as a UMAP plus a violin plot, or a volcano plot plus
-  a heatmap. Technical setup steps may use an empty list. In Stage 1, a standard
-  platform-owned panel may additionally name ``platform_baseline`` as exactly
-  ``annotation``, ``batch``, ``cluster``, or ``markers``; never use that field
-  for comparisons, subclustering, uncertainty, filtering, or other decision views.
-- **allow_text_only**: ``true`` only for a genuinely narrative or special task
-  for which a meaningful result figure cannot be produced. Do not use it merely
-  to save execution time. It cannot override a non-empty figure_requirements list.
-- **text_only_reason**: Required when allow_text_only is true; explain why a
-  meaningful data-result visualization is not applicable to this special task.
-- **rationale**: Why this step is needed (biological/analytical justification)
-- **depends_on**: List of step IDs that must complete before this step{scope_prompt["step_instruction"]}
-
-Rules:
-- Each step should be ONE distinct analytical action
-- Methods should reference actual scanpy/numpy/pandas/liana/gseapy functions
-- Include ALL steps needed to complete the PI's tasks
-- This session has NO route to any external dataset. The inputs are the data already
-  loaded plus the pinned reference collections reachable through the provided retrieval
-  tool — nothing else can be downloaded, and there is no step that can acquire it. A step
-  that needs data from outside this session is not executable here: say so in its rationale
-  and drop it, rather than restating it as something that looks runnable. A step written
-  that way is not skipped when it cannot run; it is silently satisfied by whatever the
-  executor can improvise, and the substitution then carries the weight of the real thing
-- Steps should form a logical, dependency-ordered pipeline
-- Identify 2-4 key decision points where PI input may be needed
-- Carry every entity, hypothesis, and named mechanism from the research context and the PI's tasks into the step that tests it. Name them in that step's input, expected_output, or rationale — a category label such as "relevant gene modules" is not a substitute for the specific set the tasks asked for
-
-Return the plan as a JSON object:
-{{
-    "overview": "Brief summary of the analytical strategy",
-    "steps": [
-        {{
-            "id": 1,
-            "title": "...",
-            "method": "...",
-            "input": "...",
-            "expected_output": "...",
-            "figure_requirements": [
-                {{"figure_type": "umap", "description": "...", "minimum_count": 1,
-                  "platform_baseline": ""}}
-            ],
-            "allow_text_only": false,
-            "text_only_reason": "",
-            "rationale": "...",
-            "depends_on": []{scope_prompt["step_schema"]}
-        }},
-        ...
-    ],
-    "key_decision_points": ["..."],
-    "expected_runtime": "~N analysis steps"{scope_prompt["plan_schema"]}
-}}"""
-
-        # Planning is a bounded, explicit context assembled by the workflow.
-        # Keep it isolated from the autonomous executor and prior rounds.
-        response = await self._call_planning_llm(prompt, temperature=0.3)
-        plan_data = self._parse_plan_response(response)
-
-        plan_data = await self._retry_on_parse_failure(prompt, plan_data, warn_on_double_failure=True, caller_name="generate_analysis_plan")
-
-        if plan_data.get("parse_error") or not plan_data.get("steps"):
+        try:
+            body, raw_draft = _validate_text_plan_envelope(payload)
+        except PlanGenerationFailure as exc:
             raise PlanGenerationFailure(
-                str(plan_data.get("parse_error") or "response contained no executable steps"),
+                str(exc), phase=phase, stage=planning_stage,
+            ) from exc
+        try:
+            draft = CohortDeclarationDraft.model_validate(raw_draft)
+        except Exception as exc:
+            raise PlanGenerationFailure(
+                f"invalid cohort declaration draft: {exc}",
+                phase=phase,
+                stage=planning_stage,
+            ) from exc
+        change_explanation = (
+            str(payload.get("change_explanation") or "").strip() or None
+        )
+        if revision and not change_explanation:
+            raise PlanGenerationFailure(
+                "a revised text plan must include change_explanation",
                 phase=phase,
                 stage=planning_stage,
             )
-
-        steps = []
-        for s in plan_data.get("steps", []):
-            steps.append(PlanStep(
-                id=s.get("id", len(steps) + 1),
-                title=s.get("title", ""),
-                method=s.get("method", ""),
-                input=s.get("input", ""),
-                expected_output=s.get("expected_output", ""),
-                figure_requirements=s.get("figure_requirements", []) or [],
-                allow_text_only=s.get("allow_text_only", False),
-                text_only_reason=s.get("text_only_reason", ""),
-                rationale=s.get("rationale", ""),
-                depends_on=s.get("depends_on", []), analysis_scope=s.get("analysis_scope"),
-            ))
-
+        previous = existing_plan
         plan = AnalysisPlan(
             phase=phase,
             stage=planning_stage,
-            overview=plan_data.get("overview") or overview,
-            steps=steps,
-            key_decision_points=plan_data.get("key_decision_points") or [],
-            expected_runtime=(
-                plan_data.get("expected_runtime") or f"~{len(steps)} steps"
-            ),
+            body=body,
+            overview=derive_overview(body),
+            steps=[],
+            key_decision_points=[],
+            expected_runtime="",
             status="draft",
-            revision_of=existing_plan.id if existing_plan else None,
+            revision_of=previous.id if previous is not None else None,
+            revision_reason=(
+                str(getattr(previous, "revision_reason", "") or "")
+                or str((getattr(state, "sandbox_state", None) or {}).get(
+                    "pending_revision_reason", ""
+                ) or "")
+            )[:500] if previous is not None else None,
+            change_explanation=change_explanation,
+            cohort_declaration_draft=draft.model_dump(mode="json"),
             adata_source=(
-                existing_plan.adata_source.model_copy(deep=True)
-                if existing_plan is not None
-                else AdataSourceSelection()
+                previous.adata_source.model_copy(deep=True)
+                if previous is not None else AdataSourceSelection()
             ),
             adata_source_preparation_id=(
-                existing_plan.adata_source_preparation_id
-                if existing_plan is not None
-                else None
+                previous.adata_source_preparation_id
+                if previous is not None else None
             ),
             bioinformatics_run_scope_id=(
-                existing_plan.bioinformatics_run_scope_id
-                if existing_plan is not None
-                else f"run_scope_{uuid.uuid4().hex}"
+                previous.bioinformatics_run_scope_id
+                if previous is not None else f"run_scope_{uuid.uuid4().hex}"
             ),
             bioinformatics_settlement_scope_id=(
-                existing_plan.bioinformatics_settlement_scope_id
-                if existing_plan is not None
-                else f"settle_scope_{uuid.uuid4().hex}"
+                previous.bioinformatics_settlement_scope_id
+                if previous is not None else f"settle_scope_{uuid.uuid4().hex}"
             ),
-            **scope_prompt["plan_fields"],
+        )
+        logger.info(
+            "[Bioinformatics] Generated text plan: %s chars, stage=%s revision=%s",
+            len(body), planning_stage, revision,
+        )
+        return plan
+
+    async def _revise_text_analysis_plan(
+        self,
+        state: AnalysisState,
+        *,
+        current_plan: 'AnalysisPlan',
+        pi_feedback: str,
+        pi_tasks: Optional[List[Any]],
+        overview: str,
+        pi_modifications: Optional[List[Any]],
+    ) -> 'AnalysisPlan':
+        from ...models.schemas import AnalysisPlan
+        from ...services.plan_scope import render_innovation_text_context
+
+        revision_context = dict(
+            (getattr(state, "sandbox_state", None) or {}).get(
+                "pending_revision_context", {}
+            ) or {}
+        )
+        feedback = truncate_for_llm(str(pi_feedback or ""), 12_000)
+        modifications = render_pi_modifications(pi_modifications)
+        prompt = f"""Revise the complete text analysis plan before the next charged batch.
+
+{self._research_context_block(state)}
+
+{render_innovation_text_context(state, plan=current_plan, phase=str(getattr(current_plan, "phase", "") or ""), planning_stage=str(getattr(current_plan, "stage", "") or ""))}
+
+## Current plan document
+{truncate_for_llm(str(getattr(current_plan, "body", "") or ""), 24_000)}
+
+## Requested changes
+{feedback or '(none)'}
+
+{modifications}
+
+## Execution context at the request
+{truncate_for_llm(json.dumps(revision_context, default=str), 6_000)}
+
+Return the COMPLETE revised Markdown plan in `body`, a non-empty
+`change_explanation`, and the full updated cohort declaration draft. Do not
+return a patch or a legacy JSON step array. The plan must stay within this
+stage and address every requested change; retain prior work unless the change
+requires revising it.
+
+Return strict JSON:
+{{"body":"<complete Markdown plan>",
+  "change_explanation":"<what changed and why>",
+  "cohort_declaration":{{"scope":"full", "excluded_samples":[],
+    "excluded_groups":[], "regrouping":null, "subset_rule":null}}}}
+"""
+        payload = await self._call_text_plan_json(
+            prompt,
+            phase=str(getattr(current_plan, "phase", "exploration")),
+            planning_stage=str(getattr(current_plan, "stage", "full")),
+            revision=True,
+        )
+        from ...models.schema_parts.cohort import CohortDeclarationDraft
+        from ...models.plan_text import derive_overview
+
+        try:
+            body, raw_draft = _validate_text_plan_envelope(payload)
+        except PlanGenerationFailure as exc:
+            raise PlanGenerationFailure(
+                str(exc),
+                phase=str(getattr(current_plan, "phase", "exploration")),
+                stage=str(getattr(current_plan, "stage", "full")),
+            ) from exc
+        try:
+            draft = CohortDeclarationDraft.model_validate(raw_draft)
+        except Exception as exc:
+            raise PlanGenerationFailure(
+                f"invalid revised cohort declaration draft: {exc}",
+                phase=str(getattr(current_plan, "phase", "exploration")),
+                stage=str(getattr(current_plan, "stage", "full")),
+            ) from exc
+        change_explanation = str(
+            payload.get("change_explanation") or ""
+        ).strip()
+        if not change_explanation:
+            raise PlanGenerationFailure(
+                "a revised text plan must include change_explanation",
+                phase=str(getattr(current_plan, "phase", "exploration")),
+                stage=str(getattr(current_plan, "stage", "full")),
+            )
+        return AnalysisPlan(
+            phase=current_plan.phase,
+            stage=current_plan.stage,
+            body=body,
+            overview=derive_overview(body),
+            steps=[],
+            key_decision_points=[],
+            expected_runtime="",
+            status="draft",
+            revision_of=current_plan.id,
+            revision_reason=feedback[:500],
+            change_explanation=change_explanation,
+            cohort_declaration_draft=draft.model_dump(mode="json"),
+            adata_source=current_plan.adata_source.model_copy(deep=True),
+            adata_source_preparation_id=current_plan.adata_source_preparation_id,
+            bioinformatics_run_scope_id=current_plan.bioinformatics_run_scope_id,
+            bioinformatics_settlement_scope_id=(
+                current_plan.bioinformatics_settlement_scope_id
+            ),
         )
 
-        logger.info(f"[Bioinformatics] Generated plan: {len(steps)} steps, phase={phase}, stage={planning_stage}")
-        return plan
+    async def _call_text_plan_json(
+        self,
+        prompt: str,
+        *,
+        phase: str,
+        planning_stage: str,
+        revision: bool,
+    ) -> Dict[str, Any]:
+        for attempt in range(2):
+            request = (
+                prompt
+                if attempt == 0 else (
+                    prompt
+                    + "\n\nCORRECTION: reply with strict JSON only, including a "
+                    "non-empty `body` and a complete `cohort_declaration` object."
+                )
+            )
+            response = await self._call_planning_llm(request, temperature=0.3)
+            payload = _parse_text_plan_json(response)
+            if isinstance(payload, dict) and (
+                str(payload.get("body") or "").strip()
+                or isinstance(payload.get("steps"), list)
+            ) and isinstance(payload.get("cohort_declaration"), dict):
+                if not revision or str(payload.get("change_explanation") or "").strip():
+                    return payload
+            if attempt == 1:
+                raise PlanGenerationFailure(
+                    "text plan response was not a valid JSON plan with a cohort "
+                    "declaration" + (" and change explanation" if revision else ""),
+                    phase=phase,
+                    stage=planning_stage,
+                )
+        raise PlanGenerationFailure(
+            "text plan response was not parseable",
+            phase=phase,
+            stage=planning_stage,
+        )
 
     def _research_context_block(self, state: AnalysisState) -> str:
         """Objective, active direction, and that direction's own open questions.
@@ -917,232 +1034,17 @@ Return the plan as a JSON object:
         Returns:
             Revised AnalysisPlan with revision_of pointing to current_plan
         """
-        from ...models.schemas import AnalysisPlan, PlanStep, AdataSourceSelection
+        from ...services.plan_format import ensure_plan_writable
 
-        if completed_step_ids is None:
-            completed_step_ids = [s.id for s in current_plan.steps if s.status == "completed"]
-
-        affected_steps = [s for s in current_plan.steps if s.id not in completed_step_ids]
-        completed_steps = [s for s in current_plan.steps if s.id in completed_step_ids]
-
-        completed_text = render_plan_steps(
-            completed_steps, "COMPLETED - DO NOT CHANGE", budget=_COMPLETED_STEPS_BUDGET
+        ensure_plan_writable(state)
+        return await self._revise_text_analysis_plan(
+            state,
+            current_plan=current_plan,
+            pi_feedback=pi_feedback,
+            pi_tasks=pi_tasks,
+            overview=overview,
+            pi_modifications=pi_modifications,
         )
-        affected_text = render_plan_steps(
-            affected_steps, "TO REVISE", budget=_AFFECTED_STEPS_BUDGET
-        )
-        bounded_feedback = truncate_for_llm(str(pi_feedback), max_chars=12_000)
-
-        tasks_text = truncate_for_llm(
-            "\n".join(f"- {t}" for t in (pi_tasks or [])),
-            max_chars=8_000,
-        )
-        goals_context = ""
-        if tasks_text or overview:
-            goals_context = "\n## PI's Analysis Goals (still binding on this revision)\n"
-            if overview:
-                goals_context += f"Overview: {truncate_for_llm(str(overview), max_chars=4_000)}\n"
-            if tasks_text:
-                goals_context += f"\nTasks:\n{tasks_text}\n"
-
-        modifications_text = render_pi_modifications(pi_modifications)
-        modifications_context = ""
-        if modifications_text:
-            modifications_context = (
-                "\n## PI's Step-Level Modifications (apply each one)\n" + modifications_text + "\n"
-            )
-
-        research_context = self._research_context_block(state)
-        from ...services.plan_scope import (
-            innovation_inventory_id,
-            is_innovation_scope,
-            render_innovation_scope_context,
-        )
-
-        scope_context = render_innovation_scope_context(state, plan=current_plan)
-        scope_contract_version = (
-            1 if is_innovation_scope(state, current_plan) else None
-        )
-        foundation_inventory_id = (
-            innovation_inventory_id(state, current_plan)
-            if scope_contract_version
-            else None
-        )
-        stage_guidance = _stage_guidance_text(current_plan.stage or "full")
-        affected_query = truncate_for_llm(
-            "\n".join(
-                f"{step.title}: {step.method}; {step.rationale}"
-                for step in affected_steps
-            ),
-            max_chars=4_000,
-        )
-        decision_query = build_planning_guidance_query(
-            overview=truncate_for_llm(str(overview), max_chars=4_000),
-            tasks=tasks_text,
-            stage=current_plan.stage or "full",
-            modality=_planner_modality_line(state),
-            feedback=truncate_for_llm(str(pi_feedback), max_chars=4_000),
-            affected_steps=affected_query,
-        )
-        decision_guidance = self._method_decision_guidance_block(decision_query)
-
-        scope_plan_schema = ""
-        if scope_contract_version:
-            scope_plan_schema = (
-                f'    "scope_contract_version": 1,\n'
-                f'    "foundation_inventory_id": {json.dumps(foundation_inventory_id)},\n'
-            )
-
-        prompt = f"""Revise an analysis plan based on PI feedback. Only modify affected steps — completed steps are locked.
-{research_context}
-{goals_context}
-## PI's Feedback
-{bounded_feedback}
-{modifications_context}
-## Completed Steps (LOCKED)
-{completed_text}
-
-## Steps To Revise
-{affected_text}
-{scope_context}
-{stage_guidance}{decision_guidance}
-
-## Evidence Policy
-{MECHANISM_EVIDENCE_POLICY}
-
-## Revision Rules
-- Stay strictly within the stage scope above — do NOT introduce steps that belong to a different stage.
-- COMPLETED steps: Do NOT change title, method, or rationale. Only update depends_on if a new step is inserted before them.
-- You may modify, remove, or reorder the "TO REVISE" steps.
-- You may insert NEW steps between completed steps and revised steps.
-- Every step ID and every depends_on entry MUST be a positive integer. Do not use labels such as "S2_Step_1".
-- Updated plan must maintain logical dependency order.
-- The feedback tells you how to analyse, not what to stop analysing. Everything the PI's tasks or the research context ask to be covered MUST still be covered by the revised plan unless the feedback says to drop it, and weak evidence for a question is not a reason to stop asking it — keep the step and state the limitation.
-- That obligation is to the QUESTIONS the PI set, not to the previous plan's inventory, on the same terms as a rejected plan:
-{REJECTED_PLAN_POLICY}
-- The one exception: when a COMPLETED step has already SETTLED the question, retire the step rather than running it again. Re-running an analysis whose answer is already known is not thoroughness — it consumes rounds and produces figures for something that is not there. "Weak evidence" is never this exception.
-  State which of these four the settled answer is, because they are not the same claim and only the first is a biological result:
-    * observed absence — the entity was measurable here and is not present. A negative biological finding.
-    * below detection — it may be present below what this assay, depth, or filtering can resolve. Report the detection limit, not absence.
-    * not measured — the required layer, covariate, modality, or annotation does not exist in this dataset. This says nothing whatever about the biology; it is a limitation of the input.
-    * not identifiable — the data exist but the design cannot separate this effect from a confound. Also not a biological result.
-  Never report the last three as a negative result, and never let one of them stand as the answer to a biological question.
-- Return every step with a populated input, expected_output, and rationale. Do not replace a concrete list with a category label: "curated gene sets for A, B, C" must not become "relevant gene modules".
-- Preserve or explicitly revise every step's figure_requirements. Result-bearing
-  steps should normally retain at least one publication figure. Set
-  allow_text_only=true only for genuinely narrative or special tasks with no
-  meaningful visual representation, keep figure_requirements empty, and provide
-  a concrete text_only_reason.
-- Preserve analysis_scope on completed steps. Every Innovation step must return
-  a complete analysis_scope declaration; keep references exact and declare
-  foundation revisions with PI/user authority and a reason.
-- A caution about how strongly a result may be interpreted is not a reason to stop measuring it.
-
-Return the FULL revised plan as JSON (include ALL steps, both completed and revised):
-{{
-            "overview": "Updated strategy summary",
-    "steps": [
-        // ALL steps (completed + revised + new), in execution order
-    ],
-{scope_plan_schema}
-    "key_decision_points": ["updated list"],
-    "expected_runtime": "~N steps"
-}}"""
-
-        response = await self._call_planning_llm(prompt, temperature=0.3)
-        plan_data = self._parse_plan_response(response)
-
-        plan_data = await self._retry_on_parse_failure(
-            prompt,
-            plan_data,
-            warn_on_double_failure=False,
-            caller_name="revise_plan_incrementally",
-            reserved_step_ids=set(completed_step_ids),
-            require_complete_steps=True,
-        )
-
-        if plan_data.get("parse_error") or not plan_data.get("steps"):
-            raise UpstreamExhaustedError(
-                "Plan revision failed JSON/schema validation after the bounded repair "
-                f"attempt; the previous plan has been preserved: {plan_data.get('parse_error', 'no executable steps')}",
-                agent_name="bioinformatics",
-                model=self.model,
-                failure_kind="parse_error",
-            )
-
-        steps = []
-        for s in plan_data.get("steps", []):
-            sid = s.get("id", len(steps) + 1)
-            original = next((cs for cs in current_plan.steps if cs.id == sid), None)
-            if original and original.status == "completed":
-                # Completed work is immutable. Only dependency edges may be
-                # updated when the revision inserts prerequisite steps.
-                steps.append(original.model_copy(deep=True, update={
-                    "depends_on": list(s.get("depends_on", [])),
-                    "status": "completed",
-                }))
-                continue
-
-            steps.append(PlanStep(
-                id=sid,
-                title=s.get("title", ""),
-                method=s.get("method", ""),
-                input=s.get("input", ""),
-                expected_output=s.get("expected_output", ""),
-                figure_requirements=(s.get(
-                    "figure_requirements",
-                    getattr(original, "figure_requirements", []) if original else [],
-                ) or []),
-                allow_text_only=s.get(
-                    "allow_text_only",
-                    getattr(original, "allow_text_only", False) if original else False,
-                ),
-                text_only_reason=s.get(
-                    "text_only_reason",
-                    getattr(original, "text_only_reason", "") if original else "",
-                ),
-                rationale=s.get("rationale", ""),
-                depends_on=s.get("depends_on", []),
-                analysis_scope=s.get(
-                    "analysis_scope",
-                    getattr(original, "analysis_scope", None) if original else None,
-                ),
-                status="pending",
-            ))
-
-        revised_plan = AnalysisPlan(
-            phase=current_plan.phase,
-            stage=current_plan.stage,
-            overview=plan_data.get("overview") or current_plan.overview,
-            steps=steps,
-            key_decision_points=(
-                plan_data.get("key_decision_points") or current_plan.key_decision_points
-            ),
-            expected_runtime=(
-                plan_data.get("expected_runtime") or current_plan.expected_runtime
-            ),
-            status="draft",
-            revision_of=current_plan.id,
-            revision_reason=pi_feedback[:500],
-            adata_source=current_plan.adata_source.model_copy(deep=True),
-            adata_source_preparation_id=current_plan.adata_source_preparation_id,
-            bioinformatics_run_scope_id=current_plan.bioinformatics_run_scope_id,
-            bioinformatics_settlement_scope_id=(
-                current_plan.bioinformatics_settlement_scope_id
-            ),
-            scope_contract_version=(
-                scope_contract_version
-                if scope_contract_version is not None
-                else current_plan.scope_contract_version
-            ),
-            foundation_inventory_id=(
-                foundation_inventory_id
-                if scope_contract_version is not None
-                else current_plan.foundation_inventory_id
-            ),
-        )
-
-        return revised_plan
 
     def _checkpoint_state_dir(self) -> str:
         """Resolve the directory where this session's checkpoint lives.

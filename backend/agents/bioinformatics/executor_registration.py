@@ -39,7 +39,7 @@ def mechanism_execution_id_error(programs, eligible_ids: set[str]) -> str | None
 
 async def handle_register_method_decision(context, tool_call) -> ToolAction:
     """Persist an agent method decision without prescribing or judging it."""
-    from ...models.schemas import MethodDecision
+    from ...models.schemas import AnalysisStep, MethodDecision
 
     state = context.state
     args = tool_call.arguments
@@ -65,7 +65,9 @@ async def handle_register_method_decision(context, tool_call) -> ToolAction:
 
     raw_step_id = args.get("plan_step_id")
     plan_step_id = None
-    if raw_step_id is not None:
+    if raw_step_id is not None and str(
+        getattr(state, "plan_format", "structured")
+    ) != "text":
         try:
             plan_step_id = int(raw_step_id)
         except (TypeError, ValueError):
@@ -115,6 +117,7 @@ async def handle_register_method_decision(context, tool_call) -> ToolAction:
         modality=modality,
         input_profile_id=profile.id if profile is not None else None,
         plan_step_id=plan_step_id,
+        dispatch_id=getattr(context, "dispatch_id", None),
         claim_level=claim_level,
         decision_status=decision_status,
         method=method,
@@ -159,7 +162,9 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
     import hashlib
     from pathlib import Path
 
-    from ...models.schemas import PublicationTable, FigureReviewStatus
+    from ...models.schemas import (
+        AnalysisStep, FigureReviewStatus, PublicationTable,
+    )
     from ...services.cohort_identity import active_cohort_identity
 
     state = context.state
@@ -233,8 +238,13 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         and not isinstance(value, bool)
         and value in approved_steps
     })
-    if not source_current or getattr(context, "executor_run_kind", None) == "chat":
+    if (
+        str(getattr(state, "plan_format", "structured")) == "text"
+        or not source_current
+        or getattr(context, "executor_run_kind", None) == "chat"
+    ):
         candidate_steps = []
+    _text_plan = str(getattr(state, "plan_format", "structured")) == "text"
     _provenance, _provenance_error = artifact_provenance(
         state,
         source_id or None,
@@ -265,8 +275,12 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         review_status=FigureReviewStatus.APPROVED,
         lineage_id=_provenance["lineage_id"],
         plan_id=_provenance["plan_id"],
+        dispatch_id=getattr(context, "dispatch_id", None),
         plan_step_ids=candidate_steps,
-        plan_binding_status="candidate" if candidate_steps else "unverified",
+        plan_binding_status=(
+            "bound" if _text_plan and source_current else
+            "candidate" if candidate_steps else "unverified"
+        ),
         plan_binding_reason=(
             "Current producer receipt and nominated plan step recorded for PI review."
             if candidate_steps else

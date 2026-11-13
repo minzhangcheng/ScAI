@@ -69,7 +69,7 @@ async def _park(workflow, state, **extra):
 
 
 def _state():
-    return AnalysisState(id="test-session", user_id="test", current_round=1,
+    return AnalysisState(plan_format="text", id="test-session", user_id="test", current_round=1,
         status=TaskStatus.RUNNING, round_results=[RoundResult(round_number=1)])
 
 

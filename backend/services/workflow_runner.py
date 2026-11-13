@@ -230,6 +230,9 @@ async def start_workflow_if_needed(
             ):
                 return False
             assert_generation_writable(session_id, current_state)
+            from backend.services.plan_format import ensure_plan_writable
+
+            ensure_plan_writable(current_state)
             report_task = _report_tasks.get(session_id)
             report_running = bool(
                 session_id in report_workflows

@@ -36,9 +36,11 @@ from backend.workflow.synthesis_parts import phases
 def _plan():
     return AnalysisPlan(
         phase="exploration",
-        stage="full",
+        stage="stage1",
         overview="test",
-        steps=[PlanStep(id=1, title="QC", method="scanpy")],
+        body="# Plan\n\nQC the cells.",
+        cohort_declaration_draft={"scope": "full"},
+        steps=[],
         status="user_reviewing",
     )
 
@@ -92,6 +94,7 @@ def _gate_workflow(decision, method):
 async def test_tiered_plan_gate_applies_model_decision_without_dialog():
     state = AnalysisState(
         user_id="owner",
+        plan_format="text",
         current_round=1,
         status=TaskStatus.WAITING_PLAN_REVIEW,
         research_mandate=ResearchMandate(
@@ -123,6 +126,7 @@ async def test_tiered_plan_gate_applies_model_decision_without_dialog():
 async def test_manual_plan_gate_persists_question_and_waits():
     state = AnalysisState(
         user_id="owner",
+        plan_format="text",
         current_round=1,
         status=TaskStatus.WAITING_PLAN_REVIEW,
         research_mandate=ResearchMandate(

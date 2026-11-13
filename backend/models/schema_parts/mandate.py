@@ -24,6 +24,14 @@ class RunBudget(BaseModel):
     max_wall_clock_minutes: Optional[int] = None
 
 
+class CohortAuthorization(BaseModel):
+    """Typed, user-owned permission for exact cohort exclusions/regrouping."""
+
+    allowed_excluded_samples: List[str] = Field(default_factory=list, max_length=500)
+    allowed_excluded_groups: List[str] = Field(default_factory=list, max_length=100)
+    allowed_regroupings: List[str] = Field(default_factory=list, max_length=100)
+
+
 class ResearchMandate(BaseModel):
     version: int = 1
     objective_id: str = "objective"
@@ -34,6 +42,7 @@ class ResearchMandate(BaseModel):
     autonomy: Literal["legacy", "manual", "tiered"] = DEFAULT_AUTONOMY_MODE
     soft_escalation_timeout_seconds: int = -1
     budget: Optional[RunBudget] = None
+    cohort_authorization: Optional[CohortAuthorization] = None
     updated_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc)
     )

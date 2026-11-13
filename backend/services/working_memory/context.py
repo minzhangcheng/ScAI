@@ -214,6 +214,18 @@ def render_lineage_lines(state: Any) -> List[str]:
                 for event in superseded[:40]
             )
             lines.append("  earlier writes (superseded): " + shown)
+    for attempt in reversed(
+        list(getattr(journal, "rejected_attempts", None) or [])[-5:]
+    ):
+        if not isinstance(attempt, dict):
+            continue
+        lines.append(
+            "- Rejected "
+            f"{attempt.get('review_id') or 'attempt'} "
+            f"(dispatch {attempt.get('dispatch_id') or '?'}, "
+            f"round {attempt.get('round_number') or '?'}): "
+            f"{str(attempt.get('requested_change') or '')[:300]}"
+        )
     return lines
 
 def _format_obs_columns(columns: Iterable[Dict[str, Any]]) -> str:

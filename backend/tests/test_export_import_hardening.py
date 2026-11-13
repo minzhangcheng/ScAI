@@ -36,7 +36,7 @@ def _isolated_data_dir(tmp_path, monkeypatch):
 def _session_json(session_id: str, **overrides) -> dict:
     from backend.models.schemas import AnalysisState
 
-    state = AnalysisState(id=session_id, name="hardening", user_id="owner")
+    state = AnalysisState(plan_format="text", id=session_id, name="hardening", user_id="owner")
     for key, value in overrides.items():
         setattr(state, key, value)
     return state.model_dump(mode="json")
@@ -51,7 +51,7 @@ def test_results_only_scrub_keeps_gate_decision_records_and_context():
         record_gate_decision,
     )
 
-    state = AnalysisState(id="gate-export", user_id="owner")
+    state = AnalysisState(plan_format="text", id="gate-export", user_id="owner")
     begin_gate_context(
         state, "annotation", round_number=1, stage="exploration",
         snapshot_id="snap-export",
@@ -154,6 +154,7 @@ def test_import_finalization_revalidates_v2_figures_without_upgrading_legacy(
         source_execution_id="a4989f32-064d-4c1d-b2ef-d47e153dd6ee",
     )
     state = AnalysisState(
+        plan_format="text",
         id="import-provenance",
         user_id="owner",
         publication_figures=[invalid, legacy, known_invalid_legacy],
@@ -715,6 +716,7 @@ class TestExportProducesImportableArchives:
             session_id = str(uuid.uuid4())
             get_session_dir(session_id).mkdir(parents=True, exist_ok=True)
             state = AnalysisState(
+                plan_format="text",
                 id=session_id, name="gate export", user_id="owner",
                 current_round=1,
             )

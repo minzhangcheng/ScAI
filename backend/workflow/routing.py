@@ -30,6 +30,12 @@ class RoutingMixin:
                 "with FAILED status"
             )
             return "failed"
+        if state.get("plan_approved") and state.get("plan_revision_resume"):
+            logger.info(
+                f"[{self.session_id}] In-scope revised text plan approved; "
+                "dispatching without a user gate"
+            )
+            return "dispatch"
         return "review"
 
     def _after_review(self, state: "WorkflowState") -> str:
@@ -92,6 +98,18 @@ class RoutingMixin:
         if state.get("human_stop_requested", False):
             logger.info(f"[{self.session_id}] Stop requested during init, routing to final report")
             return "stop"
+        if state.get("_resume_round_gate"):
+            logger.info(
+                f"[{self.session_id}] Durable round-stop recommendation → "
+                "existing round gate"
+            )
+            return "round_gate"
+        loop_target = state.get("_resume_loop_target")
+        if loop_target:
+            logger.info(
+                f"[{self.session_id}] Durable loop entry → {loop_target}"
+            )
+            return f"route_{loop_target}"
         if state.get("should_continue") is False:
             logger.info(f"[{self.session_id}] should_continue=False after init, routing to final report")
             return "stop"
@@ -114,6 +132,26 @@ class RoutingMixin:
     def _should_continue(self, state: "WorkflowState") -> str:
         """Determine if analysis should continue"""
         analysis_state = state["analysis_state"]
+        stop = getattr(
+            getattr(analysis_state, "round_loop", None),
+            "round_stop_recommendation",
+            None,
+        )
+        stop_matches_round = bool(
+            stop is not None
+            and not stop.consumed
+            and int(stop.round_number or 0) == int(analysis_state.current_round or 0)
+            and str(stop.lineage_id or "main")
+            == str(getattr(analysis_state, "restore_branch_id", None) or "main")
+        )
+        if stop_matches_round and (
+            state.get("human_stop_requested", False)
+            or state.get("should_continue") is False
+        ):
+            # A stop resolved at the round gate consumes the recommendation so
+            # an explicit later Start cannot re-enter the old gate.
+            stop.consumed = True
+            stop_matches_round = False
 
         # Check if human requested stop (processed by PI Agent)
         if state.get("human_stop_requested", False):
@@ -124,6 +162,33 @@ class RoutingMixin:
         if state.get("should_continue") is False:
             logger.info(f"[{self.session_id}] Stopping: should_continue flag is False")
             return "stop"
+
+        # The round-gate owner already committed this transition before the
+        # router selected the next node.
+        if state.get("resume_stage2_same_round"):
+            return "resume_stage2"
+
+        # A Stage 1 end_analysis recommendation parks at the ordinary round
+        # gate.  The gate answer owner is the only component allowed to commit
+        # the same-round Stage 2 transition; the router must never consume the
+        # stop or clear the plan itself.  A missing durable flag here means the
+        # answer was not committed, so fail closed instead of routing a
+        # half-applied transition.
+        if (
+            stop_matches_round
+            and stop is not None
+            and stop.resume_stage == "stage2"
+            and not state.get("human_stop_requested", False)
+        ):
+            raise RuntimeError(
+                "The Stage 1 same-round continuation was not durably committed "
+                "before routing; no state was changed."
+            )
+
+        if stop_matches_round and stop is not None:
+            # The user continued at the ordinary round gate.  Consume the
+            # advisory now; the next round must be a normal new round.
+            stop.consumed = True
 
         # A failed core Exploration result is a technical stop.  Keep this
         # decision tied to the objective result itself because later nodes may

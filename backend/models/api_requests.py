@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from backend.models.schemas import (
     DEFAULT_ROUND_WAIT_SECONDS,
+    CohortAuthorization,
     GateKind,
     RedLine,
 )
@@ -222,6 +223,7 @@ class MandateUpdateRequest(BaseModel):
     reserved_decisions: List[GateKind] = Field(default_factory=list)
     autonomy: Literal["legacy", "manual", "tiered"] = "legacy"
     soft_escalation_timeout_seconds: int = Field(default=-1, ge=-1)
+    cohort_authorization: Optional[CohortAuthorization] = None
 
 
 class EscalationAnswerRequest(BaseModel):

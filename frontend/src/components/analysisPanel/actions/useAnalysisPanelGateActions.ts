@@ -3,7 +3,9 @@ import { useCallback, type MutableRefObject } from 'react'
 import { apiFetch } from '../../../hooks/useApi'
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
-import { escalationForGate, openEscalation } from '../../../utils/escalations'
+import {
+  escalationForGate, openEscalation, planGateName,
+} from '../../../utils/escalations'
 import { transformGateDecisionRecord } from '../../../utils/transformLoadResponse'
 import { useGateActionSubmission } from './useGateActionSubmission'
 
@@ -45,11 +47,18 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     const current = useAppStore.getState().currentSession
     const row = openEscalation(current)
     const protocol = current?.gateProtocol
-    if (!session || !current || !row || !protocol?.ready
+    const batch = current?.batchReviewPublic
+    const isBatch = row?.context === 'batch_review'
+    const ready = isBatch
+      ? Boolean(batch?.ready && batch.escalationId === row?.id
+        && batch.dispatchId === row?.dispatchId && batch.reviewId === row?.reviewId)
+      : Boolean(protocol?.ready && protocol.gate === row?.gate
+        && protocol.instanceId === row?.gateInstanceId)
+    if (!session || !current || !row || !ready
       || chatOwnerKey(current.id, current.restoreBranchId)
         !== chatOwnerKey(session.id, session.restoreBranchId)
-      || protocol.gate !== row.gate || protocol.instanceId !== row.gateInstanceId
-      || current.status === 'paused') {
+      || current.status === 'paused' || current.planFormat === 'structured'
+      || current.roundLoopPublic?.readOnly) {
       throw new Error('This decision is not ready or is no longer current.')
     }
     let data: any
@@ -77,7 +86,9 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
           ...(latest.gateDecisionRecords || []).filter(item => item.id !== record.id), record,
         ]
       }
-      if (data?.status === 'answered' && latest.gateProtocol?.instanceId === row.gateInstanceId) {
+      if (data?.status === 'answered' && isBatch && latest.batchReviewPublic?.escalationId === row.id) {
+        updates.batchReviewPublic = { ...latest.batchReviewPublic, ready: false }
+      } else if (data?.status === 'answered' && !isBatch && latest.gateProtocol?.instanceId === row.gateInstanceId) {
         updates.gateProtocol = { ...latest.gateProtocol, ready: false }
       }
       useAppStore.getState().updateSession(updates)
@@ -133,7 +144,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
   const handlePlanApprove = useCallback(async () => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
-      'plan_review', { action: 'approve' },
+      planGateName(options.currentSession), { action: 'approve' },
       () => options.setShowPlanReviewDialog(false),
     )
     if (escalated) {
@@ -141,7 +152,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       return
     }
     await submitGateAction(
-      'plan_review',
+      planGateName(options.currentSession),
       token => {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {
@@ -157,7 +168,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
   const handlePlanSkip = useCallback(async () => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
-      'plan_review', { action: 'skip' },
+      planGateName(options.currentSession), { action: 'skip' },
       () => options.setShowPlanReviewDialog(false),
     )
     if (escalated) {
@@ -165,7 +176,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       return
     }
     await submitGateAction(
-      'plan_review',
+      planGateName(options.currentSession),
       token => {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {
@@ -181,7 +192,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
   const handlePlanModify = useCallback(async (userInput: string) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
-      'plan_review', { action: 'modify', user_input: userInput },
+      planGateName(options.currentSession), { action: 'modify', user_input: userInput },
       () => options.setShowPlanReviewDialog(false),
     )
     if (escalated) {
@@ -189,7 +200,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       return
     }
     await submitGateAction(
-      'plan_review',
+      planGateName(options.currentSession),
       token => {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {

@@ -1,0 +1,222 @@
+"""Typed durable state for the text-plan execution loop."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .mandate import ResearchMandate
+
+
+LoopPhase = Literal["executing", "reviewing", "discussing", "closed", "stopped"]
+DispatchKind = Literal["initial", "additional"]
+DispatchState = Literal["dispatched", "executing", "completed", "failed", "cancelled"]
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class DispatchRecord(BaseModel):
+    """One durable execution dispatch identity."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    dispatch_id: str
+    round_number: int
+    budget_scope: str
+    stage: str
+    plan_id: str
+    plan_version: str
+    kind: DispatchKind = "initial"
+    origin: str = "user"
+    reason: str = ""
+    counts_toward_budget: bool = False
+    state: DispatchState = "dispatched"
+    execution_ids: List[str] = Field(default_factory=list)
+    result_status: Optional[str] = None
+    review_status: str = "pending"
+    run_scope_id: Optional[str] = None
+    handoff_run_key: Optional[str] = None
+    created_at: str = Field(default_factory=_utcnow_iso)
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    runtime_resume_available: Optional[bool] = None
+    continuation_note: Optional[str] = None
+    escalation_id: Optional[str] = None
+    review_id: Optional[str] = None
+    lineage_id: str = "main"
+    outcome_uncertain: bool = False
+    mandate_snapshot: ResearchMandate = Field(default_factory=ResearchMandate)
+
+
+class PendingBatchReview(BaseModel):
+    """A recorded batch awaiting or undergoing the mandatory PI review."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    batch_id: str
+    dispatch_id: str
+    round_number: int
+    budget_scope: str
+    plan_id: str
+    plan_version_text: str = ""
+    batch: Dict[str, Any] = Field(default_factory=dict)
+    review: Dict[str, Any] = Field(default_factory=dict)
+    review_id: str = ""
+    inspection_rounds: int = 0
+    inspection_ids: List[str] = Field(default_factory=list)
+    inspection_evidence: List[Dict[str, Any]] = Field(default_factory=list)
+    inspected_figure_ids: List[str] = Field(default_factory=list)
+    escalation_id: Optional[str] = None
+    projected_round_status: Optional[str] = None
+    round_status_decision: Dict[str, Any] = Field(default_factory=dict)
+    runtime_resume_available: Optional[bool] = None
+    design_change: Dict[str, Any] = Field(default_factory=dict)
+    mandate_snapshot: ResearchMandate = Field(default_factory=ResearchMandate)
+    # Explicit marker because a legitimately captured default policy equals
+    # ResearchMandate().  False means migrate an older row once from the
+    # then-effective state; True means this review's snapshot is authoritative.
+    mandate_captured: bool = False
+    # Durable cursor: only a fully validated final review may fast-return.
+    decision_finalized: bool = False
+    proposal_recorded: bool = False
+    validated_stages: List[Literal["model", "budget", "design", "readiness"]] = Field(default_factory=list)
+    validation_actor: Literal["co_pi", "user", "timer"] = "co_pi"
+    accepted_design: Optional[Dict[str, Any]] = None
+    # Captured once when this pending review opens its plan-revision gate.
+    # Re-entry must not replace it with a later edited mandate.
+    revision_mandate_snapshot: Optional[ResearchMandate] = None
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+
+
+class ReviewContinuation(BaseModel):
+    """A durable review continuation decision.  It is the only routing record."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    action: Literal[
+        "continue_workflow", "stage2_planning", "end_analysis"
+    ]
+    origin: str = "co_pi"
+    reason: str = ""
+    review_available: bool = True
+    reviewed_plan_version: str = ""
+    review_id: str = ""
+    dispatch_id: str = ""
+    round_status_decision: Dict[str, Any] = Field(default_factory=dict)
+    pi_recommends_stop: bool = False
+    resume_stage: Optional[Literal["stage2"]] = None
+    consumed: bool = False
+
+
+class RoundStopRecommendation(BaseModel):
+    """Durable copy of an end-analysis recommendation for the round gate."""
+
+    action: Literal["end_analysis"] = "end_analysis"
+    reason: str = ""
+    review_id: str = ""
+    dispatch_id: str = ""
+    resume_stage: Optional[Literal["stage2"]] = None
+    consumed: bool = False
+    round_number: int = 0
+    lineage_id: str = "main"
+
+
+class PendingDispatchIntent(BaseModel):
+    """Approved plan identity that has not yet been admitted as a dispatch."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    dispatch_id: str
+    plan_id: str
+    plan_version: str
+    stage: str
+    budget_scope: str
+    kind: DispatchKind = "initial"
+    origin: str = "co_pi"
+    reason: str = ""
+    review_id: str = ""
+    escalation_id: Optional[str] = None
+    cohort_declaration_id: str = ""
+    mandate_snapshot: ResearchMandate = Field(default_factory=ResearchMandate)
+    runtime_resume_available: Optional[bool] = None
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+
+
+class BudgetExtension(BaseModel):
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    id: str
+    budget_scope: str
+    round_number: int = 0
+    lineage_id: str = "main"
+    extra_cycles: int = Field(ge=1, le=3)
+    escalation_id: Optional[str] = None
+    review_id: Optional[str] = None
+    reason: str = ""
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+
+
+class BatchReview(BaseModel):
+    """One durable audit action in a batch review attempt."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    id: str
+    review_attempt_id: str
+    dispatch_id: str
+    round_number: int
+    budget_scope: str
+    plan_id: str
+    plan_version: str
+    actor: Literal["co_pi", "user", "timer"]
+    control_action: Literal[
+        "close_review", "request_changes", "inspect", "escalate",
+        "review_failed", "consult_literature",
+    ]
+    reasoning: str = ""
+    requested_changes: Optional[str] = None
+    inspect_ids: List[str] = Field(default_factory=list)
+    inspected_figure_ids: List[str] = Field(default_factory=list)
+    inspection_rounds: int = 0
+    literature_query: Optional[str] = None
+    continuation: Optional[str] = None
+    round_status: Optional[str] = None
+    round_status_reason: str = ""
+    round_status_decision: Dict[str, Any] = Field(default_factory=dict)
+    proposed_claims: List[Dict[str, Any]] = Field(default_factory=list)
+    escalation_id: Optional[str] = None
+    mandate_snapshot: ResearchMandate = Field(default_factory=ResearchMandate)
+    mandate_version: int = 1
+    work_done: List[Dict[str, Any]] = Field(default_factory=list)
+    accepted_design: Optional[Dict[str, Any]] = None
+    review_status: Literal["completed", "failed", "technical_failure"] = "completed"
+    review_available: bool = True
+    origin: str = "co_pi"
+    lineage_id: str = "main"
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+
+
+class RoundLoopState(BaseModel):
+    """The durable owner of text-plan review, dispatch and stop state."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    phase: LoopPhase = "stopped"
+    pending_execution_review: Optional[PendingBatchReview] = None
+    execution_review_continuation: Optional[ReviewContinuation] = None
+    pending_text_revision_dispatch: Optional[PendingDispatchIntent] = None
+    round_stop_recommendation: Optional[RoundStopRecommendation] = None
+    user_summary_requested: bool = False
+    additional_execution_dispatches: List[DispatchRecord] = Field(default_factory=list)
+    budget_extensions: List[BudgetExtension] = Field(default_factory=list)

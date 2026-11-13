@@ -73,6 +73,40 @@ describe('PlanReviewDialog interactions', () => {
     expect(onSkip).not.toHaveBeenCalled()
   })
 
+  it('renders the text plan body and cohort declaration summary', () => {
+    useAppStore.setState({ language: 'en' })
+    render(
+      <PlanReviewDialog
+        {...baseProps}
+        plan={{
+          ...plan('pending'),
+          body: '# Canonical body\n\nRun QC.',
+          change_explanation: 'Corrected the cohort.',
+          approved_by: 'user',
+          cohort_declaration_id: 'cohort-1',
+        }}
+        cohortDeclaration={{
+          id: 'cohort-1',
+          planId: 'plan-1',
+          planVersion: 'plan-1',
+          scope: 'subset',
+          excludedSamples: ['s1'],
+          excludedGroups: ['g1'],
+          regrouping: 'merge A into B',
+          subsetRule: null,
+          mandateVersion: 3,
+          acceptedBy: 'user',
+        }}
+        countdownSeconds={0}
+      />,
+    )
+    expect(screen.getByText(/Canonical body/)).toBeInTheDocument()
+    expect(screen.getByText(/Corrected the cohort/)).toBeInTheDocument()
+    expect(screen.getAllByText(/Cohort declaration/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/excluded samples: s1/)).toBeInTheDocument()
+    expect(screen.getByText(/mandate v3/)).toBeInTheDocument()
+  })
+
   it('auto-skips when a fresh countdown expires', async () => {
     vi.useFakeTimers()
     useAppStore.setState({ language: 'en' })

@@ -87,6 +87,31 @@ class MessagingMixin:
                     "agent_disabled_info": analysis_state.agent_disabled_info,
                     "species_input_info": analysis_state.species_input_info,
                     "gate_protocol": analysis_state.public_gate_protocol(),
+                    "round_loop_public": analysis_state.public_loop_projection(),
+                    "plan_read_only": analysis_state.public_loop_projection().get(
+                        "read_only"
+                    ),
+                    "plan_format": analysis_state.plan_format,
+                    "plan_versions": analysis_state._bounded_plan_version_projection(),
+                    "batch_reviews": analysis_state._bounded_batch_review_projection(),
+                    "cohort_declarations": analysis_state._bounded_cohort_projection(),
+                    "batch_summaries": analysis_state.batch_summaries(),
+                    "batch_review_public": (
+                        analysis_state.public_batch_review_projection()
+                    ),
+                    "unified_activity": analysis_state.public_loop_projection().get(
+                        "phase"
+                    ),
+                    "unified_review_history": (
+                        __import__(
+                            "backend.services.review_history",
+                            fromlist=["bounded_review_projection"],
+                        ).bounded_review_projection(
+                            analysis_state,
+                            lineage_id=analysis_state.restore_branch_id or "main",
+                            limit=8,
+                        )
+                    ),
                     "gate_decision_records": [
                         record.model_dump(mode="json")
                         for record in analysis_state.gate_decision_records

@@ -13,7 +13,9 @@ import { StopDialog } from '../StopDialog'
 import { TextInputDialog } from '../TextInputDialog'
 import type { AnalysisPanelController } from './useAnalysisPanelController'
 import { withReportBranch } from '../../utils/reportBranch'
-import { isNonLegacy, countdownSecondsFor, escalationForGate } from '../../utils/escalations'
+import {
+  isNonLegacy, countdownSecondsFor, escalationForGate, planGateName,
+} from '../../utils/escalations'
 
 interface AnalysisDialogsProps {
   controller: AnalysisPanelController
@@ -43,7 +45,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
   } = controller
 
   const annotationEscalation = escalationForGate(currentSession, 'annotation')
-  const planEscalation = escalationForGate(currentSession, 'plan_review')
+  const planEscalation = escalationForGate(currentSession, planGateName(currentSession))
   const directionEscalation = escalationForGate(currentSession, 'direction')
   const integrationEscalation = escalationForGate(currentSession, 'integration')
   const roundEscalation = escalationForGate(currentSession, 'round_acceptance')
@@ -82,6 +84,9 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
         <PlanReviewDialog
           open={showPlanReviewDialog}
           plan={planReviewData.plan || null}
+          cohortDeclaration={currentSession.cohortDeclarations?.find(
+            item => item.id === planReviewData.plan?.cohort_declaration_id,
+          ) ?? null}
           dialogueHtml={planReviewData.dialogue_html || ''}
           phase={planReviewData.phase || ''}
           round={planReviewData.round || currentSession.currentRound || 1}

@@ -73,7 +73,39 @@ def scrub_runtime_dependent_state(state_payload: dict) -> dict:
     if isinstance(plan, dict):
         plan["bioinformatics_run_scope_id"] = None
         plan["bioinformatics_settlement_scope_id"] = None
+    for version in payload.get("plan_versions") or []:
+        if isinstance(version, dict):
+            version["bioinformatics_run_scope_id"] = None
+            version["bioinformatics_settlement_scope_id"] = None
     payload["bioinformatics_settlement_attempt_ids"] = {}
+    current_round = int(payload.get("current_round", 0) or 0)
+    loop = payload.get("round_loop")
+    if isinstance(loop, dict):
+        for record in loop.get("additional_execution_dispatches") or []:
+            if not isinstance(record, dict):
+                continue
+            if str(record.get("state") or "") in {"dispatched", "executing"}:
+                record["runtime_resume_available"] = False
+                record["continuation_note"] = (
+                    "Results-only import cannot resume this dispatch without "
+                    "its original runtime."
+                )
+            record["run_scope_id"] = None
+        pending_review = loop.get("pending_execution_review")
+        if isinstance(pending_review, dict):
+            pending_review["runtime_resume_available"] = False
+            if isinstance(pending_review.get("batch"), dict):
+                pending_review["batch"]["runtime_resume_available"] = False
+        pending_revision = loop.get("pending_text_revision_dispatch")
+        if isinstance(pending_revision, dict):
+            pending_revision["runtime_resume_available"] = False
+        continuation = loop.get("execution_review_continuation")
+        if isinstance(continuation, dict) and continuation.get("action") != "end_analysis":
+            continuation["review_available"] = False
+            continuation["reason"] = (
+                "Results-only import has no runtime for the pending automatic "
+                "continuation."
+            )
     for preparation in payload.get("adata_source_preparations") or []:
         if not isinstance(preparation, dict):
             continue

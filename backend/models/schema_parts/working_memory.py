@@ -31,6 +31,37 @@ class DesignMap(BaseModel):
     evidence: str = ""
 
 
+class DesignObservation(BaseModel):
+    """One host-observed design view for one object/map in one execution."""
+
+    map_id: str = ""
+    object_name: str = ""
+    data_type: str = ""
+    map_verified: bool = False
+    construction_conflict: bool = False
+    contributing_group_ids: List[str] = Field(default_factory=list)
+    matched_by: str = ""
+    measurable: bool = False
+    complete: bool = False
+    truncated: bool = False
+    omitted_samples: int = 0
+    sample_key_kind: str = ""
+    sample_key_value: str = ""
+    samples_before: List[str] = Field(default_factory=list)
+    samples_after: List[str] = Field(default_factory=list)
+    sample_to_group_before: Dict[str, str] = Field(default_factory=dict)
+    sample_to_group_after: Dict[str, str] = Field(default_factory=dict)
+    samples_added: List[str] = Field(default_factory=list)
+    samples_removed: List[str] = Field(default_factory=list)
+    samples_moved: Dict[str, str] = Field(default_factory=dict)
+    group_changes: List[str] = Field(default_factory=list)
+    cell_counts_before: Dict[str, int] = Field(default_factory=dict)
+    cell_counts_after: Dict[str, int] = Field(default_factory=dict)
+    cell_loss_fraction: Dict[str, float] = Field(default_factory=dict)
+    over_half_loss_samples: List[str] = Field(default_factory=list)
+    not_measurable_reason: str = ""
+
+
 class KernelObjectFingerprint(BaseModel):
     object_name: str
     kind: Literal["anndata"] = "anndata"
@@ -92,6 +123,7 @@ class HandoffRecord(BaseModel):
     run_kind: str = "ordinary"
     run_scope_id: Optional[str] = None
     settlement_scope_id: Optional[str] = None
+    dispatch_id: Optional[str] = None
     round_number: int = 0
     planning_stage: str = "full"
     items: List[HandoffItem] = Field(default_factory=list)
@@ -103,6 +135,9 @@ class AnalysisJournal(BaseModel):
     objects: Dict[str, ObjectLineage] = Field(default_factory=dict)
     cluster_columns: Dict[str, List[str]] = Field(default_factory=dict)
     handoffs: List[HandoffRecord] = Field(default_factory=list)
+    # One durable attempt marker per exact executor/dispatch run.  A failed
+    # callback is not retried on reload.
+    handoff_attempt_keys: List[str] = Field(default_factory=list)
     processed_execution_ids: List[str] = Field(default_factory=list)
     # Reserved for Phase 2. Phase M never writes rejected attempts.
     rejected_attempts: List[Dict[str, Any]] = Field(default_factory=list)

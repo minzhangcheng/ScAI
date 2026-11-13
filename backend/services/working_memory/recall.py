@@ -213,6 +213,31 @@ def _journal_lines(state: Any, identifier: str, query: str) -> List[str]:
         )
         if len(lines) >= MAX_RESULTS:
             break
+    for attempt in reversed(
+        list(getattr(journal, "rejected_attempts", None) or [])
+    ):
+        if not isinstance(attempt, dict):
+            continue
+        if identifier:
+            if str(attempt.get("review_id") or "") != identifier:
+                continue
+        elif not _matches(
+            query, attempt.get("review_id"), attempt.get("requested_change"),
+            attempt.get("reasoning"), attempt.get("dispatch_id"),
+        ):
+            continue
+        lines.append(
+            f"### rejected attempt {attempt.get('review_id') or 'attempt'}\n"
+            f"dispatch={attempt.get('dispatch_id', '')}; "
+            f"round={attempt.get('round_number', 0)}; "
+            f"plan={attempt.get('plan_id', '')}\n"
+            f"requested_change={_bounded(attempt.get('requested_change'), 800)}\n"
+            f"reasoning={_bounded(attempt.get('reasoning'), 800)}\n"
+            "execution_ids="
+            + ", ".join(str(value) for value in (attempt.get("execution_ids") or [])[:20])
+        )
+        if len(lines) >= MAX_RESULTS:
+            break
     # An execution ID also resolves its lineage events.
     for object_name, lineage in (getattr(journal, "objects", None) or {}).items():
         for event in reversed(lineage.events or []):

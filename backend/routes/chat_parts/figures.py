@@ -170,6 +170,17 @@ async def _generate_figures_in_chat(
     """Generate figures via bioinformatics sandbox for chat responses."""
     from backend.utils.sandbox import LocalJupyterSandbox
     from backend.utils.agent_llm import get_agent_llm_client
+    from backend.services.plan_format import (
+        StructuredReadOnlyError, ensure_plan_writable,
+    )
+
+    try:
+        ensure_plan_writable(state)
+    except StructuredReadOnlyError:
+        logger.info(
+            "Chat figure generation refused for read-only session %s", session_id,
+        )
+        return []
 
     reservation = await _reserve_chat_runtime(session_id)
     if reservation is None:

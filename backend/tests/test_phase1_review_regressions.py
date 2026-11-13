@@ -347,11 +347,14 @@ async def test_plan_auto_apply_rolls_back_before_any_notice(failure):
     state = AnalysisState(
         user_id="owner", current_round=1,
         status=TaskStatus.WAITING_PLAN_REVIEW,
+        plan_format="text",
         research_mandate=ResearchMandate(objective="x", autonomy="tiered"),
     )
     plan = AnalysisPlan(
-        phase="exploration", stage="full", overview="p",
-        steps=[PlanStep(id=1, title="QC", method="scanpy")],
+        phase="exploration", stage="stage1", overview="p",
+        body="# Test plan\n\nQC the cells.",
+        cohort_declaration_draft={"scope": "full"},
+        steps=[],
         status="user_reviewing",
     )
     state.current_plan = plan
@@ -520,11 +523,14 @@ async def test_plan_pause_during_model_await_does_not_apply():
     state = AnalysisState(
         user_id="owner", current_round=1,
         status=TaskStatus.WAITING_PLAN_REVIEW,
+        plan_format="text",
         research_mandate=ResearchMandate(objective="x", autonomy="tiered"),
     )
     state.current_plan = AnalysisPlan(
-        phase="exploration", stage="full", overview="p",
-        steps=[PlanStep(id=1, title="QC", method="scanpy")],
+        phase="exploration", stage="stage1", overview="p",
+        body="# Test plan\n\nQC the cells.",
+        cohort_declaration_draft={"scope": "full"},
+        steps=[],
         status="user_reviewing",
     )
     decision = SimpleNamespace(
@@ -589,7 +595,7 @@ async def test_persisted_plan_modify_result_recovers_without_second_llm_call(cur
         research_mandate=ResearchMandate(objective="x", autonomy="manual"),
     )
     state.current_plan = AnalysisPlan(
-        phase="exploration", stage="full", overview="p",
+        phase="exploration", stage="stage1", overview="p",
         steps=[PlanStep(id=1, title="QC", method="scanpy")],
         status="user_reviewing",
     )
@@ -656,6 +662,7 @@ async def test_annotation_supplementary_runs_and_repark_keeps_identity(monkeypat
         user_id="owner", current_round=1,
         analysis_phase=AnalysisPhase.EXPLORATION,
         status=TaskStatus.WAITING_ANNOTATION,
+        plan_format="text",
         research_mandate=ResearchMandate(objective="x", autonomy="manual"),
     )
     state.annotation_state = AnnotationConfirmationState(
@@ -774,6 +781,7 @@ async def test_annotation_stop_does_not_reopen_gate_or_confirm(monkeypatch):
         user_id="owner", current_round=1,
         analysis_phase=AnalysisPhase.EXPLORATION,
         status=TaskStatus.WAITING_ANNOTATION,
+        plan_format="text",
         research_mandate=ResearchMandate(objective="x", autonomy="manual"),
     )
     state.annotation_state = AnnotationConfirmationState(
@@ -1041,7 +1049,7 @@ async def test_plan_modify_is_not_consumed_before_feedback_completes(monkeypatch
         research_mandate=ResearchMandate(objective="x", autonomy="manual"),
     )
     state.current_plan = AnalysisPlan(
-        phase="exploration", stage="full", overview="p",
+        phase="exploration", stage="stage1", overview="p",
         steps=[PlanStep(id=1, title="QC", method="scanpy")],
         status="user_reviewing",
     )

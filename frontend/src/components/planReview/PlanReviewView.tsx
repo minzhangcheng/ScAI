@@ -4,6 +4,7 @@ import {
 
 import type { PlanReviewController } from './usePlanReviewController'
 import { EscalationBanner } from '../escalation/EscalationBanner'
+import { MarkdownContent } from '../MarkdownContent'
 import { countdownSecondsFor } from '../../utils/escalations'
 
 interface PlanReviewViewProps {
@@ -12,12 +13,13 @@ interface PlanReviewViewProps {
 
 export function PlanReviewView({ controller }: PlanReviewViewProps) {
   const {
-    expandedSteps, handleApprove, handleDownloadDialogue, handleSkip, handleSubmitModify,
+    cohortDeclaration, expandedSteps, handleApprove, handleDownloadDialogue, handleSkip, handleSubmitModify,
     hasCountdown, isPaused, phaseLabel, plan, round, setShowModifyInput, setUserInput,
     showModifyInput, stageLabel, submitting, t, timerDisplay, timerUrgent, toggleStep,
     toggleTimerPause, userInput, escalation,
   } = controller
   if (!plan) return null
+  const hasTextBody = Boolean(plan.body && plan.body.trim())
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
@@ -69,12 +71,55 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
           </div>
         )}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
-          {plan.overview && (
+          {hasTextBody && (
+            <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+              <h3 className="text-sm font-medium text-gray-900 dark:text-gray-100 mb-2">
+                {t('planReviewDocument')}
+              </h3>
+              <MarkdownContent content={plan.body || ''} />
+              {plan.change_explanation && (
+                <div className="mt-3 rounded bg-amber-50 p-3 text-sm text-amber-900">
+                  <span className="font-medium">{t('planReviewChangeExplanation')}: </span>
+                  {plan.change_explanation}
+                </div>
+              )}
+              {plan.approved_by && (
+                <p className="mt-2 text-xs text-gray-500">
+                  {t('planReviewApprovedBy')}: {plan.approved_by}
+                </p>
+              )}
+              {cohortDeclaration && (
+                <div className="mt-3 rounded border border-slate-200 p-3 text-xs dark:border-slate-700">
+                  <h4 className="font-medium text-slate-800 dark:text-slate-200">
+                    {t('batchCohortDeclaration')}
+                  </h4>
+                  <p className="mt-1 text-slate-600 dark:text-slate-300">
+                    {cohortDeclaration.scope}
+                    {cohortDeclaration.excludedSamples.length
+                      ? ` · excluded samples: ${cohortDeclaration.excludedSamples.join(', ')}`
+                      : ''}
+                    {cohortDeclaration.excludedGroups.length
+                      ? ` · excluded groups: ${cohortDeclaration.excludedGroups.join(', ')}`
+                      : ''}
+                    {cohortDeclaration.regrouping ? ` · ${cohortDeclaration.regrouping}` : ''}
+                    {cohortDeclaration.subsetRule ? ` · ${cohortDeclaration.subsetRule}` : ''}
+                  </p>
+                  {cohortDeclaration.mandateVersion != null && (
+                    <p className="mt-1 text-slate-500">
+                      mandate v{cohortDeclaration.mandateVersion}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+          {!hasTextBody && plan.overview && (
             <div className="bg-blue-50 rounded-lg p-4">
               <h3 className="text-sm font-medium text-blue-900 mb-1">{t('planReviewOverview')}</h3>
               <p className="text-sm text-blue-800">{plan.overview}</p>
             </div>
           )}
+          {!hasTextBody && (
           <div>
             <h3 className="text-sm font-medium text-gray-900 mb-2">
               {t('planReviewSteps', { n: plan.steps.length })}
@@ -167,6 +212,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
               })}
             </div>
           </div>
+          )}
           {plan.key_decision_points.length > 0 && (
             <div>
               <h3 className="text-sm font-medium text-gray-900 mb-2">{t('planReviewKeyDecisions')}</h3>

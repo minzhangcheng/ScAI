@@ -17,6 +17,7 @@ class GateDecisionRecord(BaseModel):
     id: str
     gate: GateKind
     round_number: int
+    lineage_id: str = "main"
     stage: str = ""
     gate_instance_id: Optional[str] = None
     actor: GateActor

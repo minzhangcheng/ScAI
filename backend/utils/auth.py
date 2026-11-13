@@ -270,6 +270,20 @@ async def _require_session_ownership_with_loader(
     loader,
 ) -> "AnalysisState":
     """Apply the leak-oracle-safe ownership contract to one session loader."""
+    if user_id is not None:
+        # The mutating loader below sanitizes and may persist legacy state.
+        # Establish ownership from durable identity first so an unauthorized
+        # request can never modify another user's session before the 404.
+        from backend.services.session_store import load_session_owner_identity
+
+        try:
+            owner_id = await load_session_owner_identity(session_id)
+        except Exception:
+            owner_id = None
+        if owner_id is not None and owner_id != user_id:
+            raise HTTPException(
+                status_code=404, detail=session_not_found_detail()
+            )
     try:
         state = await loader(session_id)
     except Exception as exc:

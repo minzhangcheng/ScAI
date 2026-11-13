@@ -19,9 +19,11 @@ from backend.workflow import SingleCellAnalysisWorkflow
 def _plan():
     return AnalysisPlan(
         phase="exploration",
-        stage="full",
+        stage="stage1",
         overview="test",
-        steps=[PlanStep(id=1, title="QC", method="scanpy")],
+        body="# Test plan\n\nQC the cells.",
+        cohort_declaration_draft={"scope": "full"},
+        steps=[],
         status="user_reviewing",
     )
 
@@ -31,6 +33,7 @@ def _state():
         user_id="owner",
         current_round=1,
         status=TaskStatus.WAITING_PLAN_REVIEW,
+        plan_format="text",
     )
     state.current_plan = _plan()
     return state
@@ -84,16 +87,19 @@ async def test_real_approve_records_before_existing_save():
 async def test_real_scope_validation_failure_records_applied_false_before_save(
     monkeypatch,
 ):
-    from backend.services import plan_scope
+    from backend.services.plan_approval import PlanPreparationError
 
     state = _state()
     wf = _workflow()
     _ctx(state)
 
     def reject(*args, **kwargs):
-        raise plan_scope.PlanScopeValidationError("bad scope")
+        raise PlanPreparationError("bad cohort declaration")
 
-    monkeypatch.setattr(plan_scope, "validate_innovation_plan_scope", reject)
+    monkeypatch.setattr(
+        "backend.workflow.planning_parts.review.prepare_plan_approval",
+        reject,
+    )
 
     async def sync(*args, **kwargs):
         assert state.gate_decision_records[0].action["applied"] is False
@@ -138,7 +144,7 @@ async def test_user_skip_records_user_actor():
 
 @pytest.mark.asyncio
 async def test_stop_record_survives_approval_validation_failure(monkeypatch):
-    from backend.services import plan_scope
+    from backend.services.plan_approval import PlanPreparationError
 
     state = _state()
     ensure_gate_context(
@@ -153,9 +159,12 @@ async def test_stop_record_survives_approval_validation_failure(monkeypatch):
     )
 
     def reject(*args, **kwargs):
-        raise plan_scope.PlanScopeValidationError("bad scope")
+        raise PlanPreparationError("bad cohort declaration")
 
-    monkeypatch.setattr(plan_scope, "validate_innovation_plan_scope", reject)
+    monkeypatch.setattr(
+        "backend.workflow.planning_parts.review.prepare_plan_approval",
+        reject,
+    )
     wf = _workflow()
     assert await wf._approve_plan(
         {"plan_approved": False}, state.current_plan, state, "skipped",
@@ -215,6 +224,7 @@ async def test_stage2_plan_review_does_not_reuse_stage1_stop(monkeypatch):
     stop_record = state.gate_decision_records[0]
 
     state.current_plan = _plan()
+    state.current_plan.stage = "stage2"
     wf = _workflow()
     state_dict = {"analysis_state": state, "planning_stage": "stage2"}
     task = asyncio.create_task(wf._user_review_gate(state_dict))

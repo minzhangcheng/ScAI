@@ -384,6 +384,7 @@ class IntrospectionMixin:
             "    if _key is not None:\n"
             "        _partition = sorted(zip(map(str, _o.obs_names), map(str, _o.obs[_key])))\n"
             "        _out['partition_digest'] = _hashlib.sha256(_json.dumps(_partition).encode()).hexdigest()\n"
+            "        _out['observed_cluster_ids'] = sorted(set(map(str, _o.obs[_key].dropna())))\n"
             "    _summ = {}\n"
             "    for _c in _cols:\n"
             "        try:\n"

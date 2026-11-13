@@ -66,6 +66,7 @@ async def test_user_direction_selection_records(monkeypatch):
     from backend.routes import interaction
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=TaskStatus.WAITING_INPUT,
@@ -94,6 +95,7 @@ async def test_let_pi_decide_route_marks_context_without_record(monkeypatch):
     from backend.routes import interaction
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=TaskStatus.WAITING_INPUT,
@@ -111,6 +113,7 @@ async def test_integration_finalize_route_records_user(monkeypatch):
     from backend.routes import interaction
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INTEGRATION,
         status=TaskStatus.WAITING_INPUT,
@@ -139,6 +142,7 @@ async def test_parked_legacy_direction_ignores_mandate_edit_until_next_gate(monk
     from backend.services.gate_decisions import bind_gate_mandate
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=TaskStatus.WAITING_INPUT,
@@ -171,7 +175,7 @@ def _rec():
 
 
 def test_co_pi_selection_uses_matching_delegation():
-    state = AnalysisState(user_id="owner", current_round=2)
+    state = AnalysisState(plan_format="text", user_id="owner", current_round=2)
     begin_gate_context(
         state, "integration", round_number=1, stage="integration",
         delegated_by="user",
@@ -186,14 +190,14 @@ def test_co_pi_selection_uses_matching_delegation():
 
 
 def test_missing_legacy_delegation_stays_none_not_timer():
-    state = AnalysisState(user_id="owner", current_round=2)
+    state = AnalysisState(plan_format="text", user_id="owner", current_round=2)
     rec = _rec()
     planning_pi._record_selected_directions(state, rec, "integration")
     assert state.gate_decision_records[0].delegated_by is None
 
 
 def test_timer_delegation_is_recorded():
-    state = AnalysisState(user_id="owner", current_round=2)
+    state = AnalysisState(plan_format="text", user_id="owner", current_round=2)
     begin_gate_context(
         state, "integration", round_number=1, stage="integration",
         delegated_by="timer",
@@ -206,6 +210,7 @@ def test_timer_delegation_is_recorded():
 @pytest.mark.asyncio
 async def test_zero_selection_records_finalize_and_preserves_legacy_fields():
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         user_chosen_direction=PI_DECIDE_SIGNAL,
@@ -253,6 +258,7 @@ def _bind_planning():
 
 def _retry_state():
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         user_chosen_direction=PI_DECIDE_SIGNAL,
@@ -331,6 +337,7 @@ async def test_direction_timeout_then_next_round_pi_records_timer():
     from backend.models.schemas import ExplorationReport
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=TaskStatus.WAITING_INPUT, round_wait_seconds=0,
@@ -371,6 +378,7 @@ async def test_integration_explicit_selection_route_records(monkeypatch):
     from backend.routes import interaction
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INTEGRATION,
         status=TaskStatus.WAITING_INPUT,
@@ -393,6 +401,7 @@ async def test_integration_let_pi_route_then_pi_records_user_delegation(monkeypa
     from backend.routes import interaction
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INTEGRATION,
         status=TaskStatus.WAITING_INPUT,
@@ -433,6 +442,7 @@ async def test_human_input_generic_continue_records_user_delegation(monkeypatch)
     from backend.routes import _helpers
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INTEGRATION,
         status=TaskStatus.WAITING_INPUT,
@@ -508,6 +518,7 @@ async def test_early_integration_answer_does_not_create_round_acceptance_audit(
     from backend.workflow.synthesis_parts import phases
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INTEGRATION,
         round_wait_seconds=-1,
@@ -548,6 +559,7 @@ async def test_early_integration_answer_does_not_create_round_acceptance_audit(
 @pytest.mark.asyncio
 async def test_integration_publication_establishes_context_before_messages():
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INTEGRATION,
     )
@@ -569,6 +581,7 @@ async def test_route_answer_during_integration_publication_uses_same_instance(
     from backend.routes import interaction
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=2, integration_cycle=1,
         analysis_phase=AnalysisPhase.INTEGRATION,
     )
@@ -611,6 +624,7 @@ async def test_early_direction_answer_keeps_matching_snapshot(monkeypatch, answe
     from backend.workflow.synthesis_parts import phases
 
     state = AnalysisState(
+        plan_format="text",
         user_id="owner", current_round=1, round_wait_seconds=-1,
         analysis_phase=AnalysisPhase.INNOVATION, status=TaskStatus.WAITING_INPUT,
     )

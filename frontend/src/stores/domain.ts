@@ -271,8 +271,11 @@ export interface EscalationQuestion {
 
 export interface EscalationRequest {
   id: string
+  context?: 'gate' | 'batch_review' | 'mid_batch'
   gate: string | null
   gateInstanceId: string | null
+  dispatchId?: string | null
+  reviewId?: string | null
   roundNumber: number
   stage: string
   question: EscalationQuestion
@@ -301,6 +304,11 @@ export interface ResearchMandate {
   reservedDecisions: string[]
   autonomy: 'legacy' | 'manual' | 'tiered'
   softEscalationTimeoutSeconds: number
+  cohortAuthorization?: {
+    allowedExcludedSamples: string[]
+    allowedExcludedGroups: string[]
+    allowedRegroupings: string[]
+  } | null
   updatedAt: string
 }
 
@@ -367,6 +375,148 @@ export interface Session {
   escalations?: EscalationRequest[]
   gateDecisionRecords?: GateDecisionRecord[]
   gateProtocol?: GateProtocol
+  planFormat?: 'structured' | 'text'
+  planReadOnly?: boolean
+  planVersions?: PlanVersionSummary[]
+  batchReviews?: BatchReviewSummary[]
+  cohortDeclarations?: CohortDeclarationSummary[]
+  roundLoopPublic?: RoundLoopPublic
+  batchSummaries?: BatchSummary[]
+  batchReviewPublic?: BatchReviewPublic | null
+  currentPlan?: CurrentPlanSummary | null
+  unifiedReviewHistory?: UnifiedReviewHistoryEntry[]
+}
+
+export interface CurrentPlanSummary {
+  id: string
+  stage: string
+  status: string
+  body?: string | null
+  changeExplanation?: string | null
+  approvedBy?: string | null
+  cohortDeclarationId?: string | null
+}
+
+export interface BatchReviewPublic {
+  ready: boolean
+  escalationId: string
+  gateInstanceId?: string | null
+  dispatchId: string
+  reviewId: string
+  roundNumber: number
+  stage: string
+  status: string
+  questionRevision: number
+  question: EscalationQuestion
+  followupQuestion?: string | null
+  deadlineAt?: string | null
+}
+
+export interface PlanVersionSummary {
+  id: string
+  status: string
+  stage: string
+  approvedBy?: string | null
+  revisionOf?: string | null
+  changeExplanation?: string | null
+  overview: string
+  bodyLength: number
+  planFormat?: 'structured' | 'text'
+  createdAt?: string
+  approvedAt?: string | null
+}
+
+export interface BatchReviewSummary {
+  id: string
+  reviewAttemptId: string
+  dispatchId: string
+  roundNumber: number
+  planId: string
+  planVersion: string
+  actor: string
+  controlAction: string
+  reasoning: string
+  requestedChanges?: string | null
+  continuation?: string | null
+  reviewStatus: string
+  reviewAvailable: boolean
+  lineageId: string
+  createdAt?: string
+}
+
+export interface UnifiedReviewHistoryEntry {
+  id: string
+  reviewAttemptId: string
+  dispatchId: string
+  roundNumber: number
+  planId: string
+  planVersion: string
+  actor: string
+  controlAction: string
+  continuation?: string | null
+  reasoning: string
+  requestedChanges?: string | null
+  roundStatus?: string | null
+  reviewStatus: string
+  reviewAvailable: boolean
+  lineageId: string
+  createdAt?: string
+  superseded?: boolean
+}
+
+export interface CohortDeclarationSummary {
+  id: string
+  planId: string
+  planVersion: string
+  scope: 'full' | 'subset'
+  excludedSamples: string[]
+  excludedGroups: string[]
+  regrouping?: string | null
+  subsetRule?: string | null
+  mandateVersion?: number | null
+  acceptedBy?: string | null
+  createdAt?: string
+}
+
+export interface BatchSummary {
+  dispatchId: string
+  roundNumber: number
+  budgetScope: string
+  stage: string
+  planId: string
+  planVersion: string
+  kind: string
+  origin: string
+  state: string
+  resultStatus?: string | null
+  reviewStatus: string
+  reviewAction?: string | null
+  reviewActor?: string | null
+  reviewContinuation?: string | null
+  reviewReasoning?: string
+  declaration?: CohortDeclarationSummary | null
+  additionalExecutionCyclesUsed: number
+  additionalExecutionCyclesLimit: number
+  lineageId: string
+}
+
+export interface RoundLoopPublic {
+  phase: string
+  pendingReviewDispatchId?: string | null
+  pendingReviewStatus?: string | null
+  pendingReviewEscalationId?: string | null
+  additionalExecutionCyclesUsed?: number | null
+  additionalExecutionCyclesLimit?: number | null
+  budgetScope?: string | null
+  currentPlanId?: string | null
+  currentPlanStage?: string | null
+  currentPlanApprovedBy?: string | null
+  userSummaryRequested?: boolean
+  pendingRevision?: Record<string, unknown> | null
+  roundStopRecommendation?: Record<string, unknown> | null
+  readOnly?: boolean
+  structuredNotice?: string | null
+  batchSummaries?: BatchSummary[]
 }
 
 export interface AgentPrompts {

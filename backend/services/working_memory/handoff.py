@@ -142,7 +142,33 @@ def _bounded_findings(context: Any) -> List[Dict[str, Any]]:
     return records
 
 
-async def maybe_record_handoff(context: Any) -> Optional[HandoffRecord]:
+def mark_handoff_attempt(state: Any, run_key: str) -> bool:
+    """Durably remember the one attempt for this exact run key.
+
+    Returns False when the attempt already exists (or was already started and
+    failed); callers must persist the marker before invoking the callback.
+    """
+    key = str(run_key or "").strip()
+    if not key:
+        return False
+    journal = getattr(state, "analysis_journal", None)
+    if journal is None:
+        return False
+    if any(record.run_key == key for record in journal.handoffs):
+        return False
+    keys = list(getattr(journal, "handoff_attempt_keys", None) or [])
+    if key in keys:
+        return False
+    keys.append(key)
+    journal.handoff_attempt_keys = keys[-500:]
+    return True
+
+
+async def maybe_record_handoff(
+    context: Any,
+    *,
+    attempt_marked: bool = False,
+) -> Optional[HandoffRecord]:
     """Attempt exactly once for this ExecutorLoopContext."""
     if getattr(context, "handoff_attempted", False):
         return None
@@ -158,6 +184,8 @@ async def maybe_record_handoff(context: Any) -> Optional[HandoffRecord]:
     if not run_key:
         return None
     if any(record.run_key == run_key for record in journal.handoffs):
+        return None
+    if not attempt_marked and not mark_handoff_attempt(state, run_key):
         return None
     request = {
         "run_key": run_key,
@@ -190,6 +218,7 @@ async def maybe_record_handoff(context: Any) -> Optional[HandoffRecord]:
         run_kind=request["run_kind"],
         run_scope_id=request["run_scope_id"],
         settlement_scope_id=request["settlement_scope_id"],
+        dispatch_id=getattr(context, "dispatch_id", None),
         round_number=request["round_number"],
         planning_stage=request["planning_stage"],
         items=items,

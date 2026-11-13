@@ -19,6 +19,7 @@ async def test_per_session_lock_prevents_stale_overwrite():
     sess_lock = get_session_lock(session_id)
 
     old_state = AnalysisState(
+        plan_format="text",
         session_id=session_id, user_id="test", status=TaskStatus.RUNNING, current_round=3
     )
     sessions[session_id] = old_state
@@ -26,6 +27,7 @@ async def test_per_session_lock_prevents_stale_overwrite():
     workflows[session_id] = mock_wf
 
     restored = AnalysisState(
+        plan_format="text",
         session_id=session_id, user_id="test", status=TaskStatus.WAITING_INPUT, current_round=3
     )
 
@@ -36,6 +38,7 @@ async def test_per_session_lock_prevents_stale_overwrite():
             if workflows.get(session_id) is not mock_wf:
                 return
             sessions[session_id] = AnalysisState(
+                plan_format="text",
                 session_id=session_id, user_id="test", status=TaskStatus.PAUSED
             )
             write_order.append("stale")
@@ -74,6 +77,7 @@ async def test_resume_respects_waiting_input_status():
     workflow._send_message = AsyncMock()
 
     analysis_state = AnalysisState(
+        plan_format="text",
         session_id="test-resume-wi",
         user_id="test",
         status=TaskStatus.WAITING_INPUT,
@@ -112,6 +116,7 @@ async def test_resume_starts_workflow_for_paused_status():
         workflow.compiled_graph = mock_graph
 
     analysis_state = AnalysisState(
+        plan_format="text",
         session_id="test-resume-paused",
         user_id="test",
         status=TaskStatus.PAUSED,

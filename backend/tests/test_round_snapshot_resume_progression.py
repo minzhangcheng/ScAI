@@ -107,11 +107,10 @@ def _state_for_bundle(session_id: str, round_number: int, *, max_rounds: int = 6
         phase="innovation",
         stage="full",
         overview="approved before restore",
+        body="# Restored plan\n\nContinue the approved work.",
+        cohort_declaration_draft={"scope": "full"},
         status="approved",
-        steps=[
-            PlanStep(id=1, title="locked", method="m", status="completed"),
-            PlanStep(id=2, title="pending", method="m", status="pending"),
-        ],
+        steps=[],
     )
     state.round_results = [
         RoundResult(

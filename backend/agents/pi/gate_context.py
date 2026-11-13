@@ -32,7 +32,7 @@ def render_gate_context(
         if not snapshots_available()
         else "Decision snapshots are available."
     )
-    if gate == "plan_review":
+    if gate in {"plan_review", "plan_revision"}:
         availability = (
             "Decision snapshots are not captured before plan review; "
             "a plan decision cannot be restored from a snapshot."

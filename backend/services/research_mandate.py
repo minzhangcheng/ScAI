@@ -7,7 +7,8 @@ from typing import Any, Dict, List, Optional
 from backend.models.schemas import AnalysisState, ResearchMandate
 
 MANDATE_GATES = (
-    "plan_review", "annotation", "direction", "round_acceptance", "integration",
+    "plan_review", "plan_revision", "annotation", "direction",
+    "round_acceptance", "integration",
 )
 _RED_LINE_RE = re.compile(r"\[red_line:([^\]\s]+)\]")
 _OBJECTIVE_RE = re.compile(r"\[objective(?::([^\]\s]+))?\]")
