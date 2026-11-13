@@ -6,13 +6,14 @@ import { resultIdentityKey } from '../../utils/roundKey'
 import type { Message, Session } from '../../stores/appStore'
 import { chatOwnerKey } from '../../utils/chatOwnership'
 import type { ExplorationReportData, PlanReviewData } from './types'
-import { escalationForGate, isNonLegacy } from '../../utils/escalations'
+import { escalationForGate, isNonLegacy, isPlanGate, planGateName } from '../../utils/escalations'
 
 function gateActionable(session: Session | null, gate: string): boolean {
   if (!session || !isNonLegacy(session)) return true
+  const actualGate = isPlanGate(gate) ? planGateName(session) : gate
   return !!session.gateProtocol?.ready
-    && session.gateProtocol.gate === gate
-    && !!escalationForGate(session, gate)
+    && session.gateProtocol.gate === actualGate
+    && !!escalationForGate(session, actualGate)
 }
 
 interface AnalysisPanelEffectsOptions {  currentSession: Session | null

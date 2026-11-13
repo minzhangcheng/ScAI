@@ -81,6 +81,8 @@ class ExecutorLoopContext:
     executor_run_kind: str = "ordinary"
     executor_run_scope_id: str | None = None
     executor_settlement_scope_id: str | None = None
+    dispatch_id: str | None = None
+    defer_handoff_to_dispatch: bool = False
     supplementary_request_id: str | None = None
     figure_followup_scope: dict | None = None
     attempt_execution_ids: list = None

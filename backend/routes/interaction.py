@@ -19,6 +19,7 @@ from backend.models.api_requests import (
 from backend.models.schemas import AnalysisPhase, APIResponse, TaskStatus
 from backend.services.escalations import (
     answer_digest,
+    batch_review_context_key,
     escalation_for_gate,
     open_escalation,
     promote_next_queued_escalation,
@@ -79,12 +80,24 @@ from backend.services.state_transaction import StateTransaction
 _UNSAFE_PATTERN = re.compile(r'[{}\[\]\\;`$]|__\w+__|import\s|exec\s*\(|eval\s*\(')
 
 
+def _ensure_writable(state) -> None:
+    from backend.services.plan_format import (
+        StructuredReadOnlyError, ensure_plan_writable,
+    )
+
+    try:
+        ensure_plan_writable(state)
+    except StructuredReadOnlyError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 async def _pause_and_restart_ws(session_id: str, state):
     await _pause_and_restart_ws_impl(session_id, state)
 
 
 _WAIT_STATUS_BY_GATE = {
     "plan_review": TaskStatus.WAITING_PLAN_REVIEW,
+    "plan_revision": TaskStatus.WAITING_PLAN_REVIEW,
     "annotation": TaskStatus.WAITING_ANNOTATION,
     "direction": TaskStatus.WAITING_INPUT,
     "round_acceptance": TaskStatus.WAITING_INPUT,
@@ -95,7 +108,7 @@ _WAIT_STATUS_BY_GATE = {
 def _user_decision_id(state, gate: str, context: dict, action: dict | None = None) -> str | None:
     if action is not None and action.get("action") == "supplementary":
         return None
-    if gate == "plan_review":
+    if gate in {"plan_review", "plan_revision"}:
         return gate_decision_id(state, gate, "terminal")
     if gate == "annotation":
         return gate_decision_id(state, gate, "user")
@@ -139,7 +152,7 @@ def _signal_gate_answer(session_id: str, state, gate: str, action: dict, workflo
                 request_id, target, request_id=request_id,
             )
         return
-    if gate == "plan_review":
+    if gate in {"plan_review", "plan_revision"}:
         workflow.signal_plan_review(
             str(action.get("action") or "skip"),
             str(action.get("user_input") or ""),
@@ -148,6 +161,17 @@ def _signal_gate_answer(session_id: str, state, gate: str, action: dict, workflo
         workflow.signal_annotation_confirmed()
     else:
         workflow.signal_continue()
+
+
+def _current_plan_gate(state) -> str:
+    revision = gate_context(state, "plan_revision")
+    if (
+        revision
+        and not revision.get("terminal_recorded")
+        and state.status == TaskStatus.WAITING_PLAN_REVIEW
+    ):
+        return "plan_revision"
+    return "plan_review"
 
 
 def _nonlegacy_open_row(state, gate: str):
@@ -192,7 +216,7 @@ async def _send_gate_state_sync(session_id: str, state, change_type: str) -> Non
 
 def _sanitize_gate_action(state, gate: str, action: dict) -> dict:
     clean = dict(action)
-    if gate == "plan_review" and clean.get("action") == "modify":
+    if gate in {"plan_review", "plan_revision"} and clean.get("action") == "modify":
         clean["user_input"] = _UNSAFE_PATTERN.sub(
             "", str(clean.get("user_input") or ""),
         )
@@ -218,6 +242,249 @@ def _sanitize_gate_action(state, gate: str, action: dict) -> dict:
     return clean
 
 
+async def _answer_integration_readiness_locked(
+    session_id: str, state, row, *, option_index=None, action=None, answer_extra=None,
+):
+    _ensure_writable(state)
+    if option_index is not None:
+        if not (0 <= option_index < len(row.question.options)):
+            raise HTTPException(422, "option_index is out of range")
+        action = dict(row.question.options[option_index].action)
+    if not isinstance(action, dict) or not action:
+        raise HTTPException(422, "an integration-readiness answer is required")
+    if action.get("action") not in {
+        "retry_integration_readiness", "integrate_available", "stop_integration",
+    }:
+        raise HTTPException(422, "unsupported integration-readiness action")
+    digest = answer_digest({"action": action, "answer_extra": answer_extra or {}})
+    if row.status == "answered":
+        if digest != row.answer_digest:
+            raise HTTPException(409, "conflicting answer")
+        return APIResponse(
+            success=True, message="Answer already applied",
+            data=row.result_summary or {},
+        )
+    if getattr(state.round_loop, "user_summary_requested", False):
+        raise HTTPException(409, "the user stopped this session")
+    if row.status != "open":
+        raise HTTPException(409, "escalation is not open")
+    context = gate_context(state, "integration")
+    if (
+        not context
+        or context.get("instance_id") != row.gate_instance_id
+        or not context.get("integration_readiness")
+        or context.get("protocol_ready") is not True
+    ):
+        raise HTTPException(409, "integration readiness is not durably published")
+    summary = dict(row.result_summary or {})
+    if action.get("action") == "integrate_available":
+        available = list(summary.get("available") or [])
+        if not available:
+            raise HTTPException(
+                422, "integrate_available has no offered integration source",
+            )
+        captured_fingerprint = str(summary.get("input_fingerprint") or "")
+        if not captured_fingerprint:
+            raise HTTPException(
+                409, "integrate_available has no captured input identity",
+            )
+        supplied = str(action.get("input_fingerprint") or "")
+        if supplied and supplied != captured_fingerprint:
+            raise HTTPException(409, "integration input identity changed")
+    transaction = StateTransaction(state)
+    row.status = "answered"
+    row.answered_by = "user"
+    row.answer = {**dict(action), **(answer_extra or {})}
+    row.answer_digest = digest
+    row.answered_at = datetime.now(timezone.utc)
+    row.resolution_phase = "received"
+    row.result_summary = {
+        **summary,
+        "escalation_id": row.id,
+        "status": "answered",
+        "answered_by": row.answered_by,
+        "action": dict(action),
+        "applied": False,
+    }
+    async with _state_lock:
+        workflow = workflows.get(session_id)
+    if workflow is None:
+        state.status = TaskStatus.PAUSED
+    try:
+        await state.increment_version()
+        await _update_session_cache(session_id, state)
+        saved = await async_save_session(session_id, state, force=True)
+        if saved is False:
+            raise RuntimeError("session save refused")
+    except BaseException:
+        transaction.rollback()
+        await _update_session_cache(session_id, state)
+        raise HTTPException(503, "Could not persist the integration-readiness answer")
+    await _send_gate_state_sync(
+        session_id, state, "integration_readiness_answer_received",
+    )
+    if workflow is not None:
+        signal = getattr(workflow, "signal_batch_review_answer", None)
+        if callable(signal):
+            signal(str(row.id))
+    return APIResponse(
+        success=True, message="Answer received; integration will consume it.",
+        data=row.result_summary,
+    )
+
+
+async def _answer_batch_review_locked(
+    session_id: str,
+    state,
+    row,
+    *,
+    option_index=None,
+    action=None,
+    text=None,
+    answer_extra=None,
+):
+    """Store a batch-review answer for the parked co-PI owner to consume."""
+    _ensure_writable(state)
+    if option_index is not None and (action is not None or text is not None):
+        raise HTTPException(422, "choose one answer form")
+    if action is not None and text is not None:
+        raise HTTPException(422, "choose one answer form")
+    if option_index is not None:
+        if not (0 <= option_index < len(row.question.options)):
+            raise HTTPException(422, "option_index is out of range")
+        action = dict(row.question.options[option_index].action)
+    if action is None:
+        raise HTTPException(422, "a structured batch-review answer is required")
+    if not isinstance(action, dict) or not action:
+        raise HTTPException(422, "batch-review answer must be a non-empty object")
+    # Validate and canonicalize before hashing so an exact retry after the
+    # owner has consumed the question compares the same decision bytes.
+    control = str(action.get("control_action") or action.get("action") or "")
+    if control in {"continue", "close_with_limitations"}:
+        control = "close_review"
+    if control in {"stop", "end_analysis"}:
+        control = "close_review"
+        action = {**action, "continuation": "end_analysis"}
+    if control not in {"close_review", "request_changes"}:
+        raise HTTPException(422, "unsupported batch-review control action")
+    stage = str(
+        getattr(row, "stage", "")
+        or getattr(getattr(state.current_plan, "stage", ""), "value", None)
+        or getattr(state.current_plan, "stage", "")
+        or ""
+    )
+    if control == "close_review":
+        legal = (
+            {"stage2_planning", "end_analysis"}
+            if stage == "stage1"
+            else {"continue_workflow", "end_analysis"}
+        )
+        continuation = str(action.get("continuation") or "")
+        if stage == "stage1" and continuation == "continue_workflow":
+            continuation = "stage2_planning"
+        if continuation not in legal:
+            raise HTTPException(422, "batch-review close has no legal continuation")
+        action = {
+            **action,
+            "control_action": "close_review",
+            "continuation": continuation,
+        }
+    else:
+        if not str(
+            action.get("requested_change") or action.get("requested_changes") or ""
+        ).strip():
+            raise HTTPException(422, "request_changes requires a requested change")
+        action = {
+            **action, "control_action": "request_changes",
+            "requested_change": action.get("requested_change") or action.get("requested_changes"),
+        }
+    # Hash the canonical decision, not the spelling of legacy aliases.
+    action.pop("action", None)
+    action.pop("requested_changes", None)
+    extra = int(action.get("extension_cycles") or 0)
+    if extra and not (1 <= extra <= 3):
+        raise HTTPException(422, "extension_cycles must be between 1 and 3")
+    if extra:
+        trigger = str((row.result_summary or {}).get("trigger") or "")
+        if trigger not in {
+            "execution_cycle_budget_exhausted", "execution_readiness",
+        }:
+            raise HTTPException(
+                422,
+                "a budget extension is only legal on an exhaustion/readiness decision",
+            )
+    digest = answer_digest({
+        "action": action,
+        "answer_extra": answer_extra or {},
+    })
+    if row.status == "answered":
+        if digest != row.answer_digest:
+            raise HTTPException(409, "conflicting answer")
+        return APIResponse(
+            success=True, message="Answer already applied",
+            data=row.result_summary or {},
+        )
+    if getattr(state.round_loop, "user_summary_requested", False):
+        raise HTTPException(409, "the user stopped this session")
+    if state.status != TaskStatus.WAITING_INPUT:
+        raise HTTPException(409, "session is not waiting at the batch review")
+    pending = getattr(state.round_loop, "pending_execution_review", None)
+    if pending is None or (
+        str(row.dispatch_id or "") != str(pending.dispatch_id or "")
+        or str(row.review_id or "") != str(pending.review_id or "")
+    ):
+        raise HTTPException(409, "batch review is no longer current")
+    context_key = batch_review_context_key(
+        str(row.dispatch_id or ""), str(row.review_id or ""),
+    )
+    context = (state.pending_gate_context or {}).get(context_key)
+    if not isinstance(context, dict) or context.get("ready") is not True:
+        raise HTTPException(409, "batch-review question is not durably published")
+    transaction = StateTransaction(state)
+    if row.answered_by is None:
+        row.answered_by = "user"
+    row.status = "answered"
+    row.answer = {**dict(action), **(answer_extra or {})}
+    row.answer_digest = digest
+    row.answered_at = datetime.now(timezone.utc)
+    row.resolution_phase = "received"
+    row.result_summary = {
+        **dict(row.result_summary or {}),
+        "escalation_id": row.id,
+        "status": "answered",
+        "gate": None,
+        "context": "batch_review",
+        "dispatch_id": row.dispatch_id,
+        "review_id": row.review_id,
+        "actor": row.answered_by,
+        "action": dict(action),
+        "applied": False,
+    }
+    async with _state_lock:
+        workflow = workflows.get(session_id)
+    if workflow is None:
+        state.status = TaskStatus.PAUSED
+    try:
+        await state.increment_version()
+        await _update_session_cache(session_id, state)
+        saved = await async_save_session(session_id, state, force=True)
+        if saved is False:
+            raise RuntimeError("session save refused")
+    except BaseException:
+        transaction.rollback()
+        await _update_session_cache(session_id, state)
+        raise HTTPException(503, "Could not persist the batch-review answer")
+    await _send_gate_state_sync(session_id, state, "batch_review_answer_received")
+    if workflow is not None:
+        signal = getattr(workflow, "signal_batch_review_answer", None)
+        if callable(signal):
+            signal(str(row.id))
+    return APIResponse(
+        success=True, message="Answer received; PI review will consume it.",
+        data=row.result_summary,
+    )
+
+
 async def _answer_escalation_locked(
     session_id: str,
     state,
@@ -232,6 +499,7 @@ async def _answer_escalation_locked(
     human_history_entry: dict | None = None,
     human_notification: dict | None = None,
 ):
+    _ensure_writable(state)
     if option_index is not None and (action is not None or text is not None):
         raise HTTPException(422, "choose one answer form")
     if action is not None and text is not None:
@@ -368,8 +636,26 @@ def _find_escalation(state, escalation_id: str):
 
 
 async def _validate_free_text_target(state, row) -> None:
+    _ensure_writable(state)
     if row.status != "open":
         raise HTTPException(409, "escalation is not open")
+    if row.context == "batch_review":
+        pending = getattr(state.round_loop, "pending_execution_review", None)
+        if pending is None or (
+            str(pending.dispatch_id or "") != str(row.dispatch_id or "")
+            or str(pending.review_id or "") != str(row.review_id or "")
+        ):
+            raise HTTPException(409, "batch review is no longer current")
+        context = (state.pending_gate_context or {}).get(
+            batch_review_context_key(
+                str(row.dispatch_id or ""), str(row.review_id or ""),
+            )
+        )
+        if not isinstance(context, dict) or context.get("ready") is not True:
+            raise HTTPException(409, "batch-review question is not durably published")
+        if state.status != TaskStatus.WAITING_INPUT:
+            raise HTTPException(409, "session is not waiting at the batch review")
+        return
     gate = row.gate
     context = gate_context(state, gate)
     if not context or context.get("instance_id") != row.gate_instance_id:
@@ -453,7 +739,7 @@ async def _apply_structured_answer(
 
     if action.get("action") == "supplementary" and workflow is None:
         raise HTTPException(409, "resume the session before supplementary analysis")
-    if gate == "plan_review" and action.get("action") == "modify" and workflow is None:
+    if gate in {"plan_review", "plan_revision"} and action.get("action") == "modify" and workflow is None:
         raise HTTPException(409, "modify requires an active workflow")
 
     if (
@@ -498,7 +784,7 @@ async def _apply_structured_answer(
         mark_gate_protocol_ready(state, gate, ready=False)
         return row.result_summary
 
-    if gate == "plan_review" and workflow is not None:
+    if gate in {"plan_review", "plan_revision"} and workflow is not None:
         decision_id = (
             None
             if action.get("action") == "modify"
@@ -522,7 +808,7 @@ async def _apply_structured_answer(
         mark_gate_protocol_ready(state, gate, ready=False)
         return row.result_summary
 
-    if gate == "plan_review" and workflow is None:
+    if gate in {"plan_review", "plan_revision"} and workflow is None:
         try:
             prepare_plan_approval(
                 state, state.current_plan,
@@ -537,6 +823,41 @@ async def _apply_structured_answer(
             raise HTTPException(422, str(exc)) from exc
 
     decision_id = _user_decision_id(state, gate, context, action)
+    if (
+        gate in {"plan_review", "plan_revision"}
+        and action.get("action") != "modify"
+        and str(getattr(state, "plan_format", "structured")) == "text"
+        and state.current_plan is not None
+    ):
+        from backend.services.gate_decisions import effective_gate_mandate
+        from backend.services.plan_approval import (
+            PlanCohortTriggerError,
+            complete_text_plan_approval,
+        )
+
+        mandate = effective_gate_mandate(state, "plan_review")
+        try:
+            complete_text_plan_approval(
+                state,
+                state.current_plan,
+                actor="user",
+                decision_id=decision_id,
+                mandate=mandate,
+                planning_stage=str(
+                    context.get("stage")
+                    or getattr(state.current_plan, "stage", "")
+                    or "full"
+                ),
+                escalation_id=row.id,
+            )
+        except PlanCohortTriggerError as exc:
+            raise HTTPException(
+                422,
+                {"message": str(exc), "trigger": exc.trigger},
+            ) from exc
+        except PlanPreparationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     result = apply_gate_action(
         state, gate, action,
         actor="user", decision_id=decision_id,
@@ -587,7 +908,7 @@ async def _apply_structured_answer(
             prepare_restored_semantic_action(
                 state, expected_gate=GATE_ROUND_WAIT,
             )
-        elif gate == "plan_review":
+        elif gate in {"plan_review", "plan_revision"}:
             pass
     return summary
 
@@ -600,6 +921,7 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
     sess_lock = get_session_lock(session_id)
     async with sess_lock:
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
 
         if effective_gate_mode(state, "round_acceptance") != "legacy":
             row = _nonlegacy_open_row(state, "round_acceptance")
@@ -728,6 +1050,7 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
     sess_lock = get_session_lock(session_id)
     async with sess_lock:
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
 
         if state.status != TaskStatus.WAITING_ANNOTATION:
             raise HTTPException(status_code=400, detail="Session is not waiting for annotation confirmation")
@@ -816,6 +1139,7 @@ async def request_supplementary_analysis(
     sess_lock = get_session_lock(session_id)
     async with sess_lock:
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
 
         # `signal_supplementary_analysis` sets `_continue_event` for both the
         # "direction" and "round" targets — the same event `/human-input`
@@ -903,6 +1227,7 @@ async def choose_direction(session_id: str, request: Request, body: DirectionCho
 
 async def _choose_direction_locked(session_id: str, user_id: str, body: DirectionChoice):
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
+    _ensure_writable(state)
 
     if state.status != TaskStatus.WAITING_INPUT:
         raise HTTPException(status_code=400, detail="Session is not waiting for input")
@@ -1080,6 +1405,7 @@ async def finalize_from_integration(session_id: str, request: Request):
     user_id = getattr(request.state, "user_id", "")
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
         if not (state.analysis_phase == AnalysisPhase.INTEGRATION
                 and state.status == TaskStatus.WAITING_INPUT):
             raise HTTPException(
@@ -1163,6 +1489,7 @@ async def request_human_input(session_id: str, request: Request):
     sess_lock = get_session_lock(session_id)
     async with sess_lock:
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
         state.human_input_requested = True
 
     await send_analysis_json(session_id, {
@@ -1182,6 +1509,7 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
     sess_lock = get_session_lock(session_id)
     async with sess_lock:
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
 
         action = body.action
         user_input = _UNSAFE_PATTERN.sub('', body.user_input) if body.user_input else ""
@@ -1192,8 +1520,9 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                 detail="Session is not waiting for plan review",
             )
 
-        if effective_gate_mode(state, "plan_review") != "legacy":
-            row = _nonlegacy_open_row(state, "plan_review")
+        plan_gate = _current_plan_gate(state)
+        if effective_gate_mode(state, plan_gate) != "legacy":
+            row = _nonlegacy_open_row(state, plan_gate)
             if row is None:
                 raise HTTPException(409, "no open plan escalation")
             action_payload = {"action": action}
@@ -1225,14 +1554,59 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         round_number=state.current_round,
                         stage="",
                     )
+                decision_id = gate_decision_id(
+                    state, "plan_review", "terminal",
+                )
+                if (
+                    action in ("approve", "skip")
+                    and str(getattr(state, "plan_format", "structured")) == "text"
+                    and state.current_plan is not None
+                ):
+                    from backend.services.gate_decisions import (
+                        effective_gate_mandate,
+                    )
+                    from backend.services.plan_approval import (
+                        PlanCohortTriggerError,
+                        complete_text_plan_approval,
+                    )
+
+                    context = gate_context(state, "plan_review")
+                    mandate = effective_gate_mandate(state, "plan_review")
+                    try:
+                        prepare_plan_approval(state, state.current_plan)
+                        complete_text_plan_approval(
+                            state,
+                            state.current_plan,
+                            actor="user",
+                            decision_id=decision_id,
+                            mandate=mandate,
+                            planning_stage=str(
+                                context.get("stage")
+                                or getattr(state.current_plan, "stage", "")
+                                or "full"
+                            ),
+                            escalation_id=(
+                                getattr(
+                                    escalation_for_gate(
+                                        state, "plan_review",
+                                    ),
+                                    "id", None,
+                                )
+                            ),
+                        )
+                    except PlanCohortTriggerError as exc:
+                        raise HTTPException(
+                            422,
+                            {"message": str(exc), "trigger": exc.trigger},
+                        ) from exc
+                    except PlanPreparationError as exc:
+                        raise HTTPException(422, str(exc)) from exc
                 apply_gate_action(
                     state,
                     "plan_review",
                     {"action": action},
                     actor="user",
-                    decision_id=gate_decision_id(
-                        state, "plan_review", "terminal",
-                    ),
+                    decision_id=decision_id,
                     effective_context=gate_context(state, "plan_review"),
                 )
                 await async_save_session(session_id, state)
@@ -1260,6 +1634,7 @@ async def species_input(session_id: str, request: Request, body: SpeciesInputReq
     sess_lock = get_session_lock(session_id)
     async with sess_lock:
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
         if state.status != TaskStatus.WAITING_SPECIES_INPUT:
             raise HTTPException(status_code=400, detail="Session is not waiting for species input")
 
@@ -1295,6 +1670,16 @@ async def answer_escalation(
                 session_id=session_id, user_id=user_id,
             )
             row = _find_escalation(state, escalation_id)
+            if (row.result_summary or {}).get("subcontext") == "integration_readiness":
+                return await _answer_integration_readiness_locked(
+                    session_id, state, row,
+                    option_index=body.option_index, action=body.action,
+                )
+            if row.context == "batch_review":
+                return await _answer_batch_review_locked(
+                    session_id, state, row,
+                    option_index=body.option_index, action=body.action,
+                )
             return await _answer_escalation_locked(
                 session_id, state, row,
                 option_index=body.option_index, action=body.action,
@@ -1398,6 +1783,141 @@ async def answer_escalation(
         action = None
         followup = None
         malformed = False
+        if (row.result_summary or {}).get("subcontext") == "integration_readiness":
+            if isinstance(interpreted, dict):
+                option_index = interpreted.get("option_index")
+                raw_action = interpreted.get("action")
+                raw_followup = interpreted.get("followup_question")
+                has_option = (
+                    isinstance(option_index, int)
+                    and not isinstance(option_index, bool)
+                )
+                has_action = isinstance(raw_action, dict) and bool(raw_action)
+                has_followup = (
+                    isinstance(raw_followup, str) and bool(raw_followup.strip())
+                )
+                malformed = sum((has_option, has_action, has_followup)) != 1
+                if has_option:
+                    if 0 <= option_index < len(row.question.options):
+                        action = dict(row.question.options[option_index].action)
+                elif has_action:
+                    action = dict(raw_action)
+                elif has_followup:
+                    followup = raw_followup.strip()[:1000]
+            else:
+                malformed = True
+            if action is not None:
+                return await _answer_integration_readiness_locked(
+                    session_id, state, row,
+                    action=action,
+                    answer_extra={"text": text, "interpreted_by": "co_pi"},
+                )
+            if row.free_text_followup_count >= 1:
+                raise HTTPException(
+                    422, "answer could not be interpreted after one follow-up",
+                )
+            transaction = StateTransaction(state)
+            row.free_text_followup_count = 1
+            row.followup_question = (
+                followup
+                or "Choose one of the integration-readiness options, or restate the answer."
+            )
+            row.last_free_text_digest = text_digest
+            await state.increment_version()
+            try:
+                await _update_session_cache(session_id, state)
+                await async_save_session(session_id, state, force=True)
+            except BaseException:
+                transaction.rollback()
+                await _update_session_cache(session_id, state)
+                raise HTTPException(503, "Could not persist the gate answer")
+            await _send_gate_state_sync(
+                session_id, state, "integration_readiness_followup",
+            )
+            return {
+                "success": True,
+                "data": {
+                    "status": "needs_followup",
+                    "escalation_id": row.id,
+                    "followup_question": row.followup_question,
+                },
+            }
+        if row.context == "batch_review":
+            if isinstance(interpreted, dict):
+                option_index = interpreted.get("option_index")
+                raw_action = interpreted.get("action")
+                raw_followup = interpreted.get("followup_question")
+                has_option = (
+                    isinstance(option_index, int)
+                    and not isinstance(option_index, bool)
+                )
+                has_action = isinstance(raw_action, dict) and bool(raw_action)
+                has_followup = (
+                    isinstance(raw_followup, str) and bool(raw_followup.strip())
+                )
+                malformed = sum((has_option, has_action, has_followup)) != 1
+                if not malformed:
+                    if has_option:
+                        if 0 <= option_index < len(row.question.options):
+                            action = dict(row.question.options[option_index].action)
+                        else:
+                            malformed = True
+                    elif has_action:
+                        action = dict(raw_action)
+                    else:
+                        followup = raw_followup.strip()[:1000]
+            else:
+                malformed = True
+            if malformed:
+                action = None
+                followup = None
+            if action is None and row.free_text_followup_count >= 1:
+                raise HTTPException(
+                    422,
+                    detail={
+                        "detail": "answer could not be interpreted after one follow-up",
+                        "options": [
+                            {"label": option.label, "action": option.action}
+                            for option in row.question.options
+                        ],
+                    },
+                )
+            if action is None:
+                transaction = StateTransaction(state)
+                row.free_text_followup_count = 1
+                row.followup_question = (
+                    followup
+                    or "Choose one of the listed options, or restate the answer."
+                )
+                row.last_free_text_digest = text_digest
+                await state.increment_version()
+                try:
+                    await _update_session_cache(session_id, state)
+                    await async_save_session(session_id, state, force=True)
+                except BaseException:
+                    transaction.rollback()
+                    await _update_session_cache(session_id, state)
+                    raise HTTPException(503, "Could not persist the gate answer")
+                await _send_gate_state_sync(
+                    session_id, state, "batch_review_answer_followup",
+                )
+                return {
+                    "success": True,
+                    "data": {
+                        "status": "needs_followup",
+                        "escalation_id": row.id,
+                        "followup_question": row.followup_question,
+                    },
+                }
+            return await _answer_batch_review_locked(
+                session_id, state, row,
+                action=action,
+                answer_extra={
+                    "text": text,
+                    "interpreted_by": "co_pi",
+                    "last_free_text_digest": text_digest,
+                },
+            )
         if isinstance(interpreted, dict):
             option_index = interpreted.get("option_index")
             raw_action = interpreted.get("action")

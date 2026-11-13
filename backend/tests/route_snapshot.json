@@ -247,6 +247,12 @@
     ]
   ],
   [
+    "/api/session/{session_id}/batches",
+    [
+      "GET"
+    ]
+  ],
+  [
     "/api/session/{session_id}/chat",
     [
       "GET"
@@ -527,6 +533,12 @@
     "/api/session/{session_id}/plan-review",
     [
       "POST"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/plans/{plan_id}",
+    [
+      "GET"
     ]
   ],
   [

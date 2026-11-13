@@ -2,11 +2,21 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from typing import Any, Optional
 
 
 class PlanPreparationError(ValueError):
     pass
+
+
+class PlanCohortTriggerError(PlanPreparationError):
+    """Approval would accept a cohort change that requires the user gate."""
+
+    def __init__(self, trigger: dict[str, Any]) -> None:
+        self.trigger = dict(trigger)
+        super().__init__(
+            str(trigger.get("detail") or "cohort declaration requires user review")
+        )
 
 
 def prepare_plan_approval(
@@ -15,20 +25,24 @@ def prepare_plan_approval(
     *,
     allow_legacy_approved: bool = False,
 ) -> Any:
-    from backend.services.figure_contract import record_plan_figure_inheritance
-    from backend.services.plan_scope import (
-        PlanScopeValidationError,
-        validate_innovation_plan_scope,
-    )
+    from backend.models.plan_text import plan_body
+    from backend.services.plan_format import ensure_plan_writable
+    from backend.services.plan_versions import cohort_declaration_for_plan
 
+    # ensure_plan_writable rejects every structured/read-only session, so only
+    # the canonical text-plan path below is executable.
+    ensure_plan_writable(state)
     if plan is None:
         raise PlanPreparationError("no plan to approve")
-    try:
-        validate_innovation_plan_scope(
-            state, plan, allow_legacy_approved=allow_legacy_approved,
+    if not plan_body(plan):
+        raise PlanPreparationError("the text plan body is empty")
+    declaration = cohort_declaration_for_plan(state, plan)
+    if declaration is None and not isinstance(
+        getattr(plan, "cohort_declaration_draft", None), dict,
+    ):
+        raise PlanPreparationError(
+            "the plan version has no cohort declaration"
         )
-    except PlanScopeValidationError as exc:
-        raise PlanPreparationError(str(exc)[:1200]) from exc
 
     from backend.workflow.direction_coverage import (
         current_lineage_id,
@@ -53,5 +67,135 @@ def prepare_plan_approval(
     state.bioinformatics_settlement_attempt_ids.setdefault(
         plan.bioinformatics_settlement_scope_id, []
     )
-    record_plan_figure_inheritance(state, plan)
     return plan
+
+
+def complete_text_plan_approval(
+    state: Any,
+    plan: Any,
+    *,
+    actor: str,
+    decision_id: str,
+    mandate: Any,
+    planning_stage: str,
+    escalation_id: Optional[str] = None,
+) -> Any:
+    """Shared live/cold text approval after ``prepare_plan_approval``.
+
+    Validates the declaration and cohort trigger before any approval write,
+    installs a revision through the sole installer, accepts the declaration,
+    records the version/revision decision, creates the dispatch intent and
+    consumes a Stage 2 continuation exactly once.
+    """
+    from backend.models.plan_text import plan_body
+    from backend.services.cohort_design import (
+        accepted_declaration_baseline,
+        evaluate_plan_cohort_trigger,
+        validate_declaration,
+    )
+    from backend.services.plan_versions import (
+        PlanVersionError,
+        bind_cohort_declaration,
+        cohort_declaration_for_plan,
+        consume_stage2_planning_continuation,
+        install_revision,
+        plan_version_by_id,
+        record_approved_version,
+        record_revision_decision,
+    )
+    from backend.workflow.agent_nodes.bioinformatics_dispatch import _intent_for_plan
+
+    if str(getattr(state, "plan_format", "structured")) != "text":
+        return None
+    if plan is None or not plan_body(plan):
+        raise PlanPreparationError("the text plan body is empty")
+    approval_actor = actor if actor in {"user", "co_pi", "timer"} else "user"
+    declaration = cohort_declaration_for_plan(state, plan)
+    declaration_source = (
+        declaration
+        if declaration is not None
+        else getattr(plan, "cohort_declaration_draft", None)
+    )
+    try:
+        preview = (
+            declaration
+            if declaration is not None
+            else validate_declaration(state, plan, declaration_source)
+        )
+    except (PlanVersionError, ValueError, TypeError) as exc:
+        raise PlanPreparationError(str(exc)) from exc
+    baseline = accepted_declaration_baseline(
+        state,
+        stage=str(getattr(plan, "stage", "") or ""),
+        lineage_id=str(getattr(state, "restore_branch_id", None) or "main"),
+        mandate_version=int(getattr(mandate, "version", 0) or 0),
+    )
+    trigger = evaluate_plan_cohort_trigger(
+        state, plan, preview, baseline=baseline, mandate=mandate,
+    )
+    if trigger is not None and approval_actor != "user":
+        raise PlanCohortTriggerError(trigger)
+
+    previous = (
+        plan_version_by_id(state, getattr(plan, "revision_of", None))
+        if getattr(plan, "revision_of", None) else None
+    )
+    try:
+        if getattr(plan, "revision_of", None):
+            if previous is None:
+                raise PlanVersionError(
+                    "the revision predecessor is not an approved plan version"
+                )
+            current = getattr(state, "current_plan", None)
+            if current is plan:
+                state.current_plan = previous
+            elif current is not previous:
+                raise PlanVersionError(
+                    "the current plan is not the revision predecessor"
+                )
+            install_revision(state, plan)
+        else:
+            state.current_plan = plan
+        declaration = bind_cohort_declaration(
+            state,
+            plan,
+            declaration_source,
+            actor=approval_actor,
+            decision_id=decision_id,
+            escalation_id=escalation_id,
+            mandate=mandate,
+        )
+    except (PlanVersionError, ValueError, TypeError) as exc:
+        raise PlanPreparationError(str(exc)) from exc
+    plan.status = "approved"
+    plan.approved_by = approval_actor
+    if getattr(plan, "approved_at", None) is None:
+        from datetime import datetime
+
+        plan.approved_at = datetime.now()
+    state.current_plan = plan
+    record_approved_version(state, plan, previous=previous)
+    intent = _intent_for_plan(
+        state,
+        plan,
+        str(planning_stage or getattr(plan, "stage", "") or "full"),
+        mandate=mandate,
+    )
+    pending_review = state.round_loop.pending_execution_review
+    if getattr(plan, "revision_of", None) and pending_review is not None:
+        record_revision_decision(
+            state,
+            plan,
+            actor=approval_actor,
+            rationale=str(
+                (pending_review.review or {}).get("reasoning")
+                or "Execution-requested text plan revision approved."
+            ),
+            review_id=str(pending_review.review_id or ""),
+            dispatch_id=intent.dispatch_id,
+            mandate_version=int(getattr(mandate, "version", 0) or 0),
+        )
+        state.round_loop.pending_execution_review = None
+        state.round_loop.phase = "executing"
+    consume_stage2_planning_continuation(state, plan)
+    return intent

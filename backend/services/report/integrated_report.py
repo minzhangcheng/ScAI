@@ -136,6 +136,11 @@ def integrated_report_source_fingerprint(state: object, lineage_id: str) -> str:
             str(value(task, "status", "") or ""),
             str(value(task, "pi_report_note", "") or ""),
         ])
+    from backend.services.review_history import bounded_review_projection
+
+    reviews = bounded_review_projection(
+        state, lineage_id=target, limit=64,
+    )
 
     payload = {
         "lineage_id": target,
@@ -148,6 +153,7 @@ def integrated_report_source_fingerprint(state: object, lineage_id: str) -> str:
         "figure_revision_tasks": sorted(
             revision_notes, key=lambda item: str(item[0]),
         ),
+        "batch_reviews": reviews,
     }
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

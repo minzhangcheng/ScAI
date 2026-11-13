@@ -201,6 +201,10 @@ def __init__(
     # Event for blocking during plan review
     self._plan_review_event = asyncio.Event()
     self._plan_review_action = None  # "approve" | "skip" | dict with user modifications
+    # Batch-review answers are stored durably by the route; this event only
+    # wakes the node that is parked on the same escalation row.
+    self._batch_review_event = asyncio.Event()
+    self._batch_review_answer = None
 
     # Event for blocking during species input (inference or gene validation)
     self._species_event = asyncio.Event()

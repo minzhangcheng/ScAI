@@ -228,4 +228,44 @@ describe('Phase 1 live gate consumers', () => {
     expect(options.setShowPlanReviewDialog).toHaveBeenCalledWith(false)
   })
 
+  it('submits a ready batch question using dispatch/review identity without a gate protocol', async () => {
+    const base = makeSession()
+    const session = makeSession({ planFormat: 'text', gateProtocol: undefined,
+      escalations: [{ ...base.escalations![0], context: 'batch_review', gate: null,
+        dispatchId: 'dispatch-1', reviewId: 'review-1',
+        question: { text: 'Batch decision?', options: [{ label: 'Close this batch', action: { control_action: 'close_review', continuation: 'end_analysis' } }] } }],
+      batchReviewPublic: { ready: true, escalationId: 'row-1', dispatchId: 'dispatch-1', reviewId: 'review-1' } as any,
+    })
+    useAppStore.setState({ currentSession: session })
+    render(<AnalysisPanel />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Close this batch' }))
+    await waitFor(() => expect(sessionMocks.apiFetch).toHaveBeenCalledWith(
+      '/session/session-1/escalations/row-1/answer', expect.objectContaining({
+        method: 'POST', body: JSON.stringify({ action: { control_action: 'close_review', continuation: 'end_analysis' } }),
+      }),
+    ))
+    await waitFor(() => expect(useAppStore.getState().currentSession?.batchReviewPublic?.ready).toBe(false))
+    expect(useAppStore.getState().currentSession?.escalations?.[0].status).toBe('answered')
+    expect(screen.queryByRole('button', { name: 'Close this batch' })).not.toBeInTheDocument()
+  })
+
+  it('routes native plan approval to the current plan_revision question', async () => {
+    const base = makeSession()
+    const session = makeSession({ status: 'waiting_plan_review', planFormat: 'text',
+      gateProtocol: { ...base.gateProtocol!, gate: 'plan_revision', instanceId: 'revision-gate' },
+      escalations: [{ ...base.escalations![0], id: 'revision-row', gate: 'plan_revision', gateInstanceId: 'revision-gate' }],
+    })
+    useAppStore.setState({ currentSession: session })
+    const options = { currentSession: session, wsConnected: true, wsConnect: null,
+      setShowAnnotationDialog: vi.fn(), setShowPlanReviewDialog: vi.fn(),
+      setShowExplorationDialog: vi.fn(), setShowIntegrationGateDialog: vi.fn(),
+      setIntegrationGateData: vi.fn(), setIsSupplementaryRunning: vi.fn(),
+      roundSupplementaryPendingRef: { current: false },
+    }
+    const { result } = renderHook(() => useAnalysisPanelGateActions(options))
+    await act(async () => { await result.current.handlePlanApprove() })
+    expect(sessionMocks.apiFetch).toHaveBeenCalledWith('/session/session-1/escalations/revision-row/answer',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ action: { action: 'approve' } }) }))
+  })
+
 })

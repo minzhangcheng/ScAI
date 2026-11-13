@@ -77,13 +77,17 @@ def round_artifact_catalog(state):
 
 
 def _chapter_plan_context(plan):
-    return plan.model_dump(mode="json", include={
+    data = plan.model_dump(mode="json", include={
         "id": True, "round_number": True, "stage": True, "overview": True,
+        "body": True, "change_explanation": True, "approved_by": True,
+        "cohort_declaration_id": True,
         "steps": {"__all__": {
             "id", "title", "method", "input", "expected_output",
             "rationale", "depends_on", "status",
         }},
     })
+    data["plan_format"] = "text" if str(data.get("body") or "").strip() else "structured"
+    return data
 
 
 def _chapter_analysis_context(state, catalog):
@@ -95,7 +99,8 @@ def _chapter_analysis_context(state, catalog):
     artifacts = []
     for record in records:
         item = record.model_dump(mode="json", include={
-            "id", "plan_id", "plan_step_id", "plan_step_ids", "purpose", "report_role",
+            "id", "plan_id", "dispatch_id", "plan_step_id", "plan_step_ids",
+            "purpose", "report_role",
             "source_execution_id", "producer_run_kind", "source_execution_run_kind",
             "logical_figure_id", "revision_of_id", "supersedes_id",
             "figure_followup_task_id", "round_number",
@@ -111,7 +116,7 @@ def _chapter_analysis_context(state, catalog):
     execution_ids = {record.source_execution_id for record in records
                      if record.source_execution_id}
     executions = [execution.model_dump(mode="json", include={
-        "id", "plan_id", "plan_step_ids", "plan_binding_status",
+        "id", "plan_id", "dispatch_id", "plan_step_ids", "plan_binding_status",
         "execution_purpose", "execution_status", "round_number",
     }) for execution in state.code_history if execution.id in execution_ids]
     plan = state.current_plan
@@ -138,6 +143,16 @@ def _chapter_analysis_context(state, catalog):
             **_chapter_plan_context(historical), "context_source": "plan_dialogue_history",
         })
         missing_plan_ids.remove(historical.id)
+    for historical in reversed(getattr(state, "plan_versions", None) or []):
+        if historical.id not in missing_plan_ids:
+            continue
+        if historical.round_number not in (0, state.current_round):
+            continue
+        historical_plans.append({
+            **_chapter_plan_context(historical),
+            "context_source": "plan_versions",
+        })
+        missing_plan_ids.remove(historical.id)
     # Accepted foundations survive later planning dialogues. They retain only
     # completed steps, not the full plan or its dependency graph.
     for inventory in reversed(state.accepted_foundation_inventories):
@@ -159,7 +174,10 @@ def _chapter_analysis_context(state, catalog):
     return {"current_plan": plan_context, "artifacts": artifacts,
             "historical_plans": historical_plans,
             "missing_plan_ids": sorted(missing_plan_ids),
-            "source_executions": executions}
+            "source_executions": executions,
+            "batches": state.batch_summaries(
+                round_number=int(state.current_round or 0),
+            )}
 
 
 def chapter_prompt(catalog, *, state=None):
@@ -187,6 +205,9 @@ Use execution records and reported findings to distinguish performed, partial, a
 work; disclose missing methods or parameters instead of inventing them. Refer to
 retained execution records for reproducibility without dumping code or tool logs.
 Plan step IDs are local to their plan_id; never equate steps across different plans.
+Batches lists the round's execution dispatches with plan version, result status,
+PI review action/continuation, and additional-cycle use. Use it to disclose
+multiple batches and revisions; a plan version is not evidence of completion.
 Match each artifact to current_plan or historical_plans by exact plan_id. Historical
 contexts may be partial; respect their context_limitations. For missing_plan_ids,
 state that step details are unavailable rather than borrowing another plan's steps.

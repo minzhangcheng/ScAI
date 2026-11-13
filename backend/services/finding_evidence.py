@@ -1,0 +1,111 @@
+"""Technical finding-to-receipt linkage; scientific support remains co-PI-owned."""
+from __future__ import annotations
+
+from typing import Any
+
+
+def is_successful_finding_receipt(execution: Any) -> bool:
+    return bool(
+        execution is not None
+        and getattr(execution, "id", None)
+        and getattr(execution, "evidence_schema_version", None) == 2
+        and getattr(execution, "execution_status", None) == "succeeded"
+        and str(getattr(execution, "code", "") or "").strip()
+        and not getattr(execution, "error", None)
+        and getattr(execution, "evidence_eligible", True)
+    )
+
+
+def finding_receipt_matches(record: dict, execution: Any) -> bool:
+    if not is_successful_finding_receipt(execution):
+        return False
+    if int(record.get("round_number") or 0) != int(
+        getattr(execution, "round_number", 0) or 0
+    ):
+        return False
+    if str(record.get("lineage_id") or "main") != str(
+        getattr(execution, "lineage_id", None) or "main"
+    ):
+        return False
+    if str(record.get("plan_id") or "") != str(
+        getattr(execution, "plan_id", None) or ""
+    ):
+        return False
+    for field in ("analysis_generation", "cohort_generation"):
+        if record.get(field) and int(record[field]) != int(
+            getattr(execution, field, 0) or 0
+        ):
+            return False
+    if record.get("cohort_digest") and str(record["cohort_digest"]) != str(
+        getattr(execution, "cohort_digest", None) or ""
+    ):
+        return False
+    preparation = record.get("adata_source_preparation_id")
+    return not preparation or str(preparation) == str(
+        getattr(execution, "adata_source_preparation_id", None) or ""
+    )
+
+
+def bind_finding_evidence(record: dict, receipts: dict[str, Any]) -> dict:
+    bound = dict(record)
+    claimed = {
+        str(value) for value in (
+            record.get("claimed_evidence_execution_ids")
+            or record.get("candidate_evidence_execution_ids")
+            or record.get("evidence_execution_ids")
+            or []
+        ) if str(value)
+    }
+    valid = sorted(
+        execution_id for execution_id in claimed
+        if finding_receipt_matches(record, receipts.get(execution_id))
+    )
+    bound["evidence_execution_ids"] = valid
+    bound["evidence_status"] = (
+        "verified" if claimed and claimed == set(valid) else "unverified"
+    )
+    # Technical linkage never upgrades scientific/semantic status.  A model or
+    # historical reader may have written another value; the host owns this one.
+    bound["semantic_status"] = "unverified"
+    return bound
+
+
+def finding_evidence_summary(records: list[dict]) -> tuple[bool, list[str]]:
+    verified = bool(records) and all(
+        record.get("evidence_status") == "verified"
+        and bool(record.get("evidence_execution_ids"))
+        for record in records
+    )
+    execution_ids = sorted({
+        str(value) for record in records
+        for value in record.get("evidence_execution_ids") or [] if str(value)
+    })
+    return verified, execution_ids
+
+
+def bind_result_finding_evidence(state: Any, result: dict) -> None:
+    records = [
+        record for record in result.get("finding_records") or []
+        if isinstance(record, dict)
+    ]
+    if not records:
+        return
+    receipts = {execution.id: execution for execution in state.code_history}
+    bound = [bind_finding_evidence(record, receipts) for record in records]
+    result["finding_records"] = bound
+    result["evidence_verified"], result["evidence_execution_ids"] = (
+        finding_evidence_summary(bound)
+    )
+    by_id = {record["id"]: record for record in bound if record.get("id")}
+    for step in state.analysis_log:
+        if step.step_type != "report_findings":
+            continue
+        stored = step.finding_records or []
+        if not any(record.get("id") in by_id for record in stored):
+            continue
+        step.finding_records = [
+            dict(by_id.get(record.get("id"), record)) for record in stored
+        ]
+        _, step.evidence_execution_ids = finding_evidence_summary(
+            step.finding_records
+        )

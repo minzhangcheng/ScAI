@@ -48,6 +48,172 @@ class IntegrationMixin:
             by_identity[result.result_identity_key] = result
         return list(by_identity.values())
 
+    async def _ask_integration_readiness(
+        self, state, analysis_state, readiness, directions_with_results,
+    ) -> str:
+        """Park missing integration inputs at the existing gate protocol."""
+        import asyncio
+        import uuid
+
+        from ..models.schemas import TaskStatus
+        from ..models.schema_parts.escalations import EscalationRequest
+        from ..models.schema_parts.gate_decisions import (
+            EscalationOption, EscalationQuestion,
+        )
+        from ..services.escalations import (
+            enqueue_escalation, record_resolution,
+        )
+        from ..services.gate_decisions import (
+            begin_gate_context, bind_gate_mandate, effective_gate_mandate,
+            gate_context, mark_gate_protocol_ready,
+        )
+
+        existing_context = gate_context(analysis_state, "integration")
+        context = (
+            existing_context
+            if existing_context.get("integration_readiness")
+            else begin_gate_context(
+                analysis_state, "integration",
+                round_number=analysis_state.current_round,
+                stage=str(getattr(analysis_state.analysis_phase, "value", "") or ""),
+            )
+        )
+        bind_gate_mandate(analysis_state, "integration")
+        mandate = effective_gate_mandate(analysis_state, "integration")
+        available = bool(
+            (readiness.prepared or {}).get("available")
+            if isinstance(readiness.prepared, dict) else False
+        )
+        options = [EscalationOption(
+            label="Retry the integration input check",
+            description="Recheck persisted direction results without a model call or cycle.",
+            action={"action": "retry_integration_readiness"},
+        )]
+        if available:
+            options.append(EscalationOption(
+                label="Integrate available results with a disclosed missing scope",
+                description=(
+                    "Limits integration to the persisted results listed in the "
+                    "question and records every missing required direction."
+                ),
+                action={"action": "integrate_available"},
+            ))
+        options.append(EscalationOption(
+            label="Stop and report stored results",
+            description="Do not create an integration result or narrow scope silently.",
+            action={"action": "stop_integration"},
+        ))
+        context_extra = {
+            "subcontext": "integration_readiness",
+            "missing": list(readiness.missing),
+            "input_fingerprint": readiness.fingerprint,
+            "available": list(readiness.prepared.get("available") or [])
+            if isinstance(readiness.prepared, dict) else [],
+            "required": list(readiness.prepared.get("required") or [])
+            if isinstance(readiness.prepared, dict) else [],
+        }
+        row = next(
+            (
+                item for item in analysis_state.escalations
+                if item.context == "gate"
+                and item.gate == "integration"
+                and item.gate_instance_id == context.get("instance_id")
+                and (item.result_summary or {}).get("subcontext")
+                == "integration_readiness"
+                and item.status in {"open", "queued"}
+                and item.resolution_phase != "consumed"
+            ),
+            None,
+        )
+        if row is not None and str(
+            (row.result_summary or {}).get("input_fingerprint") or ""
+        ) != str(readiness.fingerprint):
+            # The input scope changed while parked. Retire the stale question;
+            # a new durable question revision is required for the new facts.
+            row.status = "withdrawn"
+            row = None
+        if row is None:
+            row = EscalationRequest(
+                id=uuid.uuid4().hex,
+                context="gate",
+                gate="integration",
+                gate_instance_id=context.get("instance_id"),
+                round_number=analysis_state.current_round,
+                stage=str(getattr(analysis_state.analysis_phase, "value", "") or ""),
+                question=EscalationQuestion(
+                    text=(
+                        "Integration inputs are incomplete for the directions "
+                        "this cycle must draw on. Choose how to proceed."
+                    ),
+                    options=options,
+                    recommended=None,
+                    why_asking=(
+                        "Missing persisted direction results: "
+                        + ", ".join(list(readiness.missing)[:12])
+                    )[:2000],
+                    impact_if_wrong=(
+                        "Integrating a subset narrows the study scope; retry does "
+                        "not spend a cycle; stop reports only stored work."
+                    ),
+                ),
+                hard_trigger="execution_readiness",
+                category="hard",
+                mode=mandate.autonomy,
+                mandate_version=int(mandate.version),
+                mandate_snapshot=mandate.model_copy(deep=True),
+                result_summary={**context_extra, "phase": "published"},
+            )
+            enqueue_escalation(analysis_state, row)
+        context["integration_readiness"] = True
+        context["protocol_ready"] = False
+        mark_gate_protocol_ready(
+            analysis_state, "integration", ready=False,
+            escalation_id=row.id,
+            instance_id=context.get("instance_id"),
+        )
+        self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+        await self._send_state_sync(
+            analysis_state, "integration_readiness", raise_on_save_error=True,
+        )
+        # Acknowledge-before-ready: one persisted publication, then the
+        # in-memory ready projection at the same state version.
+        mark_gate_protocol_ready(
+            analysis_state, "integration", ready=True,
+            escalation_id=row.id,
+            instance_id=context.get("instance_id"),
+        )
+        await self._send_state_sync(
+            analysis_state, "gate_protocol_ready", persist=False,
+        )
+        while row.status == "open" and not analysis_state.round_loop.user_summary_requested:
+            event = getattr(self, "_batch_review_event", None)
+            if event is None:
+                break
+            try:
+                await asyncio.wait_for(event.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            event.clear()
+            answer = getattr(self, "_batch_review_answer", None)
+            if isinstance(answer, dict) and str(answer.get("escalation_id") or "") == row.id:
+                self._batch_review_answer = None
+        if analysis_state.round_loop.user_summary_requested or row.status == "withdrawn":
+            record_resolution(row, "consumed", row.result_summary or {})
+            return "stop"
+        action = str((row.answer or {}).get("action") or "")
+        if action not in {
+            "retry_integration_readiness", "integrate_available", "stop_integration",
+        }:
+            action = "stop_integration"
+        record_resolution(row, "consumed", row.result_summary or {})
+        mark_gate_protocol_ready(analysis_state, "integration", ready=False)
+        self._set_status(analysis_state, TaskStatus.RUNNING)
+        if action == "retry_integration_readiness":
+            return "retry"
+        if action == "integrate_available":
+            return "integrate_available"
+        return "stop"
+
     @with_retry("integration_synthesis")
     async def _integration_synthesis(self, state: WorkflowState) -> WorkflowState:
         """Integration round: cross-direction synthesis + new-direction gate.
@@ -70,6 +236,40 @@ class IntegrationMixin:
             _integration_inputs_are_partial,
         )
         directions_with_results = _build_directions_with_results_for_correlation(analysis_state)
+        from ..services.execution_readiness import assess_integration_readiness
+
+        while True:
+            readiness = assess_integration_readiness(
+                analysis_state, directions_with_results,
+            )
+            if readiness.ready:
+                break
+            answer = await self._ask_integration_readiness(
+                state, analysis_state, readiness, directions_with_results,
+            )
+            if answer == "retry":
+                continue
+            if answer == "integrate_available":
+                waivers = set(
+                    (getattr(analysis_state, "sandbox_state", None) or {}).get(
+                        "integration_scope_waivers", []
+                    ) or []
+                )
+                waivers.update(readiness.missing)
+                sandbox_state = dict(analysis_state.sandbox_state or {})
+                sandbox_state["integration_scope_waivers"] = sorted(waivers)
+                analysis_state.sandbox_state = sandbox_state
+                break
+            # Stop: report stored results without creating an integration
+            # RoundResult or drawing on a narrowed scope.
+            analysis_state.final_report_requested = True
+            analysis_state.status = TaskStatus.RUNNING
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "integration_next": "stop",
+                "should_continue": False,
+            }
         source_inputs_partial = _integration_inputs_are_partial(directions_with_results)
         integration_report = await self.pi_agent.analyze_direction_correlations(
             analysis_state, directions_with_results

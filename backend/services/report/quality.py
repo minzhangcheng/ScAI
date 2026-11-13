@@ -193,6 +193,99 @@ def _review_disclosures(state: Any) -> tuple[List[Dict[str, Any]], List[str], Li
     reviews: List[Dict[str, Any]] = []
     blocking: List[str] = []
     cautions: List[str] = []
+    from backend.services.review_history import (
+        iter_review_history, reports_visible_action, unified_review_is_superseded,
+    )
+    history = iter_review_history(state)
+    unified = [
+        record for record in history
+        if str(record.get("_source") or "") == "batch_reviews"
+        or record.get("unified_review")
+    ]
+    if unified:
+        for record in unified:
+            bucket = reports_visible_action(record)
+            superseded = unified_review_is_superseded(history, record)
+            if bucket == "request" and superseded:
+                bucket = "superseded"
+            status = str(record.get("review_status") or "completed").lower()
+            unavailable_buckets = {
+                "unavailable_user_stop", "unavailable_runtime",
+                "unavailable_dispatch_persistence", "technical_failure",
+            }
+            review_status = (
+                "failed" if bucket in unavailable_buckets else "completed"
+            )
+            reviews.append({
+                "id": str(record.get("id") or record.get("review_id") or ""),
+                "review_attempt_id": str(
+                    record.get("review_attempt_id") or record.get("id") or ""
+                ),
+                "round_number": _integer(record.get("round_number", 0)),
+                "dispatch_id": str(record.get("dispatch_id") or ""),
+                "plan_id": str(record.get("plan_id") or ""),
+                "actor": str(record.get("actor") or "co_pi"),
+                "control_action": str(
+                    record.get("control_action") or ""
+                ),
+                "continuation": record.get("continuation"),
+                "disclosure": bucket,
+                "superseded": superseded,
+                "lineage_id": str(record.get("lineage_id") or "main"),
+                "review_status": review_status,
+                "origin": str(
+                    record.get("origin")
+                    or ("user" if record.get("actor") == "user" else "co_pi")
+                ),
+                "review_reason": str(
+                    record.get("reasoning")
+                    or record.get("review_reason")
+                    or ""
+                )[:2000],
+                "final_gap_status": (
+                    "unavailable" if review_status == "failed"
+                    else "superseded" if superseded else "resolved"
+                ),
+                "plan_audit": {},
+                "supplementary_execution": {},
+                "assessment": {
+                    "verdict": "not_assessed",
+                    "summary": "",
+                    "resolved_gaps": [],
+                    "remaining_gaps": [],
+                },
+            })
+            if review_status == "failed":
+                if bucket == "unavailable_user_stop":
+                    cautions.append(
+                        "A batch review was unavailable because the user stopped "
+                        "the analysis; it was not PI acceptance."
+                    )
+                elif bucket == "unavailable_runtime":
+                    cautions.append(
+                        "A batch review was unavailable after a runtime-less import; "
+                        "its stored results remain readable."
+                    )
+                elif bucket == "unavailable_dispatch_persistence":
+                    cautions.append(
+                        "A batch dispatch was refused because its charge could not "
+                        "be persisted."
+                    )
+                else:
+                    cautions.append(
+                        "A batch review ended in a technical failure; no PI "
+                        "acceptance is claimed."
+                    )
+            elif bucket == "superseded":
+                cautions.append(
+                    "A requested batch change was superseded by a later review."
+                )
+            elif bucket == "request":
+                cautions.append(
+                    "A requested batch change remains unresolved in the retained "
+                    "round history."
+                )
+
     for index, raw in enumerate(_value(state, "post_execution_reviews", []) or []):
         if not isinstance(raw, dict):
             reviews.append({

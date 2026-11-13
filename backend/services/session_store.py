@@ -508,6 +508,38 @@ async def _get_cached_session(session_id: str) -> Optional[AnalysisState]:
         return cached
 
 
+def _session_owner_identity_sync(session_id: str) -> Optional[str]:
+    """Read only the durable owner identity; never sanitize or persist."""
+    from backend.services.session_lifecycle import read_lifecycle_record
+
+    try:
+        record = read_lifecycle_record(session_id)
+        if record and str(record.get("owner_id") or "").strip():
+            return str(record["owner_id"])
+    except Exception:
+        pass
+    cached = sessions.get(session_id)
+    if cached is not None:
+        return str(getattr(cached, "user_id", "") or "") or None
+    try:
+        session_file = resolve_session_metadata_path(session_id)
+        if not session_file or not session_file.exists():
+            return None
+        with open(session_file, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        return str(payload.get("user_id") or "") or None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+async def load_session_owner_identity(session_id: str) -> Optional[str]:
+    """Pure ownership preflight for routes that load before checking auth."""
+    validate_session_id(session_id)
+    from backend.utils.asyncio_tasks import run_in_owned_thread
+
+    return await run_in_owned_thread(_session_owner_identity_sync, session_id)
+
+
 async def ensure_session_loaded_for_read(
     session_id: str,
 ) -> Optional[AnalysisState]:
@@ -677,8 +709,12 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
     if cached is not None:
         await _recover_publication_transactions_on_load(session_id, cached)
         from backend.services.legacy_state_sanitizer import sanitize_legacy_state
+        from backend.services.escalations import republish_batch_review_readiness
+        from backend.services.gate_decisions import republish_integration_readiness
 
         _sanitized = sanitize_legacy_state(cached, workflow_active=False)
+        republish_batch_review_readiness(cached)
+        republish_integration_readiness(cached)
         if _sanitized:
             await _persist_recovery_marker(session_id, cached)
             # The initial lifecycle check preceded the cache read and any
@@ -743,8 +779,12 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
 
     # Clear the blockers the retired snapshot subsystem left behind. Spec 4.6.
     from backend.services.legacy_state_sanitizer import sanitize_legacy_state
+    from backend.services.escalations import republish_batch_review_readiness
+    from backend.services.gate_decisions import republish_integration_readiness
 
     _sanitized = sanitize_legacy_state(state, workflow_active=False)
+    republish_batch_review_readiness(state)
+    republish_integration_readiness(state)
     _continuation_changed = _reconcile_checkpoint_continuation_state(state)
     if _sanitized or _continuation_changed:
         await _persist_recovery_marker(session_id, state)

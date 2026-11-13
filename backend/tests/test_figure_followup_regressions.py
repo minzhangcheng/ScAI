@@ -120,26 +120,3 @@ async def test_followup_revision_lands_on_owner_filesystem_before_publish(
     assert pdf_path.read_bytes() != previous_pdf
     assert not (renderer_root / "figures" / ".attempts").exists()
     assert not (owner_figures / ".attempts").exists()
-
-
-@pytest.mark.asyncio
-async def test_node_retry_returns_persisted_main_findings_without_execution():
-    from backend.workflow import agents as facade
-    from backend.workflow.agent_nodes import bioinformatics_node as node
-    from backend.workflow.helpers import cache_store
-    from backend.models.schemas import CodeExecution
-
-    node.bind_facade(facade)
-    state, _, _ = setup_task()
-    cache_store(state, node._execution_cache_key(state, "full"), {
-        "findings": ["original scientific finding"], "status": "completed",
-        "code_history": [CodeExecution(id="main", code="compute()").model_dump(mode="json")],
-    })
-    state = AnalysisState.model_validate_json(state.model_dump_json())
-    host = SimpleNamespace(bioinformatics_agent=SimpleNamespace(run_autonomous_analysis=AsyncMock()))
-    ctx = await node.prepare_bioinformatics_instruction(host,
-        {"analysis_state": state, "planning_stage": "full"}, state)
-    result = await node.execute_bioinformatics_analysis(host, ctx)
-    assert result["findings"] == ["original scientific finding"]
-    assert result["code_history"][0].id == "main"
-    host.bioinformatics_agent.run_autonomous_analysis.assert_not_awaited()

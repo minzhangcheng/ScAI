@@ -48,7 +48,6 @@ from .initialize import InitializeMixin
 from .graph import GraphMixin
 from .reporting import ReportingMixin
 from .integration import IntegrationMixin
-from .post_execution import PostExecutionReviewMixin
 
 from .restore_entry import build_restore_entry_plan
 
@@ -102,7 +101,7 @@ from .core_parts import interventions as core_interventions
 from .core_parts import shutdown as core_shutdown
 from .core_parts import supplementary as core_supplementary
 
-class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, CallbacksMixin, AnnotationMixin, PlanningMixin, AgentNodesMixin, PostExecutionReviewMixin, SynthesisMixin, InitializeMixin, GraphMixin, ReportingMixin, IntegrationMixin):
+class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, CallbacksMixin, AnnotationMixin, PlanningMixin, AgentNodesMixin, SynthesisMixin, InitializeMixin, GraphMixin, ReportingMixin, IntegrationMixin):
     """
     Multi-agent workflow for single-cell analysis using LangGraph
     """
@@ -183,6 +182,10 @@ class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, Cal
     def signal_plan_review(self, action: str, user_input: Optional[str]=None) -> bool:
         core_interventions.bind_facade(sys.modules[__name__])
         return core_interventions.signal_plan_review(self, action, user_input)
+
+    def signal_batch_review_answer(self, escalation_id: str) -> bool:
+        core_interventions.bind_facade(sys.modules[__name__])
+        return core_interventions.signal_batch_review_answer(self, escalation_id)
 
     def signal_species_input(self, user_input: str) -> bool:
         core_interventions.bind_facade(sys.modules[__name__])

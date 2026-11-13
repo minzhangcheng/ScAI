@@ -42,6 +42,8 @@ class WorkflowState(TypedDict, total=False):
     plan_revision_needed: bool  # True when mid-execution revision is triggered
     plan_revision_context: Optional[Dict[str, Any]]  # Context for mid-execution revision
     plan_revision_resume: bool  # True when mid-execution revision is approved, route back to bioinfo
+    plan_revision_gate: bool  # revision decision uses the plan_revision gate identity
+    plan_revision_gate_instance_id: Optional[str]
     # Report validation fields
     report_blocked: bool
     # Integration loop routing (set by _integration_synthesis, read by _after_integration)
@@ -68,6 +70,12 @@ class WorkflowState(TypedDict, total=False):
     # False in its own state update. It must never be part of a persisted
     # continuation capsule.
     _preserve_round_on_initialize: bool
+    # One-shot restart route to the durable Stage 1 round-stop gate.
+    _resume_round_gate: bool
+    # One-shot restart route to any other durable loop owner (pending review,
+    # revised intent, continuation, active dispatch, or report-only stop).
+    _resume_loop_target: Optional[str]
+    resume_stage2_same_round: bool
 
 
 def make_initial_workflow_state(analysis_state: AnalysisState, current_round: int = 0) -> "WorkflowState":

@@ -66,6 +66,7 @@ async def test_pair_start_restores_progress_before_publication_and_graph_resume(
     }))
     runtime_apply._live_pkl(sid).write_bytes(b"committed")
     old = AnalysisState(
+        plan_format="text",
         id=sid, user_id="u1", current_round=1,
         current_plan=AnalysisPlan(id="paired-plan", phase="exploration"),
         runtime_persistence=record,
@@ -140,7 +141,7 @@ async def test_rerun_quiesces_existing_workflow_before_retiring_checkpoint(monke
     checkpoint = states / "checkpoints.sqlite"
     checkpoint.write_bytes(b"checkpoint owned by paused workflow")
     _live_pkl(sid).write_bytes(b"runtime")
-    state = AnalysisState(id=sid, user_id="u1", current_round=2,
+    state = AnalysisState(plan_format="text", id=sid, user_id="u1", current_round=2,
                           status="completed" if completed else "paused",
                           runtime_restore_status="unavailable")
     async def close(**kwargs):
@@ -168,7 +169,7 @@ def _live_paused_owner(monkeypatch, status="paused"):
     from backend.models.schemas import AnalysisState
     from backend.state import sessions, workflows
     sid = str(uuid.uuid4())
-    state = AnalysisState(id=sid, user_id="u1", current_round=2, status=status,
+    state = AnalysisState(plan_format="text", id=sid, user_id="u1", current_round=2, status=status,
                           runtime_persistence={"current_revision": 2, "saved_revision": 1,
                                                "last_attempt_status": "failed",
                                                "committed_revision": 1,
@@ -220,9 +221,9 @@ async def test_unavailable_cached_runtime_requires_authorized_recompute(authoriz
     from backend.services.runtime_recompute import RuntimeUnavailable
 
     session_id = f"identity-probe-{uuid.uuid4().hex[:8]}"
-    cached = AnalysisState(id=session_id, user_id="u")
+    cached = AnalysisState(plan_format="text", id=session_id, user_id="u")
     cached.runtime_restore_status = "unavailable"
-    graph_state = AnalysisState(id=session_id, user_id="u")
+    graph_state = AnalysisState(plan_format="text", id=session_id, user_id="u")
     graph_state.runtime_recompute_pending = authorized
     assert graph_state is not cached
     assert graph_state.runtime_restore_status == "complete"

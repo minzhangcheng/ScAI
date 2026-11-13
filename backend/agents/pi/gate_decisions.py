@@ -63,6 +63,10 @@ _USER_OPTION_SCHEMA = {
 }
 
 
+_ACTION_SCHEMA["plan_revision"] = _ACTION_SCHEMA["plan_review"]
+_USER_OPTION_SCHEMA["plan_revision"] = _USER_OPTION_SCHEMA["plan_review"]
+
+
 class GateDecisionMixin:
     async def _gate_policy_decision(
         self,
@@ -143,19 +147,34 @@ Return JSON only:
         *,
         gate_context: Optional[Dict[str, Any]] = None,
     ) -> Optional[GateDecision]:
+        from ...models.plan_text import plan_body
         from ...utils.formatting import render_plan_steps
 
         history = list(getattr(state, "plan_dialogue_history", None) or [])[-3:]
-        evidence = "\n".join([
-            f"Plan id: {getattr(plan, 'id', '')}",
-            f"Stage: {getattr(plan, 'stage', '')}",
-            f"Overview: {str(getattr(plan, 'overview', ''))[:1500]}",
-            f"Steps:\n{render_plan_steps(getattr(plan, 'steps', []), budget=12000)}",
-            "Recent dialogue: "
-            + json.dumps(history, ensure_ascii=False, sort_keys=True)[:5000],
-        ])
+        body = plan_body(plan)
+        if body:
+            # Text plans are reviewed as the complete document; their empty
+            # steps list is not the plan and must never be shown as "(none)".
+            evidence = "\n".join([
+                f"Plan id: {getattr(plan, 'id', '')}",
+                f"Stage: {getattr(plan, 'stage', '')}",
+                "Complete plan document:\n"
+                + str(body)[:24000],
+                "Recent dialogue: "
+                + json.dumps(history, ensure_ascii=False, sort_keys=True)[:5000],
+            ])
+        else:
+            evidence = "\n".join([
+                f"Plan id: {getattr(plan, 'id', '')}",
+                f"Stage: {getattr(plan, 'stage', '')}",
+                f"Overview: {str(getattr(plan, 'overview', ''))[:1500]}",
+                f"Steps:\n{render_plan_steps(getattr(plan, 'steps', []), budget=12000)}",
+                "Recent dialogue: "
+                + json.dumps(history, ensure_ascii=False, sort_keys=True)[:5000],
+            ])
+        gate = "plan_revision" if (gate_context or {}).get("gate") == "plan_revision" else "plan_review"
         return await self._gate_policy_decision(
-            state, "plan_review", evidence, gate_context=gate_context,
+            state, gate, evidence, gate_context=gate_context,
         )
 
     async def gate_annotation_decision(

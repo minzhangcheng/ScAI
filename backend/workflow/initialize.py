@@ -22,6 +22,49 @@ class InitializeMixin:
     async def _initialize_round(self, state: WorkflowState) -> WorkflowState:
         """Initialize a new analysis round, processing any pending user input"""
         analysis_state = state["analysis_state"]
+        from .loop_state import loop_entry_target, resolve_loop_entry
+        from ..services.loop_recovery import hydrate_continuation_channels
+
+        hydrate_continuation_channels(analysis_state, state)
+        loop_entry = resolve_loop_entry(analysis_state, state)
+        if loop_entry.round_stop_recommendation is not None:
+            logger.info(
+                "[%s] Restart at the durable round-stop recommendation; "
+                "preserving round %s and routing to the existing round gate",
+                self.session_id,
+                analysis_state.current_round,
+            )
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "_preserve_round_on_initialize": False,
+                "_resume_round_gate": True,
+                "current_round": analysis_state.current_round,
+                "should_continue": True,
+                "human_stop_requested": False,
+            }
+        loop_target = loop_entry_target(loop_entry)
+        if loop_target is not None:
+            # A durable loop owner survives restarts: keep the round, plan,
+            # charges and cache, then route to the exact real owner instead of
+            # incrementing the round or starting a fresh planning dialogue.
+            summary_stop = loop_target == "generate_final_report"
+            logger.info(
+                "[%s] Resuming durable loop phase=%s target=%s (round=%s)",
+                self.session_id,
+                loop_entry.phase,
+                loop_target,
+                analysis_state.current_round,
+            )
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "_preserve_round_on_initialize": False,
+                "_resume_loop_target": loop_target,
+                "current_round": analysis_state.current_round,
+                "should_continue": not summary_stop,
+                "human_stop_requested": summary_stop,
+            }
         # Only an explicit Start on an idle/manual restore preserves the round
         # captured by the snapshot. Durable restore origin (`last_restored_*`)
         # is lineage, never round arithmetic: a semantic direction action that

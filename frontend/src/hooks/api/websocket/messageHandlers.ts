@@ -1,7 +1,7 @@
 import { transformRawMessage } from '../../../utils/messageTransform'
 import { useAppStore, Message, Session, AgentType, RoundResult } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
-import { transformRoundResults, transformEscalation, transformGateDecisionRecord, transformGateProtocol } from '../../../utils/transformLoadResponse'
+import { transformRoundResults, transformEscalation, transformGateDecisionRecord, transformGateProtocol, transformBatchSummary, transformRoundLoopPublic, transformBatchReviewPublic } from '../../../utils/transformLoadResponse'
 import { devLog } from '../../../utils/logger'
 import { resultIdentityKey } from '../../../utils/roundKey'
 import type { ChatMessage } from '../../../types'
@@ -208,6 +208,97 @@ function handleStateSync(data: any, context: MessageHandlerContext): void {
           ? existing.map(item => item.id === row.id ? row : item)
           : [...existing, row]
       }
+    }
+    if (syncContent.plan_read_only !== undefined) {
+      sessionUpdate.planReadOnly = Boolean(syncContent.plan_read_only)
+    }
+    if (syncContent.plan_format) {
+      sessionUpdate.planFormat = syncContent.plan_format === 'text' ? 'text' : 'structured'
+    }
+    if (syncContent.round_loop_public) {
+      sessionUpdate.roundLoopPublic = transformRoundLoopPublic(syncContent.round_loop_public)
+    }
+    if (Array.isArray(syncContent.batch_summaries)) {
+      sessionUpdate.batchSummaries = syncContent.batch_summaries.map(transformBatchSummary)
+    }
+    if (syncContent.batch_review_public !== undefined) {
+      sessionUpdate.batchReviewPublic = transformBatchReviewPublic(
+        syncContent.batch_review_public,
+      )
+    }
+    if (Array.isArray(syncContent.plan_versions)) {
+      const current = useAppStore.getState().currentSession
+      sessionUpdate.planVersions = (syncContent.plan_versions as Record<string, unknown>[]).map((value) => ({
+        id: String(value.id ?? ''),
+        status: String(value.status ?? ''),
+        stage: String(value.stage ?? ''),
+        approvedBy: (value.approved_by as string | null | undefined) ?? null,
+        revisionOf: (value.revision_of as string | null | undefined) ?? null,
+        changeExplanation: (value.change_explanation as string | null | undefined) ?? null,
+        overview: String(value.overview ?? ''),
+        bodyLength: Number(value.body_length ?? 0),
+        planFormat: value.plan_format as 'structured' | 'text' | undefined,
+        createdAt: value.created_at as string | undefined,
+        approvedAt: (value.approved_at as string | null | undefined) ?? null,
+      }))
+      void current
+    }
+    if (Array.isArray(syncContent.batch_reviews)) {
+      sessionUpdate.batchReviews = (syncContent.batch_reviews as Record<string, unknown>[]).map((value) => ({
+        id: String(value.id ?? ''),
+        reviewAttemptId: String(value.review_attempt_id ?? ''),
+        dispatchId: String(value.dispatch_id ?? ''),
+        roundNumber: Number(value.round_number ?? 0),
+        planId: String(value.plan_id ?? ''),
+        planVersion: String(value.plan_version ?? ''),
+        actor: String(value.actor ?? ''),
+        controlAction: String(value.control_action ?? ''),
+        reasoning: String(value.reasoning ?? ''),
+        requestedChanges: (value.requested_changes as string | null | undefined) ?? null,
+        continuation: (value.continuation as string | null | undefined) ?? null,
+        reviewStatus: String(value.review_status ?? ''),
+        reviewAvailable: Boolean(value.review_available ?? true),
+        lineageId: String(value.lineage_id ?? 'main'),
+        createdAt: value.created_at as string | undefined,
+      }))
+    }
+    if (Array.isArray(syncContent.unified_review_history)) {
+      sessionUpdate.unifiedReviewHistory = (
+        syncContent.unified_review_history as Record<string, unknown>[]
+      ).map((value) => ({
+        id: String(value.id ?? ''),
+        reviewAttemptId: String(value.review_attempt_id ?? ''),
+        dispatchId: String(value.dispatch_id ?? ''),
+        roundNumber: Number(value.round_number ?? 0),
+        planId: String(value.plan_id ?? ''),
+        planVersion: String(value.plan_version ?? ''),
+        actor: String(value.actor ?? ''),
+        controlAction: String(value.control_action ?? ''),
+        continuation: (value.continuation as string | null | undefined) ?? null,
+        reasoning: String(value.reasoning ?? ''),
+        requestedChanges: (value.requested_changes as string | null | undefined) ?? null,
+        roundStatus: (value.round_status as string | null | undefined) ?? null,
+        reviewStatus: String(value.review_status ?? ''),
+        reviewAvailable: Boolean(value.review_available ?? true),
+        lineageId: String(value.lineage_id ?? 'main'),
+        createdAt: value.created_at as string | undefined,
+        superseded: Boolean(value.superseded ?? false),
+      }))
+    }
+    if (Array.isArray(syncContent.cohort_declarations)) {
+      sessionUpdate.cohortDeclarations = (syncContent.cohort_declarations as Record<string, unknown>[]).map((value) => ({
+        id: String(value.id ?? ''),
+        planId: String(value.plan_id ?? ''),
+        planVersion: String(value.plan_version ?? ''),
+        scope: value.scope === 'subset' ? 'subset' : 'full',
+        excludedSamples: Array.isArray(value.excluded_samples) ? value.excluded_samples.map(String) : [],
+        excludedGroups: Array.isArray(value.excluded_groups) ? value.excluded_groups.map(String) : [],
+        regrouping: (value.regrouping as string | null | undefined) ?? null,
+        subsetRule: (value.subset_rule as string | null | undefined) ?? null,
+        mandateVersion: (value.mandate_version as number | null | undefined) ?? null,
+        acceptedBy: (value.accepted_by as string | null | undefined) ?? null,
+        createdAt: value.created_at as string | undefined,
+      }))
     }
     if (
       syncContent.runtime_persistence

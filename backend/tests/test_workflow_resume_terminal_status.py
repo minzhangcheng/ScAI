@@ -13,7 +13,7 @@ async def test_resume_at_graph_end_preserves_failed_status():
     workflow.session_id = "failed-session"
     workflow._set_status = MagicMock()
 
-    failed = AnalysisState(
+    failed = AnalysisState(plan_format="text",
         id="failed-session",
         user_id="user",
         status=TaskStatus.FAILED,
@@ -60,7 +60,7 @@ async def test_explicit_retry_rearms_ended_checkpoint_without_resetting_results(
     graph.add_edge("literature_research", END)
     workflow.compiled_graph = graph.compile(checkpointer=MemorySaver())
     config = {"configurable": {"thread_id": workflow.session_id}}
-    failed = AnalysisState(id=workflow.session_id, user_id="user", current_round=2,
+    failed = AnalysisState(plan_format="text", id=workflow.session_id, user_id="user", current_round=2,
                            status=TaskStatus.FAILED)
     await workflow.compiled_graph.ainvoke({
         "analysis_state": failed, "current_round": 2,

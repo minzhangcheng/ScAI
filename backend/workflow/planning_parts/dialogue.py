@@ -2,13 +2,159 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from ..helpers import WorkflowTerminatedError
+from ...services.state_transaction import StateTransaction
 
 
 def bind_facade(facade) -> None:
     globals().update(
         {name: value for name, value in vars(facade).items() if not name.startswith("__")}
     )
+
+
+async def _approve_text_revision_directly(
+    self, state, analysis_state, plan, *, previous_plan,
+) -> bool:
+    """Approve an in-scope revision without the user gate when policy allows."""
+    from ...models.plan_text import plan_body
+    from ...services.plan_approval import (
+        PlanCohortTriggerError,
+        PlanPreparationError,
+        complete_text_plan_approval,
+        prepare_plan_approval,
+    )
+    from ...services.research_mandate import (
+        evaluate_predecision_triggers,
+        scan_citations,
+    )
+
+    pending = analysis_state.round_loop.pending_execution_review
+    mandate = (
+        pending.revision_mandate_snapshot
+        if pending is not None else None
+    )
+    if mandate is None:
+        # Historical pending state can predate the explicit revision
+        # snapshot.  Capture once here; re-entry sees the stored value.
+        mandate = analysis_state.research_mandate.model_copy(deep=True)
+        if pending is not None:
+            pending.revision_mandate_snapshot = mandate.model_copy(deep=True)
+
+    def _return_to_user_gate(detail: str) -> bool:
+        from ...services.gate_decisions import (
+            bind_gate_mandate, ensure_gate_context,
+        )
+
+        context = ensure_gate_context(
+            analysis_state,
+            "plan_revision",
+            round_number=analysis_state.current_round,
+            stage=str(getattr(plan, "stage", "") or ""),
+            plan_id=str(getattr(plan, "id", "") or ""),
+            fresh_on_terminal=True,
+        )
+        bind_gate_mandate(analysis_state, "plan_revision", mandate=mandate)
+        plan.status = "user_reviewing"
+        state["plan_approved"] = False
+        state["plan_revision_needed"] = True
+        state["plan_revision_gate"] = True
+        state["plan_revision_gate_instance_id"] = context.get("instance_id")
+        if detail:
+            state["user_plan_feedback"] = detail[:1200]
+        return False
+
+    if mandate.autonomy == "manual":
+        return _return_to_user_gate(
+            "Manual autonomy requires user review of this plan revision."
+        )
+
+    hard_trigger = evaluate_predecision_triggers(
+        analysis_state, "plan_revision", mandate,
+    )
+    reserved_decisions = set(mandate.reserved_decisions or [])
+    if hard_trigger is None and (
+        "plan_revision" in reserved_decisions
+        or "plan_review" in reserved_decisions
+    ):
+        hard_trigger = {
+            "code": "reserved_decision",
+            "detail": "reserved decision: plan_review",
+        }
+    review = dict(getattr(pending, "review", None) or {})
+    revision_text = "\n".join(
+        str(value or "")
+        for value in (
+            getattr(plan, "change_explanation", ""),
+            getattr(plan, "revision_reason", ""),
+            review.get("reasoning"),
+            review.get("requested_change"),
+            review.get("issues"),
+            plan_body(plan),
+        )
+    )
+    citations = scan_citations(mandate, revision_text)
+    authority_request = bool(
+        citations["cited_red_lines"]
+        or citations["cited_objective_id"]
+        or citations["unknown_authority_reference"]
+    )
+    if hard_trigger is not None or authority_request:
+        detail = (
+            str(hard_trigger.get("detail") or "")
+            if hard_trigger is not None else ""
+        )
+        if authority_request:
+            detail = "; ".join(
+                item for item in (
+                    detail,
+                    "the revision cites mandate authority (red line/objective)",
+                ) if item
+            )
+        return _return_to_user_gate(detail)
+
+    transaction = StateTransaction(analysis_state)
+    try:
+        prepare_plan_approval(analysis_state, plan)
+        prior_current = analysis_state.current_plan
+        restore_draft = prior_current is plan
+        if restore_draft:
+            # ``install_revision`` is the only revision installer.  The dialogue
+            # has already made the draft current for presentation; restore the
+            # predecessor so the installer can archive it and install the draft.
+            analysis_state.current_plan = previous_plan
+        complete_text_plan_approval(
+            analysis_state,
+            plan,
+            actor="co_pi",
+            decision_id=f"plan_revision:{plan.id}",
+            mandate=mandate,
+            planning_stage=str(
+                getattr(plan, "stage", "") or "full"
+            ),
+            escalation_id=(
+                getattr(pending, "escalation_id", None)
+                if pending is not None else None
+            ),
+        )
+        await self._send_state_sync(
+            analysis_state, "plan_revision_approved", raise_on_save_error=True,
+        )
+        return True
+    except PlanCohortTriggerError as exc:
+        transaction.rollback()
+        return _return_to_user_gate(str(exc))
+    except PlanPreparationError as exc:
+        transaction.rollback()
+        plan.status = "user_reviewing"
+        state["plan_approved"] = False
+        state["user_plan_feedback"] = (
+            "The revised plan could not be approved: " + str(exc)[:1200]
+        )
+        return False
+    except BaseException:
+        transaction.rollback()
+        raise
 
 
 async def prepare_planning_dialogue(self, state):
@@ -35,6 +181,8 @@ async def prepare_planning_dialogue(self, state):
         existing_plan = None
 
     phase = analysis_state.analysis_phase.value
+    if stage == "stage2":
+        state["resume_stage2_same_round"] = False
     combined_previous = self._build_planning_context(state)
     execution_revision_feedback = ""
     if state.get("plan_revision_needed"):
@@ -337,11 +485,30 @@ async def run_planning_dialogue_rounds(self, ctx, state):
         })
 
         if review["decision"] == "approved":
+            previous_plan = analysis_state.current_plan
             plan.status = "pi_reviewing"
             analysis_state.current_plan = plan
             analysis_state.plan_dialogue_history = dialogue_history
             state["planning_result"] = {"plan": dialogue_history[-1]["plan"], "dialogue": dialogue_history}
             await self._send_message("status", "Plan approved by PI", AgentType.PI)
+            if (
+                str(getattr(analysis_state, "plan_format", "structured")) == "text"
+                and bool(state.get("plan_revision_needed"))
+            ):
+                direct = await _approve_text_revision_directly(
+                    self, state, analysis_state, plan,
+                    previous_plan=previous_plan,
+                )
+                if direct:
+                    state["plan_approved"] = True
+                    state["plan_revision_resume"] = True
+                    state["plan_revision_needed"] = False
+                    planning_result = state.get("planning_result") or {}
+                    state["planning_result"] = {
+                        **planning_result,
+                        "plan": plan.model_dump(mode="json"),
+                        "direct_revision_dispatch": True,
+                    }
             break
         elif review["decision"] == "reject":
             plan.status = "rejected"
@@ -381,6 +548,151 @@ async def run_planning_dialogue_rounds(self, ctx, state):
     )
     return ctx
 
+async def _finalize_text_plan_from_dialogue(
+    self, analysis_state, state, dialogue_history, round_num, finalization_reason,
+) -> None:
+    """Commit or withdraw a text plan after the dialogue stopped."""
+    from ...services.plan_format import plan_format
+
+    if plan_format(analysis_state) != "text":
+        return
+    from ...models.schemas import AgentType, TaskStatus
+    from ..agent_nodes.text_plan_batch import (
+        apply_text_plan_withdrawal,
+        persist_review_state,
+    )
+
+    seed = analysis_state.current_plan
+    previous_plan = seed.model_copy(deep=True) if seed is not None else None
+    reason = finalization_reason or "max_rounds"
+    await self._send_message(
+        "status",
+        "Planning dialogue converged without approval; PI is finalizing the "
+        "text plan unilaterally...",
+        AgentType.PI,
+    )
+    try:
+        from ...agents.bioinformatics.planning import PlanGenerationFailure
+        while True:
+            try:
+                result = await self.pi_agent.generate_final_plan_from_dialogue(
+                    analysis_state, dialogue_history, current_plan=seed,
+                )
+                break
+            except (UpstreamExhaustedError, PlanGenerationFailure) as exc:
+                failure = exc if isinstance(exc, UpstreamExhaustedError) else UpstreamExhaustedError(
+                    str(exc), agent_name="pi", model=self.pi_agent.model, failure_kind="parse_error",
+                )
+                resolution = await self._wait_for_llm_intervention(
+                    failure, "planning_dialogue", analysis_state,
+                )
+                if resolution == LlmFailureAction.RETRY:
+                    continue
+                if resolution == LlmFailureAction.TERMINATE:
+                    raise WorkflowTerminatedError("User terminated final plan generation") from exc
+                raise RuntimeError("Final plan generation was skipped after a model failure") from exc
+        if not isinstance(result, dict):
+            raise ValueError(
+                "the text finalizer did not return a commit/withdraw decision"
+            )
+        if result.get("decision") == "withdraw":
+            transaction = StateTransaction(analysis_state)
+            try:
+                apply_text_plan_withdrawal(
+                    analysis_state,
+                    reason=str(result.get("withdraw_reason") or ""),
+                    continuation=str(result.get("withdraw_continuation") or ""),
+                )
+                if not await persist_review_state(self, analysis_state):
+                    raise RuntimeError("The PI withdrawal could not be force-saved")
+            except BaseException:
+                transaction.rollback()
+                raise
+            state["plan_approved"] = False
+            state["plan_revision_needed"] = False
+            state["plan_revision_resume"] = False
+            state["planning_result"] = {
+                "withdrawal": dict(result),
+                "finalization_reason": reason,
+            }
+            await self._send_message(
+                "status",
+                "PI withdrew the requested revision with disclosed limitations; "
+                "no additional execution batch or charge was created.",
+                AgentType.PI,
+            )
+            return
+        if result.get("decision") != "commit":
+            raise ValueError("the text finalizer returned no commit decision")
+        final_plan = result["plan"]
+        analysis_state.current_plan = final_plan
+        analysis_state.plan_dialogue_history = dialogue_history
+        direct = False
+        if (
+            final_plan.revision_of
+            and analysis_state.round_loop.pending_execution_review is not None
+        ):
+            direct = await _approve_text_revision_directly(
+                self, state, analysis_state, final_plan,
+                previous_plan=previous_plan,
+            )
+        if direct:
+            state["plan_approved"] = True
+            state["plan_revision_resume"] = True
+            state["plan_revision_needed"] = False
+            state["planning_result"] = {
+                "plan": final_plan.model_dump(mode="json"),
+                "direct_revision_dispatch": True,
+                "finalization_reason": reason,
+            }
+            await self._send_message(
+                "status", "PI finalized and approved the in-scope revision.",
+                AgentType.PI,
+            )
+        else:
+            # Initial planning and manual/cohort revisions still go through
+            # the user plan gate.  A failed finalizer never approves a draft.
+            state["plan_approved"] = False
+            state["planning_result"] = {
+                "plan": final_plan.model_dump(mode="json"),
+                "dialogue": dialogue_history,
+                "finalization_reason": reason,
+            }
+            await self._send_message(
+                "status",
+                "PI finalized the text plan; it still requires the plan gate.",
+                AgentType.PI,
+            )
+    except WorkflowTerminatedError:
+        raise
+    except WorkflowTerminatedError:
+        raise
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).exception(
+            "[%s] PI failed to finalize text plan from dialogue: %s",
+            self.session_id, exc,
+        )
+        await self._send_message(
+            "error",
+            "PI failed to finalize the text plan after dialogue convergence: "
+            + str(exc),
+            AgentType.PI,
+        )
+        state["failed_node"] = "planning_dialogue"
+        state["planning_result"] = {
+            "error": str(exc),
+            "findings": [],
+            "status": "failed",
+        }
+        state["should_continue"] = False
+        state["plan_approved"] = False
+        state["plan_revision_needed"] = False
+        analysis_state.status = TaskStatus.FAILED
+        await self._send_state_sync(analysis_state, "planning_aborted")
+
+
 async def finalize_planning_dialogue(self, ctx, state):
     analysis_state = ctx["analysis_state"]
     stage = ctx["stage"]
@@ -399,83 +711,17 @@ async def finalize_planning_dialogue(self, ctx, state):
                 f"({MAX_PLANNING_ROUNDS})"
             )
 
-        seed_plan = (
-            existing_plan
-            if existing_plan is not None and existing_plan.steps
-            else self._select_fallback_plan_from_history(dialogue_history)
-        )
-        if seed_plan is not None:
-            analysis_state.current_plan = seed_plan
-        await self._send_message(
-            "status",
-            "Planning dialogue converged without approval; PI is finalizing "
-            "the plan unilaterally...",
-            AgentType.PI,
-        )
-        try:
-            from ...agents.bioinformatics.planning import PlanGenerationFailure
+        from ...services.plan_format import ensure_plan_writable
 
-            while True:
-                try:
-                    final_plan = await self.pi_agent.generate_final_plan_from_dialogue(
-                        analysis_state,
-                        dialogue_history,
-                        current_plan=seed_plan,
-                    )
-                    break
-                except (UpstreamExhaustedError, PlanGenerationFailure) as exc:
-                    error = exc if isinstance(exc, UpstreamExhaustedError) else UpstreamExhaustedError(
-                        str(exc), agent_name="pi", model=self.pi_agent.model,
-                        failure_kind="parse_error",
-                    )
-                    action = await self._wait_for_llm_intervention(
-                        error, "planning_dialogue", analysis_state,
-                    )
-                    if action == LlmFailureAction.RETRY:
-                        continue
-                    if action == LlmFailureAction.TERMINATE:
-                        raise WorkflowTerminatedError("User terminated PI plan finalization") from exc
-                    # Skipping an unavailable finalizer cannot approve its draft.
-                    state["plan_approved"] = False
-                    raise exc
-            from ...services.plan_scope import validate_innovation_plan_scope
-
-            validate_innovation_plan_scope(analysis_state, final_plan)
-            populate_plan_scope(final_plan, analysis_state)
-            analysis_state.current_plan = final_plan
-            analysis_state.plan_dialogue_history = dialogue_history
-            state["plan_approved"] = True
-            state["planning_result"] = {
-                "plan": final_plan.model_dump(mode="json"),
-                "dialogue": dialogue_history,
-                "finalization_reason": finalization_reason,
-            }
-            await self._send_message(
-                "status",
-                "PI has finalized the plan unilaterally.",
-                AgentType.PI,
-            )
-        except WorkflowTerminatedError:
-            raise
-        except Exception as e:
-            logger.exception(
-                f"[{self.session_id}] PI failed to generate final plan "
-                f"from dialogue: {e}"
-            )
-            await self._send_message(
-                "error",
-                f"PI failed to finalize plan after dialogue convergence: {str(e)}",
-                AgentType.PI,
-            )
-            state["failed_node"] = "planning_dialogue"
-            state["planning_result"] = {
-                "error": str(e),
-                "findings": [],
-                "status": "failed",
-            }
-            state["should_continue"] = False
-            analysis_state.status = TaskStatus.FAILED
-            await self._send_state_sync(analysis_state, "planning_aborted")
+        # Structured sessions are read-only history.  The textual finalizer owns
+        # the only executable planning path.
+        ensure_plan_writable(analysis_state)
+        await _finalize_text_plan_from_dialogue(
+            self, analysis_state, state, dialogue_history,
+            round_num, finalization_reason,
+        )
+        await self._report_direction_coverage_gaps(analysis_state)
+        return state
 
     await self._report_direction_coverage_gaps(analysis_state)
     return state

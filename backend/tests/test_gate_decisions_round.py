@@ -38,6 +38,7 @@ def _state(**kw):
         name="t", user_id="u", initial_instruction="o",
         current_round=2, analysis_phase=AnalysisPhase.INNOVATION,
         status=TaskStatus.WAITING_INPUT, round_wait_seconds=-1,
+        plan_format="text",
     )
     values.update(kw)
     return AnalysisState(**values)
@@ -277,7 +278,7 @@ async def test_stop_route_branches_record_before_resume(monkeypatch):
         ("annotation", _state(status=TaskStatus.WAITING_ANNOTATION), "annotation",
          {"reason": "stop_and_summarize"}),
         ("plan", _state(status=TaskStatus.WAITING_PLAN_REVIEW), "plan_review",
-         {"action": "skip", "reason": "stop_and_summarize"}),
+         {"action": "stop", "reason": "stop_and_summarize"}),
     ]
     for case, state, gate, action in cases:
         if case == "annotation":
@@ -285,11 +286,13 @@ async def test_stop_route_branches_record_before_resume(monkeypatch):
 
             state.annotation_state = AnnotationConfirmationState(pending=True)
         if case == "plan":
-            from backend.models.schemas import AnalysisPlan, PlanStep
+            from backend.models.schemas import AnalysisPlan
 
             state.current_plan = AnalysisPlan(
                 phase="exploration", stage="full", overview="x",
-                steps=[PlanStep(id=1, title="QC", method="scanpy")],
+                body="# Plan\n\nQC.",
+                cohort_declaration_draft={"scope": "full"},
+                steps=[],
             )
         resume_calls = []
 

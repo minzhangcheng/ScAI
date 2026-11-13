@@ -47,7 +47,15 @@ def is_innovation_scope(
     plan: Any = None,
     *,
     phase: Optional[str] = None,
+    planning_stage: Optional[str] = None,
 ) -> bool:
+    stage = str(
+        planning_stage or getattr(plan, "stage", None) or ""
+    ).lower()
+    if stage == "stage2":
+        # Stage 1 end_analysis can continue into Stage 2 in the same round;
+        # foundation reuse is required even though current_round is still 1.
+        return True
     phase = str(
         phase
         or getattr(plan, "phase", None)
@@ -185,6 +193,17 @@ def capture_accepted_foundation_inventory(
     cohort = active_cohort_identity(state)
     cohort_digest = str(cohort.get("cohort_digest") or "") or None
     inventory_id = _inventory_identity(lineage_id, plan_id, checkpoint_id)
+    plan_level_execution_ids: list[str] = []
+    if not list(getattr(plan, "steps", None) or []):
+        plan_level_execution_ids = sorted({
+            str(getattr(receipt, "id", "") or "")
+            for receipt in (getattr(state, "code_history", None) or [])
+            if str(getattr(receipt, "plan_id", "") or "") == plan_id
+            and int(getattr(receipt, "round_number", 0) or 0) == round_number
+            and str(getattr(receipt, "lineage_id", None) or "main") == lineage_id
+            and str(getattr(receipt, "execution_status", "") or "") == "succeeded"
+            and not getattr(receipt, "error", None)
+        })
     inventory = AcceptedFoundationInventory(
         inventory_id=inventory_id,
         round_number=round_number,
@@ -205,6 +224,7 @@ def capture_accepted_foundation_inventory(
         )[:32],
         cohort_digest=cohort_digest,
         steps=foundation_steps[:128],
+        evidence_execution_ids=plan_level_execution_ids[:512],
         # Structure keys are not currently captured at this boundary. Do not
         # issue a second scientific/runtime probe just to populate this field.
         observed_adata_structure={},
@@ -229,6 +249,13 @@ def _find_round1_plan(state: Any, plan_id: str) -> Optional[AnalysisPlan]:
     if current_plan is not None and str(getattr(current_plan, "id", "")) == plan_id:
         try:
             return AnalysisPlan.model_validate(current_plan.model_dump(mode="python"))
+        except Exception:
+            return None
+    for entry in reversed(getattr(state, "plan_versions", None) or []):
+        if str(getattr(entry, "id", "")) != plan_id:
+            continue
+        try:
+            return AnalysisPlan.model_validate(entry.model_dump(mode="python"))
         except Exception:
             return None
     for entry in reversed(getattr(state, "plan_dialogue_history", None) or []):
@@ -537,6 +564,36 @@ execution_ids, optional checkpoint_id), reason, and optional requested_by.
 Copy identifiers exactly. You may reference plan_step_ids or checkpoint_id with
 execution_ids=[]; never guess omitted execution IDs or splice UUID fragments.
 """.strip() + pending_analysis_context
+
+
+def render_innovation_text_context(
+    state: Any,
+    *,
+    plan: Any = None,
+    phase: Optional[str] = None,
+    planning_stage: Optional[str] = None,
+) -> str:
+    """Neutral text-plan foundation context; no schema or step declarations."""
+    if not is_innovation_scope(
+        state, plan, phase=phase, planning_stage=planning_stage,
+    ):
+        return ""
+    inventory = resolve_foundation_inventory(state, reconstruct=True)
+    if inventory is None:
+        identity = "No durable accepted foundation inventory is currently available."
+    else:
+        identity = _render_inventory_identity(inventory)
+    return f"""
+## Prior Foundation (technical identity only)
+The accepted foundation below is prior input, not a default to repeat. Reuse
+existing loading, QC, normalization, clustering, annotation and retained
+results unless the approved text plan explicitly asks to revise them. Name the
+retained plan or artifact when reusing work outside this inventory. Do not
+invent execution IDs or scientific provenance. Unavailable provenance must be
+disclosed, never reconstructed from prose.
+
+{identity}
+""".strip()
 
 
 def _normalize_reference(reference: Any) -> dict[str, Any]:

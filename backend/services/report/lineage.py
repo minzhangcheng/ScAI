@@ -639,6 +639,17 @@ def build_lineage_report_state(
         table
         for table in report_state.publication_tables
         if (getattr(table, "lineage_id", None) or "main") == target
+        or (
+            (getattr(table, "lineage_id", None) or "main")
+            in ({legacy_source_lineage} if legacy_source_lineage else set())
+        )
+        or (
+            (getattr(table, "lineage_id", None) or "main")
+            in (
+                {report_state.restore_source_lineage_id}
+                if report_state.restore_source_lineage_id else set()
+            )
+        )
     ]
     for artifact in (
         *report_state.publication_figures,

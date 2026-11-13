@@ -17,6 +17,7 @@ class EscalationRequest(BaseModel):
     gate: Optional[GateKind] = None
     gate_instance_id: Optional[str] = None
     dispatch_id: Optional[str] = None
+    review_id: Optional[str] = None
     round_number: int = 0
     stage: str = ""
     question: EscalationQuestion

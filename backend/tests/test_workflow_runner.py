@@ -86,9 +86,10 @@ async def test_headless_state_callback_rejects_superseded_workflow(monkeypatch):
     import backend.workflow as workflow_module
 
     session_id = "headless-superseded"
-    original = AnalysisState(id=session_id, user_id="u", status=TaskStatus.RUNNING)
+    original = AnalysisState(id=session_id, user_id="u", status=TaskStatus.RUNNING, plan_format="text")
     restored = AnalysisState(
         id=session_id, user_id="u", status=TaskStatus.WAITING_INPUT,
+        plan_format="text",
     )
     saved = []
 
@@ -134,7 +135,7 @@ async def test_headless_message_callback_delivers_live_and_persists_sanitized(mo
     from backend.services import workflow_runner
     import backend.workflow as workflow_module
 
-    state = AnalysisState(id="headless-payload", user_id="owner")
+    state = AnalysisState(id="headless-payload", user_id="owner", plan_format="text")
     saved = []
     live = []
 
@@ -175,7 +176,7 @@ async def test_headless_message_callback_delivers_live_and_persists_sanitized(mo
     assert message.content["image"].startswith("iVBORw0KGgo")
     assert live and live[0]["content"]["image"].startswith("iVBORw0KGgo")
 
-    updated = AnalysisState(id=state.id, user_id=state.user_id)
+    updated = AnalysisState(id=state.id, user_id=state.user_id, plan_format="text")
     assert await workflow.state_callback(updated) is True
     assert saved and saved[-1] is updated
     assert saved[-1].realtime_messages[0].content["image"] == STRIPPED_FIGURE_PLACEHOLDER
@@ -187,7 +188,7 @@ async def test_detailed_report_owner_blocks_both_workflow_entrypoints():
 
     from backend.services import workflow_runner
 
-    sessions["s"] = AnalysisState(id="s", user_id="u")
+    sessions["s"] = AnalysisState(id="s", user_id="u", plan_format="text")
     release = asyncio.Event()
     detailed = asyncio.create_task(release.wait())
     detailed_report_tasks["s"] = detailed
@@ -212,7 +213,7 @@ async def test_request_cancellation_during_prepare_keeps_registered_owner(
 
     from backend.services import workflow_runner
 
-    state = AnalysisState(id="s", user_id="u")
+    state = AnalysisState(id="s", user_id="u", plan_format="text")
     sessions["s"] = state
     prepare_started = asyncio.Event()
     release_prepare = asyncio.Event()

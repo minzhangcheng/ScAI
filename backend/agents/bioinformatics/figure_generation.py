@@ -333,6 +333,7 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         submitted_plan_step_id=request.submitted_plan_step_id,
         plan_step_id=request.plan_step_id,
         plan_id=attempt.current_plan_id,
+        dispatch_id=getattr(request, "dispatch_id", None),
         plan_requirement_key=request.plan_requirement_key,
         supervisor_binding_decision=request.supervisor_binding_decision,
         supervisor_binding_reason=request.supervisor_binding_reason,

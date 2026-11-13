@@ -39,14 +39,16 @@ def plan():
         phase="exploration",
         stage="full",
         overview="test",
-        steps=[PlanStep(id=1, title="QC", method="scanpy")],
+        body="# Plan\n\nQC the cells.",
+        cohort_declaration_draft={"scope": "full"},
+        steps=[],
         status="user_reviewing",
     )
 
 
 @pytest.fixture
 def analysis_state():
-    s = AnalysisState(user_id="test")
+    s = AnalysisState(user_id="test", plan_format="text")
     s.status = TaskStatus.WAITING_PLAN_REVIEW
     return s
 
@@ -61,49 +63,33 @@ class TestApprovePlanStatus:
 
     @pytest.mark.parametrize("action", ["approved", "skipped"])
     @pytest.mark.asyncio
-    async def test_invalid_innovation_scope_cannot_transition_through_approval(
+    async def test_structured_plan_cannot_transition_through_approval(
         self, wf, state_dict, action
     ):
+        from backend.services.plan_format import StructuredReadOnlyError
+
         analysis_state = AnalysisState(
             user_id="test",
             current_round=2,
             analysis_phase=AnalysisPhase.INNOVATION,
             status=TaskStatus.WAITING_PLAN_REVIEW,
-            accepted_foundation_inventories=[AcceptedFoundationInventory(
-                inventory_id="foundation-v1-r1",
-                round_number=1,
-                plan_id="round1-plan",
-                planning_stage="stage1",
-                steps=[AcceptedFoundationStep(
-                    plan_step_id=4,
-                    title="Accepted baseline",
-                    method="scanpy.tl.leiden",
-                    evidence_execution_ids=["receipt-r1-step4"],
-                )],
-            )],
         )
         plan = AnalysisPlan(
             phase="innovation",
             stage="full",
             status="user_reviewing",
-            scope_contract_version=1,
-            foundation_inventory_id="foundation-v1-r1",
             steps=[PlanStep(id=1, title="Missing scope", method="scanpy")],
         )
 
-        approved = await wf._approve_plan(
-            state_dict, plan, analysis_state, action
-        )
-
-        assert approved is False
+        with pytest.raises(StructuredReadOnlyError):
+            await wf._approve_plan(
+                state_dict, plan, analysis_state, action
+            )
         assert state_dict["plan_approved"] is False
-        assert "corrected Innovation scope" in state_dict["user_plan_feedback"]
         assert plan.status == "user_reviewing"
         assert analysis_state.current_plan is None
         assert analysis_state.bioinformatics_settlement_attempt_ids == {}
-        wf._send_state_sync.assert_awaited_once_with(
-            analysis_state, "plan_scope_validation_failed"
-        )
+        wf._send_state_sync.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_approve_plan_state_sync_before_plan_approved_message(self, wf, plan, analysis_state, state_dict):

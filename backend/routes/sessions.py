@@ -166,7 +166,8 @@ async def start_session(request: Request, body: StartRequest):
     session_id = str(uuid.uuid4())
     from backend.models.schemas import AnalysisState
     from backend.services.report.artifacts import ARTIFACT_REGISTRY_VERSION
-    state = AnalysisState(
+    from backend.services.session_factory import new_session_state
+    state = new_session_state(
         id=session_id,
         name=body.session_name or f"Analysis-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
         user_id=user_id,
@@ -259,6 +260,58 @@ async def list_sessions(request: Request):
     merged = list(sessions_by_id.values())
     merged.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
     return {"sessions": merged}
+
+
+@router.get("/session/{session_id}/plans/{plan_id}")
+async def load_session_plan_version(
+    session_id: str, plan_id: str, request: Request,
+):
+    """Read one current or historical plan version under session ownership."""
+    user_id = getattr(request.state, "user_id", "")
+    state = await require_session_read_ownership(
+        session_id=session_id, user_id=user_id,
+    )
+    from backend.models.plan_text import legacy_plan_text, plan_body
+    from backend.services.plan_versions import plan_version_by_id
+
+    plan = plan_version_by_id(state, plan_id)
+    if plan is None:
+        raise HTTPException(404, "plan version not found")
+    body = plan_body(plan)
+    return {
+        "id": str(plan.id),
+        # Historical structured plans are rendered read-only from their stored
+        # steps; the canonical text body remains authoritative when present.
+        "body": body or legacy_plan_text(plan),
+        "overview": plan.overview,
+        "stage": str(plan.stage),
+        "status": str(plan.status),
+        "approved_by": plan.approved_by,
+        "change_explanation": plan.change_explanation,
+        "revision_of": plan.revision_of,
+        "revision_reason": plan.revision_reason,
+        "cohort_declaration_id": plan.cohort_declaration_id,
+        "created_at": plan.created_at.isoformat(),
+        "approved_at": plan.approved_at.isoformat() if plan.approved_at else None,
+        "plan_format": "text" if plan_body(plan) else "structured",
+    }
+
+
+@router.get("/session/{session_id}/batches")
+async def load_session_batches(
+    session_id: str,
+    request: Request,
+    round: int = Query(..., ge=1),
+):
+    """Read compact batch summaries for one historical round."""
+    user_id = getattr(request.state, "user_id", "")
+    state = await require_session_read_ownership(
+        session_id=session_id, user_id=user_id,
+    )
+    return {
+        "round": int(round),
+        "batches": state.batch_summaries(round_number=int(round)),
+    }
 
 
 @router.get("/session/{session_id}/load")

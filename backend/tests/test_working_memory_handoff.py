@@ -54,6 +54,29 @@ async def test_one_attempt_per_context_and_failure_does_not_retry():
 
 
 @pytest.mark.asyncio
+async def test_failed_attempt_is_durable_across_rebuilt_contexts():
+    calls = []
+
+    async def failing(request):
+        calls.append(request)
+        raise RuntimeError("supervisor unavailable")
+
+    first = _context(attempt="handoff_retry", callback=failing)
+    assert await maybe_record_handoff(first) is None
+    assert calls
+
+    async def succeeding(request):
+        calls.append(request)
+        return _valid()
+
+    rebuilt = _context(attempt="handoff_retry", callback=succeeding)
+    rebuilt.analysis_state = first.analysis_state
+    assert await maybe_record_handoff(rebuilt) is None
+    assert len(calls) == 1
+    assert rebuilt.analysis_state.analysis_journal.handoffs == []
+
+
+@pytest.mark.asyncio
 async def test_each_invocation_gets_its_own_handoff():
     async def callback(request):
         return _valid()

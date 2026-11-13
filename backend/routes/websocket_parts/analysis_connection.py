@@ -473,16 +473,30 @@ async def _run_owned_analysis_connection(
             })
 
     except Exception as e:
-        # Log the full error traceback
-        logger.exception(f"Workflow error for session {session_id}")
+        from backend.services.plan_format import StructuredReadOnlyError
 
-        # Try to send error, but don't fail if WebSocket is closed
-        await safe_send({
-            "type": "error",
-            "content": str(e)
-        })
-        current_state = _sessions.get(session_id, state)
-        await _write_state_if_current(current_state, set_failed=True)
+        if isinstance(e, StructuredReadOnlyError):
+            # The write guard refused before any graph work. Leave the
+            # session paused/read-only; this is not an analysis failure.
+            logger.info(
+                "[%s] WebSocket run refused for a read-only structured session",
+                session_id,
+            )
+            await safe_send({
+                "type": "error",
+                "content": str(e),
+            })
+        else:
+            # Log the full error traceback
+            logger.exception(f"Workflow error for session {session_id}")
+
+            # Try to send error, but don't fail if WebSocket is closed
+            await safe_send({
+                "type": "error",
+                "content": str(e)
+            })
+            current_state = _sessions.get(session_id, state)
+            await _write_state_if_current(current_state, set_failed=True)
 
     finally:
         await _cleanup_owned_workflow_handler(

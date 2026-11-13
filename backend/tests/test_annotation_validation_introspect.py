@@ -146,3 +146,24 @@ async def test_exact_preparation_resolves_managed_binding_and_rejects_rebound_ob
     assert metadata["binding_identity_status"] == "evolved"
     metadata = await agent.resolve_analysis_source_metadata({"preparation_id": "missing"}, cluster_key="leiden")
     assert "missing" in metadata["selection_error"]
+
+
+@pytest.mark.asyncio
+async def test_partition_inventory_includes_every_observed_cluster_not_only_top_five():
+    anndata = pytest.importorskip("anndata")
+    import numpy as np
+    import pandas as pd
+
+    labels = [str(index) for index in range(7)]
+    adata = anndata.AnnData(
+        np.zeros((7, 2)),
+        obs=pd.DataFrame({
+            "leiden": pd.Categorical(labels, categories=[*labels, "unused"]),
+        }, index=[f"cell-{index}" for index in range(7)]),
+    )
+    source = await _agent(_ExecSandbox(adata)).resolve_analysis_source_metadata(
+        cluster_key="leiden",
+    )
+    assert len(source["obs_summaries"]["leiden"]["top"]) == 5
+    assert source["observed_cluster_ids"] == labels
+    assert source["partition_digest"]

@@ -233,8 +233,7 @@ async def synthesize_agent_results(self, state):
                     "Execution linkage was not recorded for these findings; do not "
                     "upgrade them to validated, confirmed, or dominant wording."
                 )
-            agent_results[agent_name] = json.dumps(
-                {
+            bio_payload = {
                     "status": status or "completed",
                     "findings": findings,
                     "evidence_verified": evidence_verified,
@@ -267,7 +266,29 @@ async def synthesize_agent_results(self, state):
                         "verdict": (review.get("assessment") or {}).get("verdict"),
                         "remaining_gaps": (review.get("assessment") or {}).get("remaining_gaps", []),
                     } if review.get("review_status") in ("completed", "partial", "failed") else None,
-                },
+                }
+            if str(getattr(analysis_state, "plan_format", "structured")) == "text":
+                from ...services.review_history import bounded_review_projection
+                continuation = analysis_state.round_loop.execution_review_continuation
+                bio_payload.pop("plan_coverage", None)
+                bio_payload.pop("supplementary_pass", None)
+                bio_payload["pi_execution_reviews"] = bounded_review_projection(
+                    analysis_state,
+                    lineage_id=str(
+                        getattr(analysis_state, "restore_branch_id", None)
+                        or "main"
+                    ),
+                    limit=8,
+                )
+                bio_payload["continuation_reason"] = (
+                    str(continuation.reason or "")[:1500]
+                    if continuation is not None else ""
+                )
+                bio_payload["pi_round_status_decision"] = dict(
+                    continuation.round_status_decision or {}
+                ) if continuation is not None else {}
+            agent_results[agent_name] = json.dumps(
+                bio_payload,
                 ensure_ascii=False,
             )
         else:
@@ -375,69 +396,132 @@ async def build_exploration_result(self, ctx):
         analysis_state.analysis_phase == AnalysisPhase.EXPLORATION
         and self._exploration_round_succeeded(state)
     ):
-        await self._send_message(
-            "status",
-            "Generating exploration report (Report A)...",
-            AgentType.PI
+        continuation = analysis_state.round_loop.execution_review_continuation
+        stage1_stop = bool(
+            str(getattr(analysis_state, "plan_format", "structured")) == "text"
+            and continuation is not None
+            and continuation.action == "end_analysis"
+            and continuation.resume_stage == "stage2"
         )
-        report_generated = False
-        try:
-            exploration_report = await self._generate_evidence_gated_exploration_report(
-                state, analysis_state, round_result
-            )
+        if stage1_stop:
+            # A Stage 1 end_analysis is provisional: it must not generate
+            # direction candidates, change phase, pop a direction, or increment
+            # the round.  The same-round Stage 2 continuation owns the final
+            # synthesis identity.
+            round_result.round_status = "partial"
+            round_result.evidence_notes = [
+                *list(round_result.evidence_notes or []),
+                (
+                    "Round status is provisional: Stage 1 ended with a stop "
+                    "recommendation and the user gate may continue Stage 2 in "
+                    "the same round."
+                ),
+            ]
+        elif str(getattr(analysis_state, "plan_format", "structured")) == "text":
+            prepared = analysis_state.direction_discovery_readiness
+            if (
+                prepared is None
+                or prepared.consumed
+                or prepared.round_number != round_result.round_number
+                or prepared.lineage_id != current_lineage_id(analysis_state)
+            ):
+                raise RuntimeError(
+                    "Text exploration synthesis requires the durable "
+                    "direction-discovery preflight; no owner was called again."
+                )
+            if prepared.status != "ready":
+                # A user-approved limitation close can reach synthesis with a
+                # technically missing preparation.  Do not call the owners
+                # again; disclose the missing facts on the report.
+                from ...models.schemas import ExplorationReport
+
+                exploration_report = ExplorationReport(
+                    data_quality_warnings=list(prepared.missing or [])[:40],
+                    pi_direction_assessment=(
+                        "Direction discovery was incomplete when this close was "
+                        "accepted; no direction candidates are asserted."
+                    ),
+                )
+            else:
+                from ...models.schemas import ExplorationReport
+
+                exploration_report = ExplorationReport.from_llm_dict(
+                    prepared.exploration_report or {}
+                )
+            prepared.consumed = True
             analysis_state.exploration_report = exploration_report
             round_result.exploration_report = exploration_report
-
-            from ...services.report.stage_reviews import build_stage_review
-            html_url = await build_stage_review(
-                analysis_state, self.pi_agent, "stage2", graph_state=state,
-                round_result=round_result,
-            )
-
-            # Generate detailed report segment for exploration completion
-            await self._build_and_save_detailed_segment(
-                state=analysis_state,
-                phase="exploration_complete",
-                title="Exploration Phase Complete - Analysis Summary",
-                graph_state=state,
-                round_result=round_result,
-            )
-            detailed_report_url = f"/api/session/{self.session_id}/detailed-report/html" if analysis_state.detailed_report_html_path else None
-
-            await self._send_message("exploration_report", {
+            if prepared.status == "ready":
+                analysis_state.analysis_phase = AnalysisPhase.INNOVATION
+            ctx["text_exploration_announcement"] = {
                 "report_a": exploration_report.model_dump(mode="json"),
                 "round": round_result.round_number,
                 "summary": round_result.pi_summary,
-                "html_url": html_url,
-                "detailed_report_url": detailed_report_url,
-            }, AgentType.PI)
-            report_generated = True
-        except (WorkflowTerminatedError, WorkflowSupersededError):
-            raise
-        except ExplorationReportSkipped:
+            }
+        else:
             await self._send_message(
-                "error",
-                "Exploration report generation was skipped by the user. "
-                "No exploration report or direction candidates are available; "
-                "the analysis remains in the exploration phase.",
-                AgentType.PI,
-            )
-        except Exception as e:
-            logger.exception(f"[{self.session_id}] Exploration report generation failed")
-            await self._send_message(
-                "error",
-                f"Exploration report generation failed: {e}. Staying in the exploration phase — please fix the issue and retry generating the exploration report and direction candidates.",
+                "status",
+                "Generating exploration report (Report A)...",
                 AgentType.PI
             )
+            report_generated = False
+            try:
+                exploration_report = await self._generate_evidence_gated_exploration_report(
+                    state, analysis_state, round_result
+                )
+                analysis_state.exploration_report = exploration_report
+                round_result.exploration_report = exploration_report
 
-        # Only advance to innovation when an exploration report was actually produced.
-        if report_generated:
-            analysis_state.analysis_phase = AnalysisPhase.INNOVATION
-            logger.info(f"[{self.session_id}] Transitioning to innovation phase")
-        else:
-            logger.warning(
-                f"[{self.session_id}] Exploration report not generated; staying in EXPLORATION phase for retry"
-            )
+                from ...services.report.stage_reviews import build_stage_review
+                html_url = await build_stage_review(
+                    analysis_state, self.pi_agent, "stage2", graph_state=state,
+                    round_result=round_result,
+                )
+
+                # Generate detailed report segment for exploration completion
+                await self._build_and_save_detailed_segment(
+                    state=analysis_state,
+                    phase="exploration_complete",
+                    title="Exploration Phase Complete - Analysis Summary",
+                    graph_state=state,
+                    round_result=round_result,
+                )
+                detailed_report_url = f"/api/session/{self.session_id}/detailed-report/html" if analysis_state.detailed_report_html_path else None
+
+                await self._send_message("exploration_report", {
+                    "report_a": exploration_report.model_dump(mode="json"),
+                    "round": round_result.round_number,
+                    "summary": round_result.pi_summary,
+                    "html_url": html_url,
+                    "detailed_report_url": detailed_report_url,
+                }, AgentType.PI)
+                report_generated = True
+            except (WorkflowTerminatedError, WorkflowSupersededError):
+                raise
+            except ExplorationReportSkipped:
+                await self._send_message(
+                    "error",
+                    "Exploration report generation was skipped by the user. "
+                    "No exploration report or direction candidates are available; "
+                    "the analysis remains in the exploration phase.",
+                    AgentType.PI,
+                )
+            except Exception as e:
+                logger.exception(f"[{self.session_id}] Exploration report generation failed")
+                await self._send_message(
+                    "error",
+                    f"Exploration report generation failed: {e}. Staying in the exploration phase — please fix the issue and retry generating the exploration report and direction candidates.",
+                    AgentType.PI
+                )
+
+            # Only advance to innovation when an exploration report was actually produced.
+            if report_generated:
+                analysis_state.analysis_phase = AnalysisPhase.INNOVATION
+                logger.info(f"[{self.session_id}] Transitioning to innovation phase")
+            else:
+                logger.warning(
+                    f"[{self.session_id}] Exploration report not generated; staying in EXPLORATION phase for retry"
+                )
 
     elif analysis_state.analysis_phase == AnalysisPhase.EXPLORATION:
         # Exploration did NOT succeed (bioinformatics stage1 failed/incomplete).
@@ -462,7 +546,7 @@ async def build_exploration_result(self, ctx):
 
     bioinformatics_result = state.get("bioinformatics_result") or {}
 
-async def persist_round_result(self, ctx):
+async def persist_round_result(self, ctx, *, raise_on_save_error: bool = False):
     state = ctx["state"]
     analysis_state = ctx["analysis_state"]
     round_result = ctx["round_result"]
@@ -509,7 +593,28 @@ async def persist_round_result(self, ctx):
             "treat them as partial and unvalidated."
         )
     derive_round_completion_status(state, round_result)
+    if (round_result.pi_stop_recommendation or {}).get("resume_stage") == "stage2":
+        # Technical execution success does not finish the provisional Stage 1
+        # round while its same-round Stage 2 decision is still outstanding.
+        round_result.round_status = "partial"
     lineage_id = current_lineage_id(analysis_state)
+    # A final Stage 2 synthesis replaces the Stage 1 provisional result rather
+    # than appending a second chapter for the same round/lineage.
+    if str(getattr(analysis_state, "plan_format", "structured")) == "text":
+        round_number = int(round_result.round_number or 0)
+        retained = []
+        for existing in analysis_state.round_results:
+            if (
+                int(getattr(existing, "round_number", -1) or -1) == round_number
+                and str(getattr(existing, "lineage_id", None) or "main")
+                == lineage_id
+                and isinstance(getattr(existing, "pi_stop_recommendation", None), dict)
+                and not round_result.pi_stop_recommendation
+            ):
+                continue
+            retained.append(existing)
+        if len(retained) != len(analysis_state.round_results):
+            analysis_state.round_results = retained
     restored_from = restore_provenance_id(analysis_state)
     round_result = _upsert_round_result(
         analysis_state.round_results,
@@ -683,12 +788,21 @@ async def persist_round_result(self, ctx):
                 f"[{self.session_id}] Innovation detailed segment generation failed"
             )
 
-    # Save state after each round
-    if self.state_callback:
+    # Save state after each round.  A durable loop transition cannot route on
+    # an uncommitted RoundResult/recommendation.
+    if raise_on_save_error:
+        from ..agent_nodes.text_plan_batch import persist_review_state
+        if not await persist_review_state(self, analysis_state):
+            raise RuntimeError("round-boundary force-save refused")
+    elif self.state_callback:
         try:
-            await self.state_callback(analysis_state)
+            saved = await self.state_callback(analysis_state)
+            if saved is False:
+                raise RuntimeError("round-boundary state save refused")
         except Exception as e:
             logger.exception("Failed to save state after round")
+            if raise_on_save_error:
+                raise
 
     # Bound long-running checkpoint growth at a semantic round boundary.
     # Pruning includes associated writes and dangling parent links; VACUUM
@@ -804,7 +918,9 @@ async def finalize_synthesis(self, ctx):
         )
 
     # Send state sync for round completion
-    await self._send_state_sync(analysis_state, "round_complete")
+    await self._send_state_sync(
+        analysis_state, "round_complete", raise_on_save_error=True,
+    )
 
     return {
         **state,
@@ -818,9 +934,75 @@ async def run_pi_synthesis(self, state):
     ctx = await synthesize_agent_results(self, state)
     if "round_result" not in ctx:
         return ctx
-    await build_exploration_result(self, ctx)
-    await persist_round_result(self, ctx)
+    sandbox_state = getattr(ctx["analysis_state"], "sandbox_state", None) or {}
+    if sandbox_state.get("report_only_report"):
+        # Report-only regeneration builds the ordinary finding summary from
+        # stored receipts but must not generate direction candidates, change
+        # phase, consume continuations, or enter a round gate.
+        await persist_round_result(self, ctx)
+        result_state = {
+            **ctx["state"],
+            "analysis_state": ctx["analysis_state"],
+            "bioinformatics_result": ctx.get("bioinformatics_result") or {},
+            "round_result": ctx["round_result"],
+        }
+        return result_state
+    transaction = StateTransaction(ctx["analysis_state"])
+    try:
+        await build_exploration_result(self, ctx)
+        # Recommendation, prepared inputs and RoundResult share one commit.
+        _apply_text_synthesis_continuation(ctx)
+        await persist_round_result(self, ctx, raise_on_save_error=True)
+    except BaseException:
+        transaction.rollback()
+        raise
+    if ctx.get("text_exploration_announcement"):
+        await self._send_message(
+            "exploration_report", ctx["text_exploration_announcement"], AgentType.PI,
+        )
     return await finalize_synthesis(self, ctx)
+
+
+def _apply_text_synthesis_continuation(ctx):
+    """Consume a text continuation only after its RoundResult is persisted."""
+    analysis_state = ctx["analysis_state"]
+    round_result = ctx["round_result"]
+    loop = analysis_state.round_loop
+    continuation = loop.execution_review_continuation
+    if continuation is None:
+        return
+    if continuation.action == "end_analysis":
+        recommendation = {
+            "action": "end_analysis",
+            "reason": str(continuation.reason or "")[:6000],
+            "review_id": str(continuation.review_id or ""),
+            "dispatch_id": str(continuation.dispatch_id or ""),
+            "resume_stage": continuation.resume_stage,
+        }
+        loop.round_stop_recommendation = {
+            "action": "end_analysis",
+            "reason": recommendation["reason"],
+            "review_id": recommendation["review_id"],
+            "dispatch_id": recommendation["dispatch_id"],
+            "resume_stage": continuation.resume_stage,
+            "consumed": False,
+            "round_number": int(round_result.round_number or 0),
+            "lineage_id": str(
+                getattr(analysis_state, "restore_branch_id", None) or "main"
+            ),
+        }
+        from ...models.schema_parts.round_loop import RoundStopRecommendation
+
+        loop.round_stop_recommendation = RoundStopRecommendation.model_validate(
+            loop.round_stop_recommendation
+        )
+        round_result.pi_stop_recommendation = recommendation
+        continuation.consumed = True
+    elif continuation.action == "continue_workflow":
+        continuation.consumed = True
+    # stage2_planning is consumed when its approved plan and dispatch intent
+    # are durable; it must survive synthesis/restart until then.
+
 
 async def _save_round_boundary_runtime(self, analysis_state) -> None:
     """Attempt the round-boundary runtime save. Never raises.
@@ -1557,6 +1739,68 @@ def _nonlegacy_wait_result(analysis_state, state, decision_gate):
     return {**state, "analysis_state": analysis_state}
 
 
+async def _commit_stage1_same_round_continue(self, state) -> None:
+    """Persist the Stage 1 -> Stage 2 same-round answer before routing."""
+    analysis_state = state["analysis_state"]
+    loop = analysis_state.round_loop
+    stop = loop.round_stop_recommendation
+    if stop is None or stop.consumed or stop.resume_stage != "stage2":
+        return
+    if state.get("human_stop_requested") or state.get("should_continue") is False:
+        return
+    from backend.workflow.agent_nodes.shared import (
+        _reset_pi_instructions_for_stage2,
+    )
+    from backend.services.state_transaction import StateTransaction
+
+    transaction = StateTransaction(analysis_state)
+    _missing = object()
+    original_graph = {
+        key: state.get(key, _missing)
+        for key in (
+            "planning_stage", "plan_approved", "plan_revision_needed",
+            "resume_stage2_same_round", "pi_instructions",
+            "planning_context",
+        )
+    }
+    try:
+        stop.consumed = True
+        analysis_state.current_plan = None
+        analysis_state.final_report_requested = False
+        state["planning_stage"] = "stage2"
+        state["plan_approved"] = False
+        state["plan_revision_needed"] = False
+        state["resume_stage2_same_round"] = True
+        state["pi_instructions"] = _reset_pi_instructions_for_stage2(
+            state.get("pi_instructions") or {}
+        )
+        round_result = state.get("round_result")
+        if round_result is not None:
+            state["planning_context"] = {
+                "stage1_summary": str(getattr(round_result, "pi_summary", "") or ""),
+                "stage1_findings": list(
+                    getattr(round_result, "bioinformatics_findings", None) or []
+                ),
+                "stage1_steps_executed": 0,
+                "pi_review_assessment": str(
+                    getattr(round_result, "pi_summary", "") or ""
+                )[:4000],
+                "pi_selected_continuation": "stage2_planning",
+                "same_round": True,
+            }
+        await self._send_state_sync(
+            analysis_state, "stage1_stage2_continue", raise_on_save_error=True,
+        )
+    except BaseException:
+        transaction.rollback()
+        for key, value in original_graph.items():
+            if value is _missing:
+                state.pop(key, None)
+            else:
+                state[key] = value
+        raise
+
+
 async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     """Block between rounds, waiting for user input or continue signal from frontend.
 
@@ -1617,10 +1861,12 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     if gate_context(analysis_state, gate_kind):
         bind_gate_mandate(analysis_state, gate_kind)
     if effective_gate_mode(analysis_state, gate_kind) != "legacy":
-        return await self._nonlegacy_wait_gate(
+        result = await self._nonlegacy_wait_gate(
             state, analysis_state, decision_gate, gate_kind,
             context=context, active_resolved=active_resolved,
         )
+        await _commit_stage1_same_round_continue(self, result)
+        return result
 
     # Part B hook A. Before the gate acts -- before the dialog opens and before
     # an unattended run answers it for the user -- so a restored session lands
@@ -1927,4 +2173,6 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             analysis_state.max_rounds = analysis_state.current_round + 1
             logger.info(f"[{self.session_id}] User input on last round (text={has_real_text}, files={has_uploaded_files}), extending max_rounds to {analysis_state.max_rounds}")
 
-    return {**state, "analysis_state": analysis_state}
+    result = {**state, "analysis_state": analysis_state}
+    await _commit_stage1_same_round_continue(self, result)
+    return result

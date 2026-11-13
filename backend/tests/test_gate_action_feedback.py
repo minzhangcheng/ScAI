@@ -49,7 +49,7 @@ def _request():
 async def test_active_review_gates_publish_running(
     monkeypatch, status, change_type, route_call, signal_name,
 ):
-    state = AnalysisState(user_id="user-1", status=status)
+    state = AnalysisState(user_id="user-1", status=status, plan_format="text")
     workflow = MagicMock()
     getattr(workflow, signal_name).return_value = True
     sent = []
@@ -103,7 +103,7 @@ async def test_active_review_gates_publish_running(
 async def test_persisted_gates_sync_running_before_signalling(
     monkeypatch, status, phase, change_type, route_call, signal_name,
 ):
-    state = AnalysisState(user_id="user-1", status=status, analysis_phase=phase)
+    state = AnalysisState(user_id="user-1", status=status, analysis_phase=phase, plan_format="text")
     workflow = MagicMock()
     events = []
 
@@ -137,7 +137,7 @@ async def test_persisted_gates_sync_running_before_signalling(
 
 @pytest.mark.asyncio
 async def test_round_feedback_publishes_running_before_workflow_progress(monkeypatch):
-    state = AnalysisState(user_id="user-1", status=TaskStatus.WAITING_INPUT)
+    state = AnalysisState(user_id="user-1", status=TaskStatus.WAITING_INPUT, plan_format="text")
     workflow = MagicMock()
     sent = []
 
@@ -172,6 +172,7 @@ async def test_llm_intervention_publishes_running_when_accepted(monkeypatch):
         user_id="user-1",
         status=TaskStatus.WAITING_INPUT,
         wait_input_reason=WaitInputReason.LLM_FAILURE.value,
+        plan_format="text",
     )
     workflow = MagicMock()
     workflow.signal_llm_failure_action.return_value = True

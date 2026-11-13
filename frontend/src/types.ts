@@ -148,6 +148,16 @@ export interface SessionLoadResponse {
   escalations?: RawEscalationRequest[]
   gate_decision_records?: RawGateDecisionRecord[]
   gate_protocol?: RawGateProtocol
+  plan_format?: 'structured' | 'text'
+  plan_read_only?: boolean
+  current_plan?: Record<string, unknown> | null
+  plan_versions?: Record<string, unknown>[]
+  batch_reviews?: Record<string, unknown>[]
+  cohort_declarations?: Record<string, unknown>[]
+  round_loop_public?: Record<string, unknown>
+  batch_summaries?: Record<string, unknown>[]
+  batch_review_public?: Record<string, unknown> | null
+  unified_review_history?: Record<string, unknown>[]
 }
 
 /** Authoritative per-session configuration displayed by the Agents page. */
@@ -604,6 +614,11 @@ export interface RawResearchMandate {
   autonomy: 'legacy' | 'manual' | 'tiered'
   soft_escalation_timeout_seconds: number
   budget?: Record<string, unknown> | null
+  cohort_authorization?: {
+    allowed_excluded_samples?: string[]
+    allowed_excluded_groups?: string[]
+    allowed_regroupings?: string[]
+  } | null
   updated_at: string
 }
 
@@ -626,6 +641,8 @@ export interface RawEscalationRequest {
   context: 'gate' | 'batch_review' | 'mid_batch'
   gate: string | null
   gate_instance_id: string | null
+  dispatch_id?: string | null
+  review_id?: string | null
   round_number: number
   stage: string
   question: RawEscalationQuestion

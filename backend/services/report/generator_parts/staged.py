@@ -63,6 +63,25 @@ async def generate_report_staged(
         workspace_path=generator.workspace_dir,
     )
 
+    from backend.services.report.input_identity import report_input_fingerprint
+
+    input_fingerprint = report_input_fingerprint(
+        report_state, generator.target_lineage_id,
+        notebook_cells=generator._read_notebook(report_state),
+    )
+    if checkpoint and checkpoint.get("input_fingerprint") != input_fingerprint:
+        bindings.logger.info(
+            "Detailed-report checkpoint inputs changed; invalidating the stale draft"
+        )
+        checkpoint = None
+        last_step = 0
+        report_id = str(bindings.uuid.uuid4())
+
+    async def _save_checkpoint(payload: Dict[str, Any]) -> None:
+        payload = dict(payload)
+        payload["input_fingerprint"] = input_fingerprint
+        await checkpoint_mgr.save(payload)
+
     await generator._report_progress(2, "Initializing report compilation...")
 
     # Step 1: Build structured analysis record from state data
@@ -134,7 +153,7 @@ async def generate_report_staged(
                      f"workflow={bool(analysis_summary.get('workflow_summary'))}, "
                      f"results={bool(analysis_summary.get('key_results'))}")
         # Checkpoint after expensive LLM call
-        await checkpoint_mgr.save({
+        await _save_checkpoint({
             'report_id': report_id, 'last_step': 4, 'step_name': 'pi_review_analysis',
             'analysis_summary': analysis_summary, 'language': language,
         })
@@ -153,7 +172,7 @@ async def generate_report_staged(
             report_state, analysis_record, findings, existing_figures, existing_tables, language,
             analysis_summary=analysis_summary
         )
-        await checkpoint_mgr.save({
+        await _save_checkpoint({
             'report_id': report_id, 'last_step': 5, 'step_name': 'plan_report',
             'analysis_summary': analysis_summary, 'report_plan': report_plan,
             'language': language,
@@ -180,6 +199,7 @@ async def generate_report_staged(
         analysis_summary=analysis_summary,
         force_fallback=force_fallback,
         bindings=bindings,
+        save_checkpoint=_save_checkpoint,
     )
     return await _assemble_report(
         generator,
@@ -213,6 +233,7 @@ async def _generate_sections(
     analysis_summary,
     force_fallback,
     bindings,
+    save_checkpoint,
 ):
     # Step 5: Generate each section using existing figures + PI narrative (with vision + analysis context)
     # Restore already-completed sections from checkpoint
@@ -263,7 +284,7 @@ async def _generate_sections(
         sections.append(section)
 
         # Checkpoint after each section (per-section granularity)
-        await checkpoint_mgr.save({
+        await save_checkpoint({
             'report_id': report_id, 'last_step': 6, 'step_name': f'section_{i+1}',
             'analysis_summary': analysis_summary, 'report_plan': report_plan,
             'sections': sections, 'generated_figures': generator.generated_figures,
@@ -293,7 +314,7 @@ async def _generate_sections(
             report_state, sections, findings, language,
             analysis_summary=analysis_summary,
         )
-        await checkpoint_mgr.save({
+        await save_checkpoint({
             'report_id': report_id, 'last_step': 7, 'step_name': 'abstract',
             'analysis_summary': analysis_summary, 'report_plan': report_plan,
             'sections': sections, 'generated_figures': generator.generated_figures,
@@ -319,7 +340,7 @@ async def _generate_sections(
             report_state, sections, findings, language,
             analysis_summary=analysis_summary,
         )
-        await checkpoint_mgr.save({
+        await save_checkpoint({
             'report_id': report_id, 'last_step': 8, 'step_name': 'conclusions',
             'analysis_summary': analysis_summary, 'report_plan': report_plan,
             'sections': sections, 'generated_figures': generator.generated_figures,

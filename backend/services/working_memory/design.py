@@ -10,7 +10,7 @@ import hashlib
 import json
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from ...models.schema_parts.working_memory import DesignMap
+from ...models.schema_parts.working_memory import DesignMap, DesignObservation
 from ...services.sample_design import canonical_modality
 from .lineage import build_probe_spec, managed_names_for, map_id_for_value
 from .probe import ProbeOutcome, probe_kernel
@@ -421,3 +421,267 @@ async def verify_design_maps(
                 f"{len(group_samples)} group(s)"
             )
     return maps
+
+
+def _probe_payload(probe: Any) -> Dict[str, Any]:
+    if probe is None:
+        return {}
+    nested = getattr(probe, "probe", None)
+    if isinstance(nested, dict):
+        return nested
+    return probe if isinstance(probe, dict) else {}
+
+
+def _views_by_identity(payload: Any) -> Dict[tuple[str, str], Dict[str, Any]]:
+    payload = _probe_payload(payload)
+    views: Dict[tuple[str, str], Dict[str, Any]] = {}
+    candidates = list(payload.get("design_views") or [])
+    for obj in payload.get("objects") or []:
+        if isinstance(obj, dict):
+            object_name = str(obj.get("name") or obj.get("object_name") or "")
+            for view in obj.get("design_views") or []:
+                if isinstance(view, dict):
+                    candidates.append({**view, "object_name": object_name})
+    for view in candidates:
+        if not isinstance(view, dict):
+            continue
+        map_id = str(view.get("map_id") or "")
+        object_name = str(view.get("object_name") or "")
+        if not map_id:
+            continue
+        key = (map_id, object_name)
+        current = views.get(key)
+        if current is None or (
+            str(view.get("matched_by") or "") == "named_object"
+            and str(current.get("matched_by") or "") != "named_object"
+        ):
+            views[key] = view
+    return views
+
+
+def _group_label_to_id(state: Any) -> Dict[str, str]:
+    return {
+        str(getattr(group, "name", "")): str(getattr(group, "id", ""))
+        for group in (getattr(state, "treatment_groups", None) or [])
+    }
+
+
+def _sample_groups(
+    view: Dict[str, Any],
+    design_map: DesignMap,
+    labels_to_ids: Dict[str, str],
+) -> Dict[str, str]:
+    observed = view.get("sample_groups") if isinstance(view, dict) else {}
+    result: Dict[str, str] = {}
+    for sample in (view.get("samples") or {}):
+        labels = list((observed or {}).get(sample) or [])
+        if len(labels) == 1 and str(labels[0]) in labels_to_ids:
+            result[str(sample)] = labels_to_ids[str(labels[0])]
+        elif str(sample) in (design_map.sample_to_group or {}):
+            result[str(sample)] = str(design_map.sample_to_group[str(sample)])
+    return result
+
+
+def _cell_loss(
+    before: Dict[str, int],
+    after: Dict[str, int],
+) -> tuple[Dict[str, float], List[str]]:
+    fractions: Dict[str, float] = {}
+    over_half: List[str] = []
+    for sample, before_count in before.items():
+        if sample not in after or int(before_count or 0) <= 0:
+            continue
+        loss = 1.0 - (float(after[sample]) / float(before_count))
+        fractions[sample] = round(max(0.0, min(1.0, loss)), 6)
+        if loss > 0.5:
+            over_half.append(sample)
+    return fractions, over_half
+
+
+def compute_design_observation(
+    maps: Iterable[DesignMap],
+    before: Any,
+    after: Any,
+    *,
+    state: Any = None,
+) -> List[DesignObservation]:
+    """Compare per-map design views from the executor's two kernel probes."""
+    before_views = _views_by_identity(before)
+    after_views = _views_by_identity(after)
+    labels_to_ids = _group_label_to_id(state) if state is not None else {}
+    observations: List[DesignObservation] = []
+    for design_map in maps or []:
+        data_type = str(getattr(design_map, "data_type", "") or "")
+        object_name = str(getattr(design_map, "object_name", "") or "")
+        map_id = map_id_for_value({
+            "data_type": data_type,
+            "object_name": object_name,
+            "sample_key": getattr(design_map, "sample_key", None) or {},
+            "group_key": getattr(design_map, "group_key", None),
+        })
+        before_view = before_views.get((map_id, object_name), {})
+        after_view = after_views.get((map_id, object_name), {})
+        view = after_view or before_view
+        matched_by = str(view.get("matched_by") or "")
+        measurable = bool(view.get("measurable") and (before_view or after_view))
+        complete = bool(measurable and view.get("complete", True) is not False)
+        truncated = bool(not complete)
+        omitted_samples = int(view.get("omitted_samples") or 0)
+        if not measurable:
+            if matched_by == "named_object":
+                not_measurable_reason = (
+                    "the object no longer carries the registered sample key"
+                )
+            elif not view:
+                not_measurable_reason = "no design view was returned for this map"
+            else:
+                not_measurable_reason = str(
+                    view.get("error") or "sample key is not measurable"
+                )
+        elif not complete:
+            not_measurable_reason = "design view is incomplete or truncated"
+        else:
+            not_measurable_reason = ""
+        before_counts = {
+            str(sample): int(count or 0)
+            for sample, count in ((before_view.get("samples") or {}).items())
+        } if before_view.get("measurable") else {}
+        after_counts = {
+            str(sample): int(count or 0)
+            for sample, count in ((after_view.get("samples") or {}).items())
+        } if after_view.get("measurable") else {}
+        before_groups = (
+            _sample_groups(before_view, design_map, labels_to_ids)
+            if before_view.get("measurable") else {}
+        )
+        after_groups = (
+            _sample_groups(after_view, design_map, labels_to_ids)
+            if after_view.get("measurable") else {}
+        )
+        sample_key = getattr(design_map, "sample_key", None) or {}
+        observation = DesignObservation(
+            map_id=map_id,
+            object_name=object_name,
+            data_type=data_type,
+            map_verified=bool(getattr(design_map, "verified", False)),
+            construction_conflict=bool(
+                getattr(design_map, "construction_conflict", False)
+            ),
+            contributing_group_ids=list(
+                getattr(design_map, "contributing_group_ids", None) or []
+            ),
+            matched_by=matched_by,
+            measurable=measurable,
+            complete=complete,
+            truncated=truncated,
+            omitted_samples=omitted_samples,
+            sample_key_kind=str(sample_key.get("kind") or ""),
+            sample_key_value=str(sample_key.get("value") or ""),
+            samples_before=sorted(before_counts),
+            samples_after=sorted(after_counts),
+            sample_to_group_before=before_groups,
+            sample_to_group_after=after_groups,
+            not_measurable_reason=not_measurable_reason,
+        )
+        if measurable:
+            observation.samples_added = sorted(
+                set(after_counts) - set(before_counts)
+            )
+            observation.samples_removed = sorted(
+                set(before_counts) - set(after_counts)
+            )
+            for sample, group_id in after_groups.items():
+                before_group = before_groups.get(sample)
+                if before_group is not None and before_group != group_id:
+                    observation.samples_moved[sample] = group_id
+            before_group_ids = set(before_groups.values())
+            after_group_ids = set(after_groups.values())
+            if before_group_ids != after_group_ids:
+                for group_id in sorted(before_group_ids - after_group_ids):
+                    observation.group_changes.append(f"removed:{group_id}")
+                for group_id in sorted(after_group_ids - before_group_ids):
+                    observation.group_changes.append(f"added:{group_id}")
+            observation.cell_counts_before = dict(before_counts)
+            observation.cell_counts_after = dict(after_counts)
+            (
+                observation.cell_loss_fraction,
+                observation.over_half_loss_samples,
+            ) = _cell_loss(before_counts, after_counts)
+        observations.append(observation)
+    return observations
+
+
+def aggregate_design_observations(
+    observations: Iterable[DesignObservation],
+) -> List[DesignObservation]:
+    """Compose per-execution observations for one batch without merging objects."""
+    groups: Dict[tuple[str, str], List[DesignObservation]] = defaultdict(list)
+    for observation in observations or []:
+        groups[(observation.map_id, observation.object_name)].append(observation)
+    result: List[DesignObservation] = []
+    for items in groups.values():
+        measurable = [item for item in items if item.measurable]
+        if not measurable:
+            result.append(items[-1].model_copy(deep=True))
+            continue
+        first = measurable[0]
+        last = measurable[-1]
+        merged = last.model_copy(deep=True)
+        merged.samples_before = list(first.samples_before)
+        merged.cell_counts_before = dict(first.cell_counts_before)
+        merged.sample_to_group_before = dict(first.sample_to_group_before)
+        merged.complete = all(item.complete for item in measurable)
+        merged.truncated = not merged.complete or any(
+            item.truncated for item in measurable
+        )
+        merged.omitted_samples = sum(item.omitted_samples for item in measurable)
+        merged.samples_added = sorted(
+            set(last.samples_after) - set(first.samples_before)
+        )
+        merged.samples_removed = sorted(
+            set(first.samples_before) - set(last.samples_after)
+        )
+        merged.samples_moved = {}
+        for sample, group_id in last.sample_to_group_after.items():
+            before_group = first.sample_to_group_before.get(sample)
+            if before_group is not None and before_group != group_id:
+                merged.samples_moved[sample] = group_id
+        before_groups = set(first.sample_to_group_before.values())
+        after_groups = set(last.sample_to_group_after.values())
+        changes: List[str] = []
+        for group_id in sorted(before_groups - after_groups):
+            changes.append(f"removed:{group_id}")
+        for group_id in sorted(after_groups - before_groups):
+            changes.append(f"added:{group_id}")
+        merged.group_changes = changes
+        merged.cell_loss_fraction, merged.over_half_loss_samples = _cell_loss(
+            first.cell_counts_before, last.cell_counts_after,
+        )
+        result.append(merged)
+    return result
+
+
+def design_observation_trigger(
+    state: Any,
+    declaration: Any,
+    observations: Iterable[DesignObservation],
+    *,
+    accepted_design: Optional[Dict[str, Any]] = None,
+    mandate: Any = None,
+    stage: str = "",
+    lineage_id: str = "",
+    mandate_version: Optional[int] = None,
+) -> Dict[str, Any]:
+    from ...services.cohort_design import design_change_trigger
+
+    aggregated = aggregate_design_observations(observations)
+    return design_change_trigger(
+        state,
+        declaration,
+        aggregated,
+        mandate=mandate,
+        accepted_design=accepted_design,
+        stage=stage,
+        lineage_id=lineage_id,
+        mandate_version=mandate_version,
+    )

@@ -310,15 +310,123 @@ export function transformResearchMandate(raw: RawResearchMandate) {
     autonomy: raw.autonomy || 'legacy',
     softEscalationTimeoutSeconds:
       raw.soft_escalation_timeout_seconds ?? -1,
+    cohortAuthorization: {
+      allowedExcludedSamples:
+        raw.cohort_authorization?.allowed_excluded_samples || [],
+      allowedExcludedGroups:
+        raw.cohort_authorization?.allowed_excluded_groups || [],
+      allowedRegroupings:
+        raw.cohort_authorization?.allowed_regroupings || [],
+    },
     updatedAt: raw.updated_at || '',
+  }
+}
+
+export function transformBatchSummary(raw: unknown): import('../stores/appStore').BatchSummary {
+  const value = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const declaration = value.declaration as Record<string, unknown> | null | undefined
+  return {
+    dispatchId: String(value.dispatch_id ?? ''),
+    roundNumber: Number(value.round_number ?? 0),
+    budgetScope: String(value.budget_scope ?? ''),
+    stage: String(value.stage ?? ''),
+    planId: String(value.plan_id ?? ''),
+    planVersion: String(value.plan_version ?? ''),
+    kind: String(value.kind ?? ''),
+    origin: String(value.origin ?? ''),
+    state: String(value.state ?? ''),
+    resultStatus: (value.result_status as string | null | undefined) ?? null,
+    reviewStatus: String(value.review_status ?? ''),
+    reviewAction: (value.review_action as string | null | undefined) ?? null,
+    reviewActor: (value.review_actor as string | null | undefined) ?? null,
+    reviewContinuation: (value.review_continuation as string | null | undefined) ?? null,
+    reviewReasoning: String(value.review_reasoning ?? ''),
+    declaration: declaration ? {
+      id: String(declaration.id ?? ''),
+      planId: String(declaration.plan_id ?? ''),
+      planVersion: String(declaration.plan_version ?? ''),
+      scope: declaration.scope === 'subset' ? 'subset' : 'full',
+      excludedSamples: Array.isArray(declaration.excluded_samples) ? declaration.excluded_samples.map(String) : [],
+      excludedGroups: Array.isArray(declaration.excluded_groups) ? declaration.excluded_groups.map(String) : [],
+      regrouping: (declaration.regrouping as string | null | undefined) ?? null,
+      subsetRule: (declaration.subset_rule as string | null | undefined) ?? null,
+      mandateVersion: (declaration.mandate_version as number | null | undefined) ?? null,
+      acceptedBy: (declaration.accepted_by as string | null | undefined) ?? null,
+      createdAt: declaration.created_at as string | undefined,
+    } : null,
+    additionalExecutionCyclesUsed: Number(value.additional_execution_cycles_used ?? 0),
+    additionalExecutionCyclesLimit: Number(value.additional_execution_cycles_limit ?? 0),
+    lineageId: String(value.lineage_id ?? 'main'),
+  }
+}
+
+export function transformBatchReviewPublic(raw: unknown): import('../stores/appStore').BatchReviewPublic | null {
+  const value = (raw && typeof raw === 'object' ? raw : null) as Record<string, unknown> | null
+  if (!value) return null
+  const question = (value.question && typeof value.question === 'object'
+    ? value.question : {}) as Record<string, unknown>
+  return {
+    ready: Boolean(value.ready),
+    escalationId: String(value.escalation_id ?? ''),
+    gateInstanceId: (value.gate_instance_id as string | null | undefined) ?? null,
+    dispatchId: String(value.dispatch_id ?? ''),
+    reviewId: String(value.review_id ?? ''),
+    roundNumber: Number(value.round_number ?? 0),
+    stage: String(value.stage ?? ''),
+    status: String(value.status ?? ''),
+    questionRevision: Number(value.question_revision ?? 1),
+    question: {
+      text: String(question.text ?? ''),
+      options: (Array.isArray(question.options) ? question.options : []).map((item) => {
+        const option = item as Record<string, unknown>
+        return {
+          label: String(option.label ?? ''),
+          description: String(option.description ?? ''),
+          action: (option.action && typeof option.action === 'object'
+            ? option.action : {}) as Record<string, unknown>,
+        }
+      }),
+      recommended: (question.recommended as number | null | undefined) ?? null,
+      whyAsking: String(question.why_asking ?? ''),
+      impactIfWrong: String(question.impact_if_wrong ?? ''),
+    },
+    followupQuestion: (value.followup_question as string | null | undefined) ?? null,
+    deadlineAt: (value.deadline_at as string | null | undefined) ?? null,
+  }
+}
+
+export function transformRoundLoopPublic(raw: unknown): import('../stores/appStore').RoundLoopPublic {
+  const value = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  return {
+    phase: String(value.phase ?? ''),
+    pendingReviewDispatchId: (value.pending_review_dispatch_id as string | null | undefined) ?? null,
+    pendingReviewStatus: (value.pending_review_status as string | null | undefined) ?? null,
+    pendingReviewEscalationId: (value.pending_review_escalation_id as string | null | undefined) ?? null,
+    additionalExecutionCyclesUsed: value.additional_execution_cycles_used == null ? null : Number(value.additional_execution_cycles_used),
+    additionalExecutionCyclesLimit: value.additional_execution_cycles_limit == null ? null : Number(value.additional_execution_cycles_limit),
+    budgetScope: (value.budget_scope as string | null | undefined) ?? null,
+    currentPlanId: (value.current_plan_id as string | null | undefined) ?? null,
+    currentPlanStage: (value.current_plan_stage as string | null | undefined) ?? null,
+    currentPlanApprovedBy: (value.current_plan_approved_by as string | null | undefined) ?? null,
+    userSummaryRequested: Boolean(value.user_summary_requested),
+    pendingRevision: (value.pending_revision as Record<string, unknown> | null | undefined) ?? null,
+    roundStopRecommendation: (value.round_stop_recommendation as Record<string, unknown> | null | undefined) ?? null,
+    readOnly: Boolean(value.read_only),
+    structuredNotice: (value.structured_notice as string | null | undefined) ?? null,
+    batchSummaries: Array.isArray(value.batch_summaries)
+      ? value.batch_summaries.map(transformBatchSummary)
+      : [],
   }
 }
 
 export function transformEscalation(raw: RawEscalationRequest) {
   return {
     id: raw.id,
+    context: raw.context ?? 'gate',
     gate: raw.gate ?? null,
     gateInstanceId: raw.gate_instance_id ?? null,
+    dispatchId: raw.dispatch_id ?? null,
+    reviewId: raw.review_id ?? null,
     roundNumber: raw.round_number || 0,
     stage: raw.stage || '',
     question: {
@@ -487,6 +595,126 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
       : {}),
     ...(data.gate_protocol
       ? { gateProtocol: transformGateProtocol(data.gate_protocol) }
+      : {}),
+    ...opt('planFormat', data.plan_format),
+    ...opt('planReadOnly', data.plan_read_only),
+    ...(data.current_plan
+      ? {
+          currentPlan: {
+            id: String(data.current_plan.id ?? ''),
+            stage: String(data.current_plan.stage ?? ''),
+            status: String(data.current_plan.status ?? ''),
+            body: (data.current_plan.body as string | null | undefined) ?? null,
+            changeExplanation: (
+              data.current_plan.change_explanation as string | null | undefined
+            ) ?? null,
+            approvedBy: (
+              data.current_plan.approved_by as string | null | undefined
+            ) ?? null,
+            cohortDeclarationId: (
+              data.current_plan.cohort_declaration_id as string | null | undefined
+            ) ?? null,
+          },
+        }
+      : {}),
+    ...(Array.isArray(data.plan_versions)
+      ? {
+          planVersions: data.plan_versions.map((raw) => {
+            const value = raw as Record<string, unknown>
+            return {
+              id: String(value.id ?? ''),
+              status: String(value.status ?? ''),
+              stage: String(value.stage ?? ''),
+              approvedBy: (value.approved_by as string | null | undefined) ?? null,
+              revisionOf: (value.revision_of as string | null | undefined) ?? null,
+              changeExplanation: (value.change_explanation as string | null | undefined) ?? null,
+              overview: String(value.overview ?? ''),
+              bodyLength: Number(value.body_length ?? 0),
+              planFormat: value.plan_format as 'structured' | 'text' | undefined,
+              createdAt: value.created_at as string | undefined,
+              approvedAt: (value.approved_at as string | null | undefined) ?? null,
+            }
+          }),
+        }
+      : {}),
+    ...(Array.isArray(data.batch_reviews)
+      ? {
+          batchReviews: data.batch_reviews.map((raw) => {
+            const value = raw as Record<string, unknown>
+            return {
+              id: String(value.id ?? ''),
+              reviewAttemptId: String(value.review_attempt_id ?? ''),
+              dispatchId: String(value.dispatch_id ?? ''),
+              roundNumber: Number(value.round_number ?? 0),
+              planId: String(value.plan_id ?? ''),
+              planVersion: String(value.plan_version ?? ''),
+              actor: String(value.actor ?? ''),
+              controlAction: String(value.control_action ?? ''),
+              reasoning: String(value.reasoning ?? ''),
+              requestedChanges: (value.requested_changes as string | null | undefined) ?? null,
+              continuation: (value.continuation as string | null | undefined) ?? null,
+              reviewStatus: String(value.review_status ?? ''),
+              reviewAvailable: Boolean(value.review_available ?? true),
+              lineageId: String(value.lineage_id ?? 'main'),
+              createdAt: value.created_at as string | undefined,
+            }
+          }),
+        }
+      : {}),
+    ...(Array.isArray(data.unified_review_history)
+      ? {
+          unifiedReviewHistory: data.unified_review_history.map((raw) => {
+            const value = raw as Record<string, unknown>
+            return {
+              id: String(value.id ?? ''),
+              reviewAttemptId: String(value.review_attempt_id ?? ''),
+              dispatchId: String(value.dispatch_id ?? ''),
+              roundNumber: Number(value.round_number ?? 0),
+              planId: String(value.plan_id ?? ''),
+              planVersion: String(value.plan_version ?? ''),
+              actor: String(value.actor ?? ''),
+              controlAction: String(value.control_action ?? ''),
+              continuation: (value.continuation as string | null | undefined) ?? null,
+              reasoning: String(value.reasoning ?? ''),
+              requestedChanges: (value.requested_changes as string | null | undefined) ?? null,
+              roundStatus: (value.round_status as string | null | undefined) ?? null,
+              reviewStatus: String(value.review_status ?? ''),
+              reviewAvailable: Boolean(value.review_available ?? true),
+              lineageId: String(value.lineage_id ?? 'main'),
+              createdAt: value.created_at as string | undefined,
+              superseded: Boolean(value.superseded ?? false),
+            }
+          }),
+        }
+      : {}),
+    ...(Array.isArray(data.cohort_declarations)
+      ? {
+          cohortDeclarations: data.cohort_declarations.map((raw) => {
+            const value = raw as Record<string, unknown>
+            return {
+              id: String(value.id ?? ''),
+              planId: String(value.plan_id ?? ''),
+              planVersion: String(value.plan_version ?? ''),
+              scope: (value.scope === 'subset' ? 'subset' : 'full') as 'full' | 'subset',
+              excludedSamples: Array.isArray(value.excluded_samples) ? value.excluded_samples.map(String) : [],
+              excludedGroups: Array.isArray(value.excluded_groups) ? value.excluded_groups.map(String) : [],
+              regrouping: (value.regrouping as string | null | undefined) ?? null,
+              subsetRule: (value.subset_rule as string | null | undefined) ?? null,
+              mandateVersion: (value.mandate_version as number | null | undefined) ?? null,
+              acceptedBy: (value.accepted_by as string | null | undefined) ?? null,
+              createdAt: value.created_at as string | undefined,
+            }
+          }),
+        }
+      : {}),
+    ...(data.round_loop_public
+      ? { roundLoopPublic: transformRoundLoopPublic(data.round_loop_public) }
+      : {}),
+    ...(Array.isArray(data.batch_summaries)
+      ? { batchSummaries: data.batch_summaries.map(transformBatchSummary) }
+      : {}),
+    ...(data.batch_review_public !== undefined
+      ? { batchReviewPublic: transformBatchReviewPublic(data.batch_review_public) }
       : {}),
   }
 

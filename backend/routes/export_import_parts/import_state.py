@@ -246,6 +246,11 @@ def _finalize_imported_state(
             state, runtime_available=bool(imported_runtime),
         )
         if not imported_runtime:
+            from backend.services.loop_recovery import (
+                mark_loop_runtime_unavailable,
+            )
+
+            mark_loop_runtime_unavailable(state)
             plan = getattr(state, "current_plan", None)
             if plan is not None:
                 plan.bioinformatics_run_scope_id = None
@@ -278,7 +283,20 @@ def _finalize_imported_state(
 
     revalidate_publication_figures(state)
     # Nothing can own a session that is being created right now.
+    from backend.services.loop_recovery import (
+        LoopSealError, seal_imported_loop_state,
+    )
+
+    try:
+        seal_imported_loop_state(state)
+    except LoopSealError as exc:
+        raise RuntimeError(f"import loop seal failed: {exc}") from exc
     sanitize_legacy_state(state, workflow_active=False)
+    from backend.services.escalations import republish_batch_review_readiness
+    from backend.services.gate_decisions import republish_integration_readiness
+
+    republish_batch_review_readiness(state)
+    republish_integration_readiness(state)
     _normalize_imported_status(state)
     _arm_restore_intent_after_import(state)
     # Lifecycle generations belong to this installation, not to the archive.

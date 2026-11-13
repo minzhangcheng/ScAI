@@ -152,13 +152,14 @@ async def finalize_run(context) -> dict:
                 )
     from ...services.working_memory import maybe_record_handoff
 
-    try:
-        await maybe_record_handoff(context)
-    except Exception:
-        logger.warning(
-            "[Bioinformatics] Supervisor handoff attempt failed open",
-            exc_info=True,
-        )
+    if not bool(getattr(context, "defer_handoff_to_dispatch", False)):
+        try:
+            await maybe_record_handoff(context)
+        except Exception:
+            logger.warning(
+                "[Bioinformatics] Supervisor handoff attempt failed open",
+                exc_info=True,
+            )
     if context.completed:
         # Keep the exact transcript until the workflow has durably settled the
         # corresponding AnnData boundary.  `completed=True` prevents a retry
@@ -194,6 +195,11 @@ async def finalize_run(context) -> dict:
         "executor_run_kind": _run_kind,
         "executor_run_scope_id": _run_scope_id or None,
         "executor_settlement_scope_id": _scope_id,
+        "dispatch_id": getattr(context, "dispatch_id", None),
+        "handoff_attempt_id": getattr(context, "handoff_attempt_id", None),
+        "handoff_deferred": bool(
+            getattr(context, "defer_handoff_to_dispatch", False)
+        ),
         "attempt_execution_ids": _run_attempt_ids,
         "settlement_attempt_execution_ids": _settlement_attempt_ids,
         "figure_attempt_execution_ids": _figure_attempt_ids,

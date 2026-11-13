@@ -235,6 +235,37 @@ def build_approved_plan_context(
     plan as one explicit message while its checkpointed tool history remains
     unchanged.
     """
+    from ...models.plan_text import plan_body
+
+    body = plan_body(plan)
+    if body:
+        if resumed_from_plan_id is None:
+            heading = "APPROVED ANALYSIS PLAN (follow this plan)"
+            transition = "Execute the approved plan document."
+        else:
+            heading = "APPROVED PLAN REVISION (apply to remaining work)"
+            replaced = plan.revision_of or resumed_from_plan_id or "unknown"
+            reason = truncate_for_llm(
+                plan.revision_reason
+                or plan.change_explanation
+                or "The plan was revised after execution feedback.",
+                max_chars=2_000,
+            )
+            transition = (
+                f"This plan replaces plan {replaced}. Revision reason: {reason}\n"
+                "Resume from the existing checkpoint. Preserve completed work and "
+                "do not repeat successful steps; apply this revision to remaining "
+                "work only."
+            )
+        return f"""{_APPROVED_PLAN_PREFIX}
+## {heading}
+Plan ID: {plan.id}
+
+{truncate_for_llm(body, max_chars=24_000)}
+
+{transition}
+If results significantly deviate from plan expectations, report via consult_pi immediately.""" + format_adata_source_context(source_context)
+
     def _render_step(step: Any) -> str:
         requirements = []
         for req in getattr(step, "figure_requirements", None) or []:
@@ -313,6 +344,13 @@ def inject_revised_plan_context(
         return False
     if checkpoint_plan_id == str(plan.id):
         return False
+    plan_marker = f"Plan ID: {plan.id}"
+    for message in messages or []:
+        content = str(message.get("content") or "") if isinstance(message, dict) else ""
+        if content.startswith(_APPROVED_PLAN_PREFIX) and plan_marker in content:
+            # A retry of the same dispatch must not duplicate the revision
+            # message; only a genuinely new plan id is injected.
+            return False
     messages.append({
         "role": "user",
         "content": build_approved_plan_context(

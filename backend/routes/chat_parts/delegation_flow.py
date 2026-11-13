@@ -330,6 +330,21 @@ async def _run_chat_delegation(
     """Background task: orchestrate delegated agent work, then PI synthesizes results."""
     import traceback
     from backend.utils.llm_client import LLMManager
+    from backend.services.plan_format import is_structured_read_only
+
+    if is_structured_read_only(state) and any(
+        str(item.get("agent") or "") == "bioinformatics"
+        for item in (delegation.get("delegates") or [])
+        if isinstance(item, dict)
+    ):
+        await _send_chat_ws(session_id, "chat_error", {
+            "message": (
+                "This session contains a legacy structured plan; executing "
+                "Bioinformatics delegation is disabled. Result-reading chat "
+                "remains available."
+            ),
+        })
+        return
 
     user_id = getattr(state, "user_id", "") if state else ""
     config = await resolve_config_for_user(user_id)

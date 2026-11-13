@@ -265,11 +265,14 @@ class AcceptedFoundationInventory(BaseModel):
     planning_stage: Literal["stage1", "stage2", "full"]
     lineage_id: str = Field(default="main", min_length=1, max_length=240)
     inherited_from_lineage_id: Optional[str] = Field(default=None, max_length=240)
-    provenance: Literal["captured", "reconstructed", "inherited"] = "captured"
+    provenance: Literal[
+        "captured", "reconstructed", "inherited", "pi_continuation"
+    ] = "captured"
     adata_checkpoint_id: Optional[str] = Field(default=None, max_length=240)
     adata_source_preparation_ids: List[str] = Field(default_factory=list, max_length=32)
     cohort_digest: Optional[str] = Field(default=None, max_length=128)
     steps: List[AcceptedFoundationStep] = Field(default_factory=list, max_length=128)
+    evidence_execution_ids: List[str] = Field(default_factory=list, max_length=512)
     observed_adata_structure: Dict[str, List[str]] = Field(default_factory=dict)
     accepted_at: datetime = Field(default_factory=datetime.now)
 
@@ -322,6 +325,16 @@ class AnalysisPlan(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     phase: AnalysisPhaseType  # "exploration" or "innovation"
     stage: PlanStage = "full"  # "full" or "stage1" (QC+clustering) or "stage2" (downstream)
+    # Canonical scientific content for current plans.  Empty on historical
+    # structured records; steps remain readable and are never parsed for new
+    # text-plan control.
+    body: str = ""
+    change_explanation: Optional[str] = None
+    approved_by: Optional[Literal["user", "co_pi", "timer"]] = None
+    cohort_declaration_id: Optional[str] = None
+    # Transient host-bound draft carried from plan generation/revision to the
+    # approval boundary. It never replaces the immutable CohortDeclaration.
+    cohort_declaration_draft: Optional[Dict[str, Any]] = None
     overview: str = ""
     steps: List[PlanStep] = Field(default_factory=list)
     key_decision_points: List[str] = Field(default_factory=list)

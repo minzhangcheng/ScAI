@@ -355,7 +355,7 @@ export function useAnalysisPanelController() {
   }, [gateActions.submitEscalationAnswer])
   const handleReviewGate = useCallback((gate: string) => {
     if (gate === 'annotation') setShowAnnotationDialog(true)
-    else if (gate === 'plan_review') setShowPlanReviewDialog(true)
+    else if (gate === 'plan_review' || gate === 'plan_revision') setShowPlanReviewDialog(true)
     else if (gate === 'direction') setShowExplorationDialog(true)
     else if (gate === 'integration') setShowIntegrationGateDialog(true)
     else setShowFeedbackDialog(true)

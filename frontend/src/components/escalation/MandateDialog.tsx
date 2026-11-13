@@ -32,6 +32,15 @@ export function MandateDialog({
   const [timeout, setTimeoutSeconds] = useState(
     current?.softEscalationTimeoutSeconds ?? -1,
   )
+  const [allowedSamples, setAllowedSamples] = useState(
+    (current?.cohortAuthorization?.allowedExcludedSamples || []).join('\n'),
+  )
+  const [allowedGroups, setAllowedGroups] = useState(
+    (current?.cohortAuthorization?.allowedExcludedGroups || []).join('\n'),
+  )
+  const [allowedRegroupings, setAllowedRegroupings] = useState(
+    (current?.cohortAuthorization?.allowedRegroupings || []).join('\n'),
+  )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -50,6 +59,11 @@ export function MandateDialog({
             reserved_decisions: reserved,
             autonomy,
             soft_escalation_timeout_seconds: timeout,
+            cohort_authorization: {
+              allowed_excluded_samples: allowedSamples.split('\n').map(v => v.trim()).filter(Boolean),
+              allowed_excluded_groups: allowedGroups.split('\n').map(v => v.trim()).filter(Boolean),
+              allowed_regroupings: allowedRegroupings.split('\n').map(v => v.trim()).filter(Boolean),
+            },
           }),
         },
       )
@@ -77,6 +91,7 @@ export function MandateDialog({
         <textarea
           className="mb-3 w-full rounded-lg border p-2 text-sm dark:bg-surface-800"
           rows={3}
+          aria-label={zh ? '目标' : 'Objective'}
           value={objective}
           onChange={event => setObjective(event.target.value)}
         />
@@ -143,6 +158,36 @@ export function MandateDialog({
           <option value="manual">Manual (always ask the PI)</option>
           <option value="tiered">Tiered (co-PI decides within the mandate)</option>
         </select>
+        <label className="mb-1 block text-sm font-medium">
+          {zh ? '允许排除的样本（每行一个）' : 'Allowed excluded samples (one per line)'}
+        </label>
+        <textarea
+          className="mb-2 w-full rounded border p-2 text-sm dark:bg-surface-800"
+          rows={2}
+          aria-label={zh ? '允许排除的样本' : 'Allowed excluded samples'}
+          value={allowedSamples}
+          onChange={event => setAllowedSamples(event.target.value)}
+        />
+        <label className="mb-1 block text-sm font-medium">
+          {zh ? '允许排除的分组（每行一个）' : 'Allowed excluded groups (one per line)'}
+        </label>
+        <textarea
+          className="mb-2 w-full rounded border p-2 text-sm dark:bg-surface-800"
+          rows={2}
+          aria-label={zh ? '允许排除的分组' : 'Allowed excluded groups'}
+          value={allowedGroups}
+          onChange={event => setAllowedGroups(event.target.value)}
+        />
+        <label className="mb-1 block text-sm font-medium">
+          {zh ? '允许的重新分组（精确描述，每行一个）' : 'Allowed regroupings (exact descriptions, one per line)'}
+        </label>
+        <textarea
+          className="mb-2 w-full rounded border p-2 text-sm dark:bg-surface-800"
+          rows={2}
+          aria-label={zh ? '允许的重新分组' : 'Allowed regroupings'}
+          value={allowedRegroupings}
+          onChange={event => setAllowedRegroupings(event.target.value)}
+        />
         <label className="mb-1 block text-sm font-medium">
           {zh ? '判断类升级超时（秒，-1 永久）' : 'Judgement escalation timeout (seconds, -1 indefinite)'}
         </label>

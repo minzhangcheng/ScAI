@@ -802,6 +802,7 @@ class BioinformaticsAgent(
         run_kind: Optional[str] = None,
         supplementary_request_id: Optional[str] = None,
         supervisor_handoff_callback: Optional[Callable] = None,
+        dispatch_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         return await executor_controller.run_autonomous_analysis(
             self,
@@ -820,6 +821,7 @@ class BioinformaticsAgent(
             supplementary_request_id=supplementary_request_id,
             supervisor_handoff_callback=supervisor_handoff_callback,
             bindings=ExecutorBindings.from_facade(),
+            dispatch_id=dispatch_id,
         )
 
     

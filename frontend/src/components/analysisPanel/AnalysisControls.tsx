@@ -35,6 +35,7 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
   const isWaitingInput = currentSession.status === 'waiting_input' || currentSession.status === 'waiting_annotation' || currentSession.status === 'waiting_plan_review' || currentSession.status === 'waiting_species_input'
   const isRunning = currentSession.status === 'running'
   const isCompleted = currentSession.status === 'completed'
+  const isReadOnly = Boolean(currentSession.planReadOnly)
   const isFailed = currentSession.status === 'failed'
   const currentOwnerKey = chatOwnerKey(
     currentSession.id, currentSession.restoreBranchId,
@@ -71,6 +72,7 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
 
       {/* Phase 1 decision surfaces */}
       <div className="space-y-2">
+        {!isReadOnly && (
         <NeedsDecisionPanel
           session={currentSession}
           language={language}
@@ -78,9 +80,12 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
           onTextAnswer={handleEscalationTextAnswer}
           onReview={handleReviewGate}
         />
+        )}
         <DecisionLogPanel
           sessionId={currentSession.id}
           records={currentSession.gateDecisionRecords || []}
+          batchReviews={currentSession.batchReviews || []}
+          unifiedHistory={currentSession.unifiedReviewHistory || []}
           language={language}
           onOpenSession={sessionId => { void loadSession(sessionId) }}
         />
@@ -133,7 +138,7 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
           {currentSession.status === 'pending' && (
             <button
               onClick={handleStart}
-              disabled={readMode || isForwardResumeBlocked()}
+              disabled={readMode || isReadOnly || isForwardResumeBlocked()}
               className={`flex items-center gap-2 px-4 py-1.5 text-white rounded-lg font-medium transition-colors ${
                 readMode || isForwardResumeBlocked()
                   ? 'bg-slate-400 dark:bg-slate-600 cursor-not-allowed'
@@ -155,7 +160,7 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
           {isRerunEnabled() && !isRunning && (
             <button
               onClick={handleRerun}
-              disabled={readMode}
+              disabled={readMode || isReadOnly}
               className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
                 readMode
                   ? 'bg-slate-200 dark:bg-slate-700 text-slate-400 cursor-not-allowed'
@@ -212,7 +217,7 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
                   </div>
                   <button
                     onClick={handleResume}
-                    disabled={isForwardResumeBlocked()}
+                    disabled={isReadOnly || isForwardResumeBlocked()}
                     className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-sm font-medium transition-colors ${
                       isForwardResumeBlocked()
                         ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed'

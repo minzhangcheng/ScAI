@@ -898,14 +898,21 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
             figure_type=figure_type,
             state=state,
             review_callback=context.review_callback,
-            plan_step_id=plan_step_id,
+            plan_step_id=(
+                None if str(getattr(state, "plan_format", "structured"))
+                == "text" else plan_step_id
+            ),
             logical_figure_id=logical_figure_id,
             purpose=purpose,
             source_execution_id=(source_execution_id if source_error is None else None),
             submitted_plan_step_id=(
-                int(raw_plan_step_id)
-                if raw_plan_step_id is not None and not malformed_plan_step
-                else None
+                None
+                if str(getattr(state, "plan_format", "structured")) == "text"
+                else (
+                    int(raw_plan_step_id)
+                    if raw_plan_step_id is not None and not malformed_plan_step
+                    else None
+                )
             ),
             plan_requirement_key=requirement_key,
             supervisor_binding_decision=binding_decision,
@@ -914,6 +921,7 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
                 getattr(context, "executor_run_kind", "ordinary") or "ordinary"
             ),
             producer_run_scope_id=getattr(context, "executor_run_scope_id", None),
+            dispatch_id=getattr(context, "dispatch_id", None),
             figure_followup_task_id=figure_task_id if figure_followup else None,
             figure_followup_scope=(
                 getattr(context, "figure_followup_scope", None)

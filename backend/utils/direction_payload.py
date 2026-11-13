@@ -1196,6 +1196,63 @@ def build_direction_projection(
         if len(reviews) >= MAX_DIRECTION_REVIEWS:
             break
 
+    # New batch-review actions are first-class review context.  Apply exact
+    # lineage visibility and introduce them through the same action-level
+    # dedupe reader used by reports; a request followed by close is marked
+    # superseded rather than cloned.
+    from backend.services.review_history import (
+        iter_review_history, unified_review_is_superseded,
+    )
+
+    history = iter_review_history(state)
+    existing_review_ids = {
+        str(item.get("review_attempt_id") or "") for item in reviews
+    }
+    for record in history:
+        if str(record.get("_source") or "") != "batch_reviews":
+            continue
+        if str(record.get("lineage_id") or "main") != target_lineage:
+            continue
+        record_id = str(record.get("id") or record.get("review_id") or "")
+        if record_id and record_id in existing_review_ids:
+            continue
+        review_round = _round_number(record)
+        if key and matching_results and review_round not in {
+            item.get("round_number") for item in matching_results
+        }:
+            continue
+        reviews.append({
+            "review_status": _bounded_text(record.get("review_status"), 80),
+            "review_reason": _bounded_text(
+                record.get("reasoning") or record.get("review_reason"), 1200,
+            ),
+            "round_number": review_round,
+            "direction": _bounded_text(
+                record.get("direction") or resolved_direction, 800,
+            ),
+            "direction_key": key or normalize_direction_text(
+                record.get("direction_key") or record.get("direction") or ""
+            ),
+            "review_attempt_id": _bounded_text(record_id, 120),
+            "control_action": _bounded_text(record.get("control_action"), 80),
+            "continuation": _bounded_text(record.get("continuation"), 120),
+            "superseded": unified_review_is_superseded(history, record),
+            "assessment": {
+                "summary": _bounded_text(
+                    record.get("reasoning") or record.get("review_reason"), 1200,
+                ),
+                "remaining_gaps": [
+                    _bounded_text(value, 400)
+                    for value in (
+                        record.get("requested_changes")
+                        or record.get("requested_change") or ""
+                    ).splitlines() if value
+                ][:8],
+            },
+        })
+        if len(reviews) >= MAX_DIRECTION_REVIEWS:
+            break
+
     unique_followups: List[Dict[str, Any]] = []
     seen_followups: set[str] = set()
     for item in followups:

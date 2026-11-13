@@ -48,6 +48,94 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def build_provisional_round_result(
+    analysis_state: AnalysisState,
+    merged_batch_result: Optional[Dict[str, Any]] = None,
+) -> RoundResult:
+    """Build the no-LLM direction-preflight input from all stored round work."""
+    merged = merged_batch_result if isinstance(merged_batch_result, dict) else {}
+    round_number = int(getattr(analysis_state, "current_round", 0) or 0)
+    lineage_id = str(getattr(analysis_state, "restore_branch_id", None) or "main")
+    findings: List[str] = []
+    records: List[Dict[str, Any]] = []
+    seen_record_ids: set[str] = set()
+    seen_text: set[str] = set()
+    for step in getattr(analysis_state, "analysis_log", None) or []:
+        if int(getattr(step, "round_number", 0) or 0) not in (0, round_number):
+            continue
+        step_lineage = getattr(step, "lineage_id", None)
+        if step_lineage is not None and str(step_lineage or "main") != lineage_id:
+            continue
+        if str(getattr(step, "step_type", "") or "") != "report_findings":
+            continue
+        for item in getattr(step, "findings", None) or []:
+            text = str(item).strip()
+            if text and text not in findings:
+                findings.append(text)
+        for record in getattr(step, "finding_records", None) or []:
+            if not isinstance(record, dict):
+                continue
+            record_id = str(record.get("id") or "")
+            text = str(record.get("text") or "")
+            if record_id and record_id in seen_record_ids:
+                continue
+            if text and text in seen_text:
+                continue
+            records.append(dict(record))
+            if record_id:
+                seen_record_ids.add(record_id)
+            if text:
+                seen_text.add(text)
+    for item in merged.get("findings") or []:
+        text = str(item).strip()
+        if text and text not in findings:
+            findings.append(text)
+    for record in merged.get("finding_records") or []:
+        if not isinstance(record, dict):
+            continue
+        record_id = str(record.get("id") or "")
+        text = str(record.get("text") or "")
+        if record_id and record_id in seen_record_ids:
+            continue
+        if text and text in seen_text:
+            continue
+        records.append(dict(record))
+        if record_id:
+            seen_record_ids.add(record_id)
+        if text:
+            seen_text.add(text)
+    evidence_ids = sorted({
+        str(getattr(receipt, "id", "") or "")
+        for receipt in (getattr(analysis_state, "code_history", None) or [])
+        if int(getattr(receipt, "round_number", -1) or -1) == round_number
+        and str(getattr(receipt, "lineage_id", None) or "main") == lineage_id
+        and str(getattr(receipt, "execution_status", "") or "") == "succeeded"
+        and str(getattr(receipt, "id", "") or "")
+    })
+    phase = str(
+        getattr(getattr(analysis_state, "analysis_phase", None), "value", "")
+        or getattr(analysis_state, "analysis_phase", "")
+        or "exploration"
+    )
+    direction = str(getattr(analysis_state, "current_round_direction", "") or "")
+    return RoundResult(
+        round_number=round_number,
+        bioinformatics_findings=findings,
+        bioinformatics_finding_records=records,
+        pi_summary=str(merged.get("summary") or "")[:6000],
+        phase=phase,
+        direction=direction,
+        direction_key=normalize_direction_key(direction),
+        lineage_id=lineage_id,
+        round_status="partial",
+        evidence_schema_version=1,
+        evidence_status="substantive" if findings or evidence_ids else "empty",
+        evidence_execution_ids=evidence_ids,
+        evidence_notes=list(merged.get("evidence_notes") or []),
+        should_stop=False,
+    )
+
+
 def _bounded_coverage_json(value: Any, *, depth: int = 0) -> Any:
     """Convert one diagnostic value to a small JSON-safe representation."""
     if value is None or isinstance(value, (bool, int, str)):

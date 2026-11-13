@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
+import { transformLoadResponse } from '../../../../utils/transformLoadResponse'
 import { handleWebSocketMessage } from '../messageHandlers'
 import { useAppStore, type Message, type Session } from '../../../../stores/appStore'
 
@@ -188,4 +189,30 @@ describe('Phase 1 state_sync and notice hydration', () => {
     expect(String(notices[0].content)).toContain('Co-PI recorded direction')
     expect(String(notices[0].content)).toContain('selected')
   })
+  it('hydrates the same batch question on reload and live ready publication', () => {
+    const current = useAppStore.getState().currentSession!
+    const projection = { ready: true, escalation_id: 'batch-row', dispatch_id: 'dispatch', review_id: 'review',
+      round_number: 1, stage: 'stage1', status: 'open', question_revision: 1,
+      question: { text: 'Choose batch action', options: [{ label: 'Close', action: { control_action: 'close_review', continuation: 'end_analysis' } }] },
+    }
+    const loaded = transformLoadResponse({ id: current.id, status: 'waiting_input', batch_review_public: projection } as any)
+    handleWebSocketMessage(event({ type: 'state_sync', content: {
+      version: 3, status: 'waiting_input', batch_review_public: projection,
+    } }), context(current))
+    expect(useAppStore.getState().currentSession?.batchReviewPublic).toEqual(loaded.sessionUpdates.batchReviewPublic)
+    expect(useAppStore.getState().currentSession?.batchReviewPublic).toMatchObject({ ready: true, dispatchId: 'dispatch', reviewId: 'review' })
+  })
+
+  it('installs structured read-only state and removes a previously active batch question', () => {
+    const current = useAppStore.getState().currentSession!
+    handleWebSocketMessage(event({ type: 'state_sync', content: {
+      version: 3, status: 'completed', plan_format: 'structured', plan_read_only: true,
+      round_loop_public: { read_only: true, phase: 'stopped' }, batch_review_public: null,
+      escalations: [],
+    } }), context(current))
+    expect(useAppStore.getState().currentSession).toMatchObject({ planFormat: 'structured', planReadOnly: true,
+      roundLoopPublic: { readOnly: true }, batchReviewPublic: null, escalations: [],
+    })
+  })
+
 })

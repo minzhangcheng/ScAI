@@ -39,7 +39,7 @@ def _request(user_id="owner"):
 
 def _state(*, gate="direction", category="judgement", status=None):
     state = AnalysisState(
-        user_id="owner",
+        user_id="owner", plan_format="text",
         current_round=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=status or TaskStatus.WAITING_INPUT,
@@ -111,7 +111,7 @@ def _patch_answer_route(monkeypatch, state, workflow, save=None):
 @pytest.mark.asyncio
 async def test_mandate_route_versions_and_preserves_objective_id(monkeypatch):
     state = AnalysisState(
-        user_id="owner", initial_instruction="initial",
+        user_id="owner", plan_format="text", initial_instruction="initial",
     )
     state.research_mandate.objective_id = "stable-objective"
 
@@ -167,7 +167,7 @@ async def test_mandate_route_versions_and_preserves_objective_id(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mandate_route_rejects_unimplemented_reserved_gate(monkeypatch):
-    state = AnalysisState(user_id="owner", initial_instruction="x")
+    state = AnalysisState(user_id="owner", plan_format="text", initial_instruction="x")
 
     async def owner(*args, **kwargs):
         return state
@@ -175,6 +175,13 @@ async def test_mandate_route_rejects_unimplemented_reserved_gate(monkeypatch):
     monkeypatch.setattr(session_config, "require_session_ownership", owner)
     monkeypatch.setattr(session_config, "async_save_session", AsyncMock())
     monkeypatch.setattr(session_config, "update_session_cache", AsyncMock())
+    # The guard still rejects a gate outside the implemented set.  Phase 2
+    # implements plan_revision, so remove it from this test's allowlist.
+    monkeypatch.setattr(
+        session_config, "_MANDATE_GATES",
+        ("plan_review", "annotation", "direction", "round_acceptance",
+         "integration"),
+    )
     with pytest.raises(HTTPException) as error:
         await session_config.update_research_mandate(
             "s", _request(),
@@ -443,7 +450,7 @@ async def test_human_input_digest_covers_text_and_survives_gate_advance(monkeypa
 
 @pytest.mark.asyncio
 async def test_mandate_save_failure_rolls_back_version_and_cache(monkeypatch):
-    state = AnalysisState(user_id="owner", initial_instruction="initial")
+    state = AnalysisState(user_id="owner", plan_format="text", initial_instruction="initial")
     original = state.research_mandate
 
     async def owner(*args, **kwargs):
@@ -561,7 +568,7 @@ async def test_nonlegacy_direct_gate_routes_are_409_before_publication(
     assert direction_state.model_dump(mode="json") == before
 
     plan_state = AnalysisState(
-        user_id="owner",
+        user_id="owner", plan_format="text",
         status=TaskStatus.WAITING_PLAN_REVIEW,
         research_mandate=ResearchMandate(objective="x", autonomy="tiered"),
     )
@@ -586,7 +593,7 @@ async def test_human_input_nonlegacy_requires_matching_open_round_row(
     monkeypatch,
 ):
     state = AnalysisState(
-        user_id="owner", current_round=1,
+        user_id="owner", plan_format="text", current_round=1,
         status=TaskStatus.WAITING_INPUT,
         research_mandate=ResearchMandate(objective="x", autonomy="manual"),
     )

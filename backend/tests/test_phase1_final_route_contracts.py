@@ -34,7 +34,7 @@ from backend.services.gate_decisions import (
 
 def _round_state(*, autonomy="manual"):
     state = AnalysisState(
-        user_id="owner", current_round=2, max_rounds=3,
+        user_id="owner", plan_format="text", current_round=2, max_rounds=3,
         status=TaskStatus.WAITING_INPUT,
         analysis_phase=AnalysisPhase.INNOVATION,
         research_mandate=ResearchMandate(
@@ -134,7 +134,7 @@ async def test_human_input_route_commits_history_with_answer_or_rolls_back(monke
 @pytest.mark.asyncio
 async def test_rejected_gate_probe_does_not_capture_or_change_policy(monkeypatch):
     state = AnalysisState(
-        user_id="owner", current_round=1,
+        user_id="owner", plan_format="text", current_round=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=TaskStatus.WAITING_INPUT,
         research_mandate=ResearchMandate(objective="x", autonomy="manual"),
@@ -162,7 +162,7 @@ async def test_rejected_gate_probe_does_not_capture_or_change_policy(monkeypatch
 @pytest.mark.asyncio
 async def test_missing_captured_policy_disables_delegation(monkeypatch):
     state = AnalysisState(
-        user_id="owner", current_round=1,
+        user_id="owner", plan_format="text", current_round=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=TaskStatus.WAITING_INPUT,
         research_mandate=ResearchMandate(objective="x", autonomy="manual"),

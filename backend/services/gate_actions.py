@@ -51,6 +51,7 @@ class GateApplyResult:
 
 _GATE_ACTIONS = {
     "plan_review": {"approve", "skip", "modify"},
+    "plan_revision": {"approve", "skip", "modify"},
     "annotation": {"confirm", "accept_pi_labels", "supplementary"},
     "direction": {"select", "let_pi_decide", "supplementary"},
     "round_acceptance": {"continue", "stop", "supplementary"},
@@ -59,6 +60,11 @@ _GATE_ACTIONS = {
 
 _ACTOR_ACTIONS = {
     "plan_review": {
+        "user": {"approve", "skip", "modify"},
+        "co_pi": {"approve", "skip"},
+        "timer": {"approve", "skip"},
+    },
+    "plan_revision": {
         "user": {"approve", "skip", "modify"},
         "co_pi": {"approve", "skip"},
         "timer": {"approve", "skip"},
@@ -186,7 +192,7 @@ def validate_gate_action(
         _err(f"actor {actor} may not use {kind} at {gate}")
     normalized: Dict[str, Any] = {"action": kind}
 
-    if gate == "plan_review":
+    if gate in {"plan_review", "plan_revision"}:
         if kind == "modify":
             if actor != "user":
                 _err("only the user may modify a plan")
@@ -721,7 +727,7 @@ def _apply_gate_action_unchecked(
         _err("decision id is required for a terminal gate action")
     meta = _record_meta(state, gate, escalation, context)
 
-    if gate == "plan_review":
+    if gate in {"plan_review", "plan_revision"}:
         if kind == "modify":
             return GateApplyResult(False, normalized, None, nonterminal=True)
         plan = getattr(state, "current_plan", None)

@@ -38,7 +38,6 @@ from unittest.mock import patch
 from backend.utils.llm_client import OpenAICompatibleClient
 from backend.utils.llm_client_parts import retry
 from backend.utils.llm_client_parts.adapters import _start_stream
-from backend.workflow.post_execution import PostExecutionReviewMixin
 
 expected = int(sys.argv[1])
 assert retry.llm_timeout_seconds() == expected
@@ -81,11 +80,8 @@ async def main():
         await client.close()
 
 asyncio.run(main())
-review = PostExecutionReviewMixin()
-review.config = SimpleNamespace(sandbox_timeout=5400)
-assert review._post_execution_review_limits()[1] == 5400 + expected
-assert review._DEFAULT_STEP_TIMEOUT == 5400 + expected
-review.config.post_execution_review_timeout_seconds = 1
-assert review._post_execution_review_limits()[1] == expected
+# Retired post-execution review mixin must not return as an import surface.
+from backend.services.review_serialization import serialize_review_record
+assert serialize_review_record({"status": "ok"}) == {"status": "ok"}
 """, str(expected)], env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr

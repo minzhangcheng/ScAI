@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from backend.models.schemas import TaskStatus
-from backend.services.gate_decisions import active_gate_context, effective_gate_mode
+from backend.services.gate_decisions import (
+    active_gate_context, effective_gate_mode, gate_context,
+)
 from backend.services.state_transaction import StateTransaction
 
 
@@ -16,10 +18,68 @@ def pending_gate_supplementary(state, gate, context):
             and request.get("round_number") == state.current_round]
 
 
+def pending_batch_review_answer(state):
+    """Return the exact batch-review row that needs its parked owner."""
+    pending = getattr(getattr(state, "round_loop", None), "pending_execution_review", None)
+    if pending is None:
+        return None
+    for row in getattr(state, "escalations", None) or []:
+        if row.context != "batch_review":
+            continue
+        if str(row.dispatch_id or "") != str(pending.dispatch_id or ""):
+            continue
+        if str(row.review_id or "") != str(pending.review_id or ""):
+            continue
+        if row.status == "open" or (
+            row.status in {"answered", "timed_out"}
+            and row.resolution_phase != "consumed"
+        ):
+            return row
+    return None
+
+
+def pending_integration_readiness_answer(state):
+    context = gate_context(state, "integration")
+    if not context.get("integration_readiness"):
+        return None
+    for row in getattr(state, "escalations", None) or []:
+        if (
+            row.gate == "integration"
+            and row.gate_instance_id == context.get("instance_id")
+            and (row.result_summary or {}).get("subcontext")
+            == "integration_readiness"
+            and row.status in {"answered", "timed_out"}
+            and row.resolution_phase != "consumed"
+        ):
+            return row
+    return None
+
+
 def needs_cold_gate_owner(state, checkpoint) -> bool:
+    if pending_integration_readiness_answer(state) is not None:
+        return (
+            state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
+            and (
+                not checkpoint
+                or not checkpoint.values
+                or not checkpoint.next
+            )
+        )
+    if pending_batch_review_answer(state) is not None:
+        return (
+            state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
+            and (
+                not checkpoint
+                or not checkpoint.values
+                or not checkpoint.next
+            )
+        )
     gate, context = active_gate_context(state)
     if (
-        gate not in {"plan_review", "annotation", "direction", "integration", "round_acceptance"}
+        gate not in {
+        "plan_review", "plan_revision", "annotation", "direction",
+        "integration", "round_acceptance",
+    }
         or effective_gate_mode(state, gate) == "legacy"
         or context.get("stop_recorded")
         or context.get("round_number") != state.current_round
@@ -31,7 +91,7 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
         and (row.status == "open" or (
             row.status in {"answered", "timed_out"}
             and (row.resolution_phase != "consumed" or (
-                gate == "plan_review" and (row.result_summary or {}).get("outcome") == "revise"
+                gate in {"plan_review", "plan_revision"} and (row.result_summary or {}).get("outcome") == "revise"
             ))
         ))
         for row in state.escalations
@@ -44,7 +104,12 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
 
 
 async def resume_cold_gate_owner(workflow, state, checkpoint, config):
+    from backend.services.plan_format import ensure_plan_writable
     from backend.workflow.core_parts.execution import _ainvoke_durably
+
+    # A cold decision owner must never become an execution entry for a
+    # historical structured session, even if a stale restore target remains.
+    ensure_plan_writable(state)
 
     gate, context = active_gate_context(state)
     seed = dict(checkpoint.values) if checkpoint and checkpoint.values else workflow._make_initial_workflow_state(
@@ -59,6 +124,42 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
     workflow._current_analysis_state = state
     workflow._current_graph_state = seed
     workflow._state = state
+    if pending_integration_readiness_answer(state) is not None:
+        # The integration owner rechecks the persisted inputs and applies the
+        # user's exact retry/subset/stop choice without replaying model calls.
+        seed["_restore_entry_plan"] = {
+            "intent": "graph_node", "target_node": "integration_synthesis",
+        }
+        transaction = StateTransaction(state)
+        try:
+            workflow._consume_restore_routing_metadata(state)
+            await workflow.compiled_graph.aupdate_state(
+                config, seed, as_node="restore_entry",
+            )
+        except BaseException:
+            transaction.rollback()
+            raise
+        final = await _ainvoke_durably(workflow.compiled_graph, None, config)
+        return final["analysis_state"]
+    if pending_batch_review_answer(state) is not None:
+        # Batch-review answers are consumed by the bioinformatics review owner,
+        # not by a gate-context apply.  The node finds the durable pending
+        # review/cache and reuses it without replaying execution.
+        target = "bioinformatics_analysis"
+        seed["_restore_entry_plan"] = {
+            "intent": "graph_node", "target_node": target,
+        }
+        transaction = StateTransaction(state)
+        try:
+            workflow._consume_restore_routing_metadata(state)
+            await workflow.compiled_graph.aupdate_state(
+                config, seed, as_node="restore_entry",
+            )
+        except BaseException:
+            transaction.rollback()
+            raise
+        final = await _ainvoke_durably(workflow.compiled_graph, None, config)
+        return final["analysis_state"]
     if gate == "annotation":
         # Annotation is an executor callback, not a graph node. Reuse only its
         # confirmation loop; repeating annotation/validation would change the
@@ -93,7 +194,7 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
             transaction.rollback()
             raise
         target = "bioinformatics_analysis"
-    elif gate == "plan_review":
+    elif gate in {"plan_review", "plan_revision"}:
         if state.current_plan is None or str(state.current_plan.id) != context.get("plan_id"):
             raise ValueError("A cold plan decision does not match the saved plan")
         seed["planning_stage"] = context.get("stage") or "full"

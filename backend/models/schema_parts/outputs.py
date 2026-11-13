@@ -81,6 +81,9 @@ class RoundResult(BaseModel):
     # because in practice this is False almost every round.
     should_stop: bool = False
     stop_reason: str = ""
+    # Routing/report disclosure copied from the PI's end_analysis continuation.
+    # It is never a scientific verdict and does not replace should_stop.
+    pi_stop_recommendation: Optional[Dict[str, Any]] = None
     agents_for_next_round: List[str] = Field(
         default_factory=lambda: ["bioinformatics", "pathology", "biochemistry", "literature"]
     )
@@ -190,6 +193,7 @@ class PublicationFigure(BaseModel):
     # reused the same numeric step id from closing a revised visual contract.
     # None preserves deserialization of pre-provenance session records.
     plan_id: Optional[str] = None
+    dispatch_id: Optional[str] = None
     # ``result`` is the default.  Platform baselines use ``baseline`` and QC
     # diagnostics use ``diagnostic`` so completeness checks can distinguish
     # scientific deliverables from supporting visual context.
@@ -279,10 +283,12 @@ class PublicationTable(BaseModel):
     review_status: FigureReviewStatus = FigureReviewStatus.PENDING
     pi_feedback: Optional[str] = None
     lineage_id: str = "main"
+    inherited_from_lineage_id: Optional[str] = None
     plan_id: Optional[str] = None
+    dispatch_id: Optional[str] = None
     plan_step_ids: List[int] = Field(default_factory=list)
     plan_binding_status: Literal[
-        "candidate", "confirmed", "supplementary", "unverified",
+        "candidate", "confirmed", "supplementary", "unverified", "bound",
     ] = "unverified"
     plan_binding_reason: Optional[str] = None
     round_number: int = 0
@@ -362,6 +368,7 @@ class FigureRevisionTask(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     logical_figure_id: str
     plan_id: Optional[str] = None
+    dispatch_id: Optional[str] = None
     plan_requirement_key: Optional[str] = None
     current_figure_id: str = ""
     plan_step_id: Optional[int] = None

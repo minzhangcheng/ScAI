@@ -62,16 +62,6 @@ TOOLS = [
                             "switching to a subset. Other objects remain available."
                         ),
                     },
-                    "plan_step_ids": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": (
-                            "Current-plan step IDs this cell may support. The host records "
-                            "these as technical candidate links; the PI decides whether "
-                            "the step is scientifically complete. Omit when uncertain."
-                        ),
-                        "default": [],
-                    },
                     "execution_purpose": {
                         "type": "string",
                         "enum": [
@@ -302,18 +292,6 @@ TOOLS = [
                             "label)."
                         )
                     },
-                    "plan_step_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": (
-                            "ID of the approved analysis-plan step whose visual "
-                            "deliverable this figure satisfies. This is required when "
-                            "fulfilling a planned figure requirement; omit it only for "
-                            "a genuinely out-of-plan, user-requested supplementary "
-                            "figure. Use the most directly related approved step for an "
-                            "additional supporting figure."
-                        )
-                    },
                     "evidence_execution_id": {
                         "type": "string",
                         "description": (
@@ -340,37 +318,6 @@ TOOLS = [
                 ]
             }
         }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "complete_figure_followup",
-            "description": (
-                "Finish the bounded publication-figure delivery pass. This action "
-                "records only which scoped tasks were delivered or remain unresolved; "
-                "it does not submit scientific findings."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "delivered_task_ids": {
-                        "type": "array",
-                        "items": {"type": "string", "maxLength": 240},
-                        "maxItems": 12,
-                    },
-                    "unresolved_task_ids": {
-                        "type": "array",
-                        "items": {"type": "string", "maxLength": 240},
-                        "maxItems": 12,
-                    },
-                    "summary": {"type": "string", "maxLength": 1200},
-                },
-                "required": [
-                    "delivered_task_ids", "unresolved_task_ids", "summary",
-                ],
-                "additionalProperties": False,
-            },
-        },
     },
     {
         "type": "function",
@@ -833,11 +780,6 @@ TOOLS = [
                             "Required only for a host-profiled bulk input."
                         ),
                     },
-                    "plan_step_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Approved plan step associated with the choice.",
-                    },
                     "claim_level": {
                         "type": "string",
                         "enum": ["inferential", "descriptive", "not_feasible"],
@@ -902,15 +844,6 @@ TOOLS = [
                             "invalid or missing value leaves the table without a valid "
                             "producer receipt."
                         ),
-                    },
-                    "plan_step_ids": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": (
-                            "Candidate approved-plan steps supported by the table. The PI "
-                            "decides whether those steps are scientifically complete."
-                        ),
-                        "default": [],
                     },
                 },
                 "required": ["name", "description", "csv_path"],
@@ -1055,6 +988,40 @@ TOOLS = [
     },
 ]
 
+#: Restricted figure-follow-up only; never offered to the ordinary executor.
+COMPLETE_FIGURE_FOLLOWUP_TOOL = {
+        "type": "function",
+        "function": {
+            "name": "complete_figure_followup",
+            "description": (
+                "Finish the bounded publication-figure delivery pass. This action "
+                "records only which scoped tasks were delivered or remain unresolved; "
+                "it does not submit scientific findings."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "delivered_task_ids": {
+                        "type": "array",
+                        "items": {"type": "string", "maxLength": 240},
+                        "maxItems": 12,
+                    },
+                    "unresolved_task_ids": {
+                        "type": "array",
+                        "items": {"type": "string", "maxLength": 240},
+                        "maxItems": 12,
+                    },
+                    "summary": {"type": "string", "maxLength": 1200},
+                },
+                "required": [
+                    "delivered_task_ids", "unresolved_task_ids", "summary",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
 # Derived from TOOLS to keep the dispatch chain in
 # run_autonomous_analysis in sync — see the else branch there for the
 # orphan-tool-call defense.
@@ -1187,6 +1154,7 @@ REGISTER_SAMPLE_COUNTS_TOOL = {
 }
 
 _TOOL_BY_NAME = {t["function"]["name"]: t for t in TOOLS}
+_TOOL_BY_NAME["complete_figure_followup"] = COMPLETE_FIGURE_FOLLOWUP_TOOL
 
 _TOOL_BY_NAME["execute_code"]["function"]["parameters"]["properties"]["figure_analysis_metadata"] = {
     "type": "array",

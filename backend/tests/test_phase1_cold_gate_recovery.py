@@ -20,10 +20,12 @@ from backend.workflow.state import WorkflowState
 
 def _plan_state():
     state = AnalysisState(id="cold-plan", user_id="owner", current_round=3,
-        status=TaskStatus.WAITING_PLAN_REVIEW,
+        status=TaskStatus.WAITING_PLAN_REVIEW, plan_format="text",
         research_mandate=ResearchMandate(objective="x", autonomy="manual"))
     state.current_plan = AnalysisPlan(phase="exploration", stage="full", overview="p",
-        steps=[PlanStep(id=1, title="QC", method="scanpy")], status="user_reviewing")
+        body="# Cold plan\n\nQC the cells.",
+        cohort_declaration_draft={"scope": "full"},
+        steps=[], status="user_reviewing")
     begin_gate_context(state, "plan_review", round_number=3, stage="full", plan_id=state.current_plan.id)
     bind_gate_mandate(state, "plan_review")
     row = build_safe_escalation(state, "plan_review", reason="review", mandate=state.research_mandate,
@@ -168,6 +170,7 @@ async def test_cold_annotation_owner_reuses_question_without_new_science(monkeyp
     from backend.workflow.annotation_parts import callback
     state = AnalysisState(id="cold-annotation", user_id="owner", current_round=3,
         analysis_phase=AnalysisPhase.EXPLORATION, status=TaskStatus.WAITING_ANNOTATION,
+        plan_format="text",
         research_mandate=ResearchMandate(objective="x", autonomy="manual"))
     state.annotation_state = AnnotationConfirmationState(pending=True, validation_status="completed",
         annotation_source={"partition_digest": "digest"},

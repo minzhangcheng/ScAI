@@ -30,7 +30,6 @@ from .shared import (  # noqa: F401
     _build_default_bio_tasks,
 )
 from .planning_response import (
-    build_validated_final_plan,
     normalize_data_needs,
     normalize_plan_deviation_result,
     normalize_plan_review_result,
@@ -255,6 +254,12 @@ Dynamic request:
             return await self.gate_plan_decision(
                 state, plan, dialogue_round, gate_context=gate_context,
             )
+        from ...services.plan_format import plan_format
+
+        if plan_format(state) == "text":
+            return await self._review_text_bioinfo_plan(
+                state, plan, dialogue_round,
+            )
         # Shared with the bioinformatics planner so the two sides of the
         # dialogue read the same rendering, and so a long plan shrinks its
         # fields to fit rather than losing its tail.
@@ -452,6 +457,73 @@ IMPORTANT: Be specific in your feedback. Reference exact step IDs. If you approv
         logger.info(f"[PI] Plan review decision: {result['decision']} (round {dialogue_round})")
         return result
 
+    async def _review_text_bioinfo_plan(
+        self,
+        state: AnalysisState,
+        plan: 'AnalysisPlan',
+        dialogue_round: int = 1,
+    ) -> Dict[str, Any]:
+        """Review the complete text plan document, not a legacy step list."""
+        from ...models.plan_text import plan_body
+
+        body = plan_body(plan)
+        history = list(getattr(state, "plan_dialogue_history", None) or [])[-3:]
+        prompt = f"""You are reviewing an analysis plan document for the current study.
+
+## Plan document
+{str(body)[:24000]}
+
+## Change explanation
+{str(getattr(plan, 'change_explanation', '') or '(initial plan)')[:3000]}
+
+## Context
+- Phase: {plan.phase}
+- Stage: {getattr(plan, 'stage', '')}
+- Round: {state.current_round}
+- Dialogue round: {dialogue_round}
+- Measured design facts: {sequencing_design_instruction(state) or 'No additional design facts.'}
+- Recent dialogue: {json.dumps(history, ensure_ascii=False, sort_keys=True)[:5000]}
+
+Decide whether this complete plan is scientifically sound and executable for
+its declared stage. Reasons to revise include an out-of-scope or missing step,
+an unsupported method/input, unsafe reuse of prior results, or a contradiction
+between the plan and the measured design. Do not ask for a step schema.
+
+Return JSON only:
+{{"decision": "approved|revise|reject",
+  "feedback": "overall assessment and reasoning",
+  "modifications": [{{"suggestion": "concrete change"}}]}}
+"""
+        response = await self.chat(prompt, temperature=0.2)
+        parsed = self._safe_parse_json(response, default={})
+        if not isinstance(parsed, dict):
+            raise UpstreamExhaustedError(
+                "PI text plan review did not return JSON.",
+                agent_name="pi", model=self.model, failure_kind="parse_error",
+            )
+
+        def normalize(value: Any) -> str:
+            text = str(value or "").strip().lower()
+            return text if text in {"approved", "revise", "reject"} else "revise"
+
+        modifications = []
+        for item in parsed.get("modifications") or []:
+            if not isinstance(item, dict):
+                continue
+            suggestion = str(item.get("suggestion") or "").strip()
+            if suggestion:
+                modifications.append({
+                    "step_id": item.get("step_id"),
+                    "suggestion": suggestion[:2000],
+                })
+        return {
+            "decision": normalize(parsed.get("decision")),
+            "feedback": str(parsed.get("feedback") or "")[:6000],
+            "modifications": modifications,
+            "adata_source": None,
+            "checkpoint_lookup": None,
+        }
+
     async def generate_final_plan_from_dialogue(
         self,
         analysis_state: AnalysisState,
@@ -467,178 +539,177 @@ IMPORTANT: Be specific in your feedback. Reference exact step IDs. If you approv
         will then mark plan_approved=True so the user-review gate sees a
         concrete plan.
         """
-        from ...models.schemas import AnalysisPlan, PlanStep
+        from ...services.plan_format import ensure_plan_writable
 
-        phase = analysis_state.analysis_phase.value
-        stage = "full"
-        seed_plan = current_plan or analysis_state.current_plan
-        stopped_for_stagnation = bool(
-            dialogue_history
-            and dialogue_history[-1].get("materially_unchanged")
-        )
-        termination_reason = (
-            "Successive planning revisions stopped changing materially"
-            if stopped_for_stagnation
-            else "MAX_PLANNING_ROUNDS exhausted"
-        )
-        if seed_plan is not None and seed_plan.stage:
-            stage = seed_plan.stage
-
-        from ...services.plan_scope import (
-            PlanScopeValidationError,
-            innovation_inventory_id,
-            is_innovation_scope,
-            render_innovation_scope_context,
-        )
-
-        scope_contract_version = (
-            1 if is_innovation_scope(analysis_state, phase=phase) else None
-        )
-        foundation_inventory_id = (
-            innovation_inventory_id(analysis_state)
-            if scope_contract_version
-            else None
-        )
-        scope_context = render_innovation_scope_context(
-            analysis_state, phase=phase
-        )
-        scope_step_schema = ""
-        scope_plan_schema = ""
-        if scope_contract_version:
-            scope_step_schema = (
-                ', "analysis_scope": {"relationship": "new", '
-                '"cohort_scope": "full", "foundation_refs": [], '
-                '"reason": "", "requested_by": null}'
-            )
-            scope_plan_schema = (
-                f'    "scope_contract_version": 1,\n'
-                f'    "foundation_inventory_id": {json.dumps(foundation_inventory_id)},\n'
-            )
-
-        recent = dialogue_history[-5:] if dialogue_history else []
-        history_summary = "\n\n".join(
-            f"Round {entry.get('round', '?')}: PI decision={entry.get('pi_decision', '?')}\n"
-            f"  PI feedback: {str(entry.get('pi_feedback', ''))[:1200]}\n"
-            f"  Required modifications: "
-            f"{json.dumps(entry.get('pi_modifications') or [], ensure_ascii=False)[:3000]}"
-            for entry in recent
-        ) or "(no prior dialogue)"
-        current_plan_json = (
-            json.dumps(seed_plan.model_dump(mode="json"), ensure_ascii=False, indent=2)
-            if seed_plan is not None else "(no valid current plan)"
-        )
-
-        prompt = f"""You are the PI deciding on a FINAL analysis plan unilaterally because
-the bioinformatics agent and PI did not reach agreement before the dialogue
-stopped ({termination_reason}). You must now commit to a plan based on the
-dialogue history below — no more discussion is permitted.
-
-## Phase
-{phase}
-
-## Stage
-{stage}
-
-## Experimental Design
-{analysis_state.build_experimental_design_summary()}
-
-## Measured Sequencing-Design Facts
-{sequencing_design_instruction(analysis_state) or "No additional design facts."}
-
-## Current Complete Plan
-{current_plan_json}
-
-{scope_context}
-
-## Dialogue History (most recent rounds)
-{history_summary}
-
-## Your Task
-Revise the complete current plan above and produce the final AnalysisPlan in
-JSON form. Resolve every still-material PI concern, preserve already-correct
-steps, and keep the plan executable within the current stage's scope.
-
-Respond ONLY with JSON in this schema:
-{{
-    "overview": "Short summary of the plan",
-    "steps": [
-        {{"id": 1, "title": "...", "method": "...", "input": "...",
-          "expected_output": "...",
-          "figure_requirements": [{{"figure_type": "umap", "description": "...", "minimum_count": 1, "platform_baseline": ""}}],
-          "allow_text_only": false,
-          "text_only_reason": "",
-          "rationale": "...", "depends_on": []{scope_step_schema}}},
-        ...
-    ],
-{scope_plan_schema}
-    "key_decision_points": ["...", "..."],
-    "expected_runtime": "~N steps",
-    "adata_source": null
-}}"""
-
-        response = await self.chat(prompt, temperature=0.2)
-        seed_plan = select_valid_plan_seed(
-            current_plan,
-            analysis_state.current_plan,
+        ensure_plan_writable(analysis_state)
+        return await self._generate_text_final_plan_from_dialogue(
+            analysis_state,
             dialogue_history,
+            current_plan=current_plan,
         )
-        from ..bioinformatics.planning import PlanningMixin
 
-        last_validation_error: Optional[Exception] = None
-        for attempt in range(2):
-            parsed = PlanningMixin._parse_plan_response(self, response)
-            try:
-                plan = build_validated_final_plan(
-                    parsed,
-                    phase=phase,
-                    stage=stage,
-                    seed_plan=seed_plan,
-                    termination_reason=termination_reason,
-                    scope_contract_version=scope_contract_version,
-                    foundation_inventory_id=foundation_inventory_id,
-                )
-                from ...services.plan_scope import validate_innovation_plan_scope
-
-                validate_innovation_plan_scope(analysis_state, plan)
-            except Exception as exc:
-                last_validation_error = exc
-                if attempt == 1:
-                    break
-                logger.warning(
-                    "[PI] Final plan failed schema validation; requesting one corrected response: %s",
-                    exc,
-                )
-                validation_feedback = (
-                    str(exc) if isinstance(exc, PlanScopeValidationError) else str(exc)[:4000]
-                )
-                repair_prompt = f"""Your previous FINAL AnalysisPlan JSON failed
-schema validation. Correct the complete plan and return JSON only. Preserve all
-scientific content and change only fields needed to satisfy the schema.
-
-Validation errors (correct all listed steps and references in this one repair):
-{validation_feedback}
-
-{scope_context}
-
-Remember: ``platform_baseline`` must be exactly ``\"\"``, ``\"annotation\"``,
-``\"batch\"``, ``\"cluster\"``, or ``\"markers\"``. It is not a figure type."""
-                response = await self.chat(repair_prompt, temperature=0.2)
-                continue
-
-            logger.info(
-                "[PI] Generated final plan unilaterally from dialogue: %s steps, phase=%s, stage=%s",
-                len(plan.steps), phase, stage,
-            )
-            return plan
-
+    async def _generate_text_final_plan_from_dialogue(
+        self,
+        analysis_state: AnalysisState,
+        dialogue_history: List[Dict[str, Any]],
+        *,
+        current_plan: Optional['AnalysisPlan'] = None,
+    ) -> Dict[str, Any]:
+        """Commit a complete text plan or withdraw an execution revision."""
+        from ...models.plan_text import derive_overview, plan_body, structured_payload_as_text
+        from ...models.schema_parts.cohort import CohortDeclarationDraft
+        from ...models.schemas import AnalysisPlan
         from ..bioinformatics.planning import PlanGenerationFailure
 
+        seed = current_plan or analysis_state.current_plan
+        pending = analysis_state.round_loop.pending_execution_review
+        revision = pending is not None
+        phase = analysis_state.analysis_phase.value
+        stage = str(
+            getattr(seed, "stage", "") or (
+                "stage1" if getattr(analysis_state, "current_round", 1) == 1 else "full"
+            )
+        )
+        legal_continuations = (
+            {"stage2_planning", "end_analysis"}
+            if stage == "stage1"
+            else {"continue_workflow", "end_analysis"}
+        )
+        history = "\n\n".join(
+            f"Round {entry.get('round', '?')}: {entry.get('pi_decision', '?')}\n"
+            f"feedback={str(entry.get('pi_feedback', ''))[:1200]}\n"
+            f"modifications={json.dumps(entry.get('pi_modifications') or [], ensure_ascii=False)[:2000]}"
+            for entry in (dialogue_history or [])[-5:]
+        ) or "(no prior dialogue)"
+        prompt = f"""You must finalize a text analysis plan after planning stopped.
+The approved plan is a complete Markdown document, not a step schema.
+
+## Phase / Stage
+{phase} / {stage}
+
+## Current plan
+{plan_body(seed) if seed is not None else "(none)"}
+
+## Dialogue history
+{history}
+
+## Required output
+Return strict JSON only. To commit:
+{{"decision":"commit","body":"<complete Markdown plan>",
+  "change_explanation":"<required for an execution-requested revision>",
+  "cohort_declaration":{{"scope":"full","excluded_samples":[],
+    "excluded_groups":[],"regrouping":null,"subset_rule":null}}}}
+"""
+        if revision:
+            prompt += (
+                "\nTo withdraw instead (only because the execution-requested "
+                "change cannot be delivered), return:\n"
+                '{"decision":"withdraw","withdraw_reason":"<limitation>",'
+                '"withdraw_continuation":"'
+                + " | ".join(sorted(legal_continuations))
+                + '"}\n'
+            )
+        correction = ""
+        last_error = ""
+        for attempt in range(2):
+            response = await self.chat_without_history(
+                prompt + correction, temperature=0.2,
+            )
+            payload = self._safe_parse_json(response, default={})
+            if not isinstance(payload, dict):
+                last_error = "response was not a JSON object"
+            else:
+                decision = str(payload.get("decision") or "").strip()
+                if decision == "withdraw":
+                    reason = str(payload.get("withdraw_reason") or "").strip()
+                    continuation = str(
+                        payload.get("withdraw_continuation") or ""
+                    ).strip()
+                    if not revision:
+                        last_error = "withdrawal is not legal for initial planning"
+                    elif not reason:
+                        last_error = "withdrawal has no reason"
+                    elif continuation not in legal_continuations:
+                        last_error = "withdrawal has no legal continuation"
+                    else:
+                        return {
+                            "decision": "withdraw",
+                            "withdraw_reason": reason[:4000],
+                            "withdraw_continuation": continuation,
+                        }
+                elif decision == "commit":
+                    body = str(payload.get("body") or "").strip()
+                    if not body and isinstance(payload.get("steps"), list):
+                        body = structured_payload_as_text(payload).strip()
+                    draft = payload.get("cohort_declaration")
+                    if not body:
+                        last_error = "committed text plan body is empty"
+                    elif not isinstance(draft, dict):
+                        last_error = "committed plan has no cohort declaration"
+                    else:
+                        try:
+                            declaration = CohortDeclarationDraft.model_validate(
+                                draft
+                            )
+                        except Exception as exc:
+                            last_error = f"invalid cohort declaration: {exc}"
+                        else:
+                            explanation = str(
+                                payload.get("change_explanation") or ""
+                            ).strip() or None
+                            if revision and not explanation:
+                                last_error = (
+                                    "an execution-requested revision must explain "
+                                    "what changed"
+                                )
+                            else:
+                                plan = AnalysisPlan(
+                                    phase=phase,
+                                    stage=stage,
+                                    body=body,
+                                    overview=derive_overview(body),
+                                    steps=[],
+                                    status="user_reviewing",
+                                    revision_of=seed.id if revision and seed else None,
+                                    change_explanation=explanation,
+                                    cohort_declaration_draft=declaration.model_dump(
+                                        mode="json"
+                                    ),
+                                    adata_source=(
+                                        seed.adata_source.model_copy(deep=True)
+                                        if seed is not None
+                                        else __import__(
+                                            "backend.models.schemas",
+                                            fromlist=["AdataSourceSelection"],
+                                        ).AdataSourceSelection()
+                                    ),
+                                    adata_source_preparation_id=(
+                                        seed.adata_source_preparation_id
+                                        if seed is not None else None
+                                    ),
+                                    bioinformatics_run_scope_id=(
+                                        seed.bioinformatics_run_scope_id
+                                        if seed is not None else None
+                                    ),
+                                    bioinformatics_settlement_scope_id=(
+                                        seed.bioinformatics_settlement_scope_id
+                                        if seed is not None else None
+                                    ),
+                                )
+                                return {"decision": "commit", "plan": plan}
+                else:
+                    last_error = "decision must be commit or withdraw"
+            correction = (
+                "\n\nCORRECTION: the previous response was invalid ("
+                + last_error[:500]
+                + "). Return strict JSON with a complete body and declaration, "
+                "or a legal withdrawal with reason and continuation."
+            )
         raise PlanGenerationFailure(
-            "PI failed to generate a schema-valid final plan after one repair attempt: "
-            f"{last_validation_error}",
+            "PI failed to finalize a text plan after one repair: " + last_error,
             phase=phase,
             stage=stage,
-        ) from last_validation_error
+        )
 
     async def process_user_plan_feedback(
         self,

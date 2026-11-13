@@ -49,6 +49,7 @@ class GraphMixin:
             {
                 "continue": "data_profiling",
                 "stop": "generate_final_report",
+                "round_gate": "wait_for_user_input",
                 # Inert branch, kept on purpose -- see backend/workflow/initialize.py:262-277.
                 **{f"route_{n}": n for n in [
                     "initialize_round", "data_profiling", "pi_planning",
@@ -84,6 +85,7 @@ class GraphMixin:
             self._after_planning_dialogue,
             {
                 "review": "user_review_gate",
+                "dispatch": "bioinformatics_analysis",
                 "failed": END,
             },
         )
@@ -136,6 +138,7 @@ class GraphMixin:
             self._should_continue,
             {
                 "continue": "check_convergence",
+                "resume_stage2": "planning_dialogue",
                 "stop": "generate_final_report"
             }
         )

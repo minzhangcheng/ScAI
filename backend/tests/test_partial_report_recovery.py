@@ -44,8 +44,9 @@ async def client_and_auth(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("plan_format", ["text", "structured"])
 async def test_partial_approval_non_owner_jwt_is_denied_without_mutation(
-    client_and_auth, monkeypatch,
+    client_and_auth, monkeypatch, plan_format,
 ):
     uid, _headers = client_and_auth
     other_uid = await auth_module._db.create_user(
@@ -61,6 +62,7 @@ async def test_partial_approval_non_owner_jwt_is_denied_without_mutation(
         id=session_id,
         user_id=uid,
         status=TaskStatus.COMPLETED,
+        plan_format=plan_format,
         allow_partial_report=False,
         lifecycle_generation=1,
         artifact_registry_version=1,
@@ -102,6 +104,7 @@ async def test_partial_approval_save_failure_leaves_original_state_and_no_owner(
         id=session_id,
         user_id="owner",
         status=TaskStatus.COMPLETED,
+        plan_format="text",
         allow_partial_report=False,
     )
     sessions[session_id] = state_obj

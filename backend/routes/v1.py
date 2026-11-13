@@ -235,6 +235,12 @@ async def start_analysis(session_id: str, request: Request):
         )
     except SessionWorkflowConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        from backend.services.plan_format import StructuredReadOnlyError
+
+        if isinstance(exc, StructuredReadOnlyError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise
     if not started:
         raise HTTPException(
             status_code=409,

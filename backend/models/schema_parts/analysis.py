@@ -14,8 +14,8 @@ logger = logging.getLogger(__name__)
 
 from .enums import AgentType, MessageRole
 from .working_memory import (
-    AnalysisJournal, DesignMap, HandoffItem, HandoffRecord, KernelDiff,
-    KernelObjectFingerprint, KernelWriteEvent, ObjectLineage,
+    AnalysisJournal, DesignMap, DesignObservation, HandoffItem, HandoffRecord,
+    KernelDiff, KernelObjectFingerprint, KernelWriteEvent, ObjectLineage,
 )
 
 
@@ -89,6 +89,7 @@ class CodeExecution(BaseModel):
     # historical executions that predate exact plan/cohort provenance.
     evidence_schema_version: Optional[int] = None
     plan_id: Optional[str] = None
+    dispatch_id: Optional[str] = None
     plan_step_ids: List[int] = Field(default_factory=list)
     execution_purpose: Literal[
         "planned", "supplementary", "repair", "unspecified",
@@ -129,6 +130,9 @@ class CodeExecution(BaseModel):
     # Host-observed AnnData write effect for this execution. None means the
     # receipt predates capacity to observe it, not "nothing changed".
     kernel_diff: Optional[KernelDiff] = None
+    # Per-object design observations from the same before/after probes.  A list
+    # keeps a two-object batch from collapsing into one object.
+    design_observations: List[DesignObservation] = Field(default_factory=list)
     technical_warnings: List[str] = Field(default_factory=list)
     timestamp: datetime = Field(default_factory=datetime.now)
 
@@ -162,6 +166,7 @@ class MethodDecision(BaseModel):
     modality: str = "bulk_rna_seq"
     input_profile_id: Optional[str] = None
     plan_step_id: Optional[int] = None
+    dispatch_id: Optional[str] = None
     claim_level: Literal["inferential", "descriptive", "not_feasible"]
     decision_status: Literal[
         "selected", "not_selected", "inconclusive",
@@ -200,6 +205,7 @@ class AnalysisStep(BaseModel):
     code_description: Optional[str] = None
     code_step_type: Optional[str] = None  # "technical" | "biological" (from tool arg step_type)
     plan_id: Optional[str] = None
+    dispatch_id: Optional[str] = None
     plan_step_ids: List[int] = Field(default_factory=list)
     execution_purpose: Optional[str] = None
     execution_id: Optional[str] = None

@@ -35,7 +35,7 @@ def _make_workflow():
 def _make_state(analysis_state=None, pi_instructions=None, planning_stage="full"):
     """Create a minimal WorkflowState dict for _planning_dialogue."""
     if analysis_state is None:
-        analysis_state = AnalysisState(user_id="test")
+        analysis_state = AnalysisState(plan_format="text", user_id="test")
         analysis_state.analysis_phase = MagicMock()
         analysis_state.analysis_phase.value = "exploration"
     if pi_instructions is None:
@@ -57,16 +57,16 @@ async def test_finalizer_failure_uses_intervention_and_preserves_draft(schema_fa
 
     dialogue.bind_facade(facade)
     wf = _make_workflow()
-    draft = AnalysisPlan(phase="exploration", steps=[PlanStep(id=1, title="Original", method="m")])
+    draft = AnalysisPlan(phase="exploration", stage="full", body="# Original plan\nAnalyze the complete cohort.", cohort_declaration_draft={"scope": "full"})
     original = draft.model_dump()
-    analysis_state = AnalysisState(user_id="test", current_plan=draft)
+    analysis_state = AnalysisState(plan_format="text", user_id="test", current_plan=draft)
     state = _make_state(analysis_state)
     final = draft.model_copy(deep=True, update={"id": "final", "status": "pi_reviewing"})
     failure = (bioinformatics_planning.PlanGenerationFailure("invalid JSON") if schema_failure
                else UpstreamExhaustedError("timeout", agent_name="pi"))
     wf.pi_agent = MagicMock()
     wf.pi_agent.model = "test-model"
-    wf.pi_agent.generate_final_plan_from_dialogue = AsyncMock(side_effect=[failure, final])
+    wf.pi_agent.generate_final_plan_from_dialogue = AsyncMock(side_effect=[failure, {"decision": "commit", "plan": final}])
     wf._wait_for_llm_intervention = AsyncMock(return_value=resolution)
     ctx = dict(analysis_state=analysis_state, stage="full", dialogue_history=[],
                existing_plan=draft, round_num=2, finalization_reason="no_material_plan_change")
@@ -77,7 +77,9 @@ async def test_finalizer_failure_uses_intervention_and_preserves_draft(schema_fa
         assert analysis_state.status != TaskStatus.FAILED
     else:
         result = await dialogue.finalize_planning_dialogue(wf, ctx, state)
-        assert result.get("plan_approved", False) is (resolution == LlmFailureAction.RETRY)
+        assert result.get("plan_approved", False) is False
+        if resolution == LlmFailureAction.RETRY:
+            assert analysis_state.current_plan.id == "final"
         if resolution == LlmFailureAction.SKIP:
             assert analysis_state.current_plan is draft
             assert result["planning_result"]["status"] == "failed"
@@ -92,10 +94,8 @@ async def test_incomplete_revision_uses_intervention_without_reviewing_retained_
     from backend.agents.bioinformatics_agent import BioinformaticsAgent
 
     wf = _make_workflow()
-    analysis_state = AnalysisState(user_id="test")
-    original_plan = AnalysisPlan(phase="exploration", steps=[
-        PlanStep(id=1, title="Complete original step", method="m"),
-    ])
+    analysis_state = AnalysisState(plan_format="text", user_id="test")
+    original_plan = AnalysisPlan(phase="exploration", stage="full", body="# Original plan\nComplete original analysis.", cohort_declaration_draft={"scope": "full"})
     analysis_state.current_plan = original_plan
     provider = MagicMock()
     provider.get_model.return_value = "test-model"
@@ -120,7 +120,7 @@ async def test_incomplete_revision_uses_intervention_without_reviewing_retained_
     wf.pi_agent.generate_final_plan_from_dialogue.assert_not_awaited()
     assert result["user_plan_feedback"] == "Keep the requested comparison"
     assert analysis_state.current_plan is original_plan
-    assert original_plan.steps[0].title == "Complete original step"
+    assert original_plan.body == "# Original plan\nComplete original analysis."
 
 
 @pytest.mark.asyncio
@@ -164,7 +164,7 @@ async def test_client_stream_interruption_reaches_the_llm_failure_gate():
 
     wf = _make_workflow()
     wf._wait_for_llm_intervention = AsyncMock(return_value=LlmFailureAction.SKIP)
-    analysis_state = AnalysisState(user_id="test")
+    analysis_state = AnalysisState(plan_format="text", user_id="test")
     analysis_state.current_plan = None
     analysis_state.analysis_phase = MagicMock()
     analysis_state.analysis_phase.value = "exploration"
@@ -199,7 +199,7 @@ class TestPlanningDialogueBioinfoFailure:
         wf = _make_workflow()
         wf._wait_for_llm_intervention = AsyncMock(return_value=LlmFailureAction.SKIP)
 
-        analysis_state = AnalysisState(user_id="test")
+        analysis_state = AnalysisState(plan_format="text", user_id="test")
         analysis_state.current_plan = None
         analysis_state.analysis_phase = MagicMock()
         analysis_state.analysis_phase.value = "exploration"
@@ -228,7 +228,7 @@ class TestPlanningDialoguePIReviewFailure:
         wf = _make_workflow()
         wf._wait_for_llm_intervention = AsyncMock(return_value=LlmFailureAction.SKIP)
 
-        analysis_state = AnalysisState(user_id="test")
+        analysis_state = AnalysisState(plan_format="text", user_id="test")
         analysis_state.current_plan = None
         analysis_state.analysis_phase = MagicMock()
         analysis_state.analysis_phase.value = "exploration"

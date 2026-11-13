@@ -419,6 +419,37 @@ def mark_gate_protocol_ready(
     return context
 
 
+def republish_integration_readiness(state: AnalysisState) -> bool:
+    """Re-expose an already-saved integration-readiness question after load."""
+    context = gate_context(state, "integration")
+    if not context.get("integration_readiness"):
+        return False
+    if context.get("terminal_recorded") or context.get("stop_recorded"):
+        return False
+    if context.get("protocol_ready") is True:
+        return False
+    row = next(
+        (
+            item for item in getattr(state, "escalations", None) or []
+            if item.context == "gate"
+            and item.gate == "integration"
+            and item.gate_instance_id == context.get("instance_id")
+            and (item.result_summary or {}).get("subcontext")
+            == "integration_readiness"
+            and item.status == "open"
+            and item.resolution_phase != "consumed"
+        ),
+        None,
+    )
+    if row is None:
+        return False
+    mark_gate_protocol_ready(
+        state, "integration", ready=True,
+        escalation_id=row.id, instance_id=context.get("instance_id"),
+    )
+    return True
+
+
 def gate_decision_id(
     state: AnalysisState, gate: GateKind, slot: str = "terminal",
 ) -> str:
@@ -545,6 +576,7 @@ def record_gate_decision(
 
     record = GateDecisionRecord(
         id=decision_id,
+        lineage_id=str(getattr(state, "restore_branch_id", None) or "main"),
         gate=gate,
         round_number=(
             _state_round(state) if round_number is None else int(round_number)
