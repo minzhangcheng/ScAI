@@ -1,5 +1,5 @@
-import asyncio, types
-from unittest.mock import patch
+import asyncio, json, types
+from unittest.mock import AsyncMock, MagicMock, patch
 from backend.models.schemas import AnalysisState, AnalysisPhase, TaskStatus, RoundResult
 from backend.workflow.integration import IntegrationMixin
 
@@ -35,7 +35,16 @@ class _Harness(IntegrationMixin):
         self.literature_agent = lit
 
     async def _send_message(self, t, c, agent=None): self.sent.append((t, c))
-    async def _send_state_sync(self, state, change_type): self.sent.append(("state_sync", change_type))
+    async def _send_state_sync(
+        self, state, change_type, *, raise_on_save_error=False,
+        persist=True,
+    ):
+        self.sent.append(("state_sync", change_type))
+        callback = getattr(self, "state_callback", None)
+        if raise_on_save_error and callback is not None:
+            saved = await callback(state, force=True)
+            if saved is not True:
+                raise RuntimeError("test state callback refused")
     async def _wait_for_llm_intervention(self, error, node, state):
         raise error
     async def _build_and_save_detailed_segment(self, state, phase, title, graph_state=None, round_result=None):
@@ -67,6 +76,120 @@ def _state_with_batch():
     ]
     s.pending_integration = True
     return s
+
+
+def _attach_real_claim_proposer(harness, response):
+    from backend.agents.pi_agent import PIAgent
+
+    agent = PIAgent(settings_provider=MagicMock())
+    if isinstance(response, BaseException):
+        agent.chat_without_history = AsyncMock(side_effect=response)
+    else:
+        agent.chat_without_history = AsyncMock(return_value=response)
+    harness.pi_agent.propose_integration_claims = (
+        agent.propose_integration_claims
+    )
+
+
+def test_integration_real_proposer_writes_attributed_claims():
+    from backend.models.schema_parts.ledger import Claim
+    h = _Harness([{"direction": "NEW", "direction_id": "int_001"}])
+    s = _state_with_batch()
+    s.claims = [Claim(id="direction-claim", text="Direction result", scope="direction", created_round=2)]
+    _attach_real_claim_proposer(h, json.dumps({
+        "proposed_claims": [{
+            "claim_key": "integrated",
+            "text": "The integrated directions support a shared mechanism.",
+            "status": "supported",
+            "core": True,
+            "evidence": [{
+                "kind": "cross_modal", "ref": {"source": "cross_modal"},
+                "stance": "context", "strength": "moderate",
+                "rationale": "Cross-direction context.",
+            }],
+        }],
+        "claim_relations": [{"from_claim": "integrated", "to_claim": "direction-claim", "relation": "aggregates"}],
+    }))
+    out = asyncio.run(h._integration_synthesis({"analysis_state": s}))
+    assert out["integration_next"] == "gate"
+    claim = next(
+        item for item in s.claims
+        if item.text == "The integrated directions support a shared mechanism."
+    )
+    assert claim.scope == "integration"
+    assert claim.lifecycle == "active"
+    assert claim.last_assessed_by == "co_pi"
+    assert claim.core is True
+    integration_result = next(
+        result for result in s.round_results if result.phase == "integration"
+    )
+    assert claim.id in integration_result.claim_ids
+    assert any(relation.from_claim == claim.id and relation.to_claim == "direction-claim"
+               for relation in s.claim_relations)
+
+
+def test_integration_malformed_claim_proposal_is_disclosed_not_silent():
+    h = _Harness([{"direction": "NEW", "direction_id": "int_001"}])
+    s = _state_with_batch()
+    _attach_real_claim_proposer(h, "not json")
+    out = asyncio.run(h._integration_synthesis({"analysis_state": s}))
+    assert out["integration_next"] == "gate"
+    assert s.claims == []
+    integration_result = next(
+        result for result in s.round_results if result.phase == "integration"
+    )
+    assert any(
+        "claim extraction failed technically" in note.casefold()
+        for note in integration_result.evidence_notes
+    )
+
+
+def test_integration_control_exception_propagates_before_commit():
+    from backend.workflow.helpers import WorkflowTerminatedError
+
+    h = _Harness([{"direction": "NEW", "direction_id": "int_001"}])
+    s = _state_with_batch()
+    _attach_real_claim_proposer(h, WorkflowTerminatedError("stopped"))
+    with patch(
+        "backend.services.report.generate_integration_report_html",
+        return_value="/tmp/test/integration_report.html",
+    ):
+        try:
+            asyncio.run(h._integration_synthesis({"analysis_state": s}))
+        except WorkflowTerminatedError:
+            pass
+        else:
+            raise AssertionError("control exception did not propagate")
+    assert s.current_round == 3
+    assert s.integration_cycle == 0
+    assert not any(result.phase == "integration" for result in s.round_results)
+    assert s.claims == []
+
+
+def test_integration_late_proposal_cannot_overwrite_replaced_stopped_session(monkeypatch):
+    from backend import state as state_module
+    from backend.workflow.helpers import WorkflowTerminatedError
+    import pytest
+
+    h = _Harness([{"direction": "NEW", "direction_id": "int_001"}])
+    s = _state_with_batch()
+    replacement = None
+
+    async def proposal(*args):
+        nonlocal replacement
+        replacement = AnalysisState.model_validate_json(s.model_dump_json())
+        replacement.status = TaskStatus.STOPPED
+        replacement.pending_integration = False
+        monkeypatch.setitem(state_module.sessions, s.id, replacement)
+        return {"status": "completed"}
+
+    h.pi_agent.propose_integration_claims = proposal
+    with pytest.raises(WorkflowTerminatedError):
+        asyncio.run(h._integration_synthesis({"analysis_state": s}))
+    assert s.current_round == replacement.current_round == 3
+    assert s.integration_cycle == replacement.integration_cycle == 0
+    assert replacement.status == TaskStatus.STOPPED
+    assert s.claims == replacement.claims == []
 
 
 def test_integration_with_candidates_opens_gate():

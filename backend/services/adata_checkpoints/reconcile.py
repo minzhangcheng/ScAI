@@ -138,6 +138,16 @@ def scrub_runtime_dependent_state(state_payload: dict) -> dict:
                     record["error_summary"] = (
                         "Request was not carried into a results-only export."
                     )[:500]
+    for consultation in payload.get("literature_consultations") or []:
+        if not isinstance(consultation, dict):
+            continue
+        if str(consultation.get("status") or "") == "pending":
+            consultation["status"] = "uncertain"
+            consultation["error"] = (
+                "Results-only import cannot resume the provider call; the "
+                "attempt is retained without results."
+            )[:1000]
+            consultation["finished_at"] = None
     escalations = payload.get("escalations")
     if isinstance(escalations, list):
         payload["escalations"] = [

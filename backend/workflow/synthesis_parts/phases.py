@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any, Dict, List, Optional
 
 from backend.constants import (
     CONTINUE_SIGNAL, PI_DECIDE_SIGNAL, GATE_ROUND_WAIT,
@@ -350,6 +351,8 @@ async def synthesize_agent_results(self, state):
             logger.warning(f"[{self.session_id}] cross-modal synthesis failed (non-critical): {e}")
             cms = None
 
+    claim_proposals: List[Dict[str, Any]] = []
+    claim_relations: List[Dict[str, Any]] = []
     round_result = await self.pi_agent.synthesize_round(
         analysis_state,
         pathology_result=agent_results["pathology"],
@@ -358,6 +361,8 @@ async def synthesize_agent_results(self, state):
         literature_result=agent_results["literature"],
         research_direction=analysis_state.current_round_direction,
         cross_modal_context=(cms.matrix_markdown if cms else ""),
+        claims_out=claim_proposals,
+        claim_relations_out=claim_relations,
     )
     if cms is not None:
         round_result.cross_modal_synthesis = cms
@@ -380,6 +385,8 @@ async def synthesize_agent_results(self, state):
         "state": state, "analysis_state": analysis_state,
         "round_result": round_result, "bioinformatics_result": bioinformatics_result,
         "modality_warning": modality_warning,
+        "claim_proposals": claim_proposals,
+        "claim_relations": claim_relations,
     }
 
 async def build_exploration_result(self, ctx):
@@ -546,7 +553,16 @@ async def build_exploration_result(self, ctx):
 
     bioinformatics_result = state.get("bioinformatics_result") or {}
 
-async def persist_round_result(self, ctx, *, raise_on_save_error: bool = False):
+async def persist_round_result(
+    self,
+    ctx,
+    *,
+    raise_on_save_error: bool = False,
+    transaction: Optional[StateTransaction] = None,
+):
+    owns_transaction = transaction is None
+    transaction = transaction or StateTransaction(ctx["analysis_state"])
+    deferred_combined_html = False
     state = ctx["state"]
     analysis_state = ctx["analysis_state"]
     round_result = ctx["round_result"]
@@ -598,19 +614,40 @@ async def persist_round_result(self, ctx, *, raise_on_save_error: bool = False):
         # round while its same-round Stage 2 decision is still outstanding.
         round_result.round_status = "partial"
     lineage_id = current_lineage_id(analysis_state)
+    _plan_for_claims = getattr(analysis_state, "current_plan", None)
+    claim_stage = str(getattr(_plan_for_claims, "stage", "") or "full")
     # A final Stage 2 synthesis replaces the Stage 1 provisional result rather
-    # than appending a second chapter for the same round/lineage.
+    # than appending a second chapter for the same round/lineage. Capture the
+    # exact provisional result identity even when the final result itself also
+    # carries an end_analysis recommendation.
+    removed_provisional_identity_keys: List[str] = []
     if str(getattr(analysis_state, "plan_format", "structured")) == "text":
         round_number = int(round_result.round_number or 0)
         retained = []
         for existing in analysis_state.round_results:
+            existing_stop = getattr(existing, "pi_stop_recommendation", None)
+            provisional_stage1 = bool(
+                claim_stage != "stage1"
+                and isinstance(existing_stop, dict)
+                and str(existing_stop.get("resume_stage") or "") == "stage2"
+            )
             if (
                 int(getattr(existing, "round_number", -1) or -1) == round_number
                 and str(getattr(existing, "lineage_id", None) or "main")
                 == lineage_id
-                and isinstance(getattr(existing, "pi_stop_recommendation", None), dict)
-                and not round_result.pi_stop_recommendation
+                and (
+                    provisional_stage1
+                    or (
+                        isinstance(existing_stop, dict)
+                        and not round_result.pi_stop_recommendation
+                    )
+                )
             ):
+                key = str(
+                    getattr(existing, "result_identity_key", "") or ""
+                )
+                if key:
+                    removed_provisional_identity_keys.append(key)
                 continue
             retained.append(existing)
         if len(retained) != len(analysis_state.round_results):
@@ -625,6 +662,62 @@ async def persist_round_result(self, ctx, *, raise_on_save_error: bool = False):
         restored_from_snapshot_id=restored_from,
     )
     ctx["round_result"] = round_result
+    sandbox_state = getattr(analysis_state, "sandbox_state", None) or {}
+    if not sandbox_state.get("report_only_report"):
+        from ...services.claim_ledger import (
+            apply_synthesis_claims,
+            claim_visible_for_state,
+            mark_provisional_claims_superseded,
+            resolve_chapter_claim_ids,
+            scope_for_state,
+        )
+
+        continuation = analysis_state.round_loop.execution_review_continuation
+        provisional = bool(
+            claim_stage == "stage1"
+            and continuation is not None
+            and continuation.action == "end_analysis"
+            and continuation.resume_stage == "stage2"
+        )
+        ledger = apply_synthesis_claims(
+            analysis_state,
+            ctx.get("claim_proposals") or [],
+            ctx.get("claim_relations") or [],
+            round_result=round_result,
+            lineage_id=lineage_id,
+            round_number=int(round_result.round_number or 0),
+            stage=claim_stage,
+            scope=scope_for_state(analysis_state, claim_stage),
+            source_id=(
+                f"synthesis:{int(round_result.round_number or 0)}:"
+                f"{lineage_id}:{claim_stage}"
+            ),
+            lifecycle="provisional" if provisional else "active",
+            source_result_identity_key=str(
+                getattr(round_result, "result_identity_key", "") or ""
+            ),
+        )
+        round_result.claim_ids = list(ledger.claim_ids)
+        mark_provisional_claims_superseded(
+            analysis_state,
+            round_number=int(round_result.round_number or 0),
+            lineage_id=lineage_id,
+            provisional_result_identity_keys=removed_provisional_identity_keys,
+        )
+        allowed_lifecycles = (
+            {"active", "provisional"} if claim_stage == "stage1" else {"active"}
+        )
+        valid_claim_ids = {
+            str(claim.id)
+            for claim in (getattr(analysis_state, "claims", None) or [])
+            if claim_visible_for_state(claim, analysis_state)
+            and str(getattr(claim, "lifecycle", "active")) in allowed_lifecycles
+        }
+        resolve_chapter_claim_ids(
+            round_result.report_chapter,
+            key_map=ledger.claim_key_to_id,
+            valid_ids=valid_claim_ids,
+        )
     if restored_from is not None:
         consume_restore_provenance(analysis_state)
     from ..direction_coverage import active_batch_ready_for_integration
@@ -702,7 +795,7 @@ async def persist_round_result(self, ctx, *, raise_on_save_error: bool = False):
                 )
         return changed
 
-    _capture_outcome = await capture_and_persist_boundary(
+    _capture_coro = capture_and_persist_boundary(
         self,
         analysis_state,
         boundary="round_complete",
@@ -741,7 +834,13 @@ async def persist_round_result(self, ctx, *, raise_on_save_error: bool = False):
         executor_checkpoint_names=bioinformatics_result.get(
             "executor_checkpoint_names"
         ),
+        persist_state=False,
     )
+    try:
+        _capture_outcome = await _capture_coro
+    except BaseException:
+        transaction.rollback()
+        raise
     if not _capture_outcome.available and _capture_outcome.disclosure:
         round_result.evidence_notes = list(round_result.evidence_notes or []) + [
             "No canonical AnnData checkpoint was captured at this boundary "
@@ -782,7 +881,9 @@ async def persist_round_result(self, ctx, *, raise_on_save_error: bool = False):
                 f"Innovation Round {analysis_state.current_round} — Analysis Results",
                 graph_state=state,
                 round_result=round_result,
+                defer_combined_html=True,
             )
+            deferred_combined_html = True
         except Exception as e:
             logger.exception(
                 f"[{self.session_id}] Innovation detailed segment generation failed"
@@ -790,19 +891,48 @@ async def persist_round_result(self, ctx, *, raise_on_save_error: bool = False):
 
     # Save state after each round.  A durable loop transition cannot route on
     # an uncommitted RoundResult/recommendation.
+    state_committed = False
     if raise_on_save_error:
         from ..agent_nodes.text_plan_batch import persist_review_state
         if not await persist_review_state(self, analysis_state):
+            transaction.rollback()
             raise RuntimeError("round-boundary force-save refused")
+        state_committed = True
     elif self.state_callback:
         try:
             saved = await self.state_callback(analysis_state)
             if saved is False:
                 raise RuntimeError("round-boundary state save refused")
+            state_committed = True
         except Exception as e:
             logger.exception("Failed to save state after round")
+            if owns_transaction:
+                transaction.rollback()
             if raise_on_save_error:
                 raise
+
+    if state_committed:
+        ctx["_round_state_committed"] = True
+        from ..adata_checkpoint_hooks import finalize_boundary_after_state_commit
+        await finalize_boundary_after_state_commit(
+            self,
+            analysis_state,
+            executor_checkpoint_name=bioinformatics_result.get(
+                "executor_checkpoint_name"
+            ),
+            executor_checkpoint_names=bioinformatics_result.get(
+                "executor_checkpoint_names"
+            ),
+        )
+        try:
+            if deferred_combined_html:
+                from ...services.report import generate_combined_detailed_report_html
+                generate_combined_detailed_report_html(analysis_state)
+        except Exception:
+            logger.warning(
+                "Postcommit combined detailed report publication failed",
+                exc_info=True,
+            )
 
     # Bound long-running checkpoint growth at a semantic round boundary.
     # Pruning includes associated writes and dangling parent links; VACUUM
@@ -952,9 +1082,12 @@ async def run_pi_synthesis(self, state):
         await build_exploration_result(self, ctx)
         # Recommendation, prepared inputs and RoundResult share one commit.
         _apply_text_synthesis_continuation(ctx)
-        await persist_round_result(self, ctx, raise_on_save_error=True)
+        await persist_round_result(
+            self, ctx, raise_on_save_error=True, transaction=transaction,
+        )
     except BaseException:
-        transaction.rollback()
+        if not ctx.get("_round_state_committed"):
+            transaction.rollback()
         raise
     if ctx.get("text_exploration_announcement"):
         await self._send_message(

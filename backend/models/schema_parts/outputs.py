@@ -69,6 +69,7 @@ class RoundResult(BaseModel):
     literature_findings: List[str] = Field(default_factory=list)
     pi_summary: str = ""
     report_chapter: Optional[RoundReportChapter] = None
+    claim_ids: List[str] = Field(default_factory=list)
     report_segment_id: Optional[str] = None
     report_supplement_ids: List[str] = Field(default_factory=list)
     conflicts: List[Dict[str, Any]] = Field(default_factory=list)

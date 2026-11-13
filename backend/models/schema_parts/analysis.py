@@ -309,6 +309,21 @@ class ScoreDefinition(BaseModel):
     panel_hash: str = ""
     plan_drift: Dict[str, Any] = Field(default_factory=dict)
     round_number: int = 0
+    # Exact host-bound source identity.  These fields are observations; the
+    # model cannot set them through the tool call.
+    execution_id: str = ""
+    analysis_plan_id: str = ""
+    dispatch_id: Optional[str] = None
+    lineage_id: str = "main"
+    analysis_generation: int = 0
+    cohort_generation: int = 0
+    cohort_digest: Optional[str] = None
+    execution_binding_status: Literal[
+        "bound", "unbound", "invalid", "legacy",
+    ] = "legacy"
+    is_current: bool = True
+    superseded_by_id: Optional[str] = None
+    superseded_at: Optional[datetime] = None
     timestamp: datetime = Field(default_factory=datetime.now)
 
 class ScoringPlan(BaseModel):
@@ -340,6 +355,9 @@ class ScoringPlan(BaseModel):
     testing_family: List[str] = Field(default_factory=list)
     registered_at_step: int = 0
     round_number: int = 0
+    lineage_id: str = "main"
+    dispatch_id: Optional[str] = None
+    analysis_plan_id: str = ""
     timestamp: datetime = Field(default_factory=datetime.now)
 
 
@@ -562,6 +580,10 @@ class LiteratureReport(BaseModel):
     report: str
     references: List[Dict[str, str]] = Field(default_factory=list)
     mechanism_signals: Optional[List[LiteratureMechanismSignal]] = None
+    # None marks an unscoped historical report. New reports are stamped from
+    # the actual current state at the host storage boundary.
+    lineage_id: Optional[str] = None
+    round_number: int = 0
     timestamp: datetime = Field(default_factory=datetime.now)
 
 class CrossModalEvidenceItem(BaseModel):

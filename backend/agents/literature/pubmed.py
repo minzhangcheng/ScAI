@@ -704,6 +704,7 @@ IMPORTANT:
             })
             if all_articles:
                 refs = source_references()
+                created_source_report = source_report is None
                 if source_report is None:
                     source_report = LiteratureReport(
                         topic=topic,
@@ -722,6 +723,12 @@ IMPORTANT:
                         state.literature_reports.append(source_report)
                 else:
                     source_report.references = refs
+                if state is not None:
+                    from ...services.literature_ledger import sync_report_references
+                    sync_report_references(
+                        state, source_report,
+                        stamp_scope=created_source_report,
+                    )
             if state is not None:
                 cache = getattr(state, "literature_search_cache", None)
                 if cache is None:
@@ -1024,6 +1031,8 @@ IMPORTANT:
             self.reports.append(report)
             if state is not None:
                 state.literature_reports.append(report)
+                from ...services.literature_ledger import sync_report_references
+                sync_report_references(state, report)
             result = {
                 "status": "completed",
                 "report": report_text,
@@ -1155,6 +1164,11 @@ IMPORTANT:
             if source_report is not None:
                 source_report.report = failure_text
                 source_report.references = references
+                if state is not None:
+                    from ...services.literature_ledger import sync_report_references
+                    sync_report_references(
+                        state, source_report, stamp_scope=False,
+                    )
             final = {
                 "status": "partial",
                 "report": failure_text,
@@ -1735,6 +1749,8 @@ Note: If you are not certain about specific citation information, please clearly
         self.reports.append(report)
         if state is not None:
             state.literature_reports.append(report)
+            from ...services.literature_ledger import sync_report_references
+            sync_report_references(state, report)
 
         findings = await self._extract_findings(response)
 

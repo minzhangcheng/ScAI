@@ -914,6 +914,10 @@ Respond ONLY with valid JSON (no markdown, no code fences):
             policy_version=PI_DIRECTION_SEARCH_POLICY_VERSION,
             phase=phase,
             round_number=int(getattr(state, "current_round", 0) or 0) if state is not None else 0,
+            lineage_id=(
+                str(getattr(state, "restore_branch_id", None) or "main")
+                if state is not None else "main"
+            ),
             integration_cycle=(
                 int(getattr(state, "integration_cycle", 0) or 0) if state is not None else None
             ),
@@ -928,6 +932,11 @@ Respond ONLY with valid JSON (no markdown, no code fences):
     ) -> None:
         store = cls._checkpoint_store(state)
         if isinstance(store, dict):
+            from ...services.literature_ledger import sync_direction_references
+            sync_direction_references(
+                state, checkpoint.gate_id, checkpoint,
+                lineage_id=checkpoint.lineage_id,
+            )
             # Keep a JSON-shaped value in AnalysisState so normal state
             # persistence and old readers can carry it without custom hooks.
             store[checkpoint.gate_id] = checkpoint.model_dump(mode="json")

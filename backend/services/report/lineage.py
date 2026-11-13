@@ -570,6 +570,112 @@ def build_lineage_report_state(
                 result for result in normalized if result.lineage_id == target
             ]
     report_state.round_results = target_rounds
+
+    # Exact ledger filtering: target-owned records plus records whose exact
+    # source round was explicitly inherited. No sibling/grandparent blanket.
+    inherited_claim_rounds = {
+        (
+            str(result.inherited_from_lineage_id),
+            int(result.round_number or 0),
+        )
+        for result in report_state.round_results
+        if result.inherited_from_lineage_id
+    }
+
+    bound_claim_dispatches = {
+        (
+            str(binding.get("dispatch_id") or binding.get("id") or ""),
+            str(binding.get("lineage_id") or ""),
+        )
+        for binding in (getattr(report_state, "inherited_record_bindings", None) or [])
+        if isinstance(binding, dict)
+    }
+
+    def _ledger_record_visible(record: Any) -> bool:
+        lineage = str(getattr(record, "lineage_id", None) or "main")
+        if lineage == target:
+            return True
+        dispatch_ids = list(getattr(record, "dispatch_ids", None) or [])
+        single_dispatch = getattr(record, "dispatch_id", None)
+        if single_dispatch:
+            dispatch_ids.append(single_dispatch)
+        for dispatch_id in dispatch_ids:
+            if (str(dispatch_id), lineage) in bound_claim_dispatches:
+                return True
+        try:
+            round_number = int(
+                getattr(record, "created_round", None)
+                if getattr(record, "created_round", None) is not None
+                else getattr(record, "round_number", 0)
+            )
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return (lineage, round_number) in inherited_claim_rounds
+
+    report_state.claims = [
+        claim for claim in (report_state.claims or [])
+        if _ledger_record_visible(claim)
+    ]
+    kept_claim_ids = {str(claim.id) for claim in report_state.claims}
+    report_state.evidence_links = [
+        link for link in (report_state.evidence_links or [])
+        if str(link.claim_id) in kept_claim_ids
+    ]
+    report_state.claim_relations = [
+        relation for relation in (report_state.claim_relations or [])
+        if str(relation.from_claim) in kept_claim_ids
+        and str(relation.to_claim) in kept_claim_ids
+    ]
+    kept_reference_ids = {
+        str((link.ref or {}).get("reference_id") or "")
+        for link in report_state.evidence_links
+        if isinstance(link.ref, dict)
+    }
+    kept_reference_ids.discard("")
+    report_state.literature_consultations = [
+        row for row in (report_state.literature_consultations or [])
+        if _ledger_record_visible(row)
+        or any(ref_id in (row.reference_ids or []) for ref_id in kept_reference_ids)
+    ]
+    kept_consultation_ids = {
+        str(row.id) for row in report_state.literature_consultations
+    }
+    kept_reference_ids.update(
+        str(ref_id)
+        for row in report_state.literature_consultations
+        for ref_id in (row.reference_ids or [])
+    )
+    report_state.literature_references = [
+        reference for reference in (report_state.literature_references or [])
+        if (
+            str(reference.id) in kept_reference_ids
+            or _ledger_record_visible(reference)
+        )
+    ]
+    report_state.literature_reports = [
+        report for report in (report_state.literature_reports or [])
+        if (
+            (
+                str(getattr(report, "lineage_id", None) or "main") == target
+                and int(getattr(report, "round_number", 0) or 0) in {
+                    int(result.round_number or 0)
+                    for result in report_state.round_results
+                }
+            )
+            or (
+                str(getattr(report, "lineage_id", None) or "main")
+                != target
+                and (
+                    str(getattr(report, "lineage_id", None) or "main"),
+                    int(getattr(report, "round_number", 0) or 0),
+                ) in inherited_claim_rounds
+            )
+            or (
+                getattr(report, "lineage_id", None) is None
+                and target == "main"
+            )
+        )
+    ]
     report_state.chat_analysis_reviews = [
         review for review in report_state.chat_analysis_reviews
         if review.get("branch_id", "main") == target

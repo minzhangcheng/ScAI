@@ -81,6 +81,71 @@ def _mandate_projection(mandate: Any) -> Dict[str, Any]:
     }
 
 
+def _claim_projection(state: Any, scope: str) -> List[Dict[str, Any]]:
+    try:
+        from backend.services.claim_ledger import (
+            claim_prompt_projection,
+            scope_for_state,
+        )
+
+        return claim_prompt_projection(
+            state,
+            scope=scope or scope_for_state(state),
+            limit=40,
+            include_lifecycles=("active",),
+        )
+    except Exception:
+        return []
+
+
+def _literature_reference_projection(state: Any) -> List[Dict[str, Any]]:
+    from backend.services.lineage_visibility import record_visible_for_state
+
+    values = []
+    for reference in getattr(state, "literature_references", None) or []:
+        if not record_visible_for_state(reference, state):
+            continue
+        values.append({
+            "reference_id": str(reference.id),
+            "pmid": str(reference.pmid or ""),
+            "title": _excerpt(reference.title, 300),
+            "year": str(reference.year or ""),
+            "source_kind": str(reference.source_kind),
+            "source_id": str(reference.source_id),
+        })
+    return values[-40:]
+
+
+def _consultation_projection(
+    state: Any, *, review_id: str,
+) -> List[Dict[str, Any]]:
+    from backend.services.literature_ledger import (
+        consultation_projection,
+        consultation_rows,
+    )
+
+    rows = [
+        row for row in consultation_rows(state)
+        if not review_id or str(row.review_id) == str(review_id)
+    ]
+    return consultation_projection(state, rows[:2])
+
+
+def _score_projection(state: Any) -> List[Dict[str, Any]]:
+    return [
+        {
+            "score_id": str(score.id),
+            "score_name": str(score.score_name),
+            "method": str(score.method),
+            "execution_id": str(score.execution_id or ""),
+            "execution_binding_status": str(score.execution_binding_status),
+            "is_current": bool(score.is_current),
+            "round_number": int(score.round_number or 0),
+        }
+        for score in (getattr(state, "score_definitions", None) or [])[-20:]
+    ]
+
+
 def _receipt(state: Any, execution: Any, *, current_plan_id: str) -> Dict[str, Any]:
     plan_id = str(getattr(execution, "plan_id", "") or "")
     return {
@@ -210,6 +275,18 @@ def _fit_dossier(payload: Dict[str, Any], max_chars: int) -> Dict[str, Any]:
                 removed.get(id_key) if isinstance(removed, dict) and id_key else removed,
             )
             refresh()
+    for key, kind, id_key in (
+        ("claims", "claim", "id"),
+        ("literature_references", "reference", "reference_id"),
+    ):
+        values = payload.get(key) or []
+        while size() > max_chars and values:
+            removed = values.pop(0)
+            mark(
+                kind,
+                removed.get(id_key) if isinstance(removed, dict) and id_key else removed,
+            )
+            refresh()
     for collection, kind, id_key in (
         ("tables", "table", "id"),
         ("figures", "figure", "id"),
@@ -280,6 +357,7 @@ def build_batch_dossier(
     design_change: Optional[Dict[str, Any]] = None,
     work_done: Optional[List[Dict[str, Any]]] = None,
     mandate: Any = None,
+    review_id: str = "",
 ) -> Dict[str, Any]:
     """Assemble the one bounded review dossier for a completed batch."""
     round_number = int(getattr(analysis_state, "current_round", 0) or 0)
@@ -443,6 +521,12 @@ def build_batch_dossier(
         }),
         "design_observations": design_observations[:60],
         "mandate": _mandate_projection(mandate),
+        "claims": _claim_projection(analysis_state, ""),
+        "literature_references": _literature_reference_projection(analysis_state),
+        "literature_consultations": _consultation_projection(
+            analysis_state, review_id=review_id,
+        ),
+        "score_definitions": _score_projection(analysis_state),
     }
     omitted: Dict[str, List[str]] = {}
     for finding in all_finding_records[MAX_FINDINGS:]:

@@ -227,9 +227,15 @@ class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, Cal
         core_initialization.bind_facade(sys.modules[__name__])
         return core_initialization._install_retry_notifiers(self)
 
-    async def _build_and_save_detailed_segment(self, state: AnalysisState, phase: str, title: str, graph_state=None, round_result=None) -> DetailedReportSegment:
+    async def _build_and_save_detailed_segment(
+        self, state: AnalysisState, phase: str, title: str,
+        graph_state=None, round_result=None, defer_combined_html: bool = False,
+    ) -> DetailedReportSegment:
         core_initialization.bind_facade(sys.modules[__name__])
-        return await core_initialization._build_and_save_detailed_segment(self, state, phase, title, graph_state, round_result)
+        return await core_initialization._build_and_save_detailed_segment(
+            self, state, phase, title, graph_state, round_result,
+            defer_combined_html=defer_combined_html,
+        )
 
     @staticmethod
     def _make_initial_workflow_state(analysis_state, current_round=0):

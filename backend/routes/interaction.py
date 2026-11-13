@@ -1670,6 +1670,15 @@ async def answer_escalation(
                 session_id=session_id, user_id=user_id,
             )
             row = _find_escalation(state, escalation_id)
+            if (
+                body.expected_question_revision is not None
+                and int(row.question_revision) != int(body.expected_question_revision)
+            ) or (
+                body.expected_gate_instance_id
+                and str(row.gate_instance_id or "")
+                != str(body.expected_gate_instance_id)
+            ):
+                raise HTTPException(409, "the decision changed before answering")
             if (row.result_summary or {}).get("subcontext") == "integration_readiness":
                 return await _answer_integration_readiness_locked(
                     session_id, state, row,
@@ -1696,6 +1705,15 @@ async def answer_escalation(
             session_id=session_id, user_id=user_id,
         )
         row = _find_escalation(state, escalation_id)
+        if (
+            body.expected_question_revision is not None
+            and int(row.question_revision) != int(body.expected_question_revision)
+        ) or (
+            body.expected_gate_instance_id
+            and str(row.gate_instance_id or "")
+            != str(body.expected_gate_instance_id)
+        ):
+            raise HTTPException(409, "the decision changed before answering")
         if row.status == "answered":
             if row.last_free_text_digest == text_digest:
                 return APIResponse(

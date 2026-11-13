@@ -115,3 +115,57 @@ async def test_export_import_preserves_session_blob(tmp_path):
 
     # The restored AnalysisState should carry the original payload, not the token.
     assert restored.custom_prompts["pi"] == payload
+
+
+@pytest.mark.asyncio
+async def test_results_only_archive_preserves_ledger_and_settles_pending_consultation(tmp_path):
+    test_name = "test_results_only_archive_preserves_ledger_and_settles_pending_consultation"
+    if os.environ.get(_ISOLATED_TEST_ENV) != test_name:
+        await asyncio.to_thread(_run_isolated_roundtrip, test_name, tmp_path)
+        return
+
+    from backend.config import get_session_dir
+    from backend.models.schema_parts.ledger import (
+        Claim, ClaimRelation, EvidenceLink, LiteratureConsultation, LiteratureReference,
+    )
+    from backend.routes.export_import import _import_tar_gz
+    from backend.routes.export_import_parts.export_routes import _build_session_tar
+    from backend.services.session_store import async_save_session
+    import shutil
+
+    session_id = "22222222-2222-4222-8222-222222222222"
+    state = _build_state_with_blob(session_id, "retained")
+    state.claims = [
+        Claim(id="c1", text="Original", scope="direction", created_round=1,
+              lifecycle="superseded", source_id="synthesis:1"),
+        Claim(id="c2", text="Updated", scope="direction", created_round=2,
+              source_id="synthesis:2"),
+    ]
+    state.claim_relations = [ClaimRelation(from_claim="c2", to_claim="c1", relation="depends_on")]
+    state.evidence_links = [EvidenceLink(
+        id="e1", claim_id="c2", kind="literature", ref={"reference_id": "ref1"},
+        source_valid=True, stance="context", strength="weak", assessed_by="co_pi",
+    )]
+    state.literature_references = [LiteratureReference(
+        id="ref1", source_kind="consultation", source_id="completed", pmid="123",
+    )]
+    state.literature_consultations = [LiteratureConsultation(
+        id="pending", review_id="review", review_attempt_id="attempt",
+        dispatch_id="dispatch", plan_id="plan", round_number=2,
+        attempt_index=1, query="question",
+    )]
+    expected = state.model_dump(mode="json")
+    await async_save_session(session_id, state, force=True)
+    archive = tmp_path / "ledger.tar.gz"
+    await asyncio.to_thread(_build_session_tar, str(archive), session_id, False, expected)
+    assert state.literature_consultations[0].status == "pending"
+    shutil.rmtree(get_session_dir(session_id))
+    restored = await asyncio.to_thread(_import_tar_gz, str(archive), "tester")
+    actual = restored.model_dump(mode="json")
+    for field in ("claims", "evidence_links", "claim_relations", "literature_references"):
+        assert actual[field] == expected[field]
+    attempt = restored.literature_consultations[0]
+    assert attempt.id == "pending"
+    assert attempt.status == "uncertain"
+    assert attempt.finished_at is None  # The provider completion time is unknown.
+    assert restored.round_loop.pending_execution_review is None

@@ -141,6 +141,121 @@ def integrated_report_source_fingerprint(state: object, lineage_id: str) -> str:
     reviews = bounded_review_projection(
         state, lineage_id=target, limit=64,
     )
+    from backend.services.lineage_visibility import record_visible_for_state
+
+    current = str(value(state, "restore_branch_id", None) or "main")
+
+    def _material_scope(lineage: str, record: object) -> bool:
+        if lineage == target:
+            return True
+        return bool(
+            target == current and record_visible_for_state(record, state)
+        )
+
+    claims = []
+    for claim in value(state, "claims", []) or []:
+        lineage = str(value(claim, "lineage_id", "main") or "main")
+        if not _material_scope(lineage, claim):
+            continue
+        claims.append([
+            str(value(claim, "id", "")),
+            str(value(claim, "text", "")),
+            str(value(claim, "scope", "")),
+            str(value(claim, "status", "")),
+            str(value(claim, "status_reason", "") or ""),
+            str(value(claim, "lifecycle", "") or ""),
+            int(value(claim, "created_round", 0) or 0),
+            lineage,
+            str(value(claim, "stage", "") or ""),
+            list(value(claim, "dispatch_ids", []) or []),
+            bool(value(claim, "core", False)),
+            str(value(claim, "last_assessed_by", "") or ""),
+            str(value(claim, "last_assessed_in", "") or ""),
+        ])
+    claim_ids = {item[0] for item in claims}
+    evidence = []
+    for link in value(state, "evidence_links", []) or []:
+        if str(value(link, "claim_id", "")) not in claim_ids:
+            continue
+        evidence.append([
+            str(value(link, "claim_id", "")),
+            str(value(link, "kind", "")),
+            dict(value(link, "ref", {}) or {}),
+            value(link, "source_valid", None),
+            str(value(link, "stance", "")),
+            str(value(link, "strength", "")),
+            str(value(link, "assessed_by", "")),
+            str(value(link, "assessed_in", "") or ""),
+            str(value(link, "rationale", "") or ""),
+            str(value(link, "validation_note", "") or ""),
+        ])
+    relations = [
+        [
+            str(value(item, "from_claim", "")),
+            str(value(item, "to_claim", "")),
+            str(value(item, "relation", "")),
+        ]
+        for item in (value(state, "claim_relations", []) or [])
+        if str(value(item, "from_claim", "")) in claim_ids
+        and str(value(item, "to_claim", "")) in claim_ids
+    ]
+    consultations = [
+        [
+            str(value(row, "id", "")),
+            str(value(row, "review_attempt_id", "")),
+            str(value(row, "dispatch_id", "")),
+            str(value(row, "query", "")),
+            str(value(row, "status", "")),
+            str(value(row, "summary", "") or ""),
+            list(value(row, "reference_ids", []) or []),
+            str(value(row, "error", "") or ""),
+        ]
+        for row in (value(state, "literature_consultations", []) or [])
+        if _material_scope(
+            str(value(row, "lineage_id", "main") or "main"), row,
+        )
+    ]
+    references = [
+        [
+            str(value(ref, "id", "")),
+            str(value(ref, "identity_kind", "")),
+            str(value(ref, "pmid", "") or ""),
+            str(value(ref, "title", "") or ""),
+            str(value(ref, "url", "") or ""),
+            str(value(ref, "source_kind", "")),
+            str(value(ref, "source_id", "")),
+            int(value(ref, "round_number", 0) or 0),
+            str(value(ref, "lineage_id", "main") or "main"),
+        ]
+        for ref in (value(state, "literature_references", []) or [])
+        if _material_scope(
+            str(value(ref, "lineage_id", "main") or "main"), ref,
+        )
+    ]
+    literature_reports = [
+        [
+            str(value(report, "id", "")),
+            str(value(report, "topic", "")),
+            str(value(report, "lineage_id", "") or ""),
+            int(value(report, "round_number", 0) or 0),
+            [
+                str((item or {}).get("reference_id") or "")
+                for item in (value(report, "references", []) or [])
+                if isinstance(item, dict)
+            ],
+        ]
+        for report in (value(state, "literature_reports", []) or [])
+        if (
+            (
+                str(value(report, "lineage_id", None) or "main") == target
+                if value(report, "lineage_id", None) is not None
+                else target == "main"
+            )
+            or _material_scope(
+                str(value(report, "lineage_id", None) or "main"), report,
+            )
+        )
+    ]
 
     payload = {
         "lineage_id": target,
@@ -154,6 +269,16 @@ def integrated_report_source_fingerprint(state: object, lineage_id: str) -> str:
             revision_notes, key=lambda item: str(item[0]),
         ),
         "batch_reviews": reviews,
+        "claims": sorted(claims, key=lambda item: item[0]),
+        "evidence_links": sorted(evidence, key=lambda item: item[0]),
+        "claim_relations": sorted(relations),
+        "literature_consultations": sorted(
+            consultations, key=lambda item: item[0],
+        ),
+        "literature_references": sorted(references, key=lambda item: item[0]),
+        "literature_reports": sorted(
+            literature_reports, key=lambda item: item[0],
+        ),
     }
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

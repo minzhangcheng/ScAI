@@ -162,6 +162,8 @@ class ReportHtmlMixin:
         )
 
         from ...services.report.download_section import build_related_reports_metadata
+        from ...services.report.claim_section import build_claim_appendix_data
+        from ...services.lineage_visibility import current_lineage_id
         related_reports = build_related_reports_metadata(
             state,
             record_files or {},
@@ -169,6 +171,9 @@ class ReportHtmlMixin:
         )
 
         return {
+            "claims": build_claim_appendix_data(
+                state, current_lineage_id(state),
+            ),
             "project_name": state.name,
             "project_description": state.initial_instruction[:500],
             "created_at": datetime.now().isoformat(),
@@ -313,6 +318,15 @@ class ReportHtmlMixin:
                 parts.append(render_direction_selection_history_html(dir_selections))
             if gate_decisions:
                 parts.append(render_gate_decision_history_html(gate_decisions))
+
+        # Claim and evidence ledger
+        from ...services.report.claim_section import build_claim_appendix_html
+        claim_html = build_claim_appendix_html(
+            appendix.get("claims")
+            if isinstance(appendix.get("claims"), dict) else {}
+        )
+        if claim_html:
+            parts.append(claim_html)
 
         # Related Reports & Downloads
         from ...services.report.download_section import render_related_reports_downloads_html

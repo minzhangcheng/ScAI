@@ -16,12 +16,14 @@ class RoundReportArtifact(BaseModel):
 class RoundReportBlock(BaseModel):
     text: str
     artifact_ids: list[str] = Field(default_factory=list)
+    claim_ids: list[str] = Field(default_factory=list)
 
 
 class RoundReportChapter(BaseModel):
     title: str
     blocks: list[RoundReportBlock] = Field(default_factory=list)
     conclusions: str = ""
+    conclusion_claim_ids: list[str] = Field(default_factory=list)
     artifacts: list[RoundReportArtifact] = Field(default_factory=list)
     assembly_notes: list[str] = Field(default_factory=list)
     source: Literal["pi", "fallback"] = "pi"

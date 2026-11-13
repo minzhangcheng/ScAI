@@ -698,6 +698,7 @@ async def _build_and_save_detailed_segment(
     self, state: AnalysisState, phase: str, title: str,
     graph_state=None,
     round_result=None,
+    defer_combined_html: bool = False,
 ) -> DetailedReportSegment:
     """Build a detailed report segment and save the combined HTML."""
     from ...services.report import (
@@ -744,10 +745,11 @@ async def _build_and_save_detailed_segment(
             ]
         ))
 
-    try:
-        generate_combined_detailed_report_html(state)
-    except Exception as e:
-        logger.warning(f"[{self.session_id}] Combined detailed report generation failed: {e}")
+    if not defer_combined_html:
+        try:
+            generate_combined_detailed_report_html(state)
+        except Exception as e:
+            logger.warning(f"[{self.session_id}] Combined detailed report generation failed: {e}")
 
     return segment
 

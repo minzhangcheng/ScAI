@@ -89,6 +89,8 @@ class SynthesisMixin:
         literature_result: Optional[str] = None,
         research_direction: str = "",
         cross_modal_context: str = "",
+        claims_out: Optional[List[Dict[str, Any]]] = None,
+        claim_relations_out: Optional[List[Dict[str, Any]]] = None,
     ) -> RoundResult:
         """
         Synthesize results from all agents for a round
@@ -141,6 +143,53 @@ class SynthesisMixin:
                 f"{cross_modal_context}\n"
             )
 
+        claims_block = ""
+        try:
+            from ...services.claim_ledger import (
+                claim_prompt_projection,
+                scope_for_state,
+            )
+            from ...services.literature_ledger import (
+                consultation_projection,
+                consultation_rows,
+            )
+            from ...services.lineage_visibility import record_visible_for_state
+
+            scope = scope_for_state(state)
+            visible_claims = claim_prompt_projection(
+                state, scope=scope, limit=40,
+                include_lifecycles=("active", "provisional"),
+            )
+            references = [
+                {
+                    "reference_id": str(ref.id),
+                    "pmid": str(ref.pmid or ""),
+                    "title": str(ref.title or "")[:300],
+                    "year": str(ref.year or ""),
+                    "source": str(ref.source_kind),
+                }
+                for ref in (getattr(state, "literature_references", None) or [])
+                if record_visible_for_state(ref, state)
+            ][-40:]
+            consultations = consultation_projection(
+                state, consultation_rows(state)[-2:],
+            )
+            claims_block = (
+                "\n## Existing visible claims and stored sources\n"
+                + json.dumps(
+                    {
+                        "claims": visible_claims,
+                        "literature_references": references,
+                        "literature_consultations": consultations,
+                    },
+                    ensure_ascii=False,
+                    default=str,
+                )[:24_000]
+                + "\n"
+            )
+        except Exception:
+            claims_block = ""
+
         prompt = f"""
 ## Project Information
 Project Name: {state.name}
@@ -161,7 +210,7 @@ This is the results summary for Round {state.current_round}. Please synthesize:
 
 ## Literature Research Results
 {literature_result or "No new results"}
-
+{claims_block}
 Please provide comprehensive analysis in JSON format:
 {{
     "summary": "Summary of this round",
@@ -180,8 +229,27 @@ Please provide comprehensive analysis in JSON format:
     "should_stop": true/false,
     "stop_reason": "reason for stopping (if applicable)",
     "agents_for_next_round": ["bioinformatics", ...],
-    "reanalysis_agents": ["pathology", ...]  // Only if re-analysis of existing data is needed
+    "reanalysis_agents": ["pathology", ...],
+    "proposed_claims": [
+        {{"claim_key": "c1", "text": "...",
+          "status": "candidate" | "supported" | "refuted" | "inconclusive" | "withdrawn",
+          "status_reason": "...", "core": false,
+          "evidence": [{{"kind": "finding" | "figure" | "table" | "score" | "literature" | "pathology" | "biochemistry" | "cross_modal",
+                        "ref": {{"finding_id": "..."}},
+                        "stance": "supports" | "contradicts" | "context",
+                        "strength": "strong" | "moderate" | "weak",
+                        "rationale": "..."}}]}}
+    ],
+    "claim_relations": [{{"from_claim": "c1", "to_claim": "c2",
+                         "relation": "aggregates" | "depends_on" | "contradicts"}}]
 }}
+
+Claim rules: `proposed_claims` and `claim_relations` are optional. The host
+validates only exact stored IDs and technical source resolution; status,
+stance, strength and rationale are your scientific assessment. Never invent an
+ID. A block's `claim_ids` and the chapter's `conclusion_claim_ids` may name an
+existing visible claim id or a local `claim_key` from this same response; they
+are report citations only and are not evidence by themselves.
 
 IMPORTANT: When generating next_* tasks:
 - Do NOT repeat tasks already completed in previous rounds
@@ -289,6 +357,20 @@ INNOVATION PHASE — focused synthesis:
                 agents_next.insert(0, "bioinformatics")
 
             reanalysis_next = data.get("reanalysis_agents", [])
+            if claims_out is not None:
+                raw_claims = data.get("proposed_claims")
+                if isinstance(raw_claims, list):
+                    claims_out.extend(
+                        dict(item) for item in raw_claims[:40]
+                        if isinstance(item, dict)
+                    )
+            if claim_relations_out is not None:
+                raw_relations = data.get("claim_relations")
+                if isinstance(raw_relations, list):
+                    claim_relations_out.extend(
+                        dict(item) for item in raw_relations[:100]
+                        if isinstance(item, dict)
+                    )
 
             return RoundResult(
                 round_number=state.current_round,
@@ -337,6 +419,101 @@ INNOVATION PHASE — focused synthesis:
             new_findings=True,
             reanalysis_agents=[]
         )
+
+    async def propose_integration_claims(
+        self,
+        state: AnalysisState,
+        directions_with_results: Any,
+        integration_report: str,
+        claims_out: Optional[List[Dict[str, Any]]] = None,
+        claim_relations_out: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """One bounded strict-JSON claim proposal over an integration report.
+
+        Traceability extraction only: a failure returns a technical error and
+        writes no claims; it never fails the scientific integration.
+        """
+        self.refresh_runtime_config_if_needed()
+        try:
+            from ...services.claim_ledger import claim_prompt_projection
+            from ...services.literature_ledger import (
+                consultation_projection,
+                consultation_rows,
+            )
+            from ...services.lineage_visibility import record_visible_for_state
+
+            visible = {
+                "claims": claim_prompt_projection(
+                    state, limit=40,
+                    include_lifecycles=("active", "provisional"),
+                ),
+                "literature_references": [
+                    {
+                        "reference_id": str(ref.id),
+                        "pmid": str(ref.pmid or ""),
+                        "title": str(ref.title or "")[:300],
+                    }
+                    for ref in (getattr(state, "literature_references", None) or [])
+                    if record_visible_for_state(ref, state)
+                ][-40:],
+                "literature_consultations": consultation_projection(
+                    state, consultation_rows(state)[-2:],
+                ),
+            }
+        except Exception:
+            visible = {"claims": []}
+        prompt = f"""You are the PI extracting traceable claims from a supplied
+integration report. Do not rewrite the report. Return strict JSON only.
+
+Directions with results:
+{json.dumps(directions_with_results, ensure_ascii=False, default=str)[:12000]}
+
+Integration report:
+{str(integration_report or "")[:24000]}
+
+Visible claims/sources:
+{json.dumps(visible, ensure_ascii=False, default=str)[:16000]}
+
+Return:
+{{"proposed_claims": [{{"claim_key":"c1","text":"...","status":"candidate" | "supported" | "refuted" | "inconclusive" | "withdrawn","status_reason":"...","core":false,"evidence":[{{"kind":"finding" | "figure" | "table" | "score" | "literature" | "pathology" | "biochemistry" | "cross_modal","ref":{{...}},"stance":"supports" | "contradicts" | "context","strength":"strong" | "moderate" | "weak","rationale":"..."}}]}}],"claim_relations":[{{"from_claim":"c1","to_claim":"c2","relation":"aggregates" | "depends_on" | "contradicts"}}]}}
+
+Use only exact visible/report IDs. Status/stance/strength are your assessments;
+the host validates identity only. Omit claims when the report has no traceable
+support; never invent evidence."""
+        from ...workflow.helpers import (
+            WorkflowSupersededError, WorkflowTerminatedError,
+        )
+        try:
+            raw = await self.chat_without_history(prompt, temperature=0.2)
+            parsed = self._safe_parse_json(raw, default={})
+        except (WorkflowTerminatedError, WorkflowSupersededError,
+                asyncio.CancelledError, GeneratorExit):
+            raise
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "error": f"{type(exc).__name__}: {exc}"[:1000],
+            }
+        if (
+            not isinstance(parsed, dict)
+            or (
+                "proposed_claims" not in parsed
+                and "claim_relations" not in parsed
+            )
+        ):
+            return {"status": "failed", "error": "unparseable_claim_proposal"}
+        claims = parsed.get("proposed_claims")
+        relations = parsed.get("claim_relations")
+        if claims_out is not None and isinstance(claims, list):
+            claims_out.extend(
+                dict(item) for item in claims[:40] if isinstance(item, dict)
+            )
+        if claim_relations_out is not None and isinstance(relations, list):
+            claim_relations_out.extend(
+                dict(item) for item in relations[:100]
+                if isinstance(item, dict)
+            )
+        return {"status": "completed", "error": ""}
 
     async def build_cross_modal_synthesis(
         self,

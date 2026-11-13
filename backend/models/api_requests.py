@@ -230,3 +230,7 @@ class EscalationAnswerRequest(BaseModel):
     option_index: Optional[int] = None
     action: Optional[Dict[str, Any]] = None
     text: Optional[str] = None
+    # Chat may capture the exact question target before interpretation; the
+    # answer route rejects a row that changed in between.
+    expected_question_revision: Optional[int] = None
+    expected_gate_instance_id: Optional[str] = None

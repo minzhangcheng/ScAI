@@ -175,9 +175,19 @@ async def assemble_and_persist_report(self, ctx, analysis_state):
         quality_disclosures=quality_disclosures,
     )
 
+    claim_warnings = list(ctx.get("claim_warnings") or [])
+    if claim_warnings:
+        quality_disclosures["cautions"] = [
+            *quality_disclosures.get("cautions", []),
+            "Some claim citations in the report prose named unavailable claims "
+            "and were removed: " + "; ".join(claim_warnings[:20]),
+        ]
+        if quality_disclosures.get("status") == "complete":
+            quality_disclosures["status"] = "qualified"
     appendix_data["report_kind"] = report_status
     appendix_data["partial_reason"] = partial_reason
     appendix_data["partial_reasons"] = partial_reasons
+    appendix_data["claim_warnings"] = claim_warnings
 
     report = {
         "id": report_id,
@@ -729,6 +739,9 @@ def persist_html_render(self, ctx):
     title = report.get("title", "Analysis Report")
 
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    from ...services.report.claim_section import link_report_claim_markers
+    abstract_html = link_report_claim_markers(self._markdown_to_html(abstract), report)
+    conclusions_html = link_report_claim_markers(self._markdown_to_html(conclusions), report)
 
     # Graphic abstract HTML (derived from analysis_state, embedded as <img>)
     _ga_obj = getattr(analysis_state, "graphic_abstract", None) if analysis_state else None
@@ -765,7 +778,7 @@ def persist_html_render(self, ctx):
 
     <div class="abstract">
         <h2>Abstract</h2>
-        {self._markdown_to_html(abstract)}
+        {abstract_html}
     </div>
 
     {render_report_status_line_html(report)}
@@ -775,7 +788,7 @@ def persist_html_render(self, ctx):
 
     <div class="conclusions">
         <h2>Conclusions</h2>
-        {self._markdown_to_html(conclusions)}
+        {conclusions_html}
     </div>
 
     {render_report_limitations_html(report)}

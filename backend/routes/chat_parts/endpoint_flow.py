@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import json
+import logging
+from datetime import datetime
+from typing import Dict
 
 from fastapi import File, Form, HTTPException
 
 from backend.constants import NO_OUTPUT_TOKEN_CAP
 from .attachments import resolve_figure_references
 from .source_selection import ChatSourceSelectionError
+
+logger = logging.getLogger(__name__)
 
 _OWNED_NAMES = frozenset({"chat_with_pi"})
 
@@ -48,6 +53,245 @@ def _chat_history_content(message: dict) -> str:
         "(historical context, not a request to repeat work):\n"
         + json.dumps(metadata, ensure_ascii=False)
     )
+
+
+def _chat_answer_result(
+    state,
+    *,
+    user_message_id: str,
+    escalation_id: str,
+    content: str,
+    answer_status: str,
+) -> Dict:
+    """Append or reuse one idempotent assistant echo for an escalation answer."""
+    existing = next(
+        (
+            message for message in reversed(state.chat_messages or [])
+            if message.get("role") == "assistant"
+            and message.get("reply_to") == user_message_id
+        ),
+        None,
+    )
+    if existing is not None:
+        return existing
+    assistant = {
+        "id": f"escalation-answer-{user_message_id}",
+        "role": "assistant",
+        "content": content,
+        "timestamp": datetime.now().isoformat(),
+        "reply_to": user_message_id,
+        "escalation_id": escalation_id,
+        "answer_status": answer_status,
+    }
+    state.chat_messages.append(assistant)
+    return assistant
+
+
+async def _preflight_chat_escalation(
+    *,
+    request: Request,
+    session_id: str,
+    user_id: str,
+    message: str,
+    user_message_id: str,
+    target_agents: str,
+    files_present: bool,
+    followup_id: str,
+) -> Dict | None:
+    """Answer an open escalation before ordinary chat interpretation.
+
+    The canonical ``answer_escalation`` route remains the only interpreter and
+    decision writer. This preflight owns only durable chat intent/echo.
+    """
+    from backend.routes import interaction
+    from backend.models.api_requests import EscalationAnswerRequest
+    from backend.state import get_session_lock
+    from backend.services.session_store import async_save_session
+    from backend.utils.auth import require_session_ownership
+
+    text = " ".join(str(message or "").split())
+    try:
+        targets = json.loads(target_agents or "[]")
+    except (TypeError, json.JSONDecodeError):
+        targets = None
+    has_target = isinstance(targets, list) and bool(targets)
+    if not text and not (files_present or has_target or followup_id):
+        return None
+    digest = interaction.answer_digest(text)
+    target_digest = interaction.answer_digest({
+        "target_agents": targets if isinstance(targets, list) else [],
+        "files_present": bool(files_present),
+        "followup_id": str(followup_id or ""),
+    })
+
+    async with get_session_lock(session_id):
+        state = await require_session_ownership(
+            session_id=session_id, user_id=user_id,
+        )
+        existing = next(
+            (
+                item for item in (state.chat_messages or [])
+                if str(item.get("id") or "") == user_message_id
+                and item.get("role") == "user"
+            ),
+            None,
+        )
+        captured_id = (
+            str((existing or {}).get("escalation_id") or "") or ""
+        )
+        if existing is not None and captured_id:
+            if str(existing.get("answer_text_digest") or "") != digest:
+                raise HTTPException(409, "conflicting chat answer text")
+            captured_target = str(
+                existing.get("answer_target_digest") or ""
+            )
+            if captured_target and captured_target != target_digest:
+                raise HTTPException(409, "conflicting chat answer target")
+            if not captured_target and (files_present or has_target or followup_id):
+                raise HTTPException(409, "conflicting chat answer target")
+            row = next(
+                (item for item in state.escalations if item.id == captured_id),
+                None,
+            )
+            if row is None:
+                raise HTTPException(409, "the captured decision no longer exists")
+            explicit_retry = True
+        else:
+            row = next(
+                (item for item in state.escalations if item.status == "open"),
+                None,
+            )
+            explicit_retry = False
+        if row is None:
+            return None
+        if row.status != "open" and not explicit_retry:
+            return None
+
+        # Files, agent targets and follow-up references are not answers. They
+        # are preserved by the ordinary upload/message owner while the decision
+        # stays open; ordinary chat/delegation must not run.
+        if files_present or has_target or followup_id:
+            if row.status == "open":
+                content = (
+                    "The pending decision is still open. Please answer it in the "
+                    "decision panel or send a plain-text reply. Attachments and "
+                    "agent targets are retained as chat content, not treated as "
+                    "an answer."
+                )
+            else:
+                content = (
+                    "That decision is already closed. The attachments and agent "
+                    "targets were retained as ordinary chat content; no new "
+                    "decision was created."
+                )
+            return {
+                "_chat_notice_only": True,
+                "escalation_id": row.id,
+                "message_id": user_message_id,
+                "answer_text_digest": digest,
+                "answer_target_digest": target_digest,
+                "answer_status": "notice_only",
+                "question_revision": int(row.question_revision or 0),
+                "gate_instance_id": str(row.gate_instance_id or ""),
+                "branch_id": str(
+                    getattr(state, "restore_branch_id", None) or "main"
+                ),
+                "content": content,
+            }
+
+        if row.status != "open" and explicit_retry:
+            # Canonical idempotence still applies to a retried same answer.
+            if row.last_free_text_digest != digest:
+                raise HTTPException(409, "conflicting answer")
+
+        from backend.services.state_transaction import StateTransaction
+        transaction = StateTransaction(state)
+        try:
+            if existing is None:
+                state.chat_messages.append({
+                    "id": user_message_id,
+                    "role": "user",
+                    "content": message,
+                    "timestamp": datetime.now().isoformat(),
+                    "files": [],
+                    "escalation_id": row.id,
+                    "answer_text_digest": digest,
+                    "answer_target_digest": target_digest,
+                    "answer_status": "pending",
+                    "question_revision": int(row.question_revision or 0),
+                    "gate_instance_id": str(row.gate_instance_id or ""),
+                })
+            else:
+                existing["escalation_id"] = row.id
+                existing["answer_text_digest"] = digest
+                existing["answer_target_digest"] = target_digest
+                existing["answer_status"] = "pending"
+                if not explicit_retry:
+                    existing["question_revision"] = int(
+                        row.question_revision or 0
+                    )
+                    existing["gate_instance_id"] = str(
+                        row.gate_instance_id or ""
+                    )
+            saved = await async_save_session(session_id, state, force=True)
+            if saved is False:
+                raise HTTPException(503, "Could not persist the chat answer")
+        except BaseException:
+            transaction.rollback()
+            raise
+        escalation_id = row.id
+        expected_revision = int(
+            (existing or {}).get("question_revision")
+            if explicit_retry and (existing or {}).get("question_revision") is not None
+            else (row.question_revision or 0)
+        )
+        expected_gate = str(
+            (existing or {}).get("gate_instance_id")
+            if explicit_retry and existing and existing.get("gate_instance_id")
+            else (row.gate_instance_id or "")
+        )
+
+    result = await interaction.answer_escalation(
+        session_id,
+        escalation_id,
+        request,
+        EscalationAnswerRequest(
+            text=text,
+            expected_question_revision=expected_revision,
+            expected_gate_instance_id=expected_gate or None,
+        ),
+    )
+    payload = getattr(result, "data", None) or {}
+    answer_status = str(payload.get("status") or "applied")
+    if answer_status == "needs_followup":
+        content = str(
+            payload.get("followup_question")
+            or "Please restate the decision using one of the listed options."
+        )
+    else:
+        content = "Decision recorded."
+
+    async with get_session_lock(session_id):
+        state = await require_session_ownership(
+            session_id=session_id, user_id=user_id,
+        )
+        for item in state.chat_messages or []:
+            if str(item.get("id") or "") == user_message_id:
+                item["answer_status"] = answer_status
+                item["escalation_id"] = escalation_id
+                break
+        assistant = _chat_answer_result(
+            state,
+            user_message_id=user_message_id,
+            escalation_id=escalation_id,
+            content=content,
+            answer_status=answer_status,
+        )
+        try:
+            await async_save_session(session_id, state, force=True)
+        except Exception:
+            logger.warning("Chat escalation echo save failed", exc_info=True)
+        return dict(assistant)
 
 
 def _build_chat_system_prompt(context: str) -> str:
@@ -127,6 +371,24 @@ async def chat_with_pi(
     per_file_types = _parse_json_list(file_types)
     user_message_id = _new_chat_message_id(message_id)
 
+    # An open decision owns a pure-text reply before ordinary chat/delegation.
+    # Attachments/targets are preserved as chat intent and are not answers.
+    escalation_echo = await _preflight_chat_escalation(
+        request=request,
+        session_id=session_id,
+        user_id=user_id,
+        message=message,
+        user_message_id=user_message_id,
+        target_agents=target_agents,
+        files_present=bool(files),
+        followup_id=requested_followup_id,
+    )
+    notice_only = bool(
+        escalation_echo and escalation_echo.get("_chat_notice_only")
+    )
+    if escalation_echo is not None and not notice_only:
+        return escalation_echo
+
     # --- Commit uploaded files and their state projection as one generation ---
     if files:
         saved_files, image_b64_list, data_file_contents = (
@@ -148,19 +410,130 @@ async def chat_with_pi(
         saved_files = []
         image_b64_list = []
         data_file_contents = []
-        user_message = {
-            "id": user_message_id,
-            "role": "user",
-            "content": message,
-            "timestamp": datetime.now().isoformat(),
-            "files": [],
-        }
-        if requested_followup_id:
-            user_message.update({
-                "followup_id": requested_followup_id,
-                "branch_id": handoff_branch_id,
-            })
-        state.chat_messages.append(user_message)
+        # Notice-only requests persist their own message under the current
+        # session lock; appending to this pre-lock state would be stale.
+        if not notice_only:
+            user_message = {
+                "id": user_message_id,
+                "role": "user",
+                "content": message,
+                "timestamp": datetime.now().isoformat(),
+                "files": [],
+            }
+            if requested_followup_id:
+                user_message.update({
+                    "followup_id": requested_followup_id,
+                    "branch_id": handoff_branch_id,
+                })
+            state.chat_messages.append(user_message)
+
+    if notice_only:
+        from backend.state import get_session_lock
+        from backend.services.state_transaction import StateTransaction
+
+        async with get_session_lock(session_id):
+            current_state = await require_session_ownership(
+                session_id=session_id, user_id=user_id,
+            )
+            transaction = StateTransaction(current_state)
+            try:
+                escalation_id = escalation_echo["escalation_id"]
+                row = next(
+                    (item for item in current_state.escalations
+                     if item.id == escalation_id),
+                    None,
+                )
+                current_branch = str(
+                    getattr(current_state, "restore_branch_id", None) or "main"
+                )
+                target_current = bool(
+                    row is not None
+                    and row.status == "open"
+                    and current_branch
+                    == str(escalation_echo.get("branch_id") or "main")
+                    and int(row.question_revision or 0)
+                    == int(escalation_echo.get("question_revision") or 0)
+                    and str(row.gate_instance_id or "")
+                    == str(escalation_echo.get("gate_instance_id") or "")
+                )
+                content = (
+                    escalation_echo["content"]
+                    if target_current else
+                    "That decision changed or closed before this message was "
+                    "saved. The attachments and agent targets were retained as "
+                    "ordinary chat content; no answer intent was attached."
+                )
+                messages = current_state.chat_messages or []
+                existing = next(
+                    (
+                        item for item in messages
+                        if str(item.get("id") or "") == user_message_id
+                        and item.get("role") == "user"
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    if (
+                        existing.get("answer_text_digest")
+                        and str(existing.get("answer_text_digest"))
+                        != str(escalation_echo["answer_text_digest"])
+                    ):
+                        raise HTTPException(409, "conflicting chat message id")
+                    user_message = existing
+                else:
+                    user_message = {
+                        "id": user_message_id,
+                        "role": "user",
+                        "content": message,
+                        "timestamp": datetime.now().isoformat(),
+                        "files": list(saved_files),
+                    }
+                    if requested_followup_id:
+                        user_message.update({
+                            "followup_id": requested_followup_id,
+                            "branch_id": handoff_branch_id,
+                        })
+                    messages.append(user_message)
+                    current_state.chat_messages = messages
+                if target_current:
+                    user_message["escalation_id"] = escalation_id
+                    user_message["answer_text_digest"] = escalation_echo[
+                        "answer_text_digest"
+                    ]
+                    user_message["answer_target_digest"] = escalation_echo[
+                        "answer_target_digest"
+                    ]
+                    user_message["answer_status"] = "notice_only"
+                    user_message["question_revision"] = int(
+                        escalation_echo.get("question_revision") or 0
+                    )
+                    user_message["gate_instance_id"] = str(
+                        escalation_echo.get("gate_instance_id") or ""
+                    )
+                else:
+                    user_message.pop("escalation_id", None)
+                    user_message.pop("answer_target_digest", None)
+                    user_message.pop("question_revision", None)
+                    user_message.pop("gate_instance_id", None)
+                    user_message["answer_status"] = "stale_notice"
+                assistant = _chat_answer_result(
+                    current_state,
+                    user_message_id=user_message_id,
+                    escalation_id=escalation_id if target_current else "",
+                    content=content,
+                    answer_status=(
+                        "notice_only" if target_current else "stale_notice"
+                    ),
+                )
+                saved = await async_save_session(
+                    session_id, current_state, force=True,
+                )
+                if saved is False:
+                    raise HTTPException(503, "Could not persist the chat message")
+            except BaseException:
+                transaction.rollback()
+                raise
+            return dict(assistant)
 
     # --- Build context & prompt ---
     if direction_context:

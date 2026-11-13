@@ -85,6 +85,13 @@ class PendingBatchReview(BaseModel):
     validated_stages: List[Literal["model", "budget", "design", "readiness"]] = Field(default_factory=list)
     validation_actor: Literal["co_pi", "user", "timer"] = "co_pi"
     accepted_design: Optional[Dict[str, Any]] = None
+    proposed_claims: List[Dict[str, Any]] = Field(default_factory=list)
+    claim_relations: List[Dict[str, Any]] = Field(default_factory=list)
+    consultation_ids: List[str] = Field(default_factory=list)
+    last_consultation_id: Optional[str] = None
+    # Incremented once whenever a newly returned model proposal is durably
+    # stored. User answers and replay do not increment it.
+    proposal_revision: int = 0
     # Captured once when this pending review opens its plan-revision gate.
     # Re-entry must not replace it with a later edited mandate.
     revision_mandate_snapshot: Optional[ResearchMandate] = None
@@ -193,6 +200,10 @@ class BatchReview(BaseModel):
     round_status_reason: str = ""
     round_status_decision: Dict[str, Any] = Field(default_factory=dict)
     proposed_claims: List[Dict[str, Any]] = Field(default_factory=list)
+    claim_ids: List[str] = Field(default_factory=list)
+    claim_relations: List[Dict[str, Any]] = Field(default_factory=list)
+    ledger_warnings: List[str] = Field(default_factory=list)
+    literature_consultation_id: Optional[str] = None
     escalation_id: Optional[str] = None
     mandate_snapshot: ResearchMandate = Field(default_factory=ResearchMandate)
     mandate_version: int = 1

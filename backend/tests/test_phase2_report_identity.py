@@ -138,7 +138,8 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inputs_and_keeps_publication(monkeypatch, tmp_path):
+@pytest.mark.parametrize("ledger_inputs", [False, True])
+async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inputs_and_keeps_publication(monkeypatch, tmp_path, ledger_inputs):
     from unittest.mock import AsyncMock
     from backend import config
     from backend.services.report import generator as report_module
@@ -158,6 +159,17 @@ async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inp
     monkeypatch.setattr(config, "get_session_states", lambda _: states)
     monkeypatch.setattr(report_module, "get_session_states", lambda _: states)
     state = _state()
+    if ledger_inputs:
+        from backend.models.schema_parts.ledger import Claim, EvidenceLink
+        state.claims = [Claim(
+            id="claim-1", text="Retained conclusion", scope="direction",
+            created_round=1, status="inconclusive", status_reason="limited evidence",
+        )]
+        state.evidence_links = [EvidenceLink(
+            id="link-1", claim_id="claim-1", kind="pathology", ref={},
+            stance="context", strength="weak", assessed_by="co_pi",
+            rationale="Initial assessment",
+        )]
     generator = DetailedReportGenerator(None, "pi", "bio", str(output), workspace_dir=str(workspace))
     review = AsyncMock(return_value={"methodology_overview": "retained evidence"})
     monkeypatch.setattr(generator, "_pi_review_analysis", review)
@@ -176,12 +188,104 @@ async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inp
     assert review.await_count == 1
     assert await interrupted() == first
     assert review.await_count == 1
-    state.current_plan.body += "\nChanged batch plan."
+    if ledger_inputs:
+        state.evidence_links[0].rationale = "Revised assessment under the same id"
+    else:
+        state.current_plan.body += "\nChanged batch plan."
     changed = await interrupted()
     assert changed != first
     assert review.await_count == 2
     assert await interrupted() == changed
     assert review.await_count == 2
-    state.initial_instruction = "Changed scientific objective"
+    if ledger_inputs:
+        state.claims[0].last_assessed_by = "user"
+        state.claims[0].last_assessed_in = "review-2"
+    else:
+        state.initial_instruction = "Changed scientific objective"
     assert await interrupted() != changed
     assert review.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_integrated_pending_catalog_reused_until_ledger_material_changes(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from backend.models.schemas import AnalysisStep, IntegratedReportPublication
+    from backend.models.schema_parts.ledger import Claim, EvidenceLink
+    from backend.workflow.reporting_parts.final_report import FinalReportMixin
+
+    state = _state()
+    state.analysis_log = [AnalysisStep(step_number=1, step_type="execute_code")]
+    state.claims = [Claim(id="c", text="Conclusion", scope="direction", created_round=1)]
+    state.evidence_links = [EvidenceLink(
+        id="e", claim_id="c", kind="pathology", stance="context",
+        strength="weak", assessed_by="co_pi", rationale="first",
+    )]
+    publication = IntegratedReportPublication(
+        generation_id="old", publication_revision=1, lineage_id="main",
+        markdown="Previously published", catalog_fingerprint="old",
+    )
+    state.integrated_report_state.published = publication
+    state.integrated_report = publication.markdown
+    prepare = AsyncMock(return_value=([], [], []))
+    handler = SimpleNamespace(
+        session_id=state.id, _send_message=AsyncMock(), _send_state_sync=AsyncMock(),
+        _set_status=lambda st, value: setattr(st, "status", value),
+        _prepare_brief_figures=prepare,
+        pi_agent=SimpleNamespace(
+            generate_final_summary=AsyncMock(return_value="summary"),
+            generate_integrated_report=AsyncMock(side_effect=RuntimeError("interrupted")),
+        ),
+    )
+
+    async def run():
+        await FinalReportMixin._generate_final_report(handler, {"analysis_state": state})
+        assert state.integrated_report_state.published == publication
+        assert state.integrated_report == "Previously published"
+        return state.integrated_report_state.pending.generation_id
+
+    first = await run()
+    assert await run() == first
+    assert prepare.await_count == 1
+    state.evidence_links[0].rationale = "changed under same id"
+    second = await run()
+    assert second != first
+    assert await run() == second
+    state.claims[0].last_assessed_by = "user"
+    assert await run() != second
+    assert prepare.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_staged_assembly_and_supervisor_render_claim_history_and_disclose_invalid_markers(tmp_path):
+    from backend.models.schema_parts.ledger import Claim
+    from backend.services.report import generator as bindings
+    from backend.services.report.generator_parts.staged import _assemble_report
+    from backend.agents.supervisor.report_html import ReportHtmlMixin
+
+    state = _state()
+    state.claims = [
+        Claim(id="active", text="Current conclusion", scope="direction", created_round=1),
+        Claim(id="old", text="Earlier conclusion", scope="direction", created_round=1,
+              lifecycle="superseded"),
+    ]
+    generator = bindings.DetailedReportGenerator(None, "pi", "bio", str(tmp_path))
+    report = await _assemble_report(
+        generator, state=state, report_state=state, report_id="r",
+        report_plan={"title": "Ledger report"}, sections=[],
+        abstract="Summary [claim:unknown]",
+        conclusions="Current [claim:active] superseded [claim:old] unknown [claim:unknown]",
+        existing_figures=[], existing_tables=[], language="en", force_fallback=False,
+        bindings=bindings,
+    )
+    assert "[claim:active]" in report["conclusions"]
+    assert "[claim:old]" not in report["conclusions"]
+    assert "[claim:unknown]" not in report["abstract"]
+    assert {item["id"] for item in report["appendix"]["claims"]["claims"]} == {"active", "old"}
+    assert any("claim_marker_unavailable:unknown" in note for note in report["quality_disclosures"]["cautions"])
+    from pathlib import Path
+    html = Path(report["html_path"]).read_text()
+    assert 'id="claim-active"' in html and 'id="claim-old"' in html
+    assert 'href="#claim-active"' in html
+    supervisor_html = ReportHtmlMixin()._build_appendix_html_section(report)
+    assert 'id="claim-active"' in supervisor_html and 'id="claim-old"' in supervisor_html

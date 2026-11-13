@@ -520,6 +520,9 @@ def build_batch_review_prompt(
     correction: str = "",
     readiness_missing: Optional[List[str]] = None,
     mandate_policy: Optional[Dict[str, Any]] = None,
+    literature_available: bool = False,
+    consultations_used: int = 0,
+    consultation_context: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     continuation_options = (
         '"stage2_planning" | "end_analysis"'
@@ -554,6 +557,65 @@ def build_batch_review_prompt(
             + "\n"
         )
     policy_block = _mandate_policy_block(mandate_policy)
+    consult_available = bool(literature_available) and consultations_used < 2
+    consult_schema = (
+        ',\n  "literature_query": "<bounded focused PubMed query>"'
+        if consult_available else ""
+    )
+    consult_action = (
+        ' | "consult_literature"' if consult_available else ""
+    )
+    consultation_block = ""
+    if consultation_context:
+        consultation_block = (
+            "\n## Prior durable literature consultations for this review\n"
+            "These are technical source records with an explicit provider status; "
+            "they do not establish that a claim is scientifically proven. Every "
+            "attempt, including failed/uncertain, counts toward the limit of two.\n"
+            + json.dumps(
+                consultation_context[:2], ensure_ascii=False, default=str,
+            )
+        )
+    consult_rule = (
+        "- `consult_literature` runs one durable focused PubMed search and review "
+        "synthesis. It requires a nonempty `literature_query`. It is available "
+        "only now; inspection does not consume this limit, and no provider call "
+        "is replayed after a stored attempt. After the result you will review "
+        "again.\n"
+        if consult_available else
+        "- `consult_literature` is unavailable or its two-attempt limit is spent. "
+        "Do not request it.\n"
+    )
+    claims_schema = (
+        ',\n  "proposed_claims": [{"claim_key":"c1","text":"...",'
+        '"status":"candidate" | "supported" | "refuted" | "inconclusive" | "withdrawn",'
+        '"status_reason":"...","core":false,'
+        '"evidence":[{"kind":"finding" | "figure" | "table" | "score" | '
+        '"literature" | "pathology" | "biochemistry" | "cross_modal",'
+        '"ref":{...},"stance":"supports" | "contradicts" | "context",'
+        '"strength":"strong" | "moderate" | "weak","rationale":"..."}]}],'
+        '\n  "claim_relations": [{"from_claim":"c1","to_claim":"c2",'
+        '"relation":"aggregates" | "depends_on" | "contradicts"}]'
+    )
+    evidence_contract = (
+        "\n## Claim/evidence contract\n"
+        "`proposed_claims` states your scientific assessment; the host validates "
+        "only record identity and technical source resolution. Exact refs:\n"
+        "- finding: `{\"finding_id\":\"<dossier finding id>\"}`\n"
+        "- figure: `{\"figure_id\":\"<dossier figure id>\"}`\n"
+        "- table: `{\"table_id\":\"<dossier table id>\"}`\n"
+        "- score: `{\"score_id\":\"<dossier score id>\"}`\n"
+        "- literature: `{\"reference_id\":\"<dossier reference id>\"}` or an "
+        "existing exact consultation ref with `consultation_id`; legacy "
+        "`{\"pmid\":\"<stored visible PMID>\"}` only where the host stored it.\n"
+        "- pathology/biochemistry/cross_modal: `{\"source\":\"pathology\" | "
+        "\"biochemistry\" | \"cross_modal\"}` (technical source is uncheckable; "
+        "your stance remains attributed).\n"
+        "Never invent ids. Unknown/malformed refs are retained as invalid or "
+        "dropped with a warning; they are never silently accepted. Relation "
+        "`from_claim` must be a claim written in this review; a `to_claim` may "
+        "reference a visible inherited claim. Inherited claims are read-only.\n"
+    )
     return f"""You are the co-PI performing the mandatory review of one Bioinformatics execution batch.
 
 The plan document below is the complete approved plan for this batch.  Review what
@@ -570,7 +632,8 @@ action.
 {policy_block}
 {inspection_block}
 {readiness_block}
-
+{consultation_block}
+{evidence_contract}
 ## Review rules
 - `inspect` opens up to 8 dossier IDs without spending an execution cycle. At most
   two inspect rounds per dispatch. Unknown IDs return `not_found`.
@@ -579,7 +642,7 @@ action.
 - `request_changes` requires a non-empty requested_change and a remaining cycle.
 - `escalate` requires a 2–4 option structured question.  Options must carry legal
   review actions.  Use this when the decision needs user authority.
-- Round status: only {projected_round_status!r} may be changed.  For a partial batch
+{consult_rule}- Round status: only {projected_round_status!r} may be changed.  For a partial batch
   you may return completed/partial/failed and a reason; otherwise leave it empty.
 - `work_done` lists bounded technical work facts with successful execution IDs
   and an explicit `kind`: `qc`, `clustering`, or `other`. The host checks that
@@ -594,7 +657,7 @@ Inspect rounds used: {inspection_rounds_used}/2.
 
 Reply with STRICT JSON only:
 {{
-  "control_action": "close_review" | "request_changes"{' | "inspect"' if inspect_available else ''} | "escalate",
+  "control_action": "close_review" | "request_changes"{' | "inspect"' if inspect_available else ''}{consult_action} | "escalate",
   "reasoning": "<what is supported, limited, unfinished; cite identities>",
   "issues": "<concrete issues; empty on close>",
   "requested_change": "<one charged revision; empty on close>",
@@ -602,7 +665,7 @@ Reply with STRICT JSON only:
   "round_status": "partial" | "completed" | "failed" | "",
   "round_status_reason": "<optional>",
   "reviewed_plan_version": "{getattr(plan, 'id', '')}",
-  "work_done": [{{"kind":"qc" | "clustering" | "other","text":"...","execution_ids":["..."]}}]{inspect_schema}{escalation_schema}
+  "work_done": [{{"kind":"qc" | "clustering" | "other","text":"...","execution_ids":["..."]}}]{inspect_schema}{consult_schema}{claims_schema}{escalation_schema}
 }}
 {correction}"""
 
@@ -612,6 +675,8 @@ def invalid_action_correction(
     additional_cycles_remaining: int,
     inspect_available: bool,
     inspect_required_ids: bool = False,
+    consult_available: bool = False,
+    consultations_used: int = 0,
 ) -> str:
     if inspect_required_ids:
         return (
@@ -629,6 +694,12 @@ def invalid_action_correction(
         + (
             "Both inspect rounds are spent, so `inspect` is not legal. "
             if not inspect_available else ""
+        )
+        + (
+            "A literature consultation requires a nonempty `literature_query` and "
+            "a remaining durable attempt; otherwise it is not legal. "
+            if consult_available else
+            "`consult_literature` is unavailable or both durable attempts are spent. "
         )
         + "Reply with strict JSON and close, request_changes (if legal), or escalate.\n"
     )
@@ -714,6 +785,12 @@ def normalize_escalation_question(
     }
 
 
+def _bounded_dict_list(value: Any, limit: int) -> List[Dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [dict(item) for item in value[:limit] if isinstance(item, dict)]
+
+
 def normalize_batch_review_result(
     parsed: Dict[str, Any],
     *,
@@ -726,11 +803,40 @@ def normalize_batch_review_result(
     inspection_ids: List[str],
     inspection_evidence: List[Dict[str, Any]],
     inspected_figure_ids: List[str],
+    consult_available: bool = False,
+    consultations_used: int = 0,
 ) -> Optional[Dict[str, Any]]:
     """Return one legal normalized action, or None to request correction."""
     action = str(parsed.get("control_action") or "").strip()
-    if action not in {"close_review", "request_changes", "escalate"}:
+    allowed_actions = {"close_review", "request_changes", "escalate"}
+    if consult_available and consultations_used < 2:
+        allowed_actions.add("consult_literature")
+    if action not in allowed_actions:
         return None
+    if action == "consult_literature":
+        query = str(parsed.get("literature_query") or "").strip()
+        if not query:
+            return None
+        return {
+            "control_action": "consult_literature",
+            "reasoning": str(parsed.get("reasoning") or "")[:6_000],
+            "issues": str(parsed.get("issues") or "")[:4_000],
+            "requested_change": "",
+            "continuation": "",
+            "literature_query": query[:2_000],
+            "reviewed_plan_version": str(
+                parsed.get("reviewed_plan_version") or getattr(plan, "id", "")
+            ),
+            "batch_id": str(batch.get("batch_id") or ""),
+            "dispatch_id": str(batch.get("dispatch_id") or ""),
+            "inspect_ids": list(inspection_ids)[:16],
+            "inspected_figure_ids": list(inspected_figure_ids)[:8],
+            "inspection_rounds": int(inspection_rounds_used),
+            "inspection_evidence": list(inspection_evidence)[:40],
+            "work_done": _normalize_work_done(parsed.get("work_done")),
+            "proposed_claims": [],
+            "claim_relations": [],
+        }
     continuation = str(parsed.get("continuation") or "").strip()
     legal_continuations = (
         {"stage2_planning", "end_analysis"}
@@ -769,6 +875,12 @@ def normalize_batch_review_result(
         "inspection_rounds": int(inspection_rounds_used),
         "inspection_evidence": list(inspection_evidence)[:40],
         "work_done": _normalize_work_done(parsed.get("work_done")),
+        "proposed_claims": _bounded_dict_list(
+            parsed.get("proposed_claims"), 40,
+        ),
+        "claim_relations": _bounded_dict_list(
+            parsed.get("claim_relations"), 100,
+        ),
     }
     if action == "escalate":
         result["question"] = question

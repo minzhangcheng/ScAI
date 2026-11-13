@@ -74,6 +74,10 @@ from backend.utils.llm_client import UpstreamExhaustedError
 logger = logging.getLogger(__name__)
 
 
+class ReviewConsultationBusy(RuntimeError):
+    """A duplicate live review entry may not mutate or settle the attempt."""
+
+
 def _utcnow_iso() -> str:
     from datetime import datetime, timezone
 
@@ -171,6 +175,12 @@ def append_batch_review(
     review_status: str = "completed",
     accepted_design: Optional[Dict[str, Any]] = None,
     suffix: str = "",
+    proposed_claims: Optional[List[Dict[str, Any]]] = None,
+    claim_ids: Optional[List[str]] = None,
+    claim_relations: Optional[List[Dict[str, Any]]] = None,
+    ledger_warnings: Optional[List[str]] = None,
+    literature_query: Optional[str] = None,
+    literature_consultation_id: Optional[str] = None,
 ) -> BatchReview:
     """Append one auditable action without duplicating an idempotent retry."""
     review_id = str(pending.review_id or f"review_{uuid.uuid4().hex}")
@@ -212,6 +222,31 @@ def append_batch_review(
         mandate_version=int(getattr(mandate, "version", 1) or 1),
         work_done=list(review.get("work_done") or [])[:40],
         accepted_design=accepted_design,
+        literature_query=(
+            str(literature_query or review.get("literature_query") or "")[:2000]
+            or None
+        ),
+        literature_consultation_id=(
+            str(literature_consultation_id or "") or None
+        ),
+        proposed_claims=list(
+            proposed_claims
+            if proposed_claims is not None
+            else (review.get("proposed_claims") or [])
+        )[:40],
+        claim_ids=list(
+            claim_ids if claim_ids is not None else (review.get("claim_ids") or [])
+        )[:40],
+        claim_relations=list(
+            claim_relations
+            if claim_relations is not None
+            else (review.get("claim_relations") or [])
+        )[:100],
+        ledger_warnings=list(
+            ledger_warnings
+            if ledger_warnings is not None
+            else (review.get("ledger_warnings") or [])
+        )[:80],
         review_status=(
             review_status
             if review_status in {"completed", "failed", "technical_failure"}
@@ -810,6 +845,14 @@ async def _maybe_review_readiness(
                 "a close will be escalated to the user."
             ),
         }
+        from backend.services.literature_ledger import (
+            consultation_available,
+            consultation_projection,
+            consultation_rows,
+        )
+        consult_rows = consultation_rows(
+            state, review_attempt_id=str(pending.batch_id),
+        )
         retry = await self.pi_agent.review_execution_batch(
             state,
             plan=plan,
@@ -819,6 +862,12 @@ async def _maybe_review_readiness(
             direction=str(pending.batch.get("direction") or ""),
             projected_round_status=projected_round_status,
             readiness_missing=list(missing),
+            literature_available=consultation_available(self, state),
+            consultations_used=len(consult_rows),
+            consultation_context=(
+                consultation_projection(state, consult_rows)
+                if consult_rows else None
+            ),
         )
         await _check_review_owner(self, state, pending)
         if not retry or retry.get("control_action") == "review_failed":
@@ -826,16 +875,12 @@ async def _maybe_review_readiness(
                 agent_name="pi", model=str(getattr(self.pi_agent, "model", "pi")), failure_kind="parse_error")
         if retry:
             retry["_readiness_retry"] = True
-            retry["round_status_decision"] = normalize_round_status_decision(
-                projected_round_status,
-                requested=retry.get("round_status"),
-                reason=retry.get("round_status_reason"),
-                closing=retry.get("control_action") == "close_review",
-            )
             transaction = StateTransaction(state)
-            pending.review = retry
+            _stored_review_proposal(state, pending, retry)
             await _commit_review_state(self, state, transaction, "The readiness review proposal could not be saved")
-            if retry.get("control_action") in {"request_changes", "escalate"}:
+            if retry.get("control_action") in {
+                "request_changes", "escalate", "consult_literature",
+            }:
                 return retry
             review = retry
 
@@ -869,11 +914,29 @@ async def _check_review_owner(self, state, pending):
     from backend.services.lineage_visibility import record_visible_for_state
     from backend.workflow.helpers import WorkflowTerminatedError, WorkflowSupersededError
 
+    if getattr(self, "_restore_superseded", False) is True:
+        raise WorkflowSupersededError("Batch review workflow was replaced")
     if state.round_loop.user_summary_requested or state.round_loop.phase == "stopped":
         raise WorkflowTerminatedError("User stopped the batch review")
     pause = getattr(self, "_pause_event", None)
     if pause is not None and not pause.is_set():
         await pause.wait()
+    from backend.state import sessions
+
+    current = sessions.get(str(state.id))
+    if current is not None and current is not state:
+        if current.round_loop.user_summary_requested or current.status == TaskStatus.STOPPED:
+            raise WorkflowTerminatedError("The current session stopped the review")
+        current_pending = current.round_loop.pending_execution_review
+        if (
+            _lineage(current) != _lineage(state)
+            or current.lifecycle_generation != state.lifecycle_generation
+            or current_pending is None
+            or current_pending.review_id != pending.review_id
+            or current_pending.dispatch_id != pending.dispatch_id
+            or current_pending.proposal_revision != pending.proposal_revision
+        ):
+            raise WorkflowSupersededError("The current session replaced the review")
     if state.status in {TaskStatus.PAUSED, TaskStatus.STOPPED, TaskStatus.GENERATING_REPORT, TaskStatus.COMPLETED, TaskStatus.FAILED}:
         raise WorkflowSupersededError("Batch review is no longer running")
     dispatch = find_dispatch(state, pending.dispatch_id)
@@ -953,6 +1016,366 @@ async def _commit_received_batch_answer(self, state, pending, row):
         raise
 
 
+def _stored_review_proposal(
+    state: Any,
+    pending: PendingBatchReview,
+    review: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Apply one newly returned model proposal and advance its durable revision."""
+    review["round_status_decision"] = normalize_round_status_decision(
+        str(pending.projected_round_status or "completed"),
+        requested=review.get("round_status"),
+        reason=review.get("round_status_reason"),
+        closing=review.get("control_action") == "close_review",
+    )
+    review["review_available"] = (
+        review.get("control_action") != "review_failed"
+    )
+    review["origin"] = "co_pi"
+    pending.inspection_rounds = int(review.get("inspection_rounds") or 0)
+    pending.inspection_ids = list(review.get("inspect_ids") or [])
+    pending.inspection_evidence = list(review.get("inspection_evidence") or [])
+    pending.inspected_figure_ids = list(review.get("inspected_figure_ids") or [])
+    pending.proposed_claims = list(review.get("proposed_claims") or [])[:40]
+    pending.claim_relations = list(review.get("claim_relations") or [])[:100]
+    pending.review = review
+    pending.proposal_revision = int(pending.proposal_revision or 0) + 1
+    pending.proposal_recorded = True
+    review["proposal_revision"] = pending.proposal_revision
+    return review
+
+
+def _review_consultation_scope(state: Any, pending: PendingBatchReview) -> Any:
+    from backend.services.literature_ledger import consultation_rows
+
+    return consultation_rows(state, review_attempt_id=str(pending.batch_id))
+
+
+async def _settle_exact_pending_consultation(
+    self: Any,
+    state: Any,
+    row: Any,
+    *,
+    note: str,
+) -> None:
+    """Settle only this exact attempt in the current authoritative state.
+
+    Resolve the attempt in the session store, not the caller's graph copy.
+    A restore may have replaced that copy while the provider was running.
+    """
+    from backend.services.literature_ledger import settle_pending_consultation
+    from backend.services.session_store import async_save_session
+    from backend.state import get_session_lock, sessions
+
+    if row is None:
+        return
+    session_id = str(state.id)
+    identity_fields = (
+        "id", "review_id", "review_attempt_id", "dispatch_id", "plan_id",
+        "round_number", "lineage_id", "proposal_revision", "attempt_index",
+    )
+    async with get_session_lock(session_id):
+        current = sessions.get(session_id)
+        if current is None:
+            # Never resurrect an evicted/deleted session from a stale run.
+            return
+        target = next((
+            item for item in current.literature_consultations
+            if all(getattr(item, key) == getattr(row, key) for key in identity_fields)
+        ), None)
+        if target is None or target.status != "pending":
+            return
+        transaction = StateTransaction(target)
+        try:
+            settle_pending_consultation(
+                current, target, cancelled=True, note=note,
+            )
+            if await async_save_session(session_id, current, force=True) is False:
+                raise RuntimeError("The consultation disposition could not be saved")
+        except BaseException:
+            transaction.rollback()
+            raise
+
+
+async def _review_after_consultation(
+    self: Any,
+    state: Any,
+    pending: PendingBatchReview,
+    *,
+    plan: Any,
+    direction: str,
+    consultation_context: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    from backend.services.literature_ledger import (
+        consultation_available,
+        consultation_rows,
+    )
+
+    rows = consultation_rows(state, review_attempt_id=str(pending.batch_id))
+    review = await self.pi_agent.review_execution_batch(
+        state,
+        plan=plan,
+        batch={
+            **pending.batch,
+            "inspection_rounds": pending.inspection_rounds,
+            "inspection_ids": pending.inspection_ids,
+            "inspection_evidence": pending.inspection_evidence,
+            "inspected_figure_ids": pending.inspected_figure_ids,
+        },
+        additional_cycles_used=additional_cycles_used(
+            state, budget_scope=pending.budget_scope,
+        ),
+        additional_cycles_remaining=additional_cycles_remaining(
+            state,
+            budget_scope=pending.budget_scope,
+            mandate=pending.mandate_snapshot,
+        ),
+        direction=direction,
+        projected_round_status=str(pending.projected_round_status or ""),
+        literature_available=consultation_available(self, state),
+        consultations_used=len(rows),
+        consultation_context=consultation_context,
+    )
+    await _check_review_owner(self, state, pending)
+    transaction = StateTransaction(state)
+    try:
+        if not review:
+            review = {"control_action": "review_failed"}
+        _stored_review_proposal(state, pending, review)
+        if not await persist_review_state(self, state):
+            raise RuntimeError("The post-consultation proposal could not be saved")
+    except BaseException:
+        transaction.rollback()
+        raise
+    return review
+
+
+async def _execute_or_reuse_review_consultation(
+    self: Any,
+    state: Any,
+    pending: PendingBatchReview,
+    *,
+    plan: Any,
+    dispatch: Any,
+    review: Dict[str, Any],
+) -> Optional[List[Dict[str, Any]]]:
+    """Return bounded consultation context, or None when no attempt is legal."""
+    from backend.services.literature_ledger import (
+        allocate_consultation,
+        consultation_available,
+        consultation_projection,
+        consultation_rows,
+        finish_consultation,
+        settle_pending_consultation,
+    )
+
+    rows = consultation_rows(state, review_attempt_id=str(pending.batch_id))
+    revision = int(pending.proposal_revision or 0)
+    matching = [row for row in rows if int(row.proposal_revision) == revision]
+    if matching:
+        row = matching[-1]
+        if str(row.status) == "pending":
+            inflight = getattr(self, "_phase3_consultation_inflight", None)
+            inflight_key = f"{pending.batch_id}:{revision}"
+            if inflight and inflight_key in inflight:
+                # Distinct busy control: duplicate entry must not mutate the
+                # review or settle the live attempt.
+                raise ReviewConsultationBusy(
+                    "The literature consultation attempt is already running"
+                )
+            transaction = StateTransaction(state)
+            try:
+                cancelled = (
+                    state.round_loop.user_summary_requested
+                    or state.round_loop.phase == "stopped"
+                )
+                settle_pending_consultation(
+                    state,
+                    row,
+                    cancelled=cancelled,
+                    note=(
+                        "Review owner re-entered before the consultation "
+                        "completed; the provider was not called again."
+                    ),
+                )
+                if not await persist_review_state(self, state):
+                    raise RuntimeError(
+                        "The consultation uncertainty could not be saved"
+                    )
+            except BaseException:
+                transaction.rollback()
+                raise
+        return consultation_projection(state, rows)
+    if len(rows) >= 2:
+        return None
+    if not consultation_available(self, state):
+        return None
+
+    query = str(review.get("literature_query") or "").strip()
+    if not query:
+        return None
+    inflight = getattr(self, "_phase3_consultation_inflight", None)
+    if inflight is None:
+        inflight = set()
+        self._phase3_consultation_inflight = inflight
+    inflight_key = f"{pending.batch_id}:{revision}"
+    if inflight_key in inflight:
+        raise ReviewConsultationBusy(
+            "The literature consultation attempt is already running"
+        )
+    inflight.add(inflight_key)
+    transaction = StateTransaction(state)
+    row, allocation = allocate_consultation(
+        state,
+        review_id=str(pending.review_id),
+        review_attempt_id=str(pending.batch_id),
+        dispatch_id=str(pending.dispatch_id),
+        plan_id=str(pending.plan_id),
+        round_number=int(pending.round_number),
+        stage=str(getattr(plan, "stage", "") or ""),
+        lineage_id=_lineage(state),
+        proposal_revision=revision,
+        query=query,
+    )
+    if row is None or allocation != "allocated":
+        transaction.rollback()
+        inflight.discard(inflight_key)
+        return None
+    pending.consultation_ids = [
+        *list(pending.consultation_ids or []), str(row.id),
+    ][-2:]
+    pending.last_consultation_id = str(row.id)
+    try:
+        await _commit_review_state(
+            self,
+            state,
+            transaction,
+            "The pending literature consultation could not be force-saved; "
+            "the provider was not called.",
+        )
+    except BaseException:
+        inflight.discard(inflight_key)
+        raise
+
+    try:
+        await _check_review_owner(self, state, pending)
+    except BaseException:
+        try:
+            await _settle_exact_pending_consultation(
+                self, state, row,
+                note="The review owner changed before the provider call.",
+            )
+        except Exception as settle_exc:
+            inflight.discard(inflight_key)
+            raise RuntimeError(
+                "The consultation could not be settled before aborting"
+            ) from settle_exc
+        inflight.discard(inflight_key)
+        raise
+
+    try:
+        result = await self.literature_agent.consult_evidence(
+            query,
+            state,
+            max_results=8,
+            timeout_seconds=180.0,
+        )
+    except BaseException as exc:
+        from backend.workflow.helpers import (
+            WorkflowSupersededError,
+            WorkflowTerminatedError,
+        )
+
+        if (
+            not isinstance(exc, Exception)
+            or isinstance(exc, (
+                asyncio.CancelledError,
+                GeneratorExit,
+                WorkflowTerminatedError,
+                WorkflowSupersededError,
+            ))
+        ):
+            try:
+                await _settle_exact_pending_consultation(
+                    self, state, row,
+                    note="The review was stopped or superseded during the consultation.",
+                )
+            except Exception:
+                logger.warning(
+                    "Could not persist the exact consultation disposition "
+                    "before propagating control",
+                    exc_info=True,
+                )
+            inflight.discard(inflight_key)
+            raise
+        result = {
+            "status": "failed",
+            "summary": "",
+            "references": [],
+            "error": f"provider_failed:{type(exc).__name__}",
+        }
+
+    try:
+        await _check_review_owner(self, state, pending)
+    except BaseException:
+        try:
+            await _settle_exact_pending_consultation(
+                self, state, row,
+                note="The review owner changed while the consultation was running.",
+            )
+        except Exception:
+            logger.warning(
+                "Could not persist the exact consultation disposition after "
+                "the review owner changed",
+                exc_info=True,
+            )
+        inflight.discard(inflight_key)
+        raise
+    if str(getattr(row, "status", "")) != "pending":
+        # Another owner settled this exact attempt while the provider ran; do
+        # not overwrite its disposition with this stale result.
+        inflight.discard(inflight_key)
+        return consultation_projection(
+            state,
+            consultation_rows(state, review_attempt_id=str(pending.batch_id)),
+        )
+
+    transaction = StateTransaction(state)
+    try:
+        finish_consultation(state, row, result if isinstance(result, dict) else {})
+        pending.consultation_ids = [
+            *list(pending.consultation_ids or []), str(row.id),
+        ][-2:]
+        pending.last_consultation_id = str(row.id)
+        append_batch_review(
+            state,
+            pending=pending,
+            review={
+                "reasoning": (
+                    f"Literature consultation {row.status}: "
+                    f"{row.error or row.summary[:300]}"
+                ),
+                "literature_query": row.query,
+            },
+            actor="co_pi",
+            control_action="consult_literature",
+            suffix=f"consult:{int(row.attempt_index)}",
+            literature_query=row.query,
+            literature_consultation_id=row.id,
+        )
+        if not await persist_review_state(self, state):
+            raise RuntimeError("The consultation result could not be saved")
+    except BaseException:
+        transaction.rollback()
+        inflight.discard(inflight_key)
+        raise
+    inflight.discard(inflight_key)
+    return consultation_projection(
+        state,
+        consultation_rows(state, review_attempt_id=str(pending.batch_id)),
+    )
+
+
 async def _resume_saved_batch_question(
     self, analysis_state, pending, row, *, plan, dispatch, result, graph_state,
 ):
@@ -986,6 +1409,59 @@ async def _resume_saved_batch_question(
         await _check_review_owner(self, state, pending)
         review = dict(pending.review)
         action = str(review.get("control_action") or "")
+        if action == "consult_literature":
+            context = await _execute_or_reuse_review_consultation(
+                self,
+                state,
+                pending,
+                plan=plan,
+                dispatch=dispatch,
+                review=review,
+            )
+            if context is None:
+                # An unsolicited or exhausted consult is invalid; never an
+                # approval and never a provider call.
+                review = {
+                    "control_action": "review_failed",
+                    "reasoning": (
+                        "The co-PI requested an unavailable or exhausted "
+                        "literature consultation."
+                    ),
+                    "review_available": False,
+                    "origin": "co_pi",
+                }
+                transaction = StateTransaction(state)
+                try:
+                    pending.review = review
+                    if not await persist_review_state(self, state):
+                        raise RuntimeError(
+                            "The unavailable-consultation disposition could not be saved"
+                        )
+                except BaseException:
+                    transaction.rollback()
+                    raise
+                raise UpstreamExhaustedError(
+                    "PI execution review requested an unavailable literature consultation",
+                    agent_name="pi",
+                    model=str(getattr(self.pi_agent, "model", "pi")),
+                    failure_kind="parse_error",
+                )
+            reviewed = await _review_after_consultation(
+                self,
+                state,
+                pending,
+                plan=plan,
+                direction=str(pending.batch.get("direction") or ""),
+                consultation_context=context,
+            )
+            if reviewed.get("control_action") == "review_failed":
+                raise UpstreamExhaustedError(
+                    "PI execution review failed after a literature consultation",
+                    agent_name="pi",
+                    model=str(getattr(self.pi_agent, "model", "pi")),
+                    failure_kind="parse_error",
+                )
+            continue
         if action == "escalate":
             value = _model_question(review)
             if value is None:
@@ -1028,7 +1504,9 @@ async def _resume_saved_batch_question(
                 current = batch_review_row_for_pending(state)
                 await _commit_received_batch_answer(self, state, pending, current)
                 continue
-            if checked.get("control_action") in {"request_changes", "escalate"}:
+            if checked.get("control_action") in {
+                "request_changes", "escalate", "consult_literature",
+            }:
                 # The retry proposal is already durable, including its one-shot
                 # marker; the same budget owner handles it after restart.
                 continue
@@ -1047,14 +1525,34 @@ async def _resume_saved_batch_question(
             closing=review["control_action"] == "close_review",
         )
         review["reviewed_plan_version"] = str(plan.id)
+        final_action_id = _review_action_id(
+            str(pending.review_id), review["control_action"],
+        )
+        from backend.services.claim_ledger import apply_review_claims
+        ledger = apply_review_claims(
+            state,
+            pending,
+            review,
+            review_action_id=final_action_id,
+        )
+        review["claim_ids"] = list(ledger.claim_ids)
+        review["ledger_warnings"] = list(ledger.warnings)
         pending.review = review
         pending.decision_finalized = True
         if review["control_action"] == "close_review" and "readiness" not in pending.validated_stages:
             pending.validated_stages.append("readiness")
-        append_batch_review(
+        record = append_batch_review(
             state, pending=pending, review=review, actor=pending.validation_actor,
             control_action=review["control_action"], accepted_design=pending.accepted_design,
+            proposed_claims=list(pending.proposed_claims or []),
+            claim_ids=list(ledger.claim_ids),
+            claim_relations=list(pending.claim_relations or []),
+            ledger_warnings=list(ledger.warnings),
         )
+        if str(record.id) != final_action_id:
+            raise RuntimeError(
+                "The final batch review id does not match its canonical claim scope"
+            )
         if review["control_action"] == "request_changes":
             from backend.services.working_memory.rejected import record_rejected_attempt
             record_rejected_attempt(
@@ -1212,6 +1710,7 @@ async def _run_text_plan_batch_review(
         design_change=dict(pending.batch.get("design_change") or {}),
         work_done=list((pending.review or {}).get("work_done") or []),
         mandate=mandate,
+        review_id=str(pending.review_id or ""),
     )
     if cohort_trigger:
         dossier["cohort_trigger"] = cohort_trigger
@@ -1264,6 +1763,10 @@ async def _run_text_plan_batch_review(
         "The pending batch review and its cache could not be force-saved; PI review was not called.")
 
     await _check_review_owner(self, analysis_state, pending)
+    from backend.services.literature_ledger import (
+        consultation_available,
+        consultation_rows,
+    )
     review = await self.pi_agent.review_execution_batch(
         analysis_state,
         plan=plan,
@@ -1282,26 +1785,18 @@ async def _run_text_plan_batch_review(
         ),
         direction=direction,
         projected_round_status=str(pending.projected_round_status or ""),
+        literature_available=consultation_available(self, analysis_state),
+        consultations_used=len(
+            consultation_rows(
+                analysis_state, review_attempt_id=str(pending.batch_id),
+            )
+        ),
     )
     await _check_review_owner(self, analysis_state, pending)
     proposal_transaction = StateTransaction(analysis_state)
     if not review:
         review = {"control_action": "review_failed"}
-    review["round_status_decision"] = normalize_round_status_decision(
-        str(pending.projected_round_status or "completed"),
-        requested=review.get("round_status"),
-        reason=review.get("round_status_reason"),
-        closing=review.get("control_action") == "close_review",
-    )
-    review["review_available"] = (
-        review.get("control_action") != "review_failed"
-    )
-    review["origin"] = "co_pi"
-    pending.inspection_rounds = int(review.get("inspection_rounds") or 0)
-    pending.inspection_ids = list(review.get("inspect_ids") or [])
-    pending.inspection_evidence = list(review.get("inspection_evidence") or [])
-    pending.inspected_figure_ids = list(review.get("inspected_figure_ids") or [])
-    pending.review = review
+    review = _stored_review_proposal(analysis_state, pending, review)
     pending.dispatch_id = dispatch_id
     pending.review_id = str(pending.review_id or f"review_{uuid.uuid4().hex}")
 

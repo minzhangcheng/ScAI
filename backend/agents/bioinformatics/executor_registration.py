@@ -376,6 +376,11 @@ async def handle_register_analysis_plan(context, tool_call) -> ToolAction:
         testing_family=[str(t) for t in (args.get("testing_family") or [])],
         registered_at_step=step_count,
         round_number=state.current_round,
+        lineage_id=str(getattr(state, "restore_branch_id", None) or "main"),
+        dispatch_id=getattr(context, "dispatch_id", None),
+        analysis_plan_id=str(
+            getattr(getattr(state, "current_plan", None), "id", "") or ""
+        ),
     )
     state.scoring_plans.append(plan)
 
@@ -417,6 +422,19 @@ async def handle_register_analysis_plan(context, tool_call) -> ToolAction:
     return ToolAction.CONTINUE
 
 
+def _reject_score_without_execution(messages, tool_call, execution_error):
+    messages.append({
+        "role": "tool",
+        "tool_call_id": tool_call.id,
+        "content": (
+            "[REJECTED] register_score requires an exact successful "
+            "execution_id from this ordinary text-plan run: "
+            f"{execution_error}. No score was registered."
+        ),
+    })
+    return ToolAction.CONTINUE
+
+
 async def handle_register_score(context, tool_call) -> ToolAction:
     self = context.agent
     state = context.state
@@ -432,6 +450,43 @@ async def handle_register_score(context, tool_call) -> ToolAction:
     from ...services.gene_set_provenance import (
         assess_panel_power, parse_provenance, power_caveat,
     )
+    from ...services.score_provenance import archive_score_definition
+
+    score_execution_id = str(args.get("execution_id") or "").strip()
+    execution = None
+    if score_execution_id:
+        candidates = [
+            *(getattr(context.agent, "code_history", None) or []),
+            *(getattr(state, "code_history", None) or []),
+        ]
+        execution = next(
+            (
+                item for item in candidates
+                if str(getattr(item, "id", "") or "") == score_execution_id
+            ),
+            None,
+        )
+    execution_error = (
+        current_execution_identity_error(
+            state, execution, executor_context=context,
+        )
+        if score_execution_id else "execution_id is required"
+    )
+    ordinary_text_run = (
+        str(getattr(state, "plan_format", "structured")) == "text"
+        and str(getattr(context, "executor_run_kind", "ordinary") or "ordinary")
+        == "ordinary"
+    )
+    if ordinary_text_run and execution_error:
+        return _reject_score_without_execution(
+            messages, tool_call, execution_error,
+        )
+    if execution is not None and not execution_error:
+        execution_binding_status = "bound"
+    elif score_execution_id:
+        execution_binding_status = "invalid"
+    else:
+        execution_binding_status = "unbound"
 
     gene_list = args.get("gene_list") or []
     valid_definition_kinds = {
@@ -649,7 +704,17 @@ async def handle_register_score(context, tool_call) -> ToolAction:
             if plan.panel_genes:
                 panel_members = list(plan.panel_genes)
     else:
-        plan_id = ""
+        # Structured definitions still need an exact frozen plan when one is
+        # supplied; complete membership artifacts alone are not preregistration.
+        if (
+            plan is None
+            or not plan_id
+            or str(getattr(plan, "score_name", "") or "")
+            != str(args.get("score_name", "") or "")
+            or str(getattr(plan, "method", "") or "")
+            != str(args.get("method", "") or "")
+        ):
+            plan_id = ""
 
     n_matched = args.get("n_genes_matched")
     if definition_kind != "gene_panel":
@@ -696,13 +761,53 @@ async def handle_register_score(context, tool_call) -> ToolAction:
         panel_hash=(panel_hash(panel_members) if definition_kind == "gene_panel" else ""),
         plan_drift=drift,
         round_number=state.current_round,
+        execution_id=score_execution_id,
+        analysis_plan_id=(
+            str(getattr(execution, "plan_id", "") or "")
+            if execution_binding_status == "bound" else ""
+        ),
+        dispatch_id=(
+            getattr(execution, "dispatch_id", None)
+            if execution_binding_status == "bound" else None
+        ),
+        lineage_id=(
+            str(getattr(execution, "lineage_id", None) or "main")
+            if execution_binding_status == "bound"
+            else str(getattr(state, "restore_branch_id", None) or "main")
+        ),
+        analysis_generation=(
+            int(getattr(execution, "analysis_generation", 0) or 0)
+            if execution_binding_status == "bound" else 0
+        ),
+        cohort_generation=(
+            int(getattr(execution, "cohort_generation", 0) or 0)
+            if execution_binding_status == "bound" else 0
+        ),
+        cohort_digest=(
+            getattr(execution, "cohort_digest", None)
+            if execution_binding_status == "bound" else None
+        ),
+        execution_binding_status=execution_binding_status,
+        is_current=True,
     )
-    # Deduplicate: update existing score with same name, or append new
+    # Preserve the existing current-only replace-by-name contract, but archive
+    # the exact replaced record so historical citations cannot silently
+    # retarget a newer definition.
     existing_idx = next(
-        (i for i, sd in enumerate(state.score_definitions) if sd.score_name == score_def.score_name),
+        (
+            i for i, sd in enumerate(state.score_definitions)
+            if sd.score_name == score_def.score_name
+            and str(getattr(sd, "lineage_id", None) or "main")
+            == str(getattr(state, "restore_branch_id", None) or "main")
+        ),
         None
     )
     if existing_idx is not None:
+        previous = state.score_definitions[existing_idx]
+        previous.is_current = False
+        previous.superseded_by_id = score_def.id
+        previous.superseded_at = score_def.timestamp
+        archive_score_definition(state, previous)
         state.score_definitions[existing_idx] = score_def
         await self._notify("status", f"Updated score: {score_def.score_name} ({score_def.method})")
     else:

@@ -120,11 +120,16 @@ def visible_lineage_ids(state: Any) -> set[str]:
 
 def _record_round(record: Any) -> Optional[int]:
     try:
-        number = int(_field(record, "round_number", 0) or 0)
+        for key in ("round_number", "created_round"):
+            raw = _field(record, key, None)
+            if raw not in (None, ""):
+                return int(raw)
         scope = str(_field(record, "budget_scope", "") or "")
-        if not number and scope.startswith("r"):
-            number = int(scope.split(":", 1)[0][1:])
-        return number
+        if scope.startswith("r"):
+            return int(scope.split(":", 1)[0][1:])
+        # A missing round is not evidence for round zero. Inherited records
+        # without exact round provenance are not silently treated as current.
+        return None
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -148,9 +153,14 @@ def record_visible_for_state(record: Any, state: Any) -> bool:
         bound_id = str(binding.get("dispatch_id") or binding.get("id") or "")
         if record_id and record_id == bound_id:
             return True
+        dispatch_ids = _field(record, "dispatch_ids", None)
+        if isinstance(dispatch_ids, (list, tuple, set)) and bound_id and any(
+            str(item) == bound_id for item in dispatch_ids
+        ):
+            return True
         # Plans do not carry dispatch ids; the restore owner binds the exact
         # retained plan alongside its unfinished dispatch.
-        if _field(record, "body", None) is not None and str(_field(record, "id", "")) == str(binding.get("plan_id") or ""):
+        if _field(record, "body", None) is not None and str(_field(record, "id", "")) == str(_field(binding, "plan_id", "") or ""):
             return True
     return False
 
