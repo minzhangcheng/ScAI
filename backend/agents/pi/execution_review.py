@@ -296,6 +296,9 @@ Return JSON:
         direction: str = "",
         projected_round_status: str = "",
         readiness_missing: Optional[List[str]] = None,
+        literature_available: bool = False,
+        consultations_used: int = 0,
+        consultation_context: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Mandatory PI review of one text-plan execution batch."""
         self.refresh_runtime_config_if_needed()
@@ -320,6 +323,9 @@ Return JSON:
         invalid_attempts = 0
         while True:
             inspect_available = inspection_rounds < 2
+            consult_available = (
+                bool(literature_available) and int(consultations_used or 0) < 2
+            )
             prompt = build_batch_review_prompt(
                 state=state,
                 plan=plan,
@@ -337,6 +343,9 @@ Return JSON:
                 correction=correction,
                 readiness_missing=readiness_missing,
                 mandate_policy=dict(batch_payload.get("mandate") or {}),
+                literature_available=literature_available,
+                consultations_used=int(consultations_used or 0),
+                consultation_context=consultation_context,
             )
             if pending_images:
                 try:
@@ -385,6 +394,8 @@ Return JSON:
                     correction = invalid_action_correction(
                         additional_cycles_remaining=additional_cycles_remaining,
                         inspect_available=False,
+                        consult_available=consult_available,
+                        consultations_used=int(consultations_used or 0),
                     )
                     if invalid_attempts >= 2:
                         break
@@ -401,6 +412,8 @@ Return JSON:
                         additional_cycles_remaining=additional_cycles_remaining,
                         inspect_available=True,
                         inspect_required_ids=True,
+                        consult_available=consult_available,
+                        consultations_used=int(consultations_used or 0),
                     )
                     if invalid_attempts >= 2:
                         break
@@ -448,6 +461,8 @@ Return JSON:
                 inspection_ids=inspection_ids,
                 inspection_evidence=inspection_evidence,
                 inspected_figure_ids=inspected_figure_ids,
+                consult_available=consult_available,
+                consultations_used=int(consultations_used or 0),
             )
             if result is not None:
                 return result

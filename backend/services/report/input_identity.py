@@ -289,6 +289,86 @@ def report_input_fingerprint(state: Any, lineage_id: str, *, notebook_cells: Any
         for declaration in state.cohort_declarations
         if declaration.plan_id in visible_plan_ids
     ]
+    kept_claims = [
+        claim for claim in (getattr(state, "claims", None) or [])
+        if (
+            record_visible_for_state(claim, state)
+            if exact_scope
+            else str(getattr(claim, "lineage_id", "main") or "main") == target
+        )
+    ]
+    kept_claim_ids = {str(claim.id) for claim in kept_claims}
+    material["claims"] = [
+        claim.model_dump(mode="json") for claim in kept_claims
+    ]
+    material["evidence_links"] = [
+        link.model_dump(mode="json")
+        for link in (getattr(state, "evidence_links", None) or [])
+        if str(link.claim_id) in kept_claim_ids
+    ]
+    material["claim_relations"] = [
+        relation.model_dump(mode="json")
+        for relation in (getattr(state, "claim_relations", None) or [])
+        if str(relation.from_claim) in kept_claim_ids
+        and str(relation.to_claim) in kept_claim_ids
+    ]
+    kept_links = [
+        link for link in (getattr(state, "evidence_links", None) or [])
+        if str(link.claim_id) in kept_claim_ids
+        and isinstance(getattr(link, "ref", None), dict)
+    ]
+    kept_reference_ids = {
+        str(link.ref.get("reference_id"))
+        for link in kept_links
+        if str(link.ref.get("reference_id") or "")
+    }
+    kept_consultation_ids = {
+        str(link.ref.get("consultation_id"))
+        for link in kept_links
+        if str(link.ref.get("consultation_id") or "")
+    }
+    kept_pmids = {
+        str(link.ref.get("pmid"))
+        for link in kept_links
+        if str(link.ref.get("pmid") or "")
+    }
+    kept_reference_ids.update(
+        str(reference.id)
+        for reference in (getattr(state, "literature_references", None) or [])
+        if str(getattr(reference, "pmid", "") or "") in kept_pmids
+        and (not exact_scope or record_visible_for_state(reference, state))
+    )
+    material["literature_references"] = [
+        reference.model_dump(mode="json")
+        for reference in (getattr(state, "literature_references", None) or [])
+        if (
+            str(reference.id) in kept_reference_ids
+            or str(getattr(reference, "pmid", "") or "") in kept_pmids
+        )
+        and (not exact_scope or record_visible_for_state(reference, state))
+    ]
+    material["literature_consultations"] = [
+        row.model_dump(mode="json")
+        for row in (getattr(state, "literature_consultations", None) or [])
+        if (
+            str(row.id) in kept_consultation_ids
+            or (
+                exact_scope
+                and str(getattr(row, "lineage_id", "main") or "main") == target
+            )
+        )
+        and (not exact_scope or record_visible_for_state(row, state))
+    ]
+    material["literature_reports"] = [
+        report.model_dump(mode="json")
+        for report in (getattr(state, "literature_reports", None) or [])
+        if (
+            str(getattr(report, "lineage_id", None) or "main") == target
+            if getattr(report, "lineage_id", None) is not None
+            else target == "main"
+        )
+        and (not exact_scope or record_visible_for_state(report, state))
+    ]
     return _digest({
         "material": material,
         "notebook_cells": notebook_cells,

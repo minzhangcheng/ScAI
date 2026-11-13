@@ -82,6 +82,18 @@ from .schema_parts.analysis import (  # noqa: F401
     HandoffItem,
     HandoffRecord,
 )
+from .schema_parts.ledger import (  # noqa: F401
+    Claim,
+    ClaimLifecycle,
+    ClaimRelation,
+    ClaimScope,
+    ClaimSourceKind,
+    ClaimStatus,
+    EvidenceKind,
+    EvidenceLink,
+    LiteratureConsultation,
+    LiteratureReference,
+)
 from .schema_parts.gate_decisions import (  # noqa: F401
     EscalationOption,
     EscalationQuestion,
@@ -398,6 +410,16 @@ class AnalysisState(BaseModel):
     biochemistry_indicators: List[BiochemistryIndicator] = Field(default_factory=list)
     # Literature reports
     literature_reports: List[LiteratureReport] = Field(default_factory=list)
+    # Claim/evidence ledger. Host identity and technical source validity are
+    # separate from model/user scientific status.
+    claims: List[Claim] = Field(default_factory=list)
+    evidence_links: List[EvidenceLink] = Field(default_factory=list)
+    claim_relations: List[ClaimRelation] = Field(default_factory=list)
+    literature_references: List[LiteratureReference] = Field(default_factory=list)
+    literature_consultations: List[LiteratureConsultation] = Field(default_factory=list)
+    # Replaced score definitions are archived here; score_definitions remains
+    # the current-only list used by existing consumers.
+    score_definition_history: List[ScoreDefinition] = Field(default_factory=list)
 
     # Resolved label of the literature model(s) actually used (DR vs PubMed), for the report
     literature_actual_model: Optional[str] = None

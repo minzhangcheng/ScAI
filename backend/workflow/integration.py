@@ -363,6 +363,55 @@ class IntegrationMixin:
                         notes.append(scoring_failure)
                         latest_round.evidence_notes = notes
 
+        integration_claims: List[dict] = []
+        integration_claim_relations: List[dict] = []
+        integration_claim_error = ""
+        try:
+            proposal = await self.pi_agent.propose_integration_claims(
+                analysis_state,
+                directions_with_results,
+                integration_report,
+                integration_claims,
+                integration_claim_relations,
+            )
+            integration_claim_error = str(
+                (proposal or {}).get("error") or ""
+            )
+        except (UpstreamExhaustedError, WorkflowSupersededError,
+                WorkflowTerminatedError, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            integration_claim_error = f"{type(exc).__name__}: {exc}"[:1000]
+
+        from backend.state import sessions
+        current_state = sessions.get(str(analysis_state.id))
+        if getattr(self, "_restore_superseded", False) is True:
+            raise WorkflowSupersededError("Integration workflow was replaced")
+        if current_state is not None and current_state is not analysis_state:
+            if current_state.round_loop.user_summary_requested or current_state.status == TaskStatus.STOPPED:
+                raise WorkflowTerminatedError("The current session stopped integration")
+            if (
+                current_state.lifecycle_generation != analysis_state.lifecycle_generation
+                or current_state.restore_branch_id != analysis_state.restore_branch_id
+                or current_state.current_round != analysis_state.current_round
+                or not current_state.pending_integration
+            ):
+                raise WorkflowSupersededError("The current session replaced integration")
+        if analysis_state.round_loop.user_summary_requested:
+            raise WorkflowTerminatedError("Integration stopped after claim proposal")
+        if analysis_state.status in {
+            TaskStatus.PAUSED, TaskStatus.STOPPED,
+            TaskStatus.GENERATING_REPORT, TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+        }:
+            raise WorkflowSupersededError(
+                "Integration owner changed after claim proposal"
+            )
+
+        from ..services.state_transaction import StateTransaction
+        transaction = StateTransaction({
+            "analysis_state": analysis_state, "graph_state": state,
+        })
         analysis_state.current_round += 1
         analysis_state.integration_cycle += 1
         analysis_state.last_integrated_round = analysis_state.current_round
@@ -417,12 +466,53 @@ class IntegrationMixin:
         if restored_from is not None:
             consume_restore_provenance(analysis_state)
 
+        from ..services.claim_ledger import (
+            apply_synthesis_claims,
+            claim_visible_for_state,
+            resolve_chapter_claim_ids,
+        )
+        ledger = apply_synthesis_claims(
+            analysis_state,
+            integration_claims,
+            integration_claim_relations,
+            round_result=integration_result,
+            lineage_id=lineage_id,
+            round_number=int(integration_result.round_number or 0),
+            stage="integration",
+            scope="integration",
+            source_id=(
+                f"synthesis:{int(integration_result.round_number or 0)}:"
+                f"{lineage_id}:integration"
+            ),
+            lifecycle="active",
+            source_result_identity_key=str(
+                integration_result.result_identity_key or ""
+            ),
+        )
+        integration_result.claim_ids = list(ledger.claim_ids)
+        resolve_chapter_claim_ids(
+            integration_result.report_chapter,
+            key_map=ledger.claim_key_to_id,
+            valid_ids={
+                str(claim.id)
+                for claim in (getattr(analysis_state, "claims", None) or [])
+                if claim_visible_for_state(claim, analysis_state)
+            },
+        )
+        if integration_claim_error:
+            integration_result.evidence_notes = list(
+                integration_result.evidence_notes or []
+            ) + [
+                "Integration claim extraction failed technically "
+                f"({integration_claim_error}); no integration claims were fabricated."
+            ]
+
         # Integration is a recorded round even when it produces only text.
         # Capture its canonical boundary before any gate/report exit; no kernel
         # is started merely to create a backup.
         from .adata_checkpoint_hooks import capture_and_persist_boundary
 
-        _capture_outcome = await capture_and_persist_boundary(
+        _capture_coro = capture_and_persist_boundary(
             self,
             analysis_state,
             boundary="round_complete",
@@ -438,7 +528,23 @@ class IntegrationMixin:
             source_preparation_ids_at_capture=tuple(
                 integration_result.adata_source_preparation_ids or []
             ),
+            persist_state=False,
         )
+        try:
+            _capture_outcome = await _capture_coro
+        except BaseException:
+            transaction.rollback()
+            raise
+        try:
+            await self._send_state_sync(
+                analysis_state, "integration_round_complete",
+                raise_on_save_error=True,
+            )
+        except BaseException:
+            transaction.rollback()
+            raise
+        from .adata_checkpoint_hooks import finalize_boundary_after_state_commit
+        await finalize_boundary_after_state_commit(self, analysis_state)
         if not _capture_outcome.available and _capture_outcome.disclosure:
             integration_result.evidence_notes = list(
                 integration_result.evidence_notes or []

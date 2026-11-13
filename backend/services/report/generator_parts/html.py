@@ -450,6 +450,9 @@ def _write_html_report(
     # Convert markdown in abstract and conclusions
     abstract_html = bindings.markdown_to_html(report.get("abstract", ""))
     conclusions_html = bindings.markdown_to_html(report.get("conclusions", ""))
+    from backend.services.report.claim_section import link_report_claim_markers
+    abstract_html = link_report_claim_markers(abstract_html, report)
+    conclusions_html = link_report_claim_markers(conclusions_html, report)
 
     # Build graphic abstract HTML
     ga_html = ""

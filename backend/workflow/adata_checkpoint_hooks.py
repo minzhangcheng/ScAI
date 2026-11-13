@@ -72,6 +72,7 @@ async def capture_and_persist_boundary(
     save_runtime: bool = True,
     executor_checkpoint_name: Optional[str] = None,
     executor_checkpoint_names: Any = (),
+    persist_state: bool = True,
 ) -> CaptureOutcome:
     sandbox = getattr(workflow, "sandbox", None)
     lock = getattr(sandbox, "_exec_lock", None)
@@ -162,6 +163,11 @@ async def capture_and_persist_boundary(
         except Exception:
             logger.warning("could not attach canonical checkpoint id to round result")
 
+    if not persist_state:
+        # The caller owns one state commit. Runtime save and executor-checkpoint
+        # retirement must happen only after that commit succeeds.
+        return outcome
+
     state_changed = outcome.record is not None or callback_changed
     state_saved = False
     if state_changed:
@@ -224,3 +230,59 @@ async def capture_and_persist_boundary(
                 exc_info=True,
             )
     return outcome
+
+
+async def finalize_boundary_after_state_commit(
+    workflow: Any,
+    analysis_state: Any,
+    *,
+    save_runtime: bool = True,
+    executor_checkpoint_name: Optional[str] = None,
+    executor_checkpoint_names: Any = (),
+) -> None:
+    """Postcommit runtime persistence and checkpoint retirement.
+
+    This is deliberately separate from capture: a runtime save or file
+    retirement failure is reported but cannot roll back committed Host state
+    or replay a provider/dispatch.
+    """
+    sandbox = getattr(workflow, "sandbox", None)
+    lock = getattr(sandbox, "_exec_lock", None)
+    if save_runtime and sandbox is not None and getattr(sandbox, "km", None) is not None:
+        try:
+            if lock is None:
+                await sandbox._save_session_locked()
+            else:
+                async with lock:
+                    await sandbox._save_session_locked()
+            sandbox.sync_runtime_persistence_state(analysis_state)
+        except Exception:
+            logger.exception(
+                "Postcommit paired runtime save failed; committed Host state "
+                "remains authoritative."
+            )
+    checkpoint_names = list(executor_checkpoint_names or [])
+    if executor_checkpoint_name:
+        checkpoint_names.append(executor_checkpoint_name)
+    if not checkpoint_names:
+        return
+    try:
+        from backend.agents.bioinformatics.executor_checkpoint import (
+            is_executor_checkpoint_name,
+        )
+        from pathlib import Path
+
+        state_dir = Path(getattr(sandbox, "state_dir"))
+        for raw_name in dict.fromkeys(str(name) for name in checkpoint_names):
+            checkpoint_name = Path(raw_name).name
+            if checkpoint_name == raw_name and is_executor_checkpoint_name(
+                checkpoint_name,
+                session_id=str(getattr(analysis_state, "id", "")),
+            ):
+                (state_dir / checkpoint_name).unlink(missing_ok=True)
+    except Exception:
+        logger.warning(
+            "Could not retire settled executor checkpoints after commit: %s",
+            checkpoint_names,
+            exc_info=True,
+        )

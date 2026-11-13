@@ -655,6 +655,15 @@ TOOLS = [
                             "as a non-blocking PI review observation."
                         )
                     },
+                    "execution_id": {
+                        "type": "string",
+                        "description": (
+                            "Exact successful execution ID printed by execute_code that "
+                            "computed this score. Required for ordinary text-plan runs; "
+                            "explicit user auxiliary/Chat scoring may omit it. The host "
+                            "owns the binding metadata."
+                        )
+                    },
                     "plan_id": {
                         "type": "string",
                         "description": (

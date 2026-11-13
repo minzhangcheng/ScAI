@@ -462,11 +462,44 @@ async def _assemble_report(
         "report_kind": "partial" if getattr(state, "allow_partial_report", False) else "complete",
     }
 
+    from backend.services.report.claim_section import (
+        build_claim_appendix_data,
+        sanitize_claim_markers,
+    )
+    claim_data = build_claim_appendix_data(
+        report_state, generator.target_lineage_id,
+    )
+    appendix_data["claims"] = claim_data
+    valid_claim_ids = {
+        str(claim.get("id"))
+        for claim in claim_data.get("claims") or []
+        if str(claim.get("lifecycle") or "active") in {
+            "active", "provisional",
+        }
+    }
+    conclusions, conclusion_ids, conclusion_warnings = sanitize_claim_markers(
+        conclusions, valid_claim_ids,
+    )
+    abstract, _abstract_ids, abstract_warnings = sanitize_claim_markers(
+        abstract, valid_claim_ids,
+    )
+    marker_warnings = list(dict.fromkeys(
+        [*conclusion_warnings, *abstract_warnings]
+    ))
+
     unreported_figures = bindings.unreported_figure_names(
         existing_figures, generator.generated_figures
     )
     figureless_sections = bindings.figureless_outline_sections(report_state, sections)
     quality_disclosures = bindings.build_quality_disclosures(report_state)
+    if marker_warnings:
+        quality_disclosures["cautions"] = [
+            *quality_disclosures.get("cautions", []),
+            "Some claim citations in the report prose named unavailable claims "
+            "and were removed: " + "; ".join(marker_warnings[:20]),
+        ]
+        if quality_disclosures.get("status") == "complete":
+            quality_disclosures["status"] = "qualified"
     (
         report_status,
         report_current_step,

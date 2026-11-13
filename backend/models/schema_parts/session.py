@@ -493,6 +493,7 @@ class DirectionArticleInventory(BaseModel):
     """Raw article metadata retained independently of Literature's label."""
 
     pmid: str = Field(min_length=1, max_length=32)
+    reference_id: Optional[str] = None
     title: str = ""
     url: str = ""
     source: Literal["new_search", "session_cache"] = "new_search"
@@ -550,6 +551,8 @@ class DirectionLiteratureInProgress(BaseModel):
     limitations_by_candidate: Dict[str, List[str]] = Field(default_factory=dict)
     phase: str = "exploration"
     round_number: int = 0
+    # None marks a legacy checkpoint without exact source-lineage provenance.
+    lineage_id: Optional[str] = None
     integration_cycle: Optional[int] = None
     candidate_ids: List[str] = Field(default_factory=list, max_length=256)
     tasks: List[DirectionSearchTask] = Field(default_factory=list, max_length=256)
@@ -612,6 +615,7 @@ class PubMedEvidenceItem(BaseModel):
     title: str
     year: Optional[str] = None
     url: Optional[str] = None
+    reference_id: Optional[str] = None
     relevance: Literal["high", "medium", "low"]
     supports: Literal["direct", "analogous", "contradictory", "methodological"]
     source: Literal["new_search", "session_cache"] = "new_search"

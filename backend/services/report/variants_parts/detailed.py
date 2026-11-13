@@ -99,10 +99,36 @@ def _render_saved_chapter(state, chapter, *, decision_review=False):
         return f'<p>{escaped_caption}</p><table><thead><tr>{headers}</tr></thead><tbody>{rows}</tbody></table>'
 
     artifacts = {a.artifact_id: a for a in chapter.artifacts}
+    try:
+        from ..claim_section import (
+            claim_projection, render_claim_citations_html,
+            report_target_lineage,
+        )
+
+        valid_claim_ids = {
+            str(item.id)
+            for item in claim_projection(
+                state, report_target_lineage(state),
+            ).get("claims", [])
+        }
+    except Exception:
+        render_claim_citations_html = None
+        valid_claim_ids = set()
+
+    def claim_citations(ids):
+        if render_claim_citations_html is None:
+            return ""
+        return render_claim_citations_html(
+            [value for value in (ids or []) if str(value) in valid_claim_ids]
+        )
+
     parts = [f'<h3>{html_module.escape(chapter.title)}</h3>']
     parts.extend(f'<p>{html_module.escape(note)}</p>' for note in chapter.assembly_notes)
     for block in chapter.blocks:
         parts.append(markdown_to_html(block.text))
+        citation = claim_citations(getattr(block, "claim_ids", None))
+        if citation:
+            parts.append(citation)
         for aid in block.artifact_ids:
             artifact = artifacts.get(aid)
             if artifact is None:
@@ -121,6 +147,9 @@ def _render_saved_chapter(state, chapter, *, decision_review=False):
                 parts.append(render(artifact.kind.upper(), name, artifact.caption))
     if chapter.conclusions:
         parts.append('<h3>Round Conclusions</h3>' + markdown_to_html(chapter.conclusions))
+        citation = claim_citations(getattr(chapter, "conclusion_claim_ids", None))
+        if citation:
+            parts.append(citation)
     return '\n'.join(parts)
 
 

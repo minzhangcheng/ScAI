@@ -194,6 +194,7 @@ async def test_missing_captured_policy_disables_delegation(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cold_interpret_route_cleans_provider_and_client(monkeypatch):
+    from backend.models.api_requests import EscalationAnswerRequest
     state, row = _round_state()
     client = SimpleNamespace(close=AsyncMock())
     provider = SimpleNamespace(cleanup=AsyncMock())
@@ -214,7 +215,7 @@ async def test_cold_interpret_route_cleans_provider_and_client(monkeypatch):
     response = await interaction.answer_escalation(
         "s", row.id,
         SimpleNamespace(state=SimpleNamespace(user_id="owner")),
-        SimpleNamespace(option_index=None, action=None, text="continue"),
+        EscalationAnswerRequest(text="continue"),
     )
     assert response.success is True
     provider.cleanup.assert_awaited_once()

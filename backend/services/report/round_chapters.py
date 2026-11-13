@@ -188,8 +188,10 @@ include a `report_chapter` field with this value (never a separate JSON object
 or code block):
 {"title": "Scientific chapter title", "blocks": [
   {"text": "Report-ready Markdown explaining a finding and its limitations",
-   "artifact_ids": ["exact catalog ID, in reading order"]}
-], "conclusions": "This round's conclusions and remaining uncertainty"}.
+   "artifact_ids": ["exact catalog ID, in reading order"],
+   "claim_ids": ["exact visible claim id or local claim_key from this response"]}
+], "conclusions": "This round's conclusions and remaining uncertainty",
+ "conclusion_claim_ids": ["exact visible claim id or local claim_key"]}.
 Begin with this round's research question, inputs, and sample design. Organize
 headed blocks in the logical order of the analysis actually performed, respecting
 step dependencies: describe each step's recorded method, relevant parameters,
@@ -237,7 +239,11 @@ captions will be retained verbatim. Avoid generic textbook methods; include the
 recorded study-specific choices needed to understand the results.
 This chapter is saved at round completion and reused without rewriting in
 the final report. Later integration may explicitly qualify earlier conclusions.
-The host validates references only; you own scientific interpretation and order.
+Claim citations (`claim_ids` / `conclusion_claim_ids`) name exact existing
+visible claim IDs or local `claim_key` values from your same response. They are
+report citations, not evidence by themselves; the host validates their existence
+and omits unavailable IDs with an assembly note. The host validates references
+only; you own scientific interpretation and order.
 
 Artifact catalog (not ordered for presentation):
 """ + json.dumps([item.model_dump() for item in catalog], ensure_ascii=False) + (
@@ -306,14 +312,45 @@ def assemble_round_chapter(raw, catalog, summary, round_number):
     return chapter
 
 
-def chapter_markdown(chapter, names):
-    """Render saved prose/order using currently resolved exact artifact IDs."""
+def chapter_markdown(chapter, names, claims=None):
+    """Render saved prose/order using currently resolved exact artifact IDs.
+
+    ``claims`` may be a set of valid claim ids or a projection dict.  Claim
+    citations are report references only and never change scientific ordering.
+    """
+    valid_claims = set()
+    if isinstance(claims, dict):
+        valid_claims = {
+            str(
+                item.get("id") if isinstance(item, dict)
+                else getattr(item, "id", item)
+            )
+            for item in (claims.get("claims") or [])
+        }
+    elif claims is not None:
+        valid_claims = {str(item) for item in claims}
+
+    def _claim_line(ids):
+        resolved = [
+            str(value) for value in (ids or [])
+            if str(value) in valid_claims
+        ][:8]
+        if not resolved:
+            return ""
+        return "Claims: " + " ".join(
+            f'<a class="claim-citation" href="#claim-{value}">'
+            f"[claim:{value}]</a>"
+            for value in resolved
+        )
     artifacts = {a.artifact_id: a for a in chapter.artifacts}
     parts = []
     for note in chapter.assembly_notes:
         parts.append(f"> {note}")
     for block in chapter.blocks:
         parts.append(block.text)
+        claim_line = _claim_line(getattr(block, "claim_ids", None))
+        if claim_line:
+            parts.append(claim_line)
         for aid in block.artifact_ids:
             artifact = artifacts.get(aid)
             if artifact is None:
@@ -331,6 +368,9 @@ def chapter_markdown(chapter, names):
             parts.append(f"[{marker}: {name}]\n[{marker}_CAPTION: {caption}]")
     if chapter.conclusions:
         parts.append("### Round Conclusions\n\n" + chapter.conclusions)
+        claim_line = _claim_line(getattr(chapter, "conclusion_claim_ids", None))
+        if claim_line:
+            parts.append(claim_line)
     return "\n\n".join(parts)
 
 
@@ -388,6 +428,12 @@ def reusable_sections(state, outline, figure_map, tables, *, names=None):
     if names is None:
         names = report_artifact_names(state, figure_map, tables)
     rounds = {report_result_identity(r): r for r in state.round_results}
+    try:
+        from .claim_section import claim_projection, report_target_lineage
+
+        claim_data = claim_projection(state, report_target_lineage(state))
+    except Exception:
+        claim_data = None
     sections = []
     for section in outline:
         # The final integration remains a global synthesis. Intermediate
@@ -413,7 +459,10 @@ def reusable_sections(state, outline, figure_map, tables, *, names=None):
         sections.append({
             "id": section.id,
             "title": owned[0].report_chapter.title,
-            "content": "\n\n".join(chapter_markdown(r.report_chapter, names) for r in owned),
+            "content": "\n\n".join(
+                chapter_markdown(r.report_chapter, names, claims=claim_data)
+                for r in owned
+            ),
             "analysis_type": section.analysis_type,
             "saved_round_chapter": True,
             "artifact_references": [

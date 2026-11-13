@@ -278,6 +278,37 @@ def _build_report_prompt(
         for tbl in table_list
     ) if table_list else "None"
 
+    try:
+        from ...services.report.claim_section import claim_projection
+        from ...services.lineage_visibility import current_lineage_id
+
+        claim_targets = [
+            {
+                "id": str(claim.id),
+                "text": str(claim.text)[:500],
+                "status": str(claim.status),
+                "lifecycle": str(claim.lifecycle),
+                "scope": str(claim.scope),
+            }
+            for claim in claim_projection(
+                state, current_lineage_id(state),
+            ).get("claims", [])
+            if str(getattr(claim, "lifecycle", "active")) in {
+                "active", "provisional",
+            }
+        ][:40]
+    except Exception:
+        claim_targets = []
+    claim_block = (
+        "\n## Exact Claim Citation Targets\n"
+        "In [conclusions] you may cite only these exact claim ids using "
+        "`[claim:<id>]`. Citations are report references, not proof; keep the "
+        "scientific wording and limitations.\n"
+        + json.dumps(claim_targets, ensure_ascii=False)
+        + "\n"
+        if claim_targets else ""
+    )
+
     prompt = f"""Based on the following complete analysis records, generate a detailed scientific research report.
 
 For registered figures, use their analysis metadata to write methods and data
@@ -325,7 +356,7 @@ order; do not regroup figures by plot type or reorder them for rhetorical effect
 
 ## Available Tables (CSV)
 {table_list_text}
-
+{claim_block}
 ## Instructions
 Write the report in English.
 Treat unresolved evidence conservatively throughout: never upgrade it to validated,
@@ -1117,8 +1148,36 @@ async def parse_and_place_report(
         else:
             filtered_sections.append(sec)
 
+    from ...services.report.claim_section import (
+        claim_projection, report_target_lineage, sanitize_claim_markers,
+    )
+    valid_claim_ids = {
+        str(claim.id)
+        for claim in claim_projection(
+            analysis_state, report_target_lineage(analysis_state),
+        ).get("claims", [])
+        if str(getattr(claim, "lifecycle", "active")) in {
+            "active", "provisional",
+        }
+    }
+    abstract, _abstract_claims, abstract_warnings = sanitize_claim_markers(
+        abstract, valid_claim_ids,
+    )
+    conclusions, _conclusion_claims, conclusion_warnings = sanitize_claim_markers(
+        conclusions, valid_claim_ids,
+    )
+    marker_warnings = list(dict.fromkeys(
+        [*abstract_warnings, *conclusion_warnings]
+    ))
+    for sec in sections:
+        if str(sec.get("id")) in {"abstract", "conclusions"}:
+            sec["content"] = (
+                abstract if str(sec.get("id")) == "abstract" else conclusions
+            )
+
     ctx.update(
         sections=sections, figureless_sections=figureless_sections,
         missing_sections=missing_sections,
         abstract=abstract, conclusions=conclusions, filtered_sections=filtered_sections,
+        claim_warnings=marker_warnings,
     )

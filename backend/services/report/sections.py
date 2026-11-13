@@ -156,6 +156,32 @@ Objective: {state.initial_instruction}
 {key_results[:1500]}
 """
 
+        from .claim_section import claim_projection, report_target_lineage
+        claim_summary = []
+        for claim in claim_projection(
+            state, report_target_lineage(state),
+        ).get("claims", []):
+            if str(getattr(claim, "lifecycle", "active")) not in {
+                "active", "provisional",
+            }:
+                continue
+            claim_summary.append({
+                "id": str(claim.id),
+                "text": str(claim.text)[:500],
+                "status": str(claim.status),
+                "lifecycle": str(claim.lifecycle),
+            })
+            if len(claim_summary) >= 40:
+                break
+        claim_section = (
+            "\n## Claim Citation Targets\n"
+            "You may cite only these exact claim ids using the marker "
+            "`[claim:<id>]`. A citation is not proof by itself; keep your "
+            "scientific wording and limitations.\n"
+            + json.dumps(claim_summary, ensure_ascii=False)
+            if claim_summary else ""
+        )
+
         direction_context = _build_direction_report_context(state)
         direction_context_section = (
             "\n## Selected Direction Evidence and Follow-ups\n"
@@ -172,6 +198,8 @@ Objective: {state.initial_instruction}
             "Write conclusions in English including: 1) Summary of main findings (cite specific numbers) "
             "2) Biological significance 3) Future directions, followed by exactly one "
             "**Limitations** subtopic that consolidates the supplied evidence qualifications. "
+            "When a supplied exact claim supports a conclusion, cite it as "
+            "`[claim:<id>]`; never invent a claim id. "
             "Do not repeat workflow-status labels elsewhere. 250-400 words. "
             "IMPORTANT: Output the conclusions text directly. Do NOT start with a header like "
             "'### Conclusions' - the section heading is already provided by the report template. "
@@ -198,6 +226,7 @@ Biochemistry: {json.dumps(findings['biochemistry'][:5], ensure_ascii=False)}
 
 ## Evidence Qualifications to Consolidate:
 {limitations_text}
+{claim_section}
 
 {conclusions_instruction}
 """
@@ -586,7 +615,24 @@ Biochemistry: {json.dumps(findings['biochemistry'][:5], ensure_ascii=False)}
             literature_report="literature_report.html" if state.literature_reports else "",
         )
 
-        # ── 8. Reproducibility ────────────────────────────────────────
+        # ── 8. Claim and evidence ledger ─────────────────────────────
+        from .claim_section import (
+            build_claim_appendix_data,
+            build_claim_appendix_html,
+        )
+        claim_data = (report.get("appendix", {}) or {}).get("claims")
+        if not isinstance(claim_data, dict):
+            claim_data = build_claim_appendix_data(
+                state,
+                str(
+                    report.get("branch_id")
+                    if isinstance(report, dict) else ""
+                )
+                or "main",
+            )
+        claim_html = build_claim_appendix_html(claim_data)
+
+        # ── 9. Reproducibility ────────────────────────────────────────
         repro_html = self._build_reproducibility_section_html(state)
 
         # ── Assemble ────────────────────────────────────────────────
@@ -600,6 +646,7 @@ Biochemistry: {json.dumps(findings['biochemistry'][:5], ensure_ascii=False)}
             {rounds_html}
             {human_html}
             {interaction_html}
+            {claim_html}
             {downloads_html}
             {repro_html}
             </div>

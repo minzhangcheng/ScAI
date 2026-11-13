@@ -306,6 +306,119 @@ class LiteratureAgent(
     # Direction novelty literature triage (Task 2)
     # ===================================================================
 
+    async def consult_evidence(
+        self,
+        query: str,
+        state: Optional[AnalysisState] = None,
+        *,
+        max_results: int = 8,
+        timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Run one bounded review consultation through the PubMed path.
+
+        This is not the normal post-loop literature node: it never appends a
+        ``LiteratureReport``, writes a graph node, charges a cycle, or mutates
+        review state. Source retrieval and model synthesis failures are
+        returned as failed/partial results; they are never replaced with
+        knowledge-only text.
+        """
+        from ..workflow.helpers import (
+            WorkflowSupersededError,
+            WorkflowTerminatedError,
+        )
+
+        bounded = str(query or "").strip()[:2000]
+        if not bounded:
+            return {
+                "status": "failed",
+                "summary": "",
+                "references": [],
+                "search_mode": "pubmed",
+                "error": "empty_query",
+            }
+        limit = max(1, min(8, int(max_results or 8)))
+
+        async def _run() -> Dict[str, Any]:
+            try:
+                articles = await self._pubmed_search(bounded, max_results=limit)
+            except (WorkflowTerminatedError, WorkflowSupersededError):
+                raise
+            except Exception as exc:
+                return {
+                    "status": "failed",
+                    "summary": "",
+                    "references": [],
+                    "search_mode": "pubmed",
+                    "error": f"pubmed_search_failed:{type(exc).__name__}",
+                }
+            if not articles:
+                return {
+                    "status": "partial",
+                    "summary": (
+                        "No PubMed records were retrieved for this exact query. "
+                        "This records evidence scarcity for the search, not that "
+                        "relevant literature does not exist."
+                    ),
+                    "references": [],
+                    "search_mode": "pubmed",
+                    "error": "no_pubmed_results",
+                }
+            references = [
+                {
+                    "pmid": str(item.get("pmid") or ""),
+                    "title": str(item.get("title") or ""),
+                    "url": (
+                        str(item.get("url") or "")
+                        or f"https://pubmed.ncbi.nlm.nih.gov/{item.get('pmid')}/"
+                    ),
+                    "year": str(item.get("year") or ""),
+                    "authors": item.get("authors") or [],
+                    "journal": str(item.get("journal") or ""),
+                    "abstract": str(item.get("abstract") or ""),
+                }
+                for item in articles[:limit]
+            ]
+            try:
+                summary = await self._synthesize_pubmed_results(
+                    bounded, articles[:limit], max_articles=limit,
+                )
+            except (WorkflowTerminatedError, WorkflowSupersededError):
+                raise
+            except Exception as exc:
+                return {
+                    "status": "partial",
+                    "summary": (
+                        "PubMed records were retrieved, but their synthesis "
+                        "failed technically. The source records remain available "
+                        "for exact citation; no knowledge-only text replaced them."
+                    ),
+                    "references": references,
+                    "search_mode": "pubmed",
+                    "error": f"synthesis_failed:{type(exc).__name__}",
+                }
+            return {
+                "status": "completed",
+                "summary": str(summary or "")[:6000],
+                "references": references,
+                "search_mode": "pubmed",
+                "error": "",
+            }
+
+        try:
+            if timeout_seconds is not None and float(timeout_seconds) > 0:
+                return await asyncio.wait_for(
+                    _run(), timeout=float(timeout_seconds)
+                )
+            return await _run()
+        except asyncio.TimeoutError:
+            return {
+                "status": "uncertain",
+                "summary": "",
+                "references": [],
+                "search_mode": "pubmed",
+                "error": "consultation_timeout",
+            }
+
 
 
 

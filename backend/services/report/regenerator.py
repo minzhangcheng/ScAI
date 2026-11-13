@@ -547,7 +547,31 @@ def _build_appendix_from_report(report: dict, language: str, session_id: Optiona
         literature_report=appendix.get("literature_report", ""),
     )
 
-    # 8. Reproducibility / Checksums
+    # 8. Claim and evidence ledger
+    from .claim_section import build_claim_appendix_html
+    claim_data = appendix.get("claims")
+    if not isinstance(claim_data, dict) and session_id:
+        try:
+            from backend.state import sessions
+            from .claim_section import build_claim_appendix_data
+
+            state = sessions.get(session_id)
+            if state is not None:
+                claim_data = build_claim_appendix_data(
+                    state,
+                    str(
+                        (appendix.get("branch_id") or "main")
+                        if "branch_id" in appendix
+                        else (getattr(state, "restore_branch_id", None) or "main")
+                    ),
+                )
+        except Exception:
+            claim_data = None
+    claim_html = build_claim_appendix_html(
+        claim_data if isinstance(claim_data, dict) else {}
+    )
+
+    # 9. Reproducibility / Checksums
     reproducibility_html = ""
     if session_id:
         try:
@@ -606,6 +630,7 @@ def _build_appendix_from_report(report: dict, language: str, session_id: Optiona
         {rounds_html}
         {human_html}
         {interaction_html}
+        {claim_html}
         {downloads_html}
         {reproducibility_html}
         </div>
@@ -983,6 +1008,9 @@ def generate_html_report(report_dir: Path, language: str = "en") -> Path:
     # Convert markdown in abstract and conclusions
     abstract_html = markdown_to_html(report.get("abstract", ""))
     conclusions_html = markdown_to_html(report.get("conclusions", ""))
+    from backend.services.report.claim_section import link_report_claim_markers
+    abstract_html = link_report_claim_markers(abstract_html, report)
+    conclusions_html = link_report_claim_markers(conclusions_html, report)
 
     # Analysis log is no longer shown in the main report
     analysis_log_html = ""

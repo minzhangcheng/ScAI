@@ -194,6 +194,12 @@ Please list 3-5 most important findings, one per line.
             report.report = report_text
             report.references = references
 
+        if state is not None:
+            from ...services.literature_ledger import sync_report_references
+            sync_report_references(
+                state, report, stamp_scope=existing_report is None,
+            )
+
         extraction_error = None
         try:
             findings = await self._extract_findings(report_text)
