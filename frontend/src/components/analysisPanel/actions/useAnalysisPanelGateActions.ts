@@ -46,15 +46,30 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     const session = options.currentSession
     const current = useAppStore.getState().currentSession
     const row = openEscalation(current)
+    const viewedRow = openEscalation(session)
     const protocol = current?.gateProtocol
     const batch = current?.batchReviewPublic
+    const midBatch = current?.midBatchPublic
     const isBatch = row?.context === 'batch_review'
+    const isMidBatch = row?.context === 'mid_batch'
+    const isHostQuestion = row?.context === 'gate'
+      && ['run_budget', 'integration_conclusion_readiness'].includes(
+        row?.subcontext || '',
+      )
     const ready = isBatch
       ? Boolean(batch?.ready && batch.escalationId === row?.id
         && batch.dispatchId === row?.dispatchId && batch.reviewId === row?.reviewId)
-      : Boolean(protocol?.ready && protocol.gate === row?.gate
-        && protocol.instanceId === row?.gateInstanceId)
+      : isMidBatch
+        ? Boolean(midBatch?.ready && midBatch.escalationId === row?.id
+          && midBatch.dispatchId === row?.dispatchId
+          && midBatch.questionRevision === row?.questionRevision
+          && midBatch.status === 'open')
+        : isHostQuestion
+          ? row?.status === 'open' && row.publicationReady === true
+          : Boolean(protocol?.ready && protocol.gate === row?.gate
+            && protocol.instanceId === row?.gateInstanceId)
     if (!session || !current || !row || !ready
+      || viewedRow?.id !== row.id || viewedRow?.questionRevision !== row.questionRevision
       || chatOwnerKey(current.id, current.restoreBranchId)
         !== chatOwnerKey(session.id, session.restoreBranchId)
       || current.status === 'paused' || current.planFormat === 'structured'
@@ -65,7 +80,11 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     const accepted = await submitGateAction('escalation_answer', async token => {
       const response = await apiFetch<any>(
         `/session/${token.sessionId}/escalations/${row.id}/answer`,
-        { method: 'POST', body: JSON.stringify(payload) },
+        { method: 'POST', body: JSON.stringify({
+          ...payload,
+          expected_question_revision: row.questionRevision,
+          expected_gate_instance_id: row.gateInstanceId,
+        }) },
       )
       if (response?.success === false) throw new Error(response.message || 'Answer failed')
       data = response?.data
@@ -88,7 +107,15 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       }
       if (data?.status === 'answered' && isBatch && latest.batchReviewPublic?.escalationId === row.id) {
         updates.batchReviewPublic = { ...latest.batchReviewPublic, ready: false }
-      } else if (data?.status === 'answered' && !isBatch && latest.gateProtocol?.instanceId === row.gateInstanceId) {
+      } else if (data?.status === 'answered' && isMidBatch && latest.midBatchPublic?.escalationId === row.id) {
+        updates.midBatchPublic = { ...latest.midBatchPublic, ready: false }
+      } else if (
+        data?.status === 'answered'
+        && !isBatch
+        && !isMidBatch
+        && !isHostQuestion
+        && latest.gateProtocol?.instanceId === row.gateInstanceId
+      ) {
         updates.gateProtocol = { ...latest.gateProtocol, ready: false }
       }
       useAppStore.getState().updateSession(updates)

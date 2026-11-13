@@ -20,7 +20,7 @@ from backend.models.schema_parts.round_loop import (
 MAX_ADDITIONAL_EXECUTION_CYCLES = 3
 KIND_INITIAL = "initial"
 KIND_ADDITIONAL = "additional"
-ACTIVE_DISPATCH_STATES = {"dispatched", "executing"}
+ACTIVE_DISPATCH_STATES = {"dispatched", "executing", "parked"}
 TERMINAL_DISPATCH_STATES = {"completed", "failed", "cancelled"}
 
 
@@ -319,20 +319,62 @@ def record_budget_extension(
     analysis_state: Any,
     *,
     budget_scope: str,
-    extra_cycles: int,
+    extra_cycles: int = 0,
+    extra_direction_rounds: int = 0,
+    extra_wall_clock_minutes: int = 0,
+    limit_kind: Optional[str] = None,
+    mandate_version: int = 1,
+    budget_policy_digest_value: str = "",
+    captured_base_limit: Optional[int] = None,
     escalation_id: Optional[str] = None,
     review_id: Optional[str] = None,
     reason: str = "",
 ) -> BudgetExtension:
     """Record one user budget decision exactly once.
 
-    The decision identity (escalation, else review) is durable, so a retried
-    answer returns the same grant.  Reusing a decision id with a different
-    cycle count is a conflict, not a second silent grant.
+    Exactly one limit kind may be positive.  The decision identity
+    (escalation, else review) is durable, so a retried answer returns the same
+    grant.  A decision id cannot be reused for a different kind or amount.
     """
-    cycles = int(extra_cycles)
-    if not 1 <= cycles <= 3:
-        raise DispatchAdmissionError("a budget extension must grant between one and three cycles")
+    def _amount(value: Any, name: str, maximum: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise DispatchAdmissionError(f"{name} must be a positive integer")
+        if value < 0 or value > maximum:
+            raise DispatchAdmissionError(
+                f"{name} must be between zero and {maximum}"
+            )
+        return value
+
+    cycles = _amount(extra_cycles, "extra_cycles", 3)
+    direction_rounds = _amount(
+        extra_direction_rounds, "extra_direction_rounds", 10,
+    )
+    wall_minutes = _amount(
+        extra_wall_clock_minutes, "extra_wall_clock_minutes", 1440,
+    )
+    positive = {
+        "cycles": cycles,
+        "direction_rounds": direction_rounds,
+        "wall_clock": wall_minutes,
+    }
+    if limit_kind is not None and limit_kind not in positive:
+        raise DispatchAdmissionError("unknown budget extension kind")
+    if sum(1 for value in positive.values() if value > 0) != 1:
+        raise DispatchAdmissionError(
+            "a budget extension must grant exactly one positive limit kind"
+        )
+    kind = limit_kind or next(
+        name for name, value in positive.items() if value > 0
+    )
+    amount = positive[kind]
+    if amount <= 0:
+        raise DispatchAdmissionError(
+            "the declared budget extension kind has no positive grant"
+        )
+    if kind == "cycles" and not 1 <= amount <= 3:
+        raise DispatchAdmissionError(
+            "a cycle extension must grant between one and three cycles"
+        )
     decision = str(escalation_id or review_id or "").strip()
     if decision:
         extension_id = (
@@ -348,10 +390,22 @@ def record_budget_extension(
             continue
         from backend.services.lineage_visibility import record_visible_for_state
 
-        if existing.budget_scope != budget_scope or int(existing.extra_cycles or 0) != cycles or not record_visible_for_state(existing, analysis_state):
+        existing_kind = str(getattr(existing, "limit_kind", "cycles") or "cycles")
+        existing_amount = (
+            int(existing.extra_cycles or 0) if existing_kind == "cycles"
+            else int(existing.extra_direction_rounds or 0)
+            if existing_kind == "direction_rounds"
+            else int(existing.extra_wall_clock_minutes or 0)
+        )
+        if (
+            existing.budget_scope != budget_scope
+            or existing_kind != kind
+            or existing_amount != amount
+            or not record_visible_for_state(existing, analysis_state)
+        ):
             raise DispatchAdmissionError(
                 "the same budget decision was already granted a different "
-                "number of cycles"
+                "limit kind or amount"
             )
         return existing
     extension = BudgetExtension(
@@ -359,7 +413,13 @@ def record_budget_extension(
         budget_scope=budget_scope,
         round_number=int(str(budget_scope).split(":", 1)[0].removeprefix("r")),
         lineage_id=str(getattr(analysis_state, "restore_branch_id", None) or "main"),
-        extra_cycles=cycles,
+        extra_cycles=cycles if kind == "cycles" else 0,
+        extra_direction_rounds=direction_rounds if kind == "direction_rounds" else 0,
+        extra_wall_clock_minutes=wall_minutes if kind == "wall_clock" else 0,
+        limit_kind=kind,
+        mandate_version=int(mandate_version or 1),
+        budget_policy_digest=str(budget_policy_digest_value or ""),
+        captured_base_limit=captured_base_limit,
         escalation_id=escalation_id,
         review_id=review_id,
         reason=reason[:2000],
@@ -382,6 +442,27 @@ def record_user_summary_request(analysis_state: Any, *, reason: str = "") -> Non
         record.state = "cancelled"
         record.result_status = "cancelled_by_user"
         record.finished_at = now
+    for park in loop.mid_batch_parks or []:
+        if park.status in {"pending", "answering", "answered"}:
+            park.status = "cancelled"
+    for row in analysis_state.escalations:
+        if (
+            row.context == "mid_batch"
+            and row.status in {"queued", "open"}
+        ):
+            row.status = "withdrawn"
+    usage = getattr(analysis_state, "budget_usage", None)
+    if usage is not None:
+        for key in [
+            item for item in (usage.parked_reasons or {})
+            if str(item).startswith("mid_batch")
+        ]:
+            usage.parked_reasons.pop(key, None)
+        if not usage.parked_reasons:
+            from backend.services.run_budget import park as park_clock
+
+            park_clock(analysis_state, "stopped", "user_summary")
+    loop.pending_mid_batch_park_id = None
     loop.pending_text_revision_dispatch = None
     loop.pending_execution_review = None
     loop.phase = "stopped"

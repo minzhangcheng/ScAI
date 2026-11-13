@@ -576,6 +576,7 @@ async def initialize(self):
         sandbox=self.sandbox,
         literature_callback=self._literature_callback,
         pi_callback=self._pi_callback,
+        typed_pi_callback=self._typed_pi_callback,
         annotate_clusters_callback=self._annotate_clusters_callback,
         message_callback=self._agent_message_callback,
         supervisor_callback=self._supervisor_callback,

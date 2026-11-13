@@ -572,12 +572,19 @@ def _capture_inherited_execution_bindings(state, source_lineage_id: str) -> None
         ("dispatch", loop.additional_execution_dispatches),
         ("budget_extension", loop.budget_extensions),
         ("gate_decision", state.gate_decision_records),
+        ("direction_admission", loop.direction_round_admissions),
     ):
         for record in records:
-            lineage = str(getattr(record, "lineage_id", None) or "main")
+            lineage = str(
+                getattr(record, "lineage_id", None)
+                or getattr(record, "origin_lineage_id", None)
+                or "main"
+            )
             if lineage != source:
                 continue
-            identity = str(record.dispatch_id if kind == "dispatch" else record.id)
+            identity = str(
+                record.dispatch_id if kind == "dispatch" else record.id
+            )
             if not identity or (lineage, identity) in seen:
                 continue
             scope = str(getattr(record, "budget_scope", "") or "")
@@ -636,6 +643,10 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
         source_lineage_id = (
             state._legacy_restore_source_lineage() or source_lineage_id
         )
+    if source_lineage_id == (state.restore_branch_id or "main"):
+        from backend.services.run_budget import capture_lineage_report_budget
+
+        capture_lineage_report_budget(state)
     state.restore_source_lineage_id = source_lineage_id
     branch_seed = f"{source_session_id[:8]}-{snapshot}"
     branch_id = stable_restore_branch_id(branch_seed, None)
@@ -691,6 +702,15 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
     state.runtime_restore_status = "complete"
     state.runtime_restore_warning = None
     state.runtime_recompute_pending = False
+    from backend.services.run_budget import reconcile_usage_on_load
+
+    # The snapshot interval itself was never active work. Old wait keys name
+    # the source session's gate/escalation identities, not this child's; keep
+    # accumulated history but replace them with the exact restored wait owner.
+    usage = getattr(state, "budget_usage", None)
+    if usage is not None:
+        usage.parked_reasons = {}
+    reconcile_usage_on_load(state, has_open_user_wait=True)
 
 
 # --------------------------------------------------------------- the runtime

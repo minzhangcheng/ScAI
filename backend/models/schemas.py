@@ -108,6 +108,12 @@ from .schema_parts.mandate import (  # noqa: F401
     RedLine,
     ResearchMandate,
     RunBudget,
+    RunBudgetUsage,
+)
+from .schema_parts.review import (  # noqa: F401
+    ConclusionReadiness,
+    IndependentReviewRecord,
+    LedgerTriggerRecord,
 )
 from .schema_parts.cohort import (  # noqa: F401
     CohortDeclaration,
@@ -285,6 +291,10 @@ class AnalysisState(BaseModel):
     gate_decision_records: List[GateDecisionRecord] = Field(default_factory=list)
     pending_gate_context: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     research_mandate: ResearchMandate = Field(default_factory=ResearchMandate)
+    independent_reviewer_enabled: bool = False
+    independent_reviews: List[IndependentReviewRecord] = Field(default_factory=list)
+    ledger_triggers: List[LedgerTriggerRecord] = Field(default_factory=list)
+    budget_usage: RunBudgetUsage = Field(default_factory=RunBudgetUsage)
     escalations: List[EscalationRequest] = Field(default_factory=list)
     integration_gate_literature_evidence: List[Dict[str, Any]] = Field(default_factory=list)
     integration_reports: List[str] = Field(default_factory=list)
@@ -609,6 +619,7 @@ class AnalysisState(BaseModel):
         "current_round": "current_round",
         "max_rounds": "max_rounds",
         "round_wait_seconds": "round_wait_seconds",
+        "independent_reviewer_enabled": "independent_reviewer_enabled",
         "max_directions_per_gate": "max_directions_per_gate",
         "waiting_input_started_at": "waiting_input_started_at",
         "created_at": "created_at",
@@ -1163,6 +1174,53 @@ class AnalysisState(BaseModel):
             ),
         }
 
+    def public_mid_batch_park_projection(self) -> Optional[Dict[str, Any]]:
+        """One owned mid-batch question for the existing decision UI."""
+        loop = self.round_loop
+        pointer = getattr(loop, "pending_mid_batch_park_id", None)
+        if not pointer:
+            return None
+        park = next(
+            (
+                item for item in (loop.mid_batch_parks or [])
+                if str(item.id) == str(pointer)
+            ),
+            None,
+        )
+        if park is None or park.status not in {
+            "pending", "answering", "answered",
+        }:
+            return None
+        row = next(
+            (
+                item for item in (self.escalations or [])
+                if str(item.id) == str(park.escalation_id or "")
+            ),
+            None,
+        )
+        if row is None or row.status not in {"open", "queued", "answered", "timed_out"}:
+            return None
+        if row.resolution_phase == "consumed":
+            return None
+        summary = row.result_summary or {}
+        return {
+            "ready": summary.get("phase") == "ready" and row.status == "open",
+            "escalation_id": row.id,
+            "park_id": park.id,
+            "dispatch_id": str(park.dispatch_id or ""),
+            "round_number": int(park.round_number or 0),
+            "stage": str(park.stage or ""),
+            "status": row.status,
+            "park_status": park.status,
+            "question_revision": int(row.question_revision or 0),
+            "question_digest": str(park.question_digest or ""),
+            "question": row.question.model_dump(mode="json"),
+            "followup_question": row.followup_question,
+            "deadline_at": (
+                row.deadline_at.isoformat() if row.deadline_at else None
+            ),
+        }
+
     def public_loop_projection(self) -> Dict[str, Any]:
         """Bounded loop display state; never exposes the full dossier."""
         from backend.services.execution_cycles import (
@@ -1345,6 +1403,7 @@ class AnalysisState(BaseModel):
         result["round_loop_public"] = self.public_loop_projection()
         result["batch_summaries"] = self.batch_summaries()
         result["batch_review_public"] = self.public_batch_review_projection()
+        result["mid_batch_public"] = self.public_mid_batch_park_projection()
         from backend.services.review_history import bounded_review_projection
         result["unified_review_history"] = bounded_review_projection(
             self,

@@ -56,6 +56,10 @@ export interface AppState {
   roundWaitSeconds: number
   setRoundWaitSeconds: (seconds: number) => void
 
+  // Prospective independent Supervisor review of bounded co-PI decisions.
+  independentReviewerEnabled: boolean
+  setIndependentReviewerEnabled: (enabled: boolean) => void
+
   // Per-agent LLM server overrides
   agentServerConfigs: Partial<Record<AgentType, AgentServerConfig>>
   setAgentServerConfig: (agent: AgentType, config: AgentServerConfig) => void

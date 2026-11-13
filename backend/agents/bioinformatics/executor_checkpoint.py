@@ -393,6 +393,7 @@ def build_checkpoint_payload(
     annotation_retry_required: bool = False,
     annotation_retry_attempts: int = 0,
     annotation_failure_reason: str = "",
+    mid_batch_binding: dict | None = None,
 ) -> dict:
     payload = {
         # Which runtime generation this position belongs to. Spec §3.11: the
@@ -430,6 +431,7 @@ def build_checkpoint_payload(
         "annotation_retry_required": annotation_retry_required,
         "annotation_retry_attempts": annotation_retry_attempts,
         "annotation_failure_reason": annotation_failure_reason,
+        "mid_batch_binding": dict(mid_batch_binding or {}) or None,
         "budget_exhausted": budget_exhausted,
         "completed": False,
     }

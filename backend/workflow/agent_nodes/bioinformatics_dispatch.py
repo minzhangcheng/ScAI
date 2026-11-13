@@ -461,6 +461,95 @@ async def _bind_bioinformatics_dispatch_boundary(
             "max_steps": 0,
         }
 
+    from backend.services.run_budget import (
+        check_run_budget, direction_identity_admitted, heartbeat,
+        start_active_clock,
+    )
+
+    lineage = str(getattr(analysis_state, "restore_branch_id", None) or "main")
+    run_budget_issues = check_run_budget(
+        analysis_state,
+        mandate=intent.mandate_snapshot,
+        admission_identity=(lineage, int(analysis_state.current_round or 0)),
+        new_direction=False,
+    )
+    budget_config = getattr(intent.mandate_snapshot, "budget", None)
+    if (
+        budget_config is not None
+        and getattr(budget_config, "max_direction_rounds", None) is not None
+        and not direction_identity_admitted(
+            analysis_state, lineage, int(analysis_state.current_round or 0),
+        )
+    ):
+        run_budget_issues.append({
+            "limit_kind": "direction_rounds",
+            "code": "direction_round_not_admitted",
+            "used": None,
+            "limit": int(budget_config.max_direction_rounds),
+            "base_limit": int(budget_config.max_direction_rounds),
+            "policy_digest": "",
+        })
+    if run_budget_issues:
+        from backend.services.escalations import enqueue_escalation
+        from backend.services.run_budget_gate import (
+            build_run_budget_row, run_budget_row,
+        )
+
+        if run_budget_row(analysis_state) is None:
+            gate_row = build_run_budget_row(
+                analysis_state,
+                issues=run_budget_issues,
+                admission_identity=(
+                    lineage, int(analysis_state.current_round or 0),
+                ),
+                resume_target="bioinformatics_analysis",
+                plan_id=str(getattr(plan, "id", "") or ""),
+                intent_dispatch_id=str(intent.dispatch_id or ""),
+                budget_scope=str(intent.budget_scope or ""),
+                stage=str(getattr(plan, "stage", "") or ""),
+            )
+            enqueue_escalation(analysis_state, gate_row)
+        state["unified_dispatch_blocked"] = True
+        state["unified_budget_blocked"] = True
+        state["dispatch_refusal_reason"] = (
+            "The run budget is exhausted before dispatch admission: "
+            + "; ".join(
+                f"{issue.get('limit_kind')} used={issue.get('used', issue.get('used_seconds'))} "
+                f"limit={issue.get('limit', issue.get('limit_seconds'))}"
+                for issue in run_budget_issues
+            )
+        )
+        if not await persist_boundary_state():
+            if run_budget_row(analysis_state) is not None:
+                analysis_state.escalations = [
+                    item for item in analysis_state.escalations
+                    if (item.result_summary or {}).get("subcontext") != "run_budget"
+                ]
+            state["unified_persistence_blocked"] = True
+            state["dispatch_refusal_reason"] = (
+                "The run-budget question could not be saved; no dispatch or "
+                "cycle was created."
+            )
+            return {
+                "state": state,
+                "analysis_state": analysis_state,
+                "planning_stage": planning_stage,
+                "instruction": "",
+                "max_steps": 0,
+                "run_budget_issues": run_budget_issues,
+            }
+        return {
+            "state": state,
+            "analysis_state": analysis_state,
+            "planning_stage": planning_stage,
+            "instruction": "",
+            "max_steps": 0,
+            "run_budget_issues": run_budget_issues,
+            "run_budget_gate": True,
+        }
+
+    start_active_clock(analysis_state)
+    heartbeat(analysis_state)
     try:
         record = record_dispatch(analysis_state, intent=intent)
     except DispatchAdmissionError as exc:

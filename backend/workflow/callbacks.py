@@ -211,6 +211,25 @@ class CallbacksMixin:
             StateSyncChangeType.RUNTIME_PERSISTENCE_COMMITTED.value,
         )
 
+    async def _typed_pi_callback(
+        self, question: str, context: str, options=None, mandate=None,
+    ):
+        """Typed co-PI consultation; unsupported/legacy paths stay strings."""
+        analysis_state = getattr(self, "_current_analysis_state", None)
+        if (
+            analysis_state is None
+            or str(getattr(analysis_state, "plan_format", "") or "") != "text"
+            or not getattr(analysis_state, "current_plan", None)
+        ):
+            return {"outcome": "unsupported"}
+        return await self.pi_agent.consult_bioinformatics_typed(
+            analysis_state,
+            question=question,
+            context=context,
+            options=options or [],
+            mandate=mandate,
+        )
+
     async def _pi_callback(self, question: str, context: str) -> str:
         """Callback for bioinformatics agent to consult PI for biological decisions"""
         await self._send_message("status", "Bioinformatics consulting PI...", AgentType.BIOINFORMATICS)
@@ -696,12 +715,27 @@ Approve if quality_score >= 7."""
             self._set_status(analysis_state, TaskStatus.WAITING_SPECIES_INPUT)
             await self._send_state_sync(analysis_state, StateSyncChangeType.GENE_SPECIES_MISMATCH.value)
 
-            signaled = await wait_with_skip_time(
-                self._species_event,
-                -1,
-                self.session_id,
-                "gene_species_mismatch",
+            from ..services.run_budget import (
+                park as budget_park, resume as budget_resume,
             )
+
+            species_wait_owner = (
+                f"validation:{int(getattr(analysis_state, 'current_round', 0) or 0)}"
+            )
+            budget_park(
+                analysis_state, "species_input", species_wait_owner,
+            )
+            try:
+                signaled = await wait_with_skip_time(
+                    self._species_event,
+                    -1,
+                    self.session_id,
+                    "gene_species_mismatch",
+                )
+            finally:
+                budget_resume(
+                    analysis_state, "species_input", species_wait_owner,
+                )
 
             if not signaled:
                 analysis_state.species_input_info = None

@@ -18,6 +18,16 @@ logger = logging.getLogger(__name__)
 class InitializeMixin:
     """Mixin providing round-initialization method. Composed into SingleCellAnalysisWorkflow."""
 
+    async def _run_budget_gate(self, state: WorkflowState) -> WorkflowState:
+        from .agent_nodes.run_budget_gate import run_budget_gate_node
+
+        return await run_budget_gate_node(self, state)
+
+    async def _mid_batch_park(self, state: WorkflowState) -> WorkflowState:
+        from .agent_nodes.mid_batch import mid_batch_park_node
+
+        return await mid_batch_park_node(self, state)
+
     @with_retry("initialize_round")
     async def _initialize_round(self, state: WorkflowState) -> WorkflowState:
         """Initialize a new analysis round, processing any pending user input"""
@@ -26,6 +36,23 @@ class InitializeMixin:
         from ..services.loop_recovery import hydrate_continuation_channels
 
         hydrate_continuation_channels(analysis_state, state)
+        from .agent_nodes.mid_batch import pending_mid_batch_park
+
+        pending_park = pending_mid_batch_park(analysis_state)
+        if pending_park is not None:
+            if pending_park.status in {"pending", "answering", "answered"}:
+                self._current_analysis_state = analysis_state
+                self._current_graph_state = state
+                return {
+                    **state,
+                    "analysis_state": analysis_state,
+                    "_preserve_round_on_initialize": False,
+                    "_resume_loop_target": "mid_batch_park",
+                    "current_round": analysis_state.current_round,
+                    "should_continue": True,
+                    "human_stop_requested": False,
+                }
+            analysis_state.round_loop.pending_mid_batch_park_id = None
         loop_entry = resolve_loop_entry(analysis_state, state)
         if loop_entry.round_stop_recommendation is not None:
             logger.info(
@@ -65,11 +92,201 @@ class InitializeMixin:
                 "should_continue": not summary_stop,
                 "human_stop_requested": summary_stop,
             }
+        from ..services.run_budget_gate import run_budget_row
+
+        pending_run_budget = run_budget_row(analysis_state)
+        if pending_run_budget is not None:
+            self._current_analysis_state = analysis_state
+            self._current_graph_state = state
+            if pending_run_budget.status in {"open", "queued"}:
+                self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+                await self._send_state_sync(
+                    analysis_state, "run_budget_gate",
+                    raise_on_save_error=True,
+                )
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "_preserve_round_on_initialize": False,
+                "_resume_loop_target": "run_budget_gate",
+                "current_round": analysis_state.current_round,
+                "should_continue": True,
+                "human_stop_requested": False,
+            }
+
         # Only an explicit Start on an idle/manual restore preserves the round
         # captured by the snapshot. Durable restore origin (`last_restored_*`)
         # is lineage, never round arithmetic: a semantic direction action that
         # routes through check_convergence must initialize the next round.
         preserve_restore = bool(state.get("_preserve_round_on_initialize", False))
+
+        if not preserve_restore:
+            from ..services.lineage_visibility import current_lineage_id
+            from ..services.run_budget import check_run_budget
+            from ..services.execution_cycles import budget_scope
+            from ..services.run_budget_gate import build_run_budget_row
+
+            lineage = current_lineage_id(analysis_state)
+            target_round = int(analysis_state.current_round or 0) + 1
+            wall_issues = check_run_budget(
+                analysis_state,
+                mandate=analysis_state.research_mandate,
+                admission_identity=(lineage, target_round),
+                new_direction=False,
+            )
+            if wall_issues:
+                from ..services.escalations import enqueue_escalation
+
+                row = build_run_budget_row(
+                    analysis_state,
+                    issues=wall_issues,
+                    admission_identity=(lineage, target_round),
+                    resume_target="initialize_round",
+                    plan_id=str(
+                        getattr(analysis_state.current_plan, "id", "") or ""
+                    ),
+                    queue=[
+                        dict(item)
+                        for item in (analysis_state.directions_queue or [])
+                    ],
+                    current_direction=str(
+                        analysis_state.current_round_direction or ""
+                    ),
+                    budget_scope=budget_scope(
+                        analysis_state,
+                        str(
+                            getattr(analysis_state.current_plan, "stage", "")
+                            or "full"
+                        ),
+                        round_number=target_round,
+                    ),
+                    stage=str(
+                        getattr(analysis_state.current_plan, "stage", "") or "full"
+                    ),
+                )
+                enqueue_escalation(analysis_state, row)
+                self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+                await self._send_state_sync(
+                    analysis_state, "run_budget_gate",
+                    raise_on_save_error=True,
+                )
+                return {
+                    **state,
+                    "analysis_state": analysis_state,
+                    "_preserve_round_on_initialize": False,
+                    "_resume_loop_target": "run_budget_gate",
+                    "current_round": analysis_state.current_round,
+                    "should_continue": True,
+                    "human_stop_requested": False,
+                }
+
+        admission_kwargs = None
+        direction_start_transaction = None
+        prospective_direction = (
+            not preserve_restore
+            and analysis_state.analysis_phase == AnalysisPhase.INNOVATION
+        )
+        if prospective_direction:
+            from ..services.lineage_visibility import current_lineage_id
+            from ..services.run_budget import (
+                check_run_budget,
+                direction_identity_admitted,
+                heartbeat,
+                record_direction_admission,
+                start_active_clock,
+                budget_policy_digest,
+            )
+            from ..services.execution_cycles import budget_scope
+            from ..services.run_budget_gate import build_run_budget_row
+
+            lineage = current_lineage_id(analysis_state)
+            target_round = int(analysis_state.current_round or 0) + 1
+            admitted = direction_identity_admitted(
+                analysis_state, lineage, target_round,
+            )
+            start_active_clock(analysis_state)
+            heartbeat(analysis_state)
+            issues = check_run_budget(
+                analysis_state,
+                mandate=analysis_state.research_mandate,
+                admission_identity=(lineage, target_round),
+                new_direction=not admitted,
+            )
+            if issues:
+                from ..services.escalations import enqueue_escalation
+
+                queue_snapshot = [
+                    dict(item)
+                    for item in (analysis_state.directions_queue or [])
+                ]
+                row = build_run_budget_row(
+                    analysis_state,
+                    issues=issues,
+                    admission_identity=(lineage, target_round),
+                    resume_target="initialize_round",
+                    plan_id=str(
+                        getattr(analysis_state.current_plan, "id", "") or ""
+                    ),
+                    intent_dispatch_id=str(
+                        getattr(
+                            analysis_state.round_loop.pending_text_revision_dispatch,
+                            "dispatch_id", "",
+                        ) or ""
+                    ),
+                    queue=queue_snapshot,
+                    current_direction=str(
+                        analysis_state.current_round_direction or ""
+                    ),
+                    budget_scope=budget_scope(
+                        analysis_state,
+                        str(
+                            getattr(analysis_state.current_plan, "stage", "")
+                            or "full"
+                        ),
+                        round_number=target_round,
+                    ),
+                    stage=str(
+                        getattr(analysis_state.current_plan, "stage", "") or ""
+                    ),
+                )
+                row = enqueue_escalation(analysis_state, row)
+                self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+                await self._send_state_sync(
+                    analysis_state, "run_budget_gate",
+                    raise_on_save_error=True,
+                )
+                return {
+                    **state,
+                    "analysis_state": analysis_state,
+                    "_preserve_round_on_initialize": False,
+                    "_resume_loop_target": "run_budget_gate",
+                    "current_round": analysis_state.current_round,
+                    "should_continue": True,
+                    "human_stop_requested": False,
+                }
+            admission_kwargs = dict(
+                origin_lineage_id=lineage,
+                round_number=target_round,
+                budget_policy_digest=budget_policy_digest(
+                    analysis_state.research_mandate
+                ),
+                direction_label=(
+                    str(
+                        (analysis_state.directions_queue or [{}])[0].get(
+                            "direction", ""
+                        )
+                    )
+                    if analysis_state.directions_queue
+                    else str(analysis_state.user_chosen_direction or "")
+                )[:1000],
+                plan_id=str(
+                    getattr(analysis_state.current_plan, "id", "") or ""
+                ),
+            )
+        if prospective_direction:
+            from backend.services.state_transaction import StateTransaction
+
+            direction_start_transaction = StateTransaction(analysis_state)
         # P1-1: commit the previously peeked direction. If current_round_direction
         # matches the head of the queue, the prior round completed successfully
         # (otherwise LangGraph would have replayed from checkpoint without
@@ -233,6 +450,8 @@ class InitializeMixin:
         # unless this is an explicit Start on an idle/manual restore, whose
         # one-shot flag keeps the captured round in place.
         if not preserve_restore:
+            if admission_kwargs is not None:
+                record_direction_admission(analysis_state, **admission_kwargs)
             analysis_state.current_round += 1
             # Clear the previous round's approved plan so the new round
             # actually runs planning_dialogue. Without this, _pi_planning's
@@ -248,13 +467,24 @@ class InitializeMixin:
         # to prevent stale False value from terminating an extended round
         state["should_continue"] = True
 
+        try:
+            # The admission and initialized round/consumed input share one
+            # durable commit. An earlier input-processing failure cannot
+            # leave a charged direction round that never actually started.
+            if direction_start_transaction is not None:
+                await self._send_state_sync(
+                    analysis_state, "round_start", raise_on_save_error=True,
+                )
+            else:
+                await self._send_state_sync(analysis_state, "round_start")
+        except BaseException:
+            if direction_start_transaction is not None:
+                direction_start_transaction.rollback()
+            raise
         await self._send_message(
             "status",
             f"Starting round {analysis_state.current_round} analysis"
         )
-
-        # Send state sync for round initialization
-        await self._send_state_sync(analysis_state, "round_start")
 
         result = {
             **state,

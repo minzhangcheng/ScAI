@@ -92,6 +92,14 @@ class ExecutorLoopContext:
     supervisor_handoff_callback: Any = None
     handoff_attempt_id: str | None = None
     handoff_attempted: bool = False
+    pending_mid_batch_escalation: dict | None = None
+    park_tool_call_id: str = ""
+    park_tool_index: int = -1
+    mid_batch_park_id: str | None = None
+    mid_batch_checkpoint_name: str | None = None
+    mid_batch_executed_tool_ids: list | None = None
+    mid_batch_resume_park: dict | None = None
+    mandate_snapshot: Any = None
 
     def __post_init__(self) -> None:
         if self.evidence_gate_findings is None:
@@ -108,3 +116,5 @@ class ExecutorLoopContext:
             self.pending_dispatch = {}
         if self.resolved_adata_source_context is None:
             self.resolved_adata_source_context = {}
+        if self.mid_batch_executed_tool_ids is None:
+            self.mid_batch_executed_tool_ids = []

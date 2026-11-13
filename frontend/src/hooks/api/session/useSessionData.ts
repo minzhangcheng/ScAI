@@ -1,4 +1,4 @@
-import { useCallback } from 'react'
+import { useCallback, useRef } from 'react'
 
 import type {
   GroupUpdateResponse,
@@ -24,12 +24,13 @@ interface SessionDataStore {
 }
 
 export function useSessionData(store: SessionDataStore) {
+  const reviewerRequest = useRef(0)
   const createSession = useCallback(async (instruction: string, name?: string, roundWaitSeconds?: number) => {
     store.setLoading(true)
     store.setError(null)
     store.clearMessages()
     try {
-      const { authUser, pubmedEmail } = useAppStore.getState()
+      const { authUser, pubmedEmail, independentReviewerEnabled } = useAppStore.getState()
       const previousDefaults = authUser
         ? loadLastAgentSettings(authUser.id)?.settings
         : undefined
@@ -43,6 +44,7 @@ export function useSessionData(store: SessionDataStore) {
           instruction,
           session_name: name,
           round_wait_seconds: roundWaitSeconds,
+          independent_reviewer_enabled: independentReviewerEnabled,
           ...(previousDefaults
             ? { agent_settings: newSessionAgentSettingsPayload(previousDefaults) }
             : pubmedEmail
@@ -63,6 +65,7 @@ export function useSessionData(store: SessionDataStore) {
         roundResults: [],
       }
       store.setCurrentSession(session)
+      useAppStore.getState().setIndependentReviewerEnabled(independentReviewerEnabled)
       return session
     } catch (e) {
       store.setError(e instanceof Error ? e.message : 'Failed to create session')
@@ -110,6 +113,29 @@ export function useSessionData(store: SessionDataStore) {
     })
     useAppStore.getState().setRoundWaitSeconds(seconds)
   }, [])
+
+  const updateIndependentReviewer = useCallback(async (enabled: boolean) => {
+    const session = useAppStore.getState().currentSession
+    if (!session) throw new Error('No active session')
+    const request = ++reviewerRequest.current
+    const isCurrent = () => {
+      const current = useAppStore.getState().currentSession
+      return request === reviewerRequest.current && current?.id === session.id
+        && current?.restoreBranchId === session.restoreBranchId
+    }
+    try {
+      await apiFetch(`/session/${session.id}/independent-reviewer`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      })
+      if (isCurrent()) useAppStore.getState().setIndependentReviewerEnabled(enabled)
+    } catch (error) {
+      if (isCurrent()) {
+        store.setError(error instanceof Error ? error.message : 'Failed to update independent reviewer')
+      }
+      throw error
+    }
+  }, [store.setError])
 
   const ensureSession = useCallback(async () => {
     if (!store.currentSession) throw new Error('No active session')
@@ -260,7 +286,8 @@ export function useSessionData(store: SessionDataStore) {
   }, [])
 
   return {
-    createSession, listSessions, deleteSession, saveSession, updateSessionInfo, updateRoundWait,
+    createSession, listSessions, deleteSession, saveSession, updateSessionInfo,
+    updateRoundWait, updateIndependentReviewer,
     addGroup, updateGroup, deleteGroup, uploadData, deleteDataFile, addIndicator, deleteIndicator,
   }
 }

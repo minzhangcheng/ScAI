@@ -410,6 +410,18 @@
     ]
   ],
   [
+    "/api/session/{session_id}/independent-reviewer",
+    [
+      "GET"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/independent-reviewer",
+    [
+      "POST"
+    ]
+  ],
+  [
     "/api/session/{session_id}/indicators",
     [
       "POST"

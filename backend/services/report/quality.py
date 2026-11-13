@@ -664,6 +664,69 @@ def build_quality_disclosures(state: Any) -> Dict[str, Any]:
     annotation, annotation_blocking, annotation_cautions = _annotation_disclosure(state)
     blocking = _texts(round_blocking + review_blocking + annotation_blocking, limit=100)
     cautions = _texts(round_cautions + review_cautions + annotation_cautions, limit=100)
+
+    from backend.services.independent_review import report_material
+    from backend.services.lineage_visibility import current_lineage_id
+
+    phase4 = report_material(state, current_lineage_id(state))
+    for item in phase4.get("conclusion_readiness", []):
+        if not item.get("ready"):
+            cautions.append(
+                "Conclusion readiness is incomplete for round "
+                f"{item.get('round_number')}: "
+                + "; ".join(list(item.get("missing") or [])[:8])
+            )
+    for item in phase4.get("independent_reviews", []):
+        if item.get("status") == "settled" and item.get("outcome") != "agree":
+            cautions.append(
+                "Independent review "
+                f"{item.get('id')} outcome={item.get('outcome')}: "
+                + str(item.get("reasoning") or "")[:500]
+                + (
+                    " | issues: " + "; ".join(list(item.get("issues") or [])[:6])
+                    if item.get("issues") else ""
+                )
+            )
+        elif item.get("status") in {"pending", "uncertain", "cancelled"} and item.get(
+            "reviewer_enabled_snapshot", True
+        ):
+            cautions.append(
+                f"Independent review {item.get('id')} is {item.get('status')}; "
+                "no provider call was replayed."
+            )
+    for item in phase4.get("ledger_triggers", []):
+        cautions.append(
+            "Core claim contradiction retained for claim "
+            f"{item.get('claim_id')} with technical diagnostics "
+            f"stored={item.get('stored_source_valid')} "
+            f"resolved={item.get('resolved_source_validity')}."
+        )
+    budget = phase4.get("run_budget") or {}
+    if budget.get("budget_observation_available") is False:
+        cautions.append("Historical active execution time is unavailable for this lineage.")
+    for limitation in budget.get("limitations") or []:
+        cautions.append(f"Run budget limitation accepted by the user: {limitation}")
+    for limitation in budget.get("unattributed_limitations") or []:
+        cautions.append(f"Historical run budget limitation (source scope unavailable): {limitation}")
+    for limitation in phase4.get("conclusion_limitations", []):
+        if isinstance(limitation, dict):
+            cautions.append(
+                "User accepted a conclusion-readiness/core-contradiction "
+                "limitation: "
+                + str(limitation.get("trigger") or "conclusion")
+                + " — "
+                + str(limitation.get("detail") or "")[:800]
+            )
+    for park in phase4.get("mid_batch_parks", []):
+        if park.get("status") in {"answered", "consumed"}:
+            cautions.append(
+                "Mid-batch park "
+                f"{park.get('id')} status={park.get('status')} "
+                f"checkpoint={park.get('checkpoint_name')}; "
+                "completed tool effects were not replayed."
+            )
+    blocking = _texts(blocking, limit=100)
+    cautions = _texts(cautions, limit=100)
     status = "incomplete" if blocking else ("qualified" if cautions else "complete")
     return {
         "schema_version": 1,
@@ -671,6 +734,7 @@ def build_quality_disclosures(state: Any) -> Dict[str, Any]:
         "rounds": rounds,
         "post_execution_reviews": reviews,
         "annotation": annotation,
+        "phase4_disclosures": phase4,
         "blocking_issues": blocking,
         "cautions": cautions,
     }

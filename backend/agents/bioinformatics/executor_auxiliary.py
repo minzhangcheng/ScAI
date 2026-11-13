@@ -18,6 +18,8 @@ class LoopExit(Enum):
     CONTINUE = "continue"
     PLAN_REVISED = "plan_revised"
     TERMINAL = "terminal"
+    MID_BATCH_PARK = "mid_batch_park"
+    BUDGET_EXHAUSTED = "budget_exhausted"
 
 
 @dataclass
@@ -41,6 +43,99 @@ def classify_loop_exit(*, plan_revision_needed: bool, terminal: bool) -> LoopExi
     if terminal:
         return LoopExit.TERMINAL
     return LoopExit.CONTINUE
+
+
+async def mid_batch_park_result(context) -> dict:
+    """Partial executor result for a verified park; never a settlement."""
+    pending = dict(getattr(context, "pending_mid_batch_escalation", None) or {})
+    return {
+        "status": "mid_batch_park",
+        "findings": list(context.findings or []),
+        "finding_records": list(context.accepted_finding_records or []),
+        "figures": list(context.figures or []),
+        "steps_executed": int(context.step_count) - int(context.attempt_start_step),
+        "code_history": context.agent.code_history,
+        "analysis_log": list(context.analysis_log or []),
+        "success": True,
+        "mechanism_programs": list(context.mechanism_programs or []),
+        "evidence_verified": False,
+        "evidence_gate_degraded": bool(context.evidence_gate_degraded),
+        "evidence_execution_ids": [],
+        "candidate_evidence_execution_ids": list(
+            context.reported_evidence_ids or []
+        ),
+        "evidence_gate_findings": list(context.evidence_gate_findings or []),
+        "executor_run_kind": str(
+            getattr(context, "executor_run_kind", "ordinary") or "ordinary"
+        ),
+        "executor_run_scope_id": getattr(
+            context, "executor_run_scope_id", None,
+        ),
+        "executor_settlement_scope_id": getattr(
+            context, "executor_settlement_scope_id", None,
+        ),
+        "dispatch_id": getattr(context, "dispatch_id", None),
+        "attempt_execution_ids": list(context.attempt_execution_ids or []),
+        "mid_batch_park": pending,
+        "executor_checkpoint_name": getattr(
+            context, "mid_batch_checkpoint_name", None,
+        ),
+        "plan_revision_needed": False,
+        "plan_revision_context": {},
+        "supplementary_request_id": getattr(
+            context, "supplementary_request_id", None,
+        ),
+        "resolved_adata_source_context": dict(
+            getattr(context, "resolved_adata_source_context", None) or {}
+        ),
+        "adata_source": (
+            context.adata_source.model_dump(mode="json")
+            if hasattr(context.adata_source, "model_dump")
+            else context.adata_source
+        ),
+    }
+
+
+async def budget_exhausted_result(context, issues) -> dict:
+    """Partial result after a completed step: no next tool turn is started."""
+    return {
+        "status": "budget_exhausted",
+        "findings": list(context.findings or []),
+        "finding_records": list(context.accepted_finding_records or []),
+        "figures": list(context.figures or []),
+        "steps_executed": int(context.step_count) - int(context.attempt_start_step),
+        "code_history": context.agent.code_history,
+        "analysis_log": list(context.analysis_log or []),
+        "success": True,
+        "mechanism_programs": list(context.mechanism_programs or []),
+        "evidence_verified": False,
+        "evidence_gate_degraded": bool(context.evidence_gate_degraded),
+        "evidence_execution_ids": [],
+        "candidate_evidence_execution_ids": list(
+            context.reported_evidence_ids or []
+        ),
+        "evidence_gate_findings": list(context.evidence_gate_findings or []),
+        "executor_run_kind": str(
+            getattr(context, "executor_run_kind", "ordinary") or "ordinary"
+        ),
+        "executor_run_scope_id": getattr(
+            context, "executor_run_scope_id", None,
+        ),
+        "executor_settlement_scope_id": getattr(
+            context, "executor_settlement_scope_id", None,
+        ),
+        "dispatch_id": getattr(context, "dispatch_id", None),
+        "attempt_execution_ids": list(context.attempt_execution_ids or []),
+        "run_budget_issues": list(issues or []),
+        "plan_revision_needed": False,
+        "plan_revision_context": {},
+        "supplementary_request_id": getattr(
+            context, "supplementary_request_id", None,
+        ),
+        "resolved_adata_source_context": dict(
+            getattr(context, "resolved_adata_source_context", None) or {}
+        ),
+    }
 
 
 async def finalize_run(context) -> dict:

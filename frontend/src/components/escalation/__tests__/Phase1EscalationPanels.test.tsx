@@ -68,6 +68,15 @@ function session(overrides: Partial<Session> = {}): Session {
 }
 
 describe('NeedsDecisionPanel', () => {
+  it('waits for durable publication of host budget questions', () => {
+    const row: EscalationRequest = { ...escalation, context: 'gate', subcontext: 'run_budget' }
+    const props = { onAnswer: vi.fn(), onReview: vi.fn() }
+    const view = render(<NeedsDecisionPanel {...props} session={session({ escalations: [row] })} />)
+    expect(screen.queryByText('Continue this direction?')).not.toBeInTheDocument()
+    view.rerender(<NeedsDecisionPanel {...props} session={session({ escalations: [{ ...row, publicationReady: true }] })} />)
+    expect(screen.getByText('Continue this direction?')).toBeInTheDocument()
+  })
+
   it('renders the open question and posts listed actions', async () => {
     const onAnswer = vi.fn().mockResolvedValue(undefined)
     render(
@@ -84,6 +93,60 @@ describe('NeedsDecisionPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Continue/ }))
     await waitFor(() => {
       expect(onAnswer).toHaveBeenCalledWith({ action: 'continue' })
+    })
+  })
+
+  it('renders the exact ready mid-batch park actions without a gate protocol', async () => {
+    const onAnswer = vi.fn().mockResolvedValue(undefined)
+    const midEscalation: EscalationRequest = {
+      ...escalation,
+      id: 'mid-row-1',
+      context: 'mid_batch',
+      gate: null,
+      gateInstanceId: null,
+      dispatchId: 'dispatch-1',
+      stage: 'stage1',
+      category: 'judgement',
+      question: {
+        text: 'Which bounded method should this batch use?',
+        options: [
+          { label: 'Approve bounded method', action: { guidance: 'use method A' } },
+          { label: 'Stop and report', action: { guidance: 'stop' } },
+        ],
+        recommended: null,
+        whyAsking: 'The executor reached a PI decision boundary.',
+        impactIfWrong: 'The wrong guidance changes this batch only.',
+      },
+      status: 'open',
+      questionRevision: 1,
+    }
+    render(
+      <NeedsDecisionPanel
+        session={session({
+          escalations: [midEscalation],
+          gateProtocol: { gate: null, instanceId: null, mode: null, ready: false, questionRevision: null },
+          midBatchPublic: {
+            ready: true,
+            escalationId: 'mid-row-1',
+            parkId: 'park-1',
+            dispatchId: 'dispatch-1',
+            roundNumber: 2,
+            stage: 'stage1',
+            status: 'open',
+            parkStatus: 'pending',
+            questionRevision: 1,
+            questionDigest: 'digest',
+            question: midEscalation.question,
+          },
+        })}
+        onAnswer={onAnswer}
+        onReview={vi.fn()}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: /Review decision/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve bounded method' }))
+    await waitFor(() => {
+      expect(onAnswer).toHaveBeenCalledWith({ guidance: 'use method A' })
     })
   })
 

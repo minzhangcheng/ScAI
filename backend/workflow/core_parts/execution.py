@@ -478,6 +478,37 @@ async def resume(
 
         ensure_plan_writable(analysis_state)
 
+    def _start_validated_resume_clock() -> None:
+        """Start only after blocked/terminal/wait checks have passed."""
+        if analysis_state is None:
+            return
+        if getattr(analysis_state, "status", None) in {
+            TaskStatus.PAUSED,
+            TaskStatus.WAITING_INPUT,
+            TaskStatus.WAITING_ANNOTATION,
+            TaskStatus.WAITING_PLAN_REVIEW,
+            TaskStatus.WAITING_SPECIES_INPUT,
+            TaskStatus.STOPPED,
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.GENERATING_REPORT,
+        }:
+            return
+        if bool(
+            getattr(
+                getattr(analysis_state, "round_loop", None),
+                "user_summary_requested", False,
+            )
+        ):
+            return
+        from backend.services.run_budget import (
+            heartbeat, resume as budget_resume, start_active_clock,
+        )
+
+        budget_resume(analysis_state, "offline_recovery", "")
+        start_active_clock(analysis_state)
+        heartbeat(analysis_state)
+
     from ...utils.runtime_pairing import refresh_runtime_availability
     live_continuation = (
         is_live_runtime_continuation_safe(
@@ -691,6 +722,7 @@ async def resume(
 
         # Resume from checkpoint
         logger.info(f"[{self.session_id}] Found saved state, resuming execution")
+        _start_validated_resume_clock()
         try:
             final_state = await _ainvoke_durably(
                 self.compiled_graph, None, config,
@@ -739,6 +771,7 @@ async def resume(
         )
         if analysis_state.restore_resume_node:
             workflow_state["_restore_resume_node"] = analysis_state.restore_resume_node
+        _start_validated_resume_clock()
         try:
             final_state = await _ainvoke_durably(
                 self.compiled_graph, workflow_state, config,
@@ -766,6 +799,7 @@ async def resume(
         return analysis_state
 
     if _has_fresh_start_intent(analysis_state):
+        _start_validated_resume_clock()
         return await self._invoke_restore_entry(analysis_state, thread_id)
 
     # Idle / unknown: do not invent a fresh initialize_round run.
@@ -849,6 +883,12 @@ async def pause(
         # is exposed; otherwise the cleared cooperative gate leaves a durable
         # RUNNING session that can never advance.
         self._set_status(analysis_state, TaskStatus.PAUSED)
+        from backend.services.run_budget import park as budget_park
+
+        budget_park(
+            analysis_state, "pause",
+            str(getattr(analysis_state, "lifecycle_generation", 0) or 0),
+        )
 
         # Save sandbox state including Python session using dill. The Jupyter
         # kernel is single-threaded, so this queues behind any in-flight

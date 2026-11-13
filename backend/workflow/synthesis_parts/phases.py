@@ -41,6 +41,50 @@ from backend.utils.bioinformatics_evidence import render_evidence_briefs
 _PATHOLOGY_IMAGE_PROJECTION_LIMIT = 20
 
 
+async def _validate_reviewed_gate_decision(
+    self,
+    analysis_state,
+    decision,
+    *,
+    gate_kind: str,
+    gate_instance_id: Optional[str],
+) -> None:
+    """Revalidate a direction/integration reviewer agreement before apply."""
+    review_id = getattr(decision, "independent_review_id", None)
+    if not review_id:
+        return
+    from backend.services.independent_review import (
+        ledger_summary, validate_review_for_application,
+    )
+
+    record = next(
+        (
+            item for item in (analysis_state.independent_reviews or [])
+            if str(item.id) == str(review_id)
+        ),
+        None,
+    )
+    if record is None:
+        raise RuntimeError("The reviewed gate decision record is missing")
+    report = getattr(analysis_state, "exploration_report", None)
+    candidates = list(
+        getattr(report, "research_direction_candidates", None) or []
+    )
+    await validate_review_for_application(
+        self, analysis_state, record,
+        owner_cursor={
+            "candidates": candidates,
+            "ledger": ledger_summary(analysis_state),
+            "decision_action": dict(getattr(decision, "action", None) or {}),
+            "question_revision": (
+                gate_context(analysis_state, gate_kind).get("question_revision")
+            ),
+        },
+        gate=gate_kind,
+        gate_instance_id=gate_instance_id,
+    )
+
+
 def _round_boundary_stage(analysis_state, gate_kind: str) -> str:
     """Stage that the eventual DirectionSelectionRecord will carry."""
     if gate_kind == "direction":
@@ -718,6 +762,28 @@ async def persist_round_result(
             key_map=ledger.claim_key_to_id,
             valid_ids=valid_claim_ids,
         )
+        try:
+            from ...services.conclusion_readiness import (
+                assess_conclusion_readiness,
+            )
+            round_result.conclusion_readiness = assess_conclusion_readiness(
+                analysis_state, round_result,
+            )
+        except Exception as exc:
+            from ...services.conclusion_readiness import (
+                assessment_unavailable_readiness,
+            )
+
+            round_result.conclusion_readiness = (
+                assessment_unavailable_readiness(
+                    analysis_state, round_result, exc,
+                )
+            )
+            logger.warning(
+                "Conclusion readiness assessment failed technically; the "
+                "round is withheld as not ready",
+                exc_info=True,
+            )
     if restored_from is not None:
         consume_restore_provenance(analysis_state)
     from ..direction_coverage import active_batch_ready_for_integration
@@ -1236,6 +1302,12 @@ async def _apply_delegated_wait_decision(
                 analysis_state, gate_kind, validated,
             )
             if not early:
+                if getattr(decision, "independent_review_id", None):
+                    await _validate_reviewed_gate_decision(
+                        self, analysis_state, decision,
+                        gate_kind=gate_kind,
+                        gate_instance_id=context.get("instance_id"),
+                    )
                 transaction = StateTransaction(analysis_state)
                 try:
                     context.pop("delegation_requested", None)
@@ -1254,6 +1326,17 @@ async def _apply_delegated_wait_decision(
                         ),
                         escalation=old_row,
                     )
+                    if getattr(decision, "independent_review_id", None):
+                        from backend.services.independent_review import (
+                            attach_review_to_gate_record,
+                        )
+                        attach_review_to_gate_record(
+                            analysis_state, result.record,
+                            decision.independent_review_id,
+                            getattr(decision, "reviewer_verdict", None),
+                            gate=gate_kind,
+                            gate_instance_id=context.get("instance_id"),
+                        )
                     record_resolution(
                         old_row, "consumed", old_row.result_summary or {},
                     )
@@ -1287,6 +1370,16 @@ async def _apply_delegated_wait_decision(
         reason=f"{gate_kind}_delegation",
     )
     new_row = enqueue_escalation(analysis_state, new_row)
+    from backend.workflow.gate_protocol import attach_trigger_context
+
+    attach_trigger_context(analysis_state, new_row, trigger)
+    if getattr(decision, "independent_review_id", None):
+        from backend.services.independent_review import (
+            attach_review_escalation,
+        )
+        attach_review_escalation(
+            analysis_state, decision.independent_review_id, new_row.id,
+        )
     record_resolution(old_row, "consumed", old_row.result_summary)
     mark_gate_protocol_ready(
         analysis_state, gate_kind, ready=False,
@@ -1563,6 +1656,12 @@ async def _nonlegacy_wait_gate(
                     await self._pause_event.wait()
                     continue
                 validated, decision = auto_action
+                if getattr(decision, "independent_review_id", None):
+                    await _validate_reviewed_gate_decision(
+                        self, analysis_state, decision,
+                        gate_kind=gate_kind,
+                        gate_instance_id=instance_id,
+                    )
                 decision_id = (
                     None if validated["action"] == "supplementary"
                     else gate_decision_id(
@@ -1577,6 +1676,17 @@ async def _nonlegacy_wait_gate(
                         rationale=decision.rationale,
                         effective_context=gate_context(analysis_state, gate_kind),
                     )
+                    if getattr(decision, "independent_review_id", None):
+                        from backend.services.independent_review import (
+                            attach_review_to_gate_record,
+                        )
+                        attach_review_to_gate_record(
+                            analysis_state, result.record,
+                            decision.independent_review_id,
+                            getattr(decision, "reviewer_verdict", None),
+                            gate=gate_kind,
+                            gate_instance_id=instance_id,
+                        )
                     self._set_status(analysis_state, TaskStatus.RUNNING)
                     await self._send_state_sync(
                         analysis_state, "gate_co_pi_decided",
@@ -1603,6 +1713,17 @@ async def _nonlegacy_wait_gate(
                     hard_trigger=trigger, reason=f"{gate_kind}_policy",
                 )
                 row = enqueue_escalation(analysis_state, row)
+                from backend.workflow.gate_protocol import (
+                    attach_trigger_context,
+                )
+                attach_trigger_context(analysis_state, row, trigger)
+                if getattr(decision, "independent_review_id", None):
+                    from backend.services.independent_review import (
+                        attach_review_escalation,
+                    )
+                    attach_review_escalation(
+                        analysis_state, decision.independent_review_id, row.id,
+                    )
                 if not _boundary_resolved(analysis_state, state):
                     captured = await capture_decision_snapshot(
                         self, analysis_state, gate=decision_gate,
@@ -1674,9 +1795,29 @@ async def _nonlegacy_wait_gate(
             await self._send_state_sync(
                 analysis_state, "gate_protocol_ready", persist=False,
             )
+        from backend.services.run_budget import park as budget_park
+        from backend.services.run_budget import resume as budget_resume
+
+        gate_wait_owner = f"{gate_kind}:{instance_id}"
+        budget_park(analysis_state, "native_gate", gate_wait_owner)
+        if gate_kind == "round_acceptance":
+            budget_park(
+                analysis_state, "round_wait",
+                f"{int(analysis_state.current_round or 0)}:{instance_id}",
+            )
+        if row is not None:
+            budget_park(analysis_state, "escalation", str(row.id))
         outcome = await wait_for_escalation_or_pause(
             self, self._continue_event, analysis_state, row,
         )
+        budget_resume(analysis_state, "native_gate", gate_wait_owner)
+        if gate_kind == "round_acceptance":
+            budget_resume(
+                analysis_state, "round_wait",
+                f"{int(analysis_state.current_round or 0)}:{instance_id}",
+            )
+        if row is not None:
+            budget_resume(analysis_state, "escalation", str(row.id))
         if outcome == "paused":
             await self._pause_event.wait()
             rearm_paused_timer(row)
@@ -2030,8 +2171,23 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
             analysis_state.pending_human_input = PI_DECIDE_SIGNAL
         else:
+            from backend.services.run_budget import (
+                park as budget_park, resume as budget_resume,
+            )
+
+            wait_owner = f"integration:{int(analysis_state.current_round or 0)}"
+            budget_park(analysis_state, "native_gate", wait_owner)
+            budget_park(
+                analysis_state, "round_wait",
+                f"{int(analysis_state.current_round or 0)}:{instance_id}",
+            )
             signaled = await wait_with_skip_time(
                 self._continue_event, wait_seconds, self.session_id, "integration_gate",
+            )
+            budget_resume(analysis_state, "native_gate", wait_owner)
+            budget_resume(
+                analysis_state, "round_wait",
+                f"{int(analysis_state.current_round or 0)}:{instance_id}",
             )
             if not signaled:
                 if not active_resolved:
@@ -2124,11 +2280,29 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         # would discard signals delivered during LangGraph's checkpoint I/O
         # window between the two nodes, forcing the user to click twice.
         while True:
+            from backend.services.run_budget import (
+                park as budget_park, resume as budget_resume,
+            )
+
+            wait_owner = (
+                f"{gate_kind}:{int(analysis_state.current_round or 0)}"
+                f":{instance_id}"
+            )
+            budget_park(analysis_state, "native_gate", wait_owner)
+            budget_park(
+                analysis_state, "round_wait",
+                f"{int(analysis_state.current_round or 0)}:{instance_id}",
+            )
             signaled = await wait_with_skip_time(
                 self._continue_event,
                 wait_seconds,
                 self.session_id,
                 GATE_DIRECTION_SELECTION if is_direction_gate else GATE_ROUND_WAIT,
+            )
+            budget_resume(analysis_state, "native_gate", wait_owner)
+            budget_resume(
+                analysis_state, "round_wait",
+                f"{int(analysis_state.current_round or 0)}:{instance_id}",
             )
             if not signaled:
                 # Auto-skip on timeout

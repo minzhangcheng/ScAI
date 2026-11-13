@@ -138,7 +138,7 @@ import pytest
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ledger_inputs", [False, True])
+@pytest.mark.parametrize("ledger_inputs", [False, True, "phase4"])
 async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inputs_and_keeps_publication(monkeypatch, tmp_path, ledger_inputs):
     from unittest.mock import AsyncMock
     from backend import config
@@ -159,7 +159,7 @@ async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inp
     monkeypatch.setattr(config, "get_session_states", lambda _: states)
     monkeypatch.setattr(report_module, "get_session_states", lambda _: states)
     state = _state()
-    if ledger_inputs:
+    if ledger_inputs is True:
         from backend.models.schema_parts.ledger import Claim, EvidenceLink
         state.claims = [Claim(
             id="claim-1", text="Retained conclusion", scope="direction",
@@ -188,7 +188,9 @@ async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inp
     assert review.await_count == 1
     assert await interrupted() == first
     assert review.await_count == 1
-    if ledger_inputs:
+    if ledger_inputs == "phase4":
+        state.budget_usage.accumulated_active_seconds = 180
+    elif ledger_inputs is True:
         state.evidence_links[0].rationale = "Revised assessment under the same id"
     else:
         state.current_plan.body += "\nChanged batch plan."
@@ -197,7 +199,12 @@ async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inp
     assert review.await_count == 2
     assert await interrupted() == changed
     assert review.await_count == 2
-    if ledger_inputs:
+    if ledger_inputs == "phase4":
+        state.sandbox_state["conclusion_limitations"] = [{
+            "trigger": "conclusion_not_ready", "detail": "Unfinished validation",
+            "round_number": 1, "lineage_id": "main",
+        }]
+    elif ledger_inputs is True:
         state.claims[0].last_assessed_by = "user"
         state.claims[0].last_assessed_in = "review-2"
     else:
@@ -207,7 +214,8 @@ async def test_staged_report_reuses_unchanged_checkpoint_invalidates_changed_inp
 
 
 @pytest.mark.asyncio
-async def test_integrated_pending_catalog_reused_until_ledger_material_changes(monkeypatch):
+@pytest.mark.parametrize("phase4", [False, True])
+async def test_integrated_pending_catalog_reused_until_ledger_material_changes(monkeypatch, phase4):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from backend.models.schemas import AnalysisStep, IntegratedReportPublication
@@ -247,11 +255,20 @@ async def test_integrated_pending_catalog_reused_until_ledger_material_changes(m
     first = await run()
     assert await run() == first
     assert prepare.await_count == 1
-    state.evidence_links[0].rationale = "changed under same id"
+    if phase4:
+        state.budget_usage.accumulated_active_seconds = 180
+    else:
+        state.evidence_links[0].rationale = "changed under same id"
     second = await run()
     assert second != first
     assert await run() == second
-    state.claims[0].last_assessed_by = "user"
+    if phase4:
+        state.sandbox_state["conclusion_limitations"] = [{
+            "trigger": "conclusion_not_ready", "detail": "Unfinished validation",
+            "round_number": 1, "lineage_id": "main",
+        }]
+    else:
+        state.claims[0].last_assessed_by = "user"
     assert await run() != second
     assert prepare.await_count == 3
 

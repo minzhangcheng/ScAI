@@ -145,12 +145,29 @@ async def start_pi_planning(self, state):
                     self._set_status(analysis_state, TaskStatus.WAITING_SPECIES_INPUT)
                     await self._send_state_sync(analysis_state, StateSyncChangeType.SPECIES_INPUT.value)
 
-                    signaled = await wait_with_skip_time(
-                        self._species_event,
-                        -1,
-                        self.session_id,
-                        "species_input",
+                    from ...services.run_budget import (
+                        park as budget_park, resume as budget_resume,
                     )
+
+                    species_wait_owner = (
+                        f"{int(getattr(analysis_state, 'current_round', 0) or 0)}:"
+                        f"{attempt}"
+                    )
+                    budget_park(
+                        analysis_state, "species_input", species_wait_owner,
+                    )
+                    try:
+                        signaled = await wait_with_skip_time(
+                            self._species_event,
+                            -1,
+                            self.session_id,
+                            "species_input",
+                        )
+                    finally:
+                        budget_resume(
+                            analysis_state, "species_input",
+                            species_wait_owner,
+                        )
 
                     if not signaled:
                         suggestions = inference.get("suggestions", [])

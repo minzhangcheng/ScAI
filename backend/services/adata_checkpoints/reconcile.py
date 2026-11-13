@@ -84,13 +84,30 @@ def scrub_runtime_dependent_state(state_payload: dict) -> dict:
         for record in loop.get("additional_execution_dispatches") or []:
             if not isinstance(record, dict):
                 continue
-            if str(record.get("state") or "") in {"dispatched", "executing"}:
+            if str(record.get("state") or "") == "parked":
+                record["state"] = "failed"
+                record["result_status"] = "outcome_uncertain"
+                record["outcome_uncertain"] = True
+                record["runtime_resume_available"] = False
+                record["continuation_note"] = (
+                    "Results-only export cannot resume the parked executor or "
+                    "its checkpoint; retained receipts are audit only."
+                )
+            elif str(record.get("state") or "") in {"dispatched", "executing"}:
                 record["runtime_resume_available"] = False
                 record["continuation_note"] = (
                     "Results-only import cannot resume this dispatch without "
                     "its original runtime."
                 )
             record["run_scope_id"] = None
+        for park in loop.get("mid_batch_parks") or []:
+            if not isinstance(park, dict):
+                continue
+            if str(park.get("status") or "") in {
+                "pending", "answering", "answered",
+            }:
+                park["status"] = "uncertain"
+        loop["pending_mid_batch_park_id"] = None
         pending_review = loop.get("pending_execution_review")
         if isinstance(pending_review, dict):
             pending_review["runtime_resume_available"] = False
@@ -106,6 +123,16 @@ def scrub_runtime_dependent_state(state_payload: dict) -> dict:
                 "Results-only import has no runtime for the pending automatic "
                 "continuation."
             )
+    usage = payload.get("budget_usage")
+    if isinstance(usage, dict) and usage.get("active_since"):
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc).isoformat()
+        usage["active_since"] = None
+        parked = dict(usage.get("parked_reasons") or {})
+        parked.setdefault("results_only_export", now)
+        usage["parked_reasons"] = parked
+        usage["updated_at"] = now
     for preparation in payload.get("adata_source_preparations") or []:
         if not isinstance(preparation, dict):
             continue

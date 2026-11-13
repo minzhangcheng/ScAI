@@ -23,6 +23,7 @@ type AgentConfigKeys =
   | 'models' | 'setModel' | 'resetModelsToDefault'
   | 'temperatures' | 'setTemperature' | 'resetTemperaturesToDefault'
   | 'maxRounds' | 'setMaxRounds' | 'roundWaitSeconds' | 'setRoundWaitSeconds'
+  | 'independentReviewerEnabled' | 'setIndependentReviewerEnabled'
   | 'agentServerConfigs' | 'setAgentServerConfig'
   | 'agentVisionSettings' | 'setAgentVisionSetting'
   | 'literatureMode' | 'setLiteratureMode' | 'deepResearchModel' | 'setDeepResearchModel'
@@ -51,6 +52,10 @@ export function createAgentConfigActions(
     setMaxRounds: maxRounds => set({ maxRounds }),
     roundWaitSeconds: 300,
     setRoundWaitSeconds: roundWaitSeconds => set({ roundWaitSeconds }),
+    independentReviewerEnabled: false,
+    setIndependentReviewerEnabled: independentReviewerEnabled => set({
+      independentReviewerEnabled,
+    }),
     agentServerConfigs: {},
     setAgentServerConfig: (agent, config) => set(state => ({
       agentServerConfigs: { ...state.agentServerConfigs, [agent]: config },

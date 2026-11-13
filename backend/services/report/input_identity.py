@@ -369,8 +369,11 @@ def report_input_fingerprint(state: Any, lineage_id: str, *, notebook_cells: Any
         )
         and (not exact_scope or record_visible_for_state(report, state))
     ]
+    from backend.services.independent_review import report_material
+
     return _digest({
         "material": material,
+        "phase4": report_material(state, target),
         "notebook_cells": notebook_cells,
         "lineage_id": target,
         "rounds": rounds,

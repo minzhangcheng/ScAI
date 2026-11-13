@@ -133,8 +133,28 @@ async def run_bioinformatics_analysis(self, state):
         self, state, started["_continue"]
     )
     result = await execute_bioinformatics_analysis(self, ctx)
+    if ctx.get("run_budget_gate"):
+        return {
+            **state,
+            "analysis_state": analysis_state,
+            "bioinformatics_result": result,
+            "_resume_loop_target": "run_budget_gate",
+            "should_continue": True,
+            "human_stop_requested": False,
+        }
     tail_lock = getattr(self, "_pause_bioinformatics_tail_lock", None)
     if tail_lock is None:
+        if result.get("status") == "mid_batch_park":
+            from .mid_batch import persist_mid_batch_park
+
+            await persist_mid_batch_park(self, analysis_state, result, ctx)
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "bioinformatics_result": result,
+                "mid_batch_park": True,
+                "should_continue": True,
+            }
         await collect_bioinformatics_results(self, ctx, result)
         return await finalize_bioinformatics_analysis(self, ctx, result)
 
@@ -144,6 +164,17 @@ async def run_bioinformatics_analysis(self, state):
         await self._pause_event.wait()
         self.bioinformatics_agent._pause_gate_deferred = True
         try:
+            if result.get("status") == "mid_batch_park":
+                from .mid_batch import persist_mid_batch_park
+
+                await persist_mid_batch_park(self, analysis_state, result, ctx)
+                return {
+                    **state,
+                    "analysis_state": analysis_state,
+                    "bioinformatics_result": result,
+                    "mid_batch_park": True,
+                    "should_continue": True,
+                }
             await collect_bioinformatics_results(self, ctx, result)
             return await finalize_bioinformatics_analysis(self, ctx, result)
         finally:
@@ -528,6 +559,29 @@ async def _execute_text_bioinformatics(self, ctx):
             "code_history": [], "analysis_log": [],
             "dispatch_blocked": True,
         }
+    mid_batch_resume = None
+    if dispatch_id:
+        from .mid_batch import (
+            answer_guidance, canonical_mid_batch_answer, park_for_dispatch,
+        )
+
+        park = park_for_dispatch(analysis_state, dispatch_id)
+        if park is not None and park.status in {"answered", "consumed"}:
+            mid_batch_resume = {
+                "park_id": park.id,
+                "checkpoint_name": park.checkpoint_name,
+                "question_digest": park.question_digest,
+                "dispatch_id": park.dispatch_id,
+                "tool_call_id": park.tool_call_id,
+                "answer_digest": str(park.answer_digest or ""),
+                "answer_guidance": answer_guidance(park),
+                "answer_action": canonical_mid_batch_answer(park),
+            }
+        elif park is not None:
+            raise RuntimeError(
+                "The dispatch has an open mid-batch park; the executor cannot "
+                "run before its exact PI answer is applied."
+            )
     result = await self.bioinformatics_agent.run_autonomous_analysis(
         analysis_state,
         ctx["instruction"],
@@ -539,6 +593,8 @@ async def _execute_text_bioinformatics(self, ctx):
             self, "_supervisor_handoff_callback", None,
         ),
         dispatch_id=dispatch_id,
+        mid_batch_resume=mid_batch_resume,
+        captured_mandate=getattr(dispatch, "mandate_snapshot", None),
     )
     result["dispatch_id"] = dispatch_id
     return result
@@ -753,6 +809,12 @@ async def _collect_text_bioinformatics_results(self, ctx, result):
         ),
         "dispatch_id": dispatch_id,
         "plan_id": str(getattr(analysis_state.current_plan, "id", "") or ""),
+        "plan_revision_needed": bool(
+            result.get("plan_revision_needed") is True
+        ),
+        "plan_revision_context": dict(
+            result.get("plan_revision_context") or {}
+        ),
     }
     ctx["final_result"] = final_result
     ctx["all_findings"] = all_findings
@@ -926,7 +988,13 @@ async def _finalize_text_bioinformatics(self, ctx, result):
         **state,
         "analysis_state": analysis_state,
         "bioinformatics_result": final_result,
-        "plan_revision_needed": False,
+        "plan_revision_needed": bool(
+            final_result.get("plan_revision_needed")
+            or final_result.get("status") == "paused_for_revision"
+        ),
+        "plan_revision_context": dict(
+            final_result.get("plan_revision_context") or {}
+        ),
     }
     graph_state = await apply_text_continuation(
         self,

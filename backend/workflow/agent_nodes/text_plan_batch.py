@@ -229,6 +229,20 @@ def append_batch_review(
         literature_consultation_id=(
             str(literature_consultation_id or "") or None
         ),
+        independent_review_id=(
+            str(review.get("independent_review_id") or "")
+            or pending.independent_review_id
+            or None
+        ),
+        reviewer_verdict=(
+            str(review.get("reviewer_verdict") or "")
+            or pending.reviewer_verdict
+            or None
+        ),
+        remaining_limitations=list(
+            review.get("remaining_limitations") or []
+        )[:20],
+        withdrawal_reason=str(review.get("withdrawal_reason") or "")[:2000],
         proposed_claims=list(
             proposed_claims
             if proposed_claims is not None
@@ -366,6 +380,28 @@ def _mark_timer_answer(
         "action": dict(action),
         "applied": False,
     }
+
+
+def _park_batch_wait(state: Any, row: Any) -> None:
+    if str(getattr(row, "status", "") or "") not in {"open", "queued"}:
+        return
+    from backend.services.run_budget import park as budget_park
+
+    budget_park(state, "escalation", str(getattr(row, "id", "") or ""))
+    budget_park(
+        state, "native_gate",
+        f"batch:{getattr(row, 'dispatch_id', '')}:{getattr(row, 'review_id', '')}",
+    )
+
+
+def _resume_batch_wait(state: Any, row: Any) -> None:
+    from backend.services.run_budget import resume as budget_resume
+
+    budget_resume(state, "escalation", str(getattr(row, "id", "") or ""))
+    budget_resume(
+        state, "native_gate",
+        f"batch:{getattr(row, 'dispatch_id', '')}:{getattr(row, 'review_id', '')}",
+    )
 
 
 async def _wait_for_batch_answer(
@@ -510,7 +546,11 @@ async def ask_batch_review_question(
     send_sync = getattr(self, "_send_state_sync", None)
     if callable(send_sync):
         await send_sync(state, "gate_protocol_ready", persist=False)
-    await _wait_for_batch_answer(self, state, row, pending)
+    _park_batch_wait(state, row)
+    try:
+        await _wait_for_batch_answer(self, state, row, pending)
+    finally:
+        _resume_batch_wait(state, row)
     if row.status == "withdrawn" or state.round_loop.user_summary_requested:
         return {
             "control_action": "review_failed",
@@ -594,6 +634,16 @@ def _user_answer_review(
         "inspection_rounds": int(pending.inspection_rounds or 0),
         "inspection_evidence": list(pending.inspection_evidence or [])[:40],
         "work_done": list(pending.review.get("work_done") or [])[:40],
+        "remaining_limitations": list(
+            answer.get("remaining_limitations")
+            or pending.review.get("remaining_limitations")
+            or []
+        )[:20],
+        "withdrawal_reason": str(
+            answer.get("withdrawal_reason")
+            or pending.review.get("withdrawal_reason")
+            or ""
+        )[:2000],
         "review_available": True,
         "escalation_id": answer.get("escalation_id"),
         "origin": actor,
@@ -699,41 +749,112 @@ def _readiness_escalation_question(
     )
 
 
+def _batch_budget_issues(
+    state: Any, pending: PendingBatchReview,
+) -> tuple[int, List[Dict[str, Any]]]:
+    from backend.services.run_budget import check_run_budget
+    from backend.services.lineage_visibility import current_lineage_id
+
+    remaining = additional_cycles_remaining(
+        state, budget_scope=pending.budget_scope,
+        mandate=pending.mandate_snapshot,
+    )
+    issues: List[Dict[str, Any]] = []
+    if remaining <= 0:
+        issues.append({
+            "limit_kind": "cycles",
+            "code": "execution_cycle_budget_exhausted",
+            "remaining": remaining,
+        })
+    issues.extend(check_run_budget(
+        state,
+        mandate=pending.mandate_snapshot,
+        admission_identity=(
+            current_lineage_id(state), int(pending.round_number or 0),
+        ),
+        new_direction=False,
+    ))
+    return remaining, issues
+
+
 def _budget_escalation_question(
     proposed: Dict[str, Any],
     *,
     scope: str,
+    issues: List[Dict[str, Any]],
 ) -> EscalationQuestion:
-    return _question(
-        f"The additional cycle budget for scope {scope} is exhausted, but the "
-        "co-PI still requires a changed plan.",
-        [
-            _option(
-                "Extend by one cycle and start the revision",
+    requested = proposed.get("requested_change") or (
+        "Address the review findings in one revised plan."
+    )
+    continuations = proposed.get("continuation") or "continue_workflow"
+    options = []
+    for issue in issues[:2]:
+        kind = str(issue.get("limit_kind") or "")
+        if kind == "cycles":
+            options.append(_option(
+                "Extend by one execution cycle and start the revision",
                 {
                     "control_action": "request_changes",
                     "extension_cycles": 1,
-                    "requested_change": proposed.get("requested_change")
-                    or "Address the review findings in one revised plan.",
+                    "requested_change": requested,
                 },
-            ),
-            _option(
-                "Accept with limitations and close",
+            ))
+        elif kind == "direction_rounds":
+            options.append(_option(
+                "Extend direction rounds by one and start the revision",
                 {
-                    "control_action": "close_review",
-                    "continuation": proposed.get("continuation") or "continue_workflow",
+                    "control_action": "request_changes",
+                    "extension_direction_rounds": 1,
+                    "requested_change": requested,
                 },
+            ))
+        elif kind == "wall_clock":
+            options.append(_option(
+                "Extend wall-clock time by 30 minutes and start the revision",
+                {
+                    "control_action": "request_changes",
+                    "extension_wall_clock_minutes": 30,
+                    "requested_change": requested,
+                },
+            ))
+    limitations = [
+        f"{issue.get('limit_kind')}:{issue.get('code') or 'exhausted'}"
+        for issue in issues
+    ]
+    options.extend([
+        _option(
+            "Accept with limitations and close",
+            {
+                "control_action": "close_review",
+                "continuation": continuations,
+                "remaining_limitations": limitations[:20],
+            },
+            description=(
+                "Records the exhausted budget/unfinished scope as explicit "
+                "user-accepted limitations without inventing completion."
             ),
-            _option(
-                "Stop and report stored results",
-                {"control_action": "close_review", "continuation": "end_analysis"},
-            ),
-        ],
+        ),
+        _option(
+            "Stop and report stored results",
+            {
+                "control_action": "close_review",
+                "continuation": "end_analysis",
+                "remaining_limitations": limitations[:20],
+            },
+        ),
+    ])
+    return _question(
+        f"The execution budget for scope {scope} is exhausted, but the co-PI "
+        "still requires a changed plan.",
+        options[:4],
         why=(
             "No uncharged dispatch is allowed. The requested change cannot run "
-            "without a durable budget extension."
+            "without a durable extension of the exhausted kind."
         ),
-        impact="The extension is durable for this scope; accepting records unfinished work.",
+        impact=(
+            "An extension is durable for its exact kind; accepting records the "
+            "unfinished work as a limitation."
+        ),
     )
 
 
@@ -776,16 +897,60 @@ def _record_extension_from_answer(
         # A soft timer can apply the recommended scientific action only; it
         # never grants execution budget.
         return
-    extra = int(answer.get("extension_cycles") or 0)
-    if extra <= 0:
+    from backend.services.run_budget import budget_policy_digest
+
+    cycles = int(answer.get("extension_cycles") or 0)
+    direction_rounds = int(answer.get("extension_direction_rounds") or 0)
+    wall_minutes = int(answer.get("extension_wall_clock_minutes") or 0)
+    if cycles <= 0 and direction_rounds <= 0 and wall_minutes <= 0:
         return
+    budget = getattr(pending.mandate_snapshot, "budget", None)
+    if sum(1 for value in (cycles, direction_rounds, wall_minutes) if value > 0) != 1:
+        raise RuntimeError(
+            "A batch-review answer may grant exactly one budget limit kind."
+        )
+    from backend.services.run_budget import (
+        KIND_DIRECTION_ROUNDS, KIND_WALL_CLOCK,
+    )
+
+    limit_kind = (
+        "cycles" if cycles > 0
+        else KIND_DIRECTION_ROUNDS if direction_rounds > 0
+        else KIND_WALL_CLOCK
+    )
+    base_limit = None
+    if direction_rounds > 0:
+        base_limit = (
+            int(getattr(budget, "max_direction_rounds", 0) or 0)
+            if budget is not None
+            and getattr(budget, "max_direction_rounds", None) is not None
+            else None
+        )
+    elif wall_minutes > 0:
+        base_limit = (
+            int(getattr(budget, "max_wall_clock_minutes", 0) or 0)
+            if budget is not None
+            and getattr(budget, "max_wall_clock_minutes", None) is not None
+            else None
+        )
     record_budget_extension(
         state,
         budget_scope=pending.budget_scope,
-        extra_cycles=extra,
+        extra_cycles=cycles,
+        extra_direction_rounds=direction_rounds,
+        extra_wall_clock_minutes=wall_minutes,
+        limit_kind=limit_kind,
+        mandate_version=int(
+            getattr(pending.mandate_snapshot, "version", 1) or 1
+        ),
+        budget_policy_digest_value=(
+            budget_policy_digest(pending.mandate_snapshot, limit_kind)
+            if limit_kind != "cycles" else ""
+        ),
+        captured_base_limit=base_limit,
         escalation_id=str(answer.get("escalation_id") or "") or None,
         review_id=str(pending.review_id or "") or None,
-        reason=str(answer.get("reasoning") or "User granted an additional cycle."),
+        reason=str(answer.get("reasoning") or "User granted budget extension."),
     )
 
 
@@ -925,18 +1090,12 @@ async def _check_review_owner(self, state, pending):
 
     current = sessions.get(str(state.id))
     if current is not None and current is not state:
+        # Same lineage/generation/IDs are not enough: this graph copy may have
+        # missed a user answer, Pause, proposal edit, or material update. Never
+        # apply or save the stale copy.
         if current.round_loop.user_summary_requested or current.status == TaskStatus.STOPPED:
             raise WorkflowTerminatedError("The current session stopped the review")
-        current_pending = current.round_loop.pending_execution_review
-        if (
-            _lineage(current) != _lineage(state)
-            or current.lifecycle_generation != state.lifecycle_generation
-            or current_pending is None
-            or current_pending.review_id != pending.review_id
-            or current_pending.dispatch_id != pending.dispatch_id
-            or current_pending.proposal_revision != pending.proposal_revision
-        ):
-            raise WorkflowSupersededError("The current session replaced the review")
+        raise WorkflowSupersededError("The current session replaced the review owner")
     if state.status in {TaskStatus.PAUSED, TaskStatus.STOPPED, TaskStatus.GENERATING_REPORT, TaskStatus.COMPLETED, TaskStatus.FAILED}:
         raise WorkflowSupersededError("Batch review is no longer running")
     dispatch = find_dispatch(state, pending.dispatch_id)
@@ -1376,6 +1535,279 @@ async def _execute_or_reuse_review_consultation(
     )
 
 
+def _effective_proposed_core(state: Any, pending: PendingBatchReview) -> bool:
+    claims = {
+        str(getattr(claim, "id", "") or ""): claim
+        for claim in (getattr(state, "claims", None) or [])
+    }
+    for raw in pending.proposed_claims or []:
+        if not isinstance(raw, dict):
+            continue
+        existing_id = str(raw.get("claim_id") or "")
+        explicit = raw.get("core")
+        if isinstance(explicit, bool):
+            if explicit:
+                return True
+            continue
+        if existing_id:
+            claim = claims.get(existing_id)
+            if claim is not None and bool(getattr(claim, "core", False)):
+                return True
+        elif bool(raw.get("core", False)):
+            return True
+    return False
+
+
+def _independent_review_batch_question(
+    record: Any,
+    proposed: Dict[str, Any],
+    *,
+    stage: str,
+) -> EscalationQuestion:
+    from backend.services.independent_review import review_disclosure
+
+    continuation = proposed.get("continuation") or (
+        "stage2_planning" if stage == "stage1" else "continue_workflow"
+    )
+    requested = str(
+        proposed.get("requested_change")
+        or "Address the reviewer's issues before closing this batch."
+    )
+    return _question(
+        "The independent reviewer did not agree with the co-PI's final batch "
+        "decision. The batch cannot be closed autonomously.",
+        [
+            _option(
+                "Close with the reviewer issues recorded as limitations",
+                {
+                    "control_action": "close_review",
+                    "continuation": continuation,
+                    "reasoning": (
+                        "User accepted the reviewer issues as limitations. "
+                        + review_disclosure(record)[:1200]
+                    ),
+                    "remaining_limitations": list(record.issues or [])[:20]
+                    if record is not None else [],
+                },
+                description=(
+                    "Uses the user's authority to close; readiness and claim "
+                    "status are not rewritten."
+                ),
+            ),
+            _option(
+                "Request a revised plan",
+                {
+                    "control_action": "request_changes",
+                    "requested_change": requested[:4000],
+                },
+                description=(
+                    "Spends an additional execution cycle only if the existing "
+                    "budget owner grants one."
+                ),
+            ),
+            _option(
+                "Stop and report stored results",
+                {
+                    "control_action": "close_review",
+                    "continuation": "end_analysis",
+                    "remaining_limitations": list(record.issues or [])[:20]
+                    if record is not None else [],
+                },
+            ),
+        ],
+        why=(
+            "Independent reviewer outcome: "
+            + review_disclosure(record)
+        ),
+        impact=(
+            "Closing accepts disclosed limitations; requesting changes spends "
+            "real execution budget; stopping retains stored work."
+        ),
+    )
+
+
+def _independent_batch_material(state, pending, review):
+    from backend.services.independent_review import consultation_summary, ledger_summary
+
+    required = [
+        str(item.get("claim_id") or "")
+        for item in (pending.proposed_claims or []) if isinstance(item, dict)
+    ]
+    return {
+        "review": {key: value for key, value in review.items() if key not in {
+            "independent_review_id", "reviewer_verdict", "independent_review_applied",
+        }},
+        "pending_review": {
+            key: value for key, value in (pending.review or {}).items()
+            if key not in {"independent_review_id", "reviewer_verdict", "independent_review_applied"}
+        },
+        "proposal_revision": int(pending.proposal_revision or 0),
+        "review_id": str(pending.review_id or ""),
+        "dispatch_id": str(pending.dispatch_id or ""),
+        "proposed_claims": list(pending.proposed_claims or []),
+        "claim_relations": list(pending.claim_relations or []),
+        "ledger": ledger_summary(state, required_claim_ids=required),
+        "consultations": consultation_summary(state),
+        "batch": dict(pending.batch or {}),
+        "mandate": pending.mandate_snapshot.model_dump(mode="json"),
+        "actor": pending.validation_actor,
+    }
+
+
+async def _review_final_batch_proposal(
+    self: Any,
+    state: Any,
+    pending: PendingBatchReview,
+    *,
+    plan: Any,
+    dispatch: Any,
+    review: Dict[str, Any],
+    result: Dict[str, Any],
+    graph_state: Any = None,
+) -> Dict[str, Any]:
+    """Review a co-PI Stage-1 close or core-claim proposal before final apply."""
+    if pending.validation_actor != "co_pi":
+        return review
+    stage = str(getattr(plan, "stage", "") or "")
+    control = str(review.get("control_action") or "")
+    continuation = str(review.get("continuation") or "")
+    kind = None
+    if (
+        control == "close_review"
+        and stage == "stage1"
+        and continuation in {"stage2_planning", "end_analysis"}
+    ):
+        kind = "stage1_close"
+    elif _effective_proposed_core(state, pending):
+        kind = "core_claim"
+    if kind is None:
+        return review
+
+    from backend.services.independent_review import (
+        consultation_summary, ledger_summary, review_decision,
+        review_is_agreement,
+    )
+
+    final_action_id = _review_action_id(
+        str(pending.review_id), control,
+    )
+    proposal = {
+        "control_action": control,
+        "continuation": continuation,
+        "requested_change": review.get("requested_change") or "",
+        "reasoning": review.get("reasoning") or "",
+        "round_status": review.get("round_status"),
+        "round_status_reason": review.get("round_status_reason") or "",
+        "proposed_claims": list(pending.proposed_claims or []),
+        "claim_relations": list(pending.claim_relations or []),
+        "work_done": list(review.get("work_done") or []),
+    }
+    record = await review_decision(
+        self,
+        state,
+        kind=kind,
+        proposal=proposal,
+        rationale=str(review.get("reasoning") or ""),
+        dispatch_id=str(pending.dispatch_id or ""),
+        review_id=str(pending.review_id or ""),
+        proposal_revision=int(pending.proposal_revision or 0),
+        round_number=int(pending.round_number or 0),
+        stage=stage,
+        mandate=pending.mandate_snapshot,
+        source_record_ids=[
+            str(pending.review_id or ""),
+            str(pending.dispatch_id or ""),
+            final_action_id,
+        ],
+        ledger_summary=_independent_batch_material(state, pending, review)["ledger"],
+        consultations=consultation_summary(state),
+        batch={**dict(pending.batch or {}), "review": review},
+        gate_context={
+            "gate": "round_acceptance",
+            "instance_id": str(pending.review_id or ""),
+            "round_number": int(pending.round_number or 0),
+            "stage": stage,
+            "mode": str(getattr(pending.mandate_snapshot, "autonomy", "") or ""),
+            "mandate_version": int(
+                getattr(pending.mandate_snapshot, "version", 1) or 1
+            ),
+            "question_revision": int(pending.proposal_revision or 0),
+        },
+        extra={
+            "proposed_claims": list(pending.proposed_claims or []),
+            "claim_relations": list(pending.claim_relations or []),
+        },
+        owner_cursor=_independent_batch_material(state, pending, review),
+    )
+    if record is None:
+        return review
+    if review_is_agreement(record):
+        pending.independent_review_id = record.id
+        pending.reviewer_verdict = str(record.outcome or "agree")
+        review["independent_review_id"] = record.id
+        review["reviewer_verdict"] = str(record.outcome or "agree")
+        review["independent_review_applied"] = True
+        return review
+
+    question = _independent_review_batch_question(
+        record, review, stage=stage,
+    )
+    answer = await ask_batch_review_question(
+        self,
+        state,
+        pending,
+        question=question,
+        mandate=pending.mandate_snapshot,
+        hard_trigger=None,
+        proposed_category="judgement",
+        row_extra={
+            "trigger": "independent_review_disagreement",
+            "validation_stage": "model",
+            "proposed_continuation": review.get("continuation") or (
+                "stage2_planning" if stage == "stage1" else "continue_workflow"
+            ),
+            "proposed_requested_change": review.get("requested_change") or "",
+            "independent_review_id": record.id,
+            "reviewer_verdict": record.outcome,
+        },
+    )
+    if answer.get("control_action") == "review_failed":
+        await _check_review_owner(self, state, pending)
+        raise RuntimeError(
+            "The independent-review batch question did not produce an answer"
+        )
+    record.escalation_id = str(
+        answer.get("escalation_id") or pending.escalation_id or ""
+    ) or None
+    current = batch_review_row_for_pending(state)
+    if current is None:
+        raise RuntimeError("The independent-review batch question disappeared")
+    await _commit_received_batch_answer(self, state, pending, current)
+    pending.independent_review_id = record.id
+    pending.reviewer_verdict = str(record.outcome or "unavailable")
+    pending.review["independent_review_id"] = record.id
+    pending.review["reviewer_verdict"] = str(record.outcome or "unavailable")
+    pending.review.setdefault(
+        "remaining_limitations", list(record.issues or [])[:20],
+    )
+    # The user's answered disagreement changes the action after the shared
+    # validation loop already ran. Re-enter that exact loop as actor=user:
+    # a changed close must pass design/readiness, and a changed
+    # request_changes must pass the real budget owner. The reviewer is not
+    # called again because pending.validation_actor is no longer co_pi.
+    finalized = await _resume_saved_batch_question(
+        self,
+        state,
+        pending,
+        None,
+        plan=plan,
+        dispatch=dispatch,
+        result=result,
+        graph_state=graph_state or {},
+    )
+    return {"_batch_review_finalized": True, "_result": finalized}
+
+
 async def _resume_saved_batch_question(
     self, analysis_state, pending, row, *, plan, dispatch, result, graph_state,
 ):
@@ -1383,7 +1815,11 @@ async def _resume_saved_batch_question(
     state = analysis_state
     if row is not None and row.resolution_phase != "consumed":
         if row.status in {"open", "queued"}:
-            await _wait_for_batch_answer(self, state, row, pending)
+            _park_batch_wait(state, row)
+            try:
+                await _wait_for_batch_answer(self, state, row, pending)
+            finally:
+                _resume_batch_wait(state, row)
         await _commit_received_batch_answer(self, state, pending, row)
 
     async def question(stage, value, trigger=None, extra=None):
@@ -1479,8 +1915,24 @@ async def _resume_saved_batch_question(
                 failure_kind="parse_error",
             )
         if action == "request_changes":
-            if additional_cycles_remaining(state, budget_scope=pending.budget_scope, mandate=pending.mandate_snapshot) <= 0:
-                await question("budget", _budget_escalation_question(review, scope=pending.budget_scope), "execution_cycle_budget_exhausted")
+            _remaining, budget_issues = _batch_budget_issues(state, pending)
+            if budget_issues:
+                hard_trigger = (
+                    "execution_cycle_budget_exhausted"
+                    if any(
+                        str(issue.get("limit_kind")) == "cycles"
+                        for issue in budget_issues
+                    )
+                    else "run_budget_exhausted"
+                )
+                await question(
+                    "budget",
+                    _budget_escalation_question(
+                        review, scope=pending.budget_scope,
+                        issues=budget_issues,
+                    ),
+                    hard_trigger,
+                )
                 continue
             break
         design = dict(pending.batch.get("design_change") or {})
@@ -1517,6 +1969,40 @@ async def _resume_saved_batch_question(
         break
 
     await _check_review_owner(self, state, pending)
+    review = await _review_final_batch_proposal(
+        self,
+        state,
+        pending,
+        plan=plan,
+        dispatch=dispatch,
+        review=review,
+        result=result,
+        graph_state=graph_state,
+    )
+    if review.get("_batch_review_finalized"):
+        return review["_result"]
+    await _check_review_owner(self, state, pending)
+    if (
+        review.get("independent_review_id")
+        and review.get("independent_review_applied")
+    ):
+        from backend.services.independent_review import (
+            validate_review_for_application,
+        )
+
+        reviewed = next(
+            (
+                item for item in (state.independent_reviews or [])
+                if str(item.id) == str(review["independent_review_id"])
+            ),
+            None,
+        )
+        if reviewed is None:
+            raise RuntimeError("The reviewed batch decision record is missing")
+        await validate_review_for_application(
+            self, state, reviewed, gate=None,
+            owner_cursor=_independent_batch_material(state, pending, review),
+        )
     transaction = StateTransaction(state)
     try:
         review["round_status_decision"] = normalize_round_status_decision(
@@ -1553,6 +2039,22 @@ async def _resume_saved_batch_question(
             raise RuntimeError(
                 "The final batch review id does not match its canonical claim scope"
             )
+        if (
+            review.get("independent_review_id")
+            and review.get("independent_review_applied")
+        ):
+            from backend.services.independent_review import (
+                mark_review_applied,
+            )
+            settled_review = next(
+                (
+                    item for item in (state.independent_reviews or [])
+                    if str(item.id) == str(review["independent_review_id"])
+                ),
+                None,
+            )
+            if settled_review is not None:
+                mark_review_applied(state, settled_review, record.id)
         if review["control_action"] == "request_changes":
             from backend.services.working_memory.rejected import record_rejected_attempt
             record_rejected_attempt(
@@ -1841,6 +2343,7 @@ def apply_text_plan_withdrawal(
     *,
     reason: str,
     continuation: str,
+    remaining_limitations: Optional[List[str]] = None,
 ) -> ReviewContinuation:
     """Close an execution revision without a dispatch or a second charge."""
     plan = _stage_plan(state)
@@ -1848,6 +2351,15 @@ def apply_text_plan_withdrawal(
     legal = _legal_continuation(stage, continuation)
     if legal is None:
         raise ValueError("withdrawal has no legal continuation for this stage")
+    if not str(reason or "").strip():
+        raise ValueError("withdrawal requires a reason")
+    limitations = (
+        [str(item).strip() for item in remaining_limitations if str(item).strip()]
+        if remaining_limitations is not None
+        else [str(reason).strip()]
+    )
+    if not limitations:
+        raise ValueError("withdrawal requires explicit remaining limitations")
     pending = state.round_loop.pending_execution_review
     if pending is None:
         raise ValueError("withdrawal requires an execution-requested revision")
@@ -1863,6 +2375,8 @@ def apply_text_plan_withdrawal(
         "review_available": False,
         "origin": "pi_withdrawal",
         "escalation_id": pending.escalation_id,
+        "remaining_limitations": limitations[:20],
+        "withdrawal_reason": str(reason)[:2000],
     }
     append_batch_review(
         state,
@@ -1886,6 +2400,8 @@ def apply_text_plan_withdrawal(
         round_status_decision=dict(
             (pending.review or {}).get("round_status_decision") or {}
         ),
+        remaining_limitations=limitations[:20],
+        withdrawal_reason=str(reason)[:2000],
         pi_recommends_stop=False,
         resume_stage=(
             "stage2" if stage == "stage1" and legal == "end_analysis" else None

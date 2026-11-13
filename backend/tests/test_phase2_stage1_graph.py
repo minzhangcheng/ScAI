@@ -24,6 +24,19 @@ async def test_real_stage1_synthesis_user_continue_and_stage2_settlement(monkeyp
     record_approved_version(state, state.current_plan)
     _add_stage1_annotation(state)
     harness = _GraphHarness(state, ["close_review", "close_review"])
+    from backend.state import sessions
+    from backend.services import session_store
+    monkeypatch.setitem(sessions, state.id, state)
+    async def save_owner(session_id, current, *, force=False):
+        assert session_id == state.id
+        return await harness._persist(current, force=force)
+    monkeypatch.setattr(session_store, "async_save_session", save_owner)
+    async def publish_owner(current, *, force=False):
+        # Match the application state callback: graph checkpoints may produce
+        # a new state object, which becomes current before review starts.
+        monkeypatch.setitem(sessions, current.id, current)
+        return await harness._persist(current, force=force)
+    harness.wf.state_callback = publish_owner
     wf = harness.wf
     wf._continue_event = asyncio.Event()
     wf._plan_review_event = asyncio.Event()

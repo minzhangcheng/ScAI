@@ -55,7 +55,28 @@ def pending_integration_readiness_answer(state):
     return None
 
 
+def pending_mid_batch_answer(state):
+    from backend.workflow.agent_nodes.mid_batch import pending_mid_batch_park
+
+    park = pending_mid_batch_park(state)
+    if park is None:
+        return None
+    if park.status in {"pending", "answering", "answered"}:
+        return park
+    return None
+
+
+def pending_run_budget_answer(state):
+    from backend.services.run_budget_gate import run_budget_row
+
+    return run_budget_row(state)
+
+
 def needs_cold_gate_owner(state, checkpoint) -> bool:
+    if pending_mid_batch_answer(state) is not None:
+        return state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
+    if pending_run_budget_answer(state) is not None:
+        return state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
     if pending_integration_readiness_answer(state) is not None:
         return (
             state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
@@ -103,6 +124,24 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
     )
 
 
+def _activate_answered_cold_wait(state) -> None:
+    """An answered cold wait resumes active work; an open wait stays parked."""
+    from backend.models.schemas import TaskStatus
+    from backend.services.run_budget import (
+        heartbeat, resume as budget_resume, start_active_clock,
+    )
+
+    if state.status in {
+        TaskStatus.PAUSED, TaskStatus.STOPPED, TaskStatus.COMPLETED,
+        TaskStatus.FAILED, TaskStatus.GENERATING_REPORT,
+    }:
+        return
+    budget_resume(state, "offline_recovery", "")
+    if not (getattr(state.budget_usage, "parked_reasons", None) or {}):
+        start_active_clock(state)
+        heartbeat(state)
+
+
 async def resume_cold_gate_owner(workflow, state, checkpoint, config):
     from backend.services.plan_format import ensure_plan_writable
     from backend.workflow.core_parts.execution import _ainvoke_durably
@@ -124,9 +163,46 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
     workflow._current_analysis_state = state
     workflow._current_graph_state = seed
     workflow._state = state
+    pending_mid = pending_mid_batch_answer(state)
+    if pending_mid is not None:
+        if str(getattr(pending_mid, "status", "")) == "answered":
+            _activate_answered_cold_wait(state)
+        seed["_restore_entry_plan"] = {
+            "intent": "graph_node", "target_node": "mid_batch_park",
+        }
+        transaction = StateTransaction(state)
+        try:
+            workflow._consume_restore_routing_metadata(state)
+            await workflow.compiled_graph.aupdate_state(
+                config, seed, as_node="restore_entry",
+            )
+        except BaseException:
+            transaction.rollback()
+            raise
+        final = await _ainvoke_durably(workflow.compiled_graph, None, config)
+        return final["analysis_state"]
+    pending_budget = pending_run_budget_answer(state)
+    if pending_budget is not None:
+        if str(getattr(pending_budget, "status", "")) in {"answered", "timed_out"}:
+            _activate_answered_cold_wait(state)
+        seed["_restore_entry_plan"] = {
+            "intent": "graph_node", "target_node": "run_budget_gate",
+        }
+        transaction = StateTransaction(state)
+        try:
+            workflow._consume_restore_routing_metadata(state)
+            await workflow.compiled_graph.aupdate_state(
+                config, seed, as_node="restore_entry",
+            )
+        except BaseException:
+            transaction.rollback()
+            raise
+        final = await _ainvoke_durably(workflow.compiled_graph, None, config)
+        return final["analysis_state"]
     if pending_integration_readiness_answer(state) is not None:
         # The integration owner rechecks the persisted inputs and applies the
         # user's exact retry/subset/stop choice without replaying model calls.
+        _activate_answered_cold_wait(state)
         seed["_restore_entry_plan"] = {
             "intent": "graph_node", "target_node": "integration_synthesis",
         }
@@ -141,10 +217,13 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
             raise
         final = await _ainvoke_durably(workflow.compiled_graph, None, config)
         return final["analysis_state"]
-    if pending_batch_review_answer(state) is not None:
+    pending_batch = pending_batch_review_answer(state)
+    if pending_batch is not None:
         # Batch-review answers are consumed by the bioinformatics review owner,
         # not by a gate-context apply.  The node finds the durable pending
         # review/cache and reuses it without replaying execution.
+        if str(getattr(pending_batch, "status", "")) in {"answered", "timed_out"}:
+            _activate_answered_cold_wait(state)
         target = "bioinformatics_analysis"
         seed["_restore_entry_plan"] = {
             "intent": "graph_node", "target_node": target,
@@ -160,6 +239,14 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
             raise
         final = await _ainvoke_durably(workflow.compiled_graph, None, config)
         return final["analysis_state"]
+    if any(
+        row.gate == gate
+        and row.gate_instance_id == context.get("instance_id")
+        and row.status in {"answered", "timed_out"}
+        and row.resolution_phase != "consumed"
+        for row in (getattr(state, "escalations", None) or [])
+    ):
+        _activate_answered_cold_wait(state)
     if gate == "annotation":
         # Annotation is an executor callback, not a graph node. Reuse only its
         # confirmation loop; repeating annotation/validation would change the

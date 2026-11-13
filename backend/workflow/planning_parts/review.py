@@ -517,13 +517,24 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         self._plan_review_action = None
         injected_by_timer = False
         if not prev_action:
-            wait_seconds = resolve_plan_review_wait(analysis_state)
-            signaled = await wait_with_skip_time(
-                self._plan_review_event,
-                wait_seconds,
-                self.session_id,
-                gate,
+            from ...services.run_budget import (
+                park as budget_park, resume as budget_resume,
             )
+
+            wait_owner = (
+                f"{gate}:{int(getattr(analysis_state, 'current_round', 0) or 0)}"
+            )
+            wait_seconds = resolve_plan_review_wait(analysis_state)
+            budget_park(analysis_state, "native_gate", wait_owner)
+            try:
+                signaled = await wait_with_skip_time(
+                    self._plan_review_event,
+                    wait_seconds,
+                    self.session_id,
+                    gate,
+                )
+            finally:
+                budget_resume(analysis_state, "native_gate", wait_owner)
             if not signaled:
                 # Auto-skip on timeout regardless of auto_approve_plans,
                 # since the user chose a finite wait via round_wait_seconds

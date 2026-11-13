@@ -59,6 +59,7 @@ async def test_pause_waits_for_active_bioinformatics_turn_before_saving(monkeypa
 
     context = SimpleNamespace(
         agent=agent,
+        analysis_state=state,
         step_count=0,
         max_steps=1,
         completed=False,
@@ -92,7 +93,18 @@ async def test_pause_waits_for_active_bioinformatics_turn_before_saving(monkeypa
     )
 
     turn_task = asyncio.create_task(executor_loop.run_turn_loop(context))
-    await turn_started.wait()
+    try:
+        await asyncio.wait_for(turn_started.wait(), timeout=2)
+    except asyncio.TimeoutError:
+        # A task setup failure before start_turn must fail this test instead of
+        # leaving the suite waiting forever on an event that can never be set.
+        setup_error = turn_task.exception() if turn_task.done() else None
+        turn_task.cancel()
+        await asyncio.gather(turn_task, return_exceptions=True)
+        pytest.fail(
+            "executor turn did not start within 2s"
+            + (f": {setup_error!r}" if setup_error is not None else "")
+        )
     pause_task = asyncio.create_task(
         workflow.pause(state.id, analysis_state=state)
     )

@@ -141,10 +141,144 @@ def evaluate_predecision_triggers(
         details.extend(annotation_risk)
     sample = sample_count_conflict_details(state)
     details.extend(f"sample-count conflict: {item}" for item in sample)
+    readiness = None
+    readiness_checked = False
+    readiness_failure = ""
+    if gate in {"round_acceptance", "integration"}:
+        try:
+            from .conclusion_readiness import (
+                current_round_readiness,
+                readiness_applicable,
+            )
+            from .lineage_visibility import current_lineage_id
+
+            if gate == "round_acceptance":
+                checked = current_round_readiness(state)
+                if checked is not None:
+                    _result, readiness = checked
+                    readiness_checked = True
+            else:
+                lineage = current_lineage_id(state)
+                integration_result = next(
+                    (
+                        item for item in reversed(
+                            getattr(state, "round_results", None) or []
+                        )
+                        if str(getattr(item, "phase", "") or "") == "integration"
+                        and str(getattr(item, "lineage_id", "main") or "main")
+                        == lineage
+                        and int(getattr(item, "round_number", 0) or 0)
+                        == int(getattr(state, "current_round", 0) or 0)
+                    ),
+                    None,
+                )
+                if (
+                    integration_result is not None
+                    and readiness_applicable(integration_result)
+                ):
+                    from .conclusion_readiness import (
+                        assess_conclusion_readiness,
+                    )
+                    from ..workflow.synthesis_parts.support import (
+                        _build_directions_with_results_for_correlation,
+                    )
+
+                    sources = _build_directions_with_results_for_correlation(
+                        state,
+                    )
+                    recomputed = assess_conclusion_readiness(
+                        state, integration_result, direction_sources=sources,
+                    )
+                    saved = getattr(
+                        integration_result, "conclusion_readiness", None,
+                    )
+                    readiness = (
+                        saved
+                        if saved is not None
+                        and str(saved.fingerprint)
+                        == str(recomputed.fingerprint)
+                        else recomputed
+                    )
+                    readiness_checked = True
+        except Exception as exc:
+            readiness_checked = True
+            readiness_failure = (
+                f"assessment_unavailable:{type(exc).__name__}:{exc}"
+            )
+    if readiness_failure:
+        details.append(
+            "conclusion readiness could not be assessed: "
+            + readiness_failure[:1500]
+        )
+    if readiness_checked and readiness is not None and not readiness.ready:
+        details.append(
+            "conclusion readiness is incomplete: "
+            + "; ".join(list(readiness.missing)[:20])
+            + f" [scope={readiness.scope}; "
+            f"targets={', '.join(readiness.target_claim_ids[:20])}; "
+            f"fingerprint={readiness.fingerprint}]"
+        )
+    contradiction_records = []
+    contradiction_failure = ""
+    if gate == "round_acceptance":
+        try:
+            from .ledger_triggers import find_core_claim_contradictions
+            from .lineage_visibility import current_lineage_id
+
+            lineage = current_lineage_id(state)
+            result = next(
+                (
+                    item for item in reversed(
+                        getattr(state, "round_results", None) or []
+                    )
+                    if int(getattr(item, "round_number", 0) or 0)
+                    == int(getattr(state, "current_round", 0) or 0)
+                    and str(getattr(item, "lineage_id", "main") or "main")
+                    == lineage
+                ),
+                None,
+            )
+            if result is not None:
+                contradiction_records = find_core_claim_contradictions(
+                    state,
+                    round_number=int(getattr(result, "round_number", 0) or 0),
+                    lineage_id=lineage,
+                    direction_key=str(getattr(result, "direction_key", "") or ""),
+                    target_claim_ids=list(getattr(result, "claim_ids", None) or []),
+                )
+        except Exception as exc:
+            contradiction_records = []
+            contradiction_failure = (
+                "core claim contradiction assessment could not be performed: "
+                f"assessment_unavailable:{type(exc).__name__}:{exc}"
+            )
+    if contradiction_failure:
+        details.append(contradiction_failure[:1500])
+    for record in contradiction_records:
+        details.append(
+            "core claim contradiction: "
+            f"{record.claim_id} ({', '.join(record.evidence_link_ids[:4])}); "
+            "technical source diagnostics: "
+            + ", ".join(
+                f"stored={stored}, resolved={resolved}, note={note or 'none'}"
+                for stored, resolved, note in zip(
+                    record.stored_source_valid,
+                    record.resolved_source_validity,
+                    record.validation_notes,
+                )
+            )[:1200]
+        )
+    conclusion_incomplete = bool(
+        readiness_failure
+        or (readiness_checked and readiness is not None and not readiness.ready)
+    )
     code = (
         "reserved_decision" if reserved
         else "annotation_risk" if annotation_risk
         else "sample_count_conflict" if sample
+        else "conclusion_not_ready" if conclusion_incomplete
+        else "core_claim_contradiction"
+        if (contradiction_records or contradiction_failure)
         else None
     )
     if code is None:

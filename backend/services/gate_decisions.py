@@ -521,6 +521,8 @@ def record_gate_decision(
     escalation_id: Optional[str] = None,
     claim_ids: Optional[List[str]] = None,
     gate_instance_id: Optional[str] = None,
+    independent_review_id: Optional[str] = None,
+    reviewer_verdict: Optional[str] = None,
 ) -> GateDecisionRecord:
     """Append and return one validated gate-decision record.
 
@@ -592,6 +594,8 @@ def record_gate_decision(
         escalation_id=resolved_escalation,
         mandate_version=resolved_version,
         snapshot_id=resolved_snapshot,
+        independent_review_id=independent_review_id,
+        reviewer_verdict=reviewer_verdict,
     )
     state.gate_decision_records.append(record)
     _track_record(context, record)

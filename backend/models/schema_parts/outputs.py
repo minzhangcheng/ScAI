@@ -16,6 +16,7 @@ from .analysis import CrossModalSynthesis, DataDrivenMechanismProgram, FigureMet
 from .enums import AgentType, FigureReviewStatus
 from .session import tolerant_from_llm_dict
 from .round_report import RoundReportChapter
+from .review import ConclusionReadiness
 
 
 class ExplorationReport(BaseModel):
@@ -131,6 +132,7 @@ class RoundResult(BaseModel):
     # overall round_status as "partial" while the direction is still covered.
     # None preserves the legacy interpretation for older persisted results.
     direction_coverage_eligible: Optional[bool] = None
+    conclusion_readiness: Optional[ConclusionReadiness] = None
     timestamp: datetime = Field(default_factory=datetime.now)
 
 class PublicationFigure(BaseModel):

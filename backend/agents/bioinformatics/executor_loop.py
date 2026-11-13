@@ -15,7 +15,10 @@ from ...utils.llm_client_parts.prompt_cache import (
     PROMPT_CACHE_EPHEMERAL_TAIL_KEY,
     PromptCachePlan,
 )
-from .executor_auxiliary import LoopExit, TurnEffects, TurnStart, finalize_run
+from .executor_auxiliary import (
+    LoopExit, TurnEffects, TurnStart, budget_exhausted_result, finalize_run,
+    mid_batch_park_result,
+)
 from . import executor_recall
 
 
@@ -694,7 +697,7 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
             FIGURE_FOLLOWUP_TOOL_NAMES if figure_followup else None
         ),
     )
-    for tool_call in response.tool_calls:
+    for tool_index, tool_call in enumerate(response.tool_calls):
         tool_name = tool_call.name
         args = tool_call.arguments
         dispatch_result = await dispatch_tool(dispatch_context, tool_call)
@@ -712,6 +715,34 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
                     agent_reasoning=agent_reasoning,
                     text_content=dispatch_result.content[:2000],
                 ))
+            if dispatch_result.value is ToolAction.PARK:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": (
+                        "[Parked for PI input. No further tool call or model "
+                        "prompt will run until the exact answer is applied to "
+                        "this tool call.]"
+                    ),
+                })
+                remaining = [
+                    tc.id for tc in response.tool_calls[tool_index + 1:]
+                ]
+                if remaining:
+                    append_missing_tool_results(
+                        messages,
+                        remaining,
+                        note=(
+                            "[Not executed: the executor parked for PI input "
+                            "before this sibling tool call.]"
+                        ),
+                    )
+                context.pending_mid_batch_escalation = (
+                    tool_runtime.pending_mid_batch_escalation
+                )
+                context.park_tool_call_id = str(tool_call.id)
+                context.park_tool_index = tool_index
+                break
             if dispatch_result.value is ToolAction.BREAK:
                 break
             continue
@@ -759,6 +790,9 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
     context.mechanism_programs_registered = mechanism_programs_registered
     context.completed = completed
     context.pending_dispatch = tool_runtime.pending_dispatch
+    context.pending_mid_batch_escalation = (
+        tool_runtime.pending_mid_batch_escalation
+    )
     return TurnEffects(
         response=response,
         step_figures=_step_figures,
@@ -770,6 +804,7 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
 
 async def finish_turn(context, effects) -> LoopExit:
     self = context.agent
+    state = context.analysis_state
     messages = context.messages
     analysis_log = context.analysis_log
     _supervisor_callback = context.supervisor_callback
@@ -793,6 +828,132 @@ async def finish_turn(context, effects) -> LoopExit:
     figures_rendered = context.figures_rendered
     MAX_FREE_FIGURE_ITERATIONS = context.max_free_figure_iterations
     MAX_FREE_REGISTER_SCORE_ITERATIONS = context.max_free_register_score_iterations
+    if getattr(context, "pending_mid_batch_escalation", None):
+        from ...models.schema_parts.gate_decisions import EscalationQuestion
+
+        pending = dict(context.pending_mid_batch_escalation)
+        question = pending.get("question")
+        if not isinstance(question, EscalationQuestion):
+            raise RuntimeError(
+                "The typed mid-batch escalation has no valid question."
+            )
+        question_digest = hashlib.sha256(
+            question.model_dump_json().encode("utf-8")
+        ).hexdigest()
+        dispatch_id = str(
+            getattr(context, "dispatch_id", "")
+            or (getattr(context, "pending_dispatch", None) or {}).get(
+                "dispatch_id", ""
+            )
+            or ""
+        )
+        park_key = hashlib.sha256(
+            json.dumps(
+                {
+                    "dispatch_id": dispatch_id,
+                    "round_number": int(state.current_round or 0),
+                    "lineage_id": str(
+                        getattr(state, "restore_branch_id", None) or "main"
+                    ),
+                    "step_count": int(step_count or 0),
+                    "tool_call_id": str(context.park_tool_call_id or ""),
+                    "question_digest": question_digest,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        park_id = "mbpark_" + park_key[:24]
+        checkpoint_name = f"step_{step_count}_mid_batch_{park_key[:12]}"
+        found_tool_ids = {
+            str(item.get("tool_call_id") or "")
+            for item in messages
+            if isinstance(item, dict)
+            and item.get("role") == "tool"
+            and str(item.get("tool_call_id") or "")
+            and not str(item.get("content") or "").startswith("[Parked for PI input")
+            and not str(item.get("content") or "").startswith("[Not executed:")
+        }
+        executed_tool_ids = [
+            str(tc.id)
+            for tc in response.tool_calls[: max(0, context.park_tool_index)]
+            if str(tc.id) in found_tool_ids
+        ]
+        runtime_identity = {
+            "runtime_revision": getattr(
+                getattr(self, "sandbox", None), "runtime_revision", None
+            ),
+            "run_kind": str(getattr(context, "executor_run_kind", "") or ""),
+            "run_scope_id": str(
+                getattr(context, "executor_run_scope_id", "") or ""
+            ),
+            "settlement_scope_id": str(
+                getattr(context, "executor_settlement_scope_id", "") or ""
+            ),
+            "step_count": int(step_count or 0),
+        }
+        plan = getattr(state, "current_plan", None)
+        binding = {
+            "park_id": park_id,
+            "park_key": park_key,
+            "dispatch_id": dispatch_id,
+            "plan_id": str(getattr(plan, "id", "") or ""),
+            "plan_version": str(getattr(plan, "id", "") or ""),
+            "round_number": int(state.current_round or 0),
+            "lineage_id": str(
+                getattr(state, "restore_branch_id", None) or "main"
+            ),
+            "stage": str(context.planning_stage or ""),
+            "question_digest": question_digest,
+            "tool_call_id": str(context.park_tool_call_id or ""),
+            "executed_tool_ids": executed_tool_ids,
+            "runtime_identity": runtime_identity,
+        }
+        try:
+            await _save_executor_checkpoint(
+                checkpoint_name,
+                save_sandbox=False,
+                mid_batch_binding=binding,
+                mandatory_runtime_pair=True,
+            )
+            runtime_identity = dict(
+                binding.get("runtime_identity") or runtime_identity
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "The paired mid-batch executor checkpoint could not be saved; "
+                "no PI question was published."
+            ) from exc
+        context.mid_batch_park_id = park_id
+        context.mid_batch_checkpoint_name = checkpoint_name
+        context.mid_batch_executed_tool_ids = executed_tool_ids
+        captured_mandate = getattr(context, "mandate_snapshot", None)
+        context.pending_mid_batch_escalation = {
+            **pending,
+            "mandate_snapshot": (
+                captured_mandate.model_dump(mode="json")
+                if hasattr(captured_mandate, "model_dump") else None
+            ),
+            "park_id": park_id,
+            "park_key": park_key,
+            "question_digest": question_digest,
+            "checkpoint_name": checkpoint_name,
+            "dispatch_id": dispatch_id,
+            "plan_id": str(getattr(plan, "id", "") or ""),
+            "plan_version": str(getattr(plan, "id", "") or ""),
+            "round_number": int(state.current_round or 0),
+            "lineage_id": str(
+                getattr(state, "restore_branch_id", None) or "main"
+            ),
+            "stage": str(context.planning_stage or ""),
+            "tool_call_id": str(context.park_tool_call_id or ""),
+            "executed_tool_ids": executed_tool_ids,
+            "runtime_identity": runtime_identity,
+            "runtime_pair_acknowledged": bool(
+                binding.get("runtime_pair_acknowledged")
+            ),
+        }
+        return LoopExit.MID_BATCH_PARK
     # === SUPERVISOR monitoring (every step) ===
     if _supervisor_callback and analysis_log:
         try:
@@ -993,6 +1154,8 @@ async def prepare_loop_context(
     supplementary_request_id: Optional[str] = None,
     supervisor_handoff_callback: Optional[Callable] = None,
     dispatch_id: Optional[str] = None,
+    mid_batch_resume: Optional[Dict[str, Any]] = None,
+    captured_mandate: Any = None,
 ) -> Dict[str, Any]:
     """
     Run analysis with autonomous technical steps, PI consultation, and step-level checkpointing.
@@ -1536,6 +1699,8 @@ async def prepare_loop_context(
         budget_exhausted: bool = False,
         extra_messages: list | None = None,
         completed: bool = False,
+        mid_batch_binding: dict | None = None,
+        mandatory_runtime_pair: bool = False,
     ) -> None:
         """Persist the executor transcript independently of planning history.
 
@@ -1545,6 +1710,11 @@ async def prepare_loop_context(
         call is still outstanding and has to pair that call with a result or
         the restore rebuilds the transcript from nothing.
         """
+        if mandatory_runtime_pair:
+            await save_mandatory_runtime_pair(
+                getattr(self, "sandbox", None), state, mid_batch_binding,
+            )
+            save_sandbox = False
         checkpoint_data = executor_checkpoint.build_checkpoint_payload(
             step_name=step_name,
             state=state,
@@ -1592,6 +1762,7 @@ async def prepare_loop_context(
             annotation_retry_required=loop_context.annotation_retry_required,
             annotation_retry_attempts=loop_context.annotation_retry_attempts,
             annotation_failure_reason=loop_context.annotation_failure_reason,
+            mid_batch_binding=mid_batch_binding,
         )
         checkpoint_data["completed"] = bool(completed)
         await checkpoint_mgr.save(checkpoint_data)
@@ -1684,6 +1855,7 @@ async def prepare_loop_context(
         handoff_attempt_id=_new_handoff_attempt_id(),
         dispatch_id=str(dispatch_id or "") or None,
         defer_handoff_to_dispatch=bool(dispatch_id),
+        mandate_snapshot=captured_mandate,
     )
 
     if loop_context.pending_dispatch.get("status") == "pending_dispatch":
@@ -1730,7 +1902,184 @@ async def prepare_loop_context(
                     e,
                 )
 
+    if mid_batch_resume:
+        resume = dict(mid_batch_resume)
+        binding = dict((checkpoint or {}).get("mid_batch_binding") or {})
+        park_id = str(resume.get("park_id") or "")
+        expected_checkpoint = str(resume.get("checkpoint_name") or "")
+        answer_digest = str(resume.get("answer_digest") or "")
+        actual_checkpoint = str((checkpoint or {}).get("step_name") or "")
+        answer_checkpoint_ahead = bool(
+            checkpoint_valid
+            and binding.get("answer_digest")
+            and str(binding.get("answer_digest")) == answer_digest
+            and str(binding.get("park_id") or "") == park_id
+        )
+        if not checkpoint_valid or not binding:
+            raise RuntimeError(
+                "The mid-batch park has no compatible paired executor "
+                "checkpoint; the answer was not applied and no work resumed."
+            )
+        if actual_checkpoint != expected_checkpoint and not answer_checkpoint_ahead:
+            raise RuntimeError(
+                "The mid-batch park checkpoint identity does not match the "
+                "exact answered park; no newest-checkpoint heuristic is used."
+            )
+        if str(binding.get("park_id") or "") != park_id:
+            raise RuntimeError("The mid-batch checkpoint belongs to another park")
+        if binding.get("runtime_pair_acknowledged") is not True:
+            raise RuntimeError(
+                "The mid-batch checkpoint has no acknowledged runtime/transcript "
+                "pair; no answer was applied."
+            )
+        plan = getattr(state, "current_plan", None)
+        expected_identity = {
+            "dispatch_id": str(resume.get("dispatch_id") or ""),
+            "plan_id": str(getattr(plan, "id", "") or ""),
+            "round_number": int(state.current_round or 0),
+            "lineage_id": str(getattr(state, "restore_branch_id", None) or "main"),
+            "question_digest": str(resume.get("question_digest") or ""),
+        }
+        for key, value in expected_identity.items():
+            if str(binding.get(key) or "") != str(value):
+                raise RuntimeError(
+                    f"The mid-batch checkpoint {key} does not match the "
+                    "current park/session; no work resumed."
+                )
+        runtime_identity = dict(binding.get("runtime_identity") or {})
+        if (
+            runtime_identity.get("runtime_revision") is not None
+            and getattr(getattr(self, "sandbox", None), "runtime_revision", None)
+            is not None
+            and str(runtime_identity.get("runtime_revision"))
+            != str(getattr(self.sandbox, "runtime_revision"))
+        ):
+            raise RuntimeError(
+                "The mid-batch checkpoint runtime generation is incompatible; "
+                "the answer was not applied."
+            )
+        tool_call_id = str(
+            resume.get("tool_call_id") or binding.get("tool_call_id") or ""
+        )
+        answer_text = str(resume.get("answer_guidance") or "")
+        replaced = False
+        for message in messages:
+            if (
+                isinstance(message, dict)
+                and message.get("role") == "tool"
+                and str(message.get("tool_call_id") or "") == tool_call_id
+            ):
+                existing_content = str(message.get("content") or "")
+                if (
+                    existing_content.startswith("PI Response:")
+                    and answer_digest
+                    and binding.get("answer_digest") == answer_digest
+                ):
+                    replaced = True
+                    break
+                message["content"] = (
+                    f"PI Response: {answer_text}\n"
+                    f"PI consultation receipt: midbatch_{park_id}"
+                )
+                replaced = True
+                break
+        if not replaced:
+            raise RuntimeError(
+                "The mid-batch checkpoint has no consult placeholder for the "
+                "exact tool call; no answer was injected."
+            )
+        exact_consult_step = next(
+            (
+                step for step in reversed(analysis_log)
+                if str(getattr(step, "step_type", "") or "") == "consult_pi"
+                and str(getattr(step, "tool_call_id", "") or "")
+                == tool_call_id
+            ),
+            None,
+        )
+        if exact_consult_step is None:
+            raise RuntimeError(
+                "The mid-batch checkpoint has no exact consult audit step for "
+                "the parked tool call; no answer was applied."
+            )
+        exact_consult_step.pi_response = answer_text[:2000]
+        answer_action = dict(resume.get("answer_action") or {})
+        if str(answer_action.get("action") or "") == "request_plan_revision":
+            context.plan_revision_needed = True
+            context.plan_revision_context = {
+                "origin": "mid_batch_pi_answer",
+                "park_id": park_id,
+                "dispatch_id": str(resume.get("dispatch_id") or ""),
+                "tool_call_id": tool_call_id,
+                "requested_change": str(
+                    answer_action.get("requested_change") or ""
+                )[:4000],
+            }
+        answer_checkpoint_name = (
+            f"{expected_checkpoint}_answer_{answer_digest[:8]}"
+        )
+        binding_with_answer = {
+            **binding,
+            "answer_digest": answer_digest,
+            "answer_applied": True,
+            "answer_checkpoint_name": answer_checkpoint_name,
+        }
+        await _save_executor_checkpoint(
+            answer_checkpoint_name,
+            save_sandbox=False,
+            mid_batch_binding=binding_with_answer,
+            mandatory_runtime_pair=True,
+        )
+        from ...workflow.agent_nodes.mid_batch import (
+            persist_mid_batch_applied, persist_mid_batch_consumed,
+        )
+
+        await persist_mid_batch_applied(
+            self,
+            state,
+            park_id=park_id,
+            answer_digest=answer_digest,
+            answer_checkpoint_name=answer_checkpoint_name,
+        )
+        await persist_mid_batch_consumed(
+            self,
+            state,
+            park_id=park_id,
+            answer_digest=answer_digest,
+        )
+
     return loop_context
+
+
+async def save_mandatory_runtime_pair(
+    sandbox: Any, state: Any, binding: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Require an acknowledged runtime generation before a park/answer cursor."""
+    if sandbox is None:
+        raise RuntimeError("A mandatory mid-batch runtime/transcript pair has no sandbox")
+    try:
+        saved_runtime = await sandbox.save_session()
+    except Exception as exc:
+        raise RuntimeError(
+            "The mandatory mid-batch runtime save failed; no PI question or "
+            "answer cursor was advanced."
+        ) from exc
+    if saved_runtime is not True:
+        raise RuntimeError(
+            "The mandatory mid-batch runtime save was not acknowledged"
+        )
+    persistence = sandbox.sync_runtime_persistence_state(state)
+    if str((persistence or {}).get("status") or "") == "failed":
+        raise RuntimeError(
+            "The mandatory mid-batch runtime generation was not committed"
+        )
+    if binding is not None:
+        runtime_revision = getattr(sandbox, "runtime_revision", None)
+        binding["runtime_pair_acknowledged"] = True
+        binding["runtime_revision"] = runtime_revision
+        runtime_identity = dict(binding.get("runtime_identity") or {})
+        runtime_identity["runtime_revision"] = runtime_revision
+        binding["runtime_identity"] = runtime_identity
 
 
 async def run_turn_loop(context) -> Dict[str, Any]:
@@ -1742,6 +2091,10 @@ async def run_turn_loop(context) -> Dict[str, Any]:
         context.step_count < context.max_steps
         and not context.completed
     ):
+        if getattr(context, "plan_revision_needed", False):
+            # An answered mid-batch request for a material plan revision is a
+            # semantic boundary; no model turn or additional budget is spent.
+            return await finalize_run(context)
         # Wait outside the turn lock so pause() can acquire it and persist the
         # quiescent runtime. Recheck after acquisition to close the race where
         # pause is requested between this wait and the lock hand-off.
@@ -1752,6 +2105,27 @@ async def run_turn_loop(context) -> Dict[str, Any]:
                 continue
             context.agent._pause_turn_active = True
             try:
+                from ...services.run_budget import check_run_budget
+                from ...services.lineage_visibility import current_lineage_id
+
+                budget_issues = check_run_budget(
+                    context.analysis_state,
+                    mandate=(
+                        getattr(context, "mandate_snapshot", None)
+                        or getattr(
+                            context.analysis_state, "research_mandate", None,
+                        )
+                    ),
+                    admission_identity=(
+                        current_lineage_id(context.analysis_state),
+                        int(context.analysis_state.current_round or 0),
+                    ),
+                    new_direction=False,
+                )
+                if budget_issues:
+                    return await budget_exhausted_result(
+                        context, budget_issues,
+                    )
                 turn_start = await start_turn(context)
                 if turn_start.exit is LoopExit.TERMINAL:
                     return await finalize_run(context)
@@ -1762,6 +2136,8 @@ async def run_turn_loop(context) -> Dict[str, Any]:
 
                 effects = await process_response(context, response, agent_reasoning)
                 loop_exit = await finish_turn(context, effects)
+                if loop_exit is LoopExit.MID_BATCH_PARK:
+                    return await mid_batch_park_result(context)
                 if loop_exit is not LoopExit.CONTINUE:
                     return await finalize_run(context)
                 if context.completed or context.step_count >= context.max_steps:

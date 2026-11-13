@@ -185,18 +185,34 @@ class IntegrationMixin:
         await self._send_state_sync(
             analysis_state, "gate_protocol_ready", persist=False,
         )
-        while row.status == "open" and not analysis_state.round_loop.user_summary_requested:
-            event = getattr(self, "_batch_review_event", None)
-            if event is None:
-                break
-            try:
-                await asyncio.wait_for(event.wait(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
-            event.clear()
-            answer = getattr(self, "_batch_review_answer", None)
-            if isinstance(answer, dict) and str(answer.get("escalation_id") or "") == row.id:
-                self._batch_review_answer = None
+        from ..services.run_budget import (
+            park as budget_park, resume as budget_resume,
+        )
+
+        budget_park(analysis_state, "escalation", str(row.id))
+        budget_park(
+            analysis_state, "native_gate",
+            f"integration_readiness:{context.get('instance_id')}",
+        )
+        try:
+            while row.status == "open" and not analysis_state.round_loop.user_summary_requested:
+                event = getattr(self, "_batch_review_event", None)
+                if event is None:
+                    break
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                event.clear()
+                answer = getattr(self, "_batch_review_answer", None)
+                if isinstance(answer, dict) and str(answer.get("escalation_id") or "") == row.id:
+                    self._batch_review_answer = None
+        finally:
+            budget_resume(analysis_state, "escalation", str(row.id))
+            budget_resume(
+                analysis_state, "native_gate",
+                f"integration_readiness:{context.get('instance_id')}",
+            )
         if analysis_state.round_loop.user_summary_requested or row.status == "withdrawn":
             record_resolution(row, "consumed", row.result_summary or {})
             return "stop"
@@ -214,6 +230,142 @@ class IntegrationMixin:
             return "integrate_available"
         return "stop"
 
+    async def _ask_integration_conclusion_readiness(
+        self, state, analysis_state, result, readiness,
+    ) -> str:
+        """User authority for a cap/no-candidate integration with incomplete readiness."""
+        import asyncio
+        import uuid
+
+        from ..models.schemas import TaskStatus
+        from ..models.schema_parts.escalations import EscalationRequest
+        from ..models.schema_parts.gate_decisions import (
+            EscalationOption, EscalationQuestion,
+        )
+        from ..services.escalations import (
+            enqueue_escalation, record_resolution,
+        )
+        from ..services.gate_decisions import effective_gate_mandate
+
+        mandate = effective_gate_mandate(analysis_state, "integration")
+        instance_id = "integration_conclusion_" + uuid.uuid4().hex[:16]
+        missing = list(readiness.missing or [])
+        row = EscalationRequest(
+            id=uuid.uuid4().hex,
+            context="gate",
+            gate="integration",
+            gate_instance_id=instance_id,
+            round_number=analysis_state.current_round,
+            stage="integration",
+            question=EscalationQuestion(
+                text=(
+                    "The integration cap or no-candidate path would finalize the "
+                    "report, but conclusion readiness is incomplete. Choose how "
+                    "to proceed."
+                ),
+                options=[
+                    EscalationOption(
+                        label="Finalize with the readiness limitations disclosed",
+                        description=(
+                            "Uses the user's authority to finalize the stored "
+                            "report and records every missing item; readiness is "
+                            "never marked true."
+                        ),
+                        action={"action": "finalize_with_limitations"},
+                    ),
+                    EscalationOption(
+                        label="Stop and report stored results",
+                        description=(
+                            "Stops without inventing a completed integration "
+                            "result or narrowing the missing scope."
+                        ),
+                        action={"action": "stop_integration"},
+                    ),
+                ],
+                recommended=None,
+                why_asking=(
+                    "Conclusion readiness missing: "
+                    + "; ".join(missing[:20])
+                    + f" [fingerprint={readiness.fingerprint}; "
+                    f"targets={', '.join(readiness.target_claim_ids[:20])}]"
+                )[:2000],
+                impact_if_wrong=(
+                    "Finalizing accepts a disclosed limitation; stopping retains "
+                    "stored work without a new scientific conclusion."
+                ),
+            ),
+            hard_trigger="conclusion_not_ready",
+            category="hard",
+            mode=mandate.autonomy,
+            mandate_version=int(mandate.version),
+            mandate_snapshot=mandate.model_copy(deep=True),
+            result_summary={
+                "subcontext": "integration_conclusion_readiness",
+                "phase": "published",
+                "missing": missing,
+                "target_claim_ids": list(readiness.target_claim_ids),
+                "fingerprint": str(readiness.fingerprint),
+                "trigger_code": "conclusion_not_ready",
+                "trigger_detail": "; ".join(missing[:20])[:1800],
+                "round_number": int(analysis_state.current_round or 0),
+                "lineage_id": str(readiness.lineage_id or "main"),
+                "result_identity": str(
+                    getattr(result, "result_identity_key", "") or ""
+                ),
+            },
+        )
+        enqueue_escalation(analysis_state, row)
+        self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+        await self._send_state_sync(
+            analysis_state, "integration_conclusion_readiness",
+            raise_on_save_error=True,
+        )
+        from ..services.run_budget import (
+            park as budget_park, resume as budget_resume,
+        )
+
+        budget_park(analysis_state, "escalation", str(row.id))
+        budget_park(
+            analysis_state, "native_gate",
+            f"integration_conclusion:{instance_id}",
+        )
+        try:
+            while row.status == "open" and not analysis_state.round_loop.user_summary_requested:
+                event = getattr(self, "_batch_review_event", None)
+                if event is None:
+                    break
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                event.clear()
+                answer = getattr(self, "_batch_review_answer", None)
+                if isinstance(answer, dict) and str(
+                    answer.get("escalation_id") or ""
+                ) == row.id:
+                    self._batch_review_answer = None
+        finally:
+            budget_resume(analysis_state, "escalation", str(row.id))
+            budget_resume(
+                analysis_state, "native_gate",
+                f"integration_conclusion:{instance_id}",
+            )
+        if (
+            analysis_state.round_loop.user_summary_requested
+            or row.status == "withdrawn"
+        ):
+            record_resolution(row, "consumed", row.result_summary or {})
+            return "stop"
+        action = str((row.answer or {}).get("action") or "")
+        if action not in {"finalize_with_limitations", "stop_integration"}:
+            action = "stop_integration"
+        record_resolution(
+            row, "consumed",
+            {**(row.result_summary or {}), "action": action, "applied": True},
+        )
+        self._set_status(analysis_state, TaskStatus.RUNNING)
+        return action
+
     @with_retry("integration_synthesis")
     async def _integration_synthesis(self, state: WorkflowState) -> WorkflowState:
         """Integration round: cross-direction synthesis + new-direction gate.
@@ -228,6 +380,58 @@ class IntegrationMixin:
         """
         analysis_state = state["analysis_state"]
         session_id = self.session_id
+        from ..services.run_budget import check_run_budget
+        from ..services.run_budget_gate import build_run_budget_row, run_budget_row
+        from ..services.lineage_visibility import current_lineage_id
+        from ..services.execution_cycles import budget_scope
+
+        pending_budget = run_budget_row(analysis_state)
+        if pending_budget is not None:
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "_resume_loop_target": "run_budget_gate",
+                "should_continue": True,
+            }
+        lineage = current_lineage_id(analysis_state)
+        integration_issues = check_run_budget(
+            analysis_state,
+            mandate=analysis_state.research_mandate,
+            admission_identity=(
+                lineage, int(analysis_state.current_round or 0),
+            ),
+            new_direction=False,
+        )
+        if integration_issues:
+            from ..services.escalations import enqueue_escalation
+
+            row = build_run_budget_row(
+                analysis_state,
+                issues=integration_issues,
+                admission_identity=(
+                    lineage, int(analysis_state.current_round or 0),
+                ),
+                resume_target="integration_synthesis",
+                plan_id=str(
+                    getattr(analysis_state.current_plan, "id", "") or ""
+                ),
+                budget_scope=budget_scope(analysis_state),
+                stage=str(
+                    getattr(analysis_state.current_plan, "stage", "") or "full"
+                ),
+            )
+            enqueue_escalation(analysis_state, row)
+            self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+            await self._send_state_sync(
+                analysis_state, "run_budget_gate",
+                raise_on_save_error=True,
+            )
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "_resume_loop_target": "run_budget_gate",
+                "should_continue": True,
+            }
         logger.info(f"[{session_id}] Integration round (cycle {analysis_state.integration_cycle + 1})")
         await self._send_message("status", "PI is integrating results across all research directions...", AgentType.PI)
 
@@ -499,6 +703,32 @@ class IntegrationMixin:
                 if claim_visible_for_state(claim, analysis_state)
             },
         )
+        try:
+            from ..services.conclusion_readiness import (
+                assess_conclusion_readiness,
+            )
+            integration_result.conclusion_readiness = (
+                assess_conclusion_readiness(
+                    analysis_state,
+                    integration_result,
+                    direction_sources=directions_with_results,
+                )
+            )
+        except Exception as exc:
+            from ..services.conclusion_readiness import (
+                assessment_unavailable_readiness,
+            )
+
+            integration_result.conclusion_readiness = (
+                assessment_unavailable_readiness(
+                    analysis_state, integration_result, exc,
+                )
+            )
+            logger.warning(
+                "Integration conclusion readiness assessment failed; the "
+                "result is withheld as not ready",
+                exc_info=True,
+            )
         if integration_claim_error:
             integration_result.evidence_notes = list(
                 integration_result.evidence_notes or []
@@ -597,6 +827,46 @@ class IntegrationMixin:
         # the actual terminal phase before either branch returns.
         analysis_state.analysis_phase = AnalysisPhase.INTEGRATION
         if cap_reached or not scored_candidates:
+            readiness = integration_result.conclusion_readiness
+            if readiness is None:
+                from ..models.schema_parts.review import ConclusionReadiness
+
+                readiness = ConclusionReadiness(
+                    checked_round=int(integration_result.round_number or 0),
+                    lineage_id=str(
+                        integration_result.lineage_id or "main"
+                    ),
+                    stage=str(
+                        getattr(analysis_state.current_plan, "stage", "") or ""
+                    ),
+                    scope="integration",
+                    ready=False,
+                    missing=["conclusion_readiness_assessment_unavailable"],
+                )
+                integration_result.conclusion_readiness = readiness
+            if not readiness.ready:
+                decision = await self._ask_integration_conclusion_readiness(
+                    state, analysis_state, integration_result, readiness,
+                )
+                if decision == "stop":
+                    analysis_state.final_report_requested = True
+                    analysis_state.integration_gate_candidates = []
+                    analysis_state.integration_gate_literature_evidence = []
+                    return {
+                        **state,
+                        "analysis_state": analysis_state,
+                        "integration_next": "stop",
+                        "should_continue": False,
+                    }
+                notes = list(integration_result.evidence_notes or [])
+                limitation = (
+                    "Conclusion readiness was incomplete at the integration "
+                    "cap/no-candidate path; the user explicitly finalized with "
+                    "limitations: " + "; ".join(readiness.missing[:20])
+                )
+                if limitation not in notes:
+                    notes.append(limitation[:4000])
+                    integration_result.evidence_notes = notes
             if cap_reached:
                 reason = "Reached the integration analysis limit; proceeding to the final report."
             elif candidate_failure:
@@ -678,4 +948,6 @@ class IntegrationMixin:
         return {**state, "analysis_state": analysis_state, "integration_next": "gate"}
 
     def _after_integration(self, state: WorkflowState) -> str:
+        if state.get("_resume_loop_target") == "run_budget_gate":
+            return "budget_gate"
         return "gate" if state.get("integration_next") == "gate" else "stop"

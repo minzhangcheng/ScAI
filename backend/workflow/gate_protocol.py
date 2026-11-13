@@ -98,9 +98,133 @@ async def call_gate_model(
                     gate_context=context,
                 )
             if gate == "direction":
-                return await pi.select_best_directions(
+                decision = await pi.select_best_directions(
                     state, gate_context=context,
                 )
+                if decision is not None and decision.outcome == "decide":
+                    from backend.models.schema_parts.gate_decisions import (
+                        EscalationOption, GateDecision,
+                    )
+                    from backend.services.independent_review import (
+                        ledger_summary, review_decision, review_is_agreement,
+                        review_metadata, review_question,
+                    )
+
+                    mandate = context.get("mandate")
+                    report = getattr(state, "exploration_report", None)
+                    candidates = list(
+                        getattr(report, "research_direction_candidates", None)
+                        or []
+                    )
+                    baseline = {
+                        "action": dict(getattr(decision, "action", None) or {}),
+                        "claim_ids": list(
+                            getattr(decision, "claim_ids", None) or []
+                        ),
+                        "rationale": str(
+                            getattr(decision, "rationale", "") or ""
+                        ),
+                    }
+                    decision_action = dict(
+                        getattr(decision, "action", None) or {}
+                    )
+                    review = await review_decision(
+                        workflow,
+                        state,
+                        kind="direction",
+                        proposal=baseline,
+                        rationale=str(
+                            getattr(decision, "rationale", "") or ""
+                        ),
+                        gate="direction",
+                        gate_instance_id=context.get("instance_id"),
+                        round_number=int(
+                            context.get("round_number", state.current_round) or 0
+                        ),
+                        stage=str(context.get("stage") or ""),
+                        mandate=mandate,
+                        source_record_ids=list(
+                            getattr(decision, "claim_ids", None) or []
+                        ),
+                        ledger_summary=ledger_summary(state),
+                        extra={
+                            # Preserve every candidate considered by the
+                            # decision. The reviewer service fails closed if
+                            # the complete structural payload cannot fit.
+                            "direction_candidates": candidates,
+                            "selected_directions": list(
+                                decision_action.get("selections") or []
+                            ),
+                            "rejected_directions": list(
+                                decision_action.get("rejected_directions") or []
+                            ),
+                        },
+                        owner_cursor={
+                            "candidates": candidates,
+                            "ledger": ledger_summary(state),
+                            "decision_action": decision_action,
+                            "question_revision": context.get("question_revision"),
+                        },
+                    )
+                    if review is None:
+                        return decision
+                    if review_is_agreement(review):
+                        return decision.model_copy(update=review_metadata(review))
+                    proposal_action = dict(decision_action)
+                    options = [
+                        EscalationOption(
+                            label="Accept the co-PI direction proposal",
+                            description=(
+                                "Select the same directions the co-PI proposed."
+                            ),
+                            action=proposal_action,
+                        ),
+                        EscalationOption(
+                            label="Select no new directions",
+                            description=(
+                                "Close direction selection without starting a "
+                                "new direction; existing results are retained."
+                            ),
+                            action={"action": "select", "selections": []},
+                        ),
+                        EscalationOption(
+                            label="Request a supplementary direction check",
+                            description=(
+                                "Ask for a bounded supplementary check before "
+                                "selecting directions."
+                            ),
+                            action={
+                                "action": "supplementary",
+                                "request_text": (
+                                    "Recheck the direction candidates and the "
+                                    "reviewer's issues before selecting."
+                                ),
+                            },
+                        ),
+                    ]
+                    return GateDecision(
+                        gate="direction",
+                        outcome="escalate",
+                        rationale=(
+                            "Independent review did not agree; the user decides."
+                        ),
+                        proposed_category=decision.proposed_category,
+                        **review_metadata(review),
+                        question=review_question(
+                            text=(
+                                "The independent reviewer did not agree with the "
+                                "co-PI's direction decision. How should direction "
+                                "selection proceed?"
+                            ),
+                            options=options,
+                            record=review,
+                            impact=(
+                                "Accepting starts the proposed direction work; "
+                                "selecting none may end direction discovery."
+                            ),
+                        ),
+                    )
+                return decision
             if gate == "integration":
                 report = (
                     state.integration_reports[-1]
@@ -160,6 +284,12 @@ def escalation_for_decision(
             recommendation=decision.action or None,
         )
         if row is not None:
+            if getattr(decision, "independent_review_id", None):
+                row.result_summary = {
+                    **(row.result_summary or {}),
+                    "independent_review_id": decision.independent_review_id,
+                    "reviewer_verdict": decision.reviewer_verdict,
+                }
             return row
     recommendation = (
         decision.action if decision is not None and decision.outcome == "decide"
@@ -182,6 +312,52 @@ def escalation_for_decision(
         why = (
             f"{hard_trigger.get('detail', '')} {why}"
         ).strip()
+    trigger_code = str((hard_trigger or {}).get("code") or "")
+    host_options = None
+    if gate == "round_acceptance" and trigger_code in {
+        "conclusion_not_ready", "core_claim_contradiction",
+    }:
+        host_options = [
+            {
+                "label": "Continue with the disclosed limitation",
+                "description": (
+                    "Records the user's authority to continue while the "
+                    "readiness/contradiction disclosure remains unresolved. "
+                    "The claim/result content is not rewritten."
+                ),
+                "action": {"action": "continue", "has_input": False},
+            },
+            {
+                "label": "Request supplementary analysis",
+                "description": (
+                    "Spend one bounded supplementary request before the next "
+                    "round, without changing claim status here."
+                ),
+                "action": {
+                    "action": "supplementary",
+                    "request_text": (
+                        "Address the disclosed conclusion-readiness or core-claim "
+                        "contradiction before the next direction round."
+                    ),
+                },
+            },
+            {
+                "label": "Stop and report stored results",
+                "description": (
+                    "Retains the unresolved disclosure in the stored report."
+                ),
+                "action": {"action": "stop"},
+            },
+        ]
+        question_text = (
+            "The round cannot be accepted autonomously because "
+            + (
+                "its conclusion readiness is incomplete."
+                if trigger_code == "conclusion_not_ready"
+                else "a core claim has an attributed contradiction."
+            )
+            + " How should the round gate proceed?"
+        )
     return build_safe_escalation(
         state, gate,
         reason=reason or "gate_policy",
@@ -194,7 +370,29 @@ def escalation_for_decision(
         ),
         why_asking=why,
         question_text=question_text,
+        options=host_options,
     )
+
+
+def attach_trigger_context(state: AnalysisState, row, trigger) -> None:
+    if row is None or not trigger:
+        return
+    row.result_summary = {
+        **(row.result_summary or {}),
+        "trigger_code": str(trigger.get("code") or ""),
+        "trigger_detail": str(trigger.get("detail") or "")[:1800],
+        "trigger_details": list(trigger.get("all_details") or [])[:40],
+    }
+    if str(trigger.get("code") or "") == "core_claim_contradiction":
+        from backend.services.ledger_triggers import attach_trigger_escalation
+        from backend.services.lineage_visibility import current_lineage_id
+
+        attach_trigger_escalation(
+            state,
+            str(getattr(row, "id", "") or ""),
+            round_number=int(getattr(row, "round_number", 0) or 0),
+            lineage_id=current_lineage_id(state),
+        )
 
 
 async def publish_gate_question(

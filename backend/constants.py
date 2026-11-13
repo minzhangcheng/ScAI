@@ -5,7 +5,7 @@ action enums, and LLM failure intervention constants.
 """
 from enum import Enum
 
-VERSION = "0.65.6"
+VERSION = "0.65.7"
 
 
 # ── Authoritative graph node registry — single source of truth ─────
@@ -16,6 +16,7 @@ WORKFLOW_GRAPH_NODES: frozenset[str] = frozenset({
     "biochemistry_analysis", "literature_research", "pi_synthesis",
     "wait_for_user_input", "check_convergence", "generate_final_report",
     "generate_graphic_abstract", "generate_detailed_report", "integration_synthesis",
+    "run_budget_gate", "mid_batch_park",
 })
 
 # ── Node → Agent mapping ───────────────────────────────────────────
@@ -29,6 +30,9 @@ NODE_TO_AGENT: dict[str, str] = {
     "pi_synthesis": "pi",
     "user_review_gate": "pi",
     "integration_synthesis": "pi",
+    # Host-owned wait/routing nodes with no independent agent work.
+    "run_budget_gate": "pi",
+    "mid_batch_park": "pi",
 }
 
 # ── Node → WorkflowState result key mapping ─────────────────────────
@@ -49,6 +53,8 @@ RESULT_KEYLESS_NODES: frozenset[str] = frozenset({
     "pi_synthesis",
     "user_review_gate",
     "integration_synthesis",
+    "run_budget_gate",
+    "mid_batch_park",
 })
 
 # Drift guard — fires at import time if the two maps go out of sync.

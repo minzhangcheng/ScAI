@@ -12,6 +12,7 @@ from backend.models.schemas import (
     CohortAuthorization,
     GateKind,
     RedLine,
+    RunBudget,
 )
 
 
@@ -91,6 +92,7 @@ class StartRequest(BaseModel):
     session_name: Optional[str] = None
     round_wait_seconds: int = Field(ge=-1, le=3600, default=DEFAULT_ROUND_WAIT_SECONDS)
     agent_settings: Optional[AgentSettingsSnapshotRequest] = None
+    independent_reviewer_enabled: bool = False
 
 
 class AgentServerConfigRequest(BaseModel):
@@ -216,6 +218,22 @@ class SpeciesInputRequest(BaseModel):
     input: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 
 
+class IndependentReviewerRequest(BaseModel):
+    enabled: bool = False
+
+
+class RunBudgetUpdate(BaseModel):
+    """Strict user-supplied limits; booleans and nonintegers are rejected."""
+
+    max_additional_cycles: int = Field(default=3, ge=0, strict=True)
+    max_direction_rounds: Optional[int] = Field(
+        default=None, gt=0, strict=True,
+    )
+    max_wall_clock_minutes: Optional[int] = Field(
+        default=None, gt=0, strict=True,
+    )
+
+
 class MandateUpdateRequest(BaseModel):
     objective: str = Field(min_length=1, max_length=4000)
     constraints: List[str] = Field(default_factory=list, max_length=20)
@@ -224,6 +242,9 @@ class MandateUpdateRequest(BaseModel):
     autonomy: Literal["legacy", "manual", "tiered"] = "legacy"
     soft_escalation_timeout_seconds: int = Field(default=-1, ge=-1)
     cohort_authorization: Optional[CohortAuthorization] = None
+    # Omitted preserves the existing budget; explicit null clears optional
+    # direction/time limits while preserving cycle configuration.
+    budget: Optional[RunBudgetUpdate] = None
 
 
 class EscalationAnswerRequest(BaseModel):

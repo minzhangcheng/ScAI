@@ -73,6 +73,32 @@ def build_restore_entry_plan(
             preserve_round_on_initialize=False,
         )
 
+    from .agent_nodes.mid_batch import pending_mid_batch_park
+
+    pending_park = pending_mid_batch_park(analysis_state)
+    if (
+        pending_park is not None
+        and pending_park.status in {"pending", "answering", "answered"}
+    ):
+        return RestoreEntryPlan(
+            intent="graph_node",
+            target_node="mid_batch_park",
+            workflow_state=copy.deepcopy(
+                getattr(analysis_state, "restore_resume_workflow_state", None) or {}
+            ),
+        )
+
+    from ..services.run_budget_gate import run_budget_row
+
+    if run_budget_row(analysis_state) is not None:
+        return RestoreEntryPlan(
+            intent="graph_node",
+            target_node="run_budget_gate",
+            workflow_state=copy.deepcopy(
+                getattr(analysis_state, "restore_resume_workflow_state", None) or {}
+            ),
+        )
+
     # explicit_start from lifecycle POST /run on idle-restored sessions
     if start_intent == "explicit_start":
         return RestoreEntryPlan(

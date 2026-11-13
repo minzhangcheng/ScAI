@@ -22,7 +22,8 @@ def seal_imported_loop_state(state: Any) -> None:
             raise LoopSealError(f"duplicate imported dispatch id: {dispatch_id}")
         dispatch_ids.add(dispatch_id)
         if str(getattr(record, "state", "")) not in {
-            "dispatched", "executing", "completed", "failed", "cancelled",
+            "dispatched", "executing", "parked", "completed", "failed",
+            "cancelled",
         }:
             raise LoopSealError(
                 f"dispatch {dispatch_id} has an unsupported state"
@@ -86,6 +87,18 @@ def mark_loop_runtime_unavailable(state: Any) -> bool:
     changed = False
     loop = state.round_loop
     for record in loop.additional_execution_dispatches:
+        if str(record.state or "") == "parked":
+            record.state = "failed"
+            record.result_status = "outcome_uncertain"
+            record.outcome_uncertain = True
+            record.finished_at = record.finished_at or __import__(
+                "datetime"
+            ).datetime.now(__import__("datetime").timezone.utc).isoformat()
+            record.continuation_note = (
+                "Imported results-only with an unfinished mid-batch park; the "
+                "checkpoint/runtime cannot be replayed."
+            )
+            changed = True
         if (
             str(record.state or "") in {"dispatched", "executing"}
             and record.runtime_resume_available is not False
@@ -99,6 +112,28 @@ def mark_loop_runtime_unavailable(state: Any) -> bool:
         if record.run_scope_id is not None:
             record.run_scope_id = None
             changed = True
+    for park in getattr(loop, "mid_batch_parks", None) or []:
+        if park.status in {"pending", "answering", "answered"}:
+            park.status = "uncertain"
+            changed = True
+    if getattr(loop, "pending_mid_batch_park_id", None):
+        loop.pending_mid_batch_park_id = None
+        changed = True
+    from backend.services.run_budget import reconcile_usage_on_load
+
+    before_usage = None
+    usage = getattr(state, "budget_usage", None)
+    if usage is not None:
+        before_usage = (
+            float(usage.accumulated_active_seconds or 0.0),
+            dict(usage.parked_reasons or {}),
+        )
+    reconcile_usage_on_load(state, has_open_user_wait=True)
+    if usage is not None and before_usage != (
+        float(usage.accumulated_active_seconds or 0.0),
+        dict(usage.parked_reasons or {}),
+    ):
+        changed = True
     if (
         loop.pending_execution_review is not None
         and loop.pending_execution_review.runtime_resume_available is not False

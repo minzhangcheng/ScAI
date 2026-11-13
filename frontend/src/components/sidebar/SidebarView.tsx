@@ -33,9 +33,12 @@ export function SidebarView({
     language, loadSession, loadingSessions, openSessionBrowser, progressInfo, reportGenerated, roundWaitSeconds, savedSessions,
     sessionListError, sessionName, setCurrentSession, setEditingSession, setInstruction, setProgressInfo,
     setRoundWaitSeconds, setSessionName, setShowNewSession, setShowSessionBrowser,
-    showNewSession, showSessionBrowser, t, updateRoundWait, updateSessionInfo,
+    independentReviewerEnabled, setIndependentReviewerEnabled,
+    showNewSession, showSessionBrowser, t, updateRoundWait, updateIndependentReviewer,
+    updateSessionInfo,
   } = controller
   const [showMandate, setShowMandate] = useState(false)
+  const [reviewerUpdating, setReviewerUpdating] = useState(false)
   if (!isOpen) return null
 
   return (
@@ -121,6 +124,8 @@ export function SidebarView({
         setInstruction={setInstruction}
         roundWaitSeconds={roundWaitSeconds}
         setRoundWaitSeconds={setRoundWaitSeconds}
+        independentReviewerEnabled={independentReviewerEnabled}
+        setIndependentReviewerEnabled={setIndependentReviewerEnabled}
         onCancel={() => setShowNewSession(false)}
         onCreate={handleCreateSession}
         t={t}
@@ -174,6 +179,25 @@ export function SidebarView({
                       ))}
                     </select>
                   </div>
+                  <label className="flex items-start gap-2 text-xs text-surface-600 dark:text-surface-300">
+                    <input
+                      type="checkbox"
+                      checked={independentReviewerEnabled}
+                      disabled={reviewerUpdating}
+                      onChange={(e) => {
+                        setReviewerUpdating(true)
+                        updateIndependentReviewer(e.target.checked).catch(err => {
+                          console.error('Failed to update independent reviewer', err)
+                        }).finally(() => setReviewerUpdating(false))
+                      }}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      {language === 'zh'
+                        ? '独立 Supervisor 审查（前瞻生效）'
+                        : 'Independent Supervisor review (prospective)'}
+                    </span>
+                  </label>
                   <button
                     onClick={() => setShowMandate(true)}
                     className="w-full text-left text-xs text-accent-600 hover:underline"

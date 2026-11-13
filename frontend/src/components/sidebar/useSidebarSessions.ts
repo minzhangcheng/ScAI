@@ -15,8 +15,8 @@ function syncTabToSessionStatus(session: { status: string }) {
 }
 
 export function useSidebarSessions() {
-  const { currentSession, setCurrentSession, clearMessages, language, roundWaitSeconds, setRoundWaitSeconds, reportGenerated, setOpenSessionBrowserCallback, authUser, _hydrated } = useAppStore()
-  const { createSession, loadSession, listSessions, deleteSession, updateSessionInfo, updateRoundWait } = useSession()
+  const { currentSession, setCurrentSession, clearMessages, language, roundWaitSeconds, setRoundWaitSeconds, independentReviewerEnabled, setIndependentReviewerEnabled, reportGenerated, setOpenSessionBrowserCallback, authUser, _hydrated } = useAppStore()
+  const { createSession, loadSession, listSessions, deleteSession, updateSessionInfo, updateRoundWait, updateIndependentReviewer } = useSession()
   const isReadOnly = authUser?.status === 'readonly'
   const { t } = useTranslation(language)
   const [showNewSession, setShowNewSession] = useState(false)
@@ -284,14 +284,16 @@ export function useSidebarSessions() {
 
 
   return {
-    currentSession, setCurrentSession, language, roundWaitSeconds, setRoundWaitSeconds, reportGenerated,
+    currentSession, setCurrentSession, language, roundWaitSeconds, setRoundWaitSeconds,
+    independentReviewerEnabled, setIndependentReviewerEnabled,
+    reportGenerated,
     authUser, isReadOnly, t, openSessionBrowser, showNewSession, setShowNewSession, showSessionBrowser,
     setShowSessionBrowser, savedSessions, loadingSessions, formKey, instruction,
     setInstruction, sessionName, setSessionName, editingSession, setEditingSession,
     exporting, importing, progressInfo, setProgressInfo, fileInputRef, sessionListError,
     fetchSessions, handleLoadSession, handleDeleteSavedSession, handleCreateSession,
     handleClearSession, handleRefreshSession, handleExport, handleImport, loadSession, updateSessionInfo,
-    updateRoundWait,
+    updateRoundWait, updateIndependentReviewer,
   }
 }
 

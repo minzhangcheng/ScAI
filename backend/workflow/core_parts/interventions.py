@@ -136,6 +136,13 @@ async def _drive_hitl_gate(
         setattr(analysis_state, info_attr, payload)
         self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
         await self._send_state_sync(analysis_state, enter_change)
+        from backend.services.run_budget import park as budget_park
+
+        wait_kind = (
+            "species_input" if info_attr == "species_input_info"
+            else "llm_intervention"
+        )
+        budget_park(analysis_state, wait_kind, f"{node_name}:{gen}")
 
     try:
         action = self._llm_failure_actions.pop(node_name, None)
@@ -180,6 +187,13 @@ async def _drive_hitl_gate(
         setattr(analysis_state, info_attr, None)
         raise
     finally:
+        from backend.services.run_budget import resume as budget_resume
+
+        wait_kind = (
+            "species_input" if info_attr == "species_input_info"
+            else "llm_intervention"
+        )
+        budget_resume(analysis_state, wait_kind, f"{node_name}:{gen}")
         self._llm_failure_events.pop(node_name, None)
 
     if action == LlmFailureAction.RETRY.value:
@@ -382,6 +396,14 @@ def signal_continue(self):
 def signal_resume(self):
     """Release the cooperative pause gate so blocked nodes/agent loops can proceed."""
     self._pause_transition_event.clear()
+    state = getattr(self, "_current_analysis_state", None)
+    if state is not None:
+        from backend.services.run_budget import resume as budget_resume
+
+        budget_resume(
+            state, "pause",
+            str(getattr(state, "lifecycle_generation", 0) or 0),
+        )
     self._pause_event.set()
 
 def get_snapshot_workflow_state(self) -> dict[str, Any]:
