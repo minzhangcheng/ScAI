@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.8` — Repairs co-PI workflow budget accounting and recovery handoffs.
+
 - `0.65.7` — Adds independent review, readiness checks, and run budgets to
   orchestration.
 

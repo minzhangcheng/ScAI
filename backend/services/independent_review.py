@@ -540,11 +540,14 @@ def settled_review_stale_reason(
     from backend.models.schemas import TaskStatus
     from backend.services.gate_decisions import gate_context
 
+    # Pause only blocks application; it must not poison a settled agreement.
+    # validate_review_for_application rejects at apply time while paused, and
+    # the same exact record remains reusable after resume.
     if getattr(state, "status", None) in {
-        TaskStatus.PAUSED, TaskStatus.STOPPED, TaskStatus.COMPLETED,
+        TaskStatus.STOPPED, TaskStatus.COMPLETED,
         TaskStatus.FAILED, TaskStatus.GENERATING_REPORT,
     }:
-        return "The session reached a paused/terminal/report state before application."
+        return "The session reached a terminal/report state before application."
     if bool(getattr(getattr(state, "round_loop", None), "user_summary_requested", False)):
         return "The user stopped the session before the review result was applied."
     if record.gate is not None:
@@ -913,6 +916,15 @@ async def validate_review_for_application(
         and str(record.gate_instance_id or "") != str(gate_instance_id)
     ):
         raise ReviewerBusy("The reviewed gate instance was replaced")
+    from backend.models.schemas import TaskStatus
+
+    if getattr(current, "status", None) == TaskStatus.PAUSED:
+        # Temporary block only: the settled agreement stays exact and
+        # reusable, and no provider call is repeated after resume.
+        raise ReviewerBusy(
+            "The session is paused; the settled independent review will be "
+            "reused after resume."
+        )
     reason = settled_review_stale_reason(current, record)
     if reason:
         raise ReviewerBusy(reason)

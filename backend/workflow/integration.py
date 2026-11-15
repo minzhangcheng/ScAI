@@ -26,6 +26,279 @@ from .helpers import WorkflowSupersededError, WorkflowTerminatedError
 logger = logging.getLogger(__name__)
 
 
+def _require_integration_owner(
+    workflow, analysis_state, what: str, *, allow_terminal: bool = False,
+) -> None:
+    """Reject a graph copy whose canonical session owner was replaced.
+
+    Matching lifecycle/branch/round identity does not authorize overwriting a
+    replacement cache object. Pause on the same owner is handled by the wait.
+    """
+    from backend.state import sessions
+
+    if getattr(workflow, "_restore_superseded", False) is True:
+        raise WorkflowSupersededError(f"{what} workflow was replaced")
+    current = sessions.get(str(analysis_state.id))
+    if current is not None and current is not analysis_state:
+        if (
+            current.round_loop.user_summary_requested
+            or current.status == TaskStatus.STOPPED
+        ):
+            raise WorkflowTerminatedError(
+                f"The current session stopped {what}"
+            )
+        raise WorkflowSupersededError(
+            f"The current session replaced {what}"
+        )
+    if not allow_terminal and analysis_state.status in {
+        TaskStatus.STOPPED,
+        TaskStatus.GENERATING_REPORT,
+        TaskStatus.COMPLETED,
+        TaskStatus.FAILED,
+    }:
+        raise WorkflowSupersededError(f"{what} is no longer running")
+
+
+async def _commit_integration_question(
+    workflow, analysis_state, row, *, summary, running: bool = False,
+    allow_terminal: bool = False, input_action: str = "", missing=(),
+) -> None:
+    """Consume one integration question durably before routing on it."""
+    from ..services.escalations import record_resolution
+    from ..services.state_transaction import StateTransaction
+
+    _require_integration_owner(
+        workflow, analysis_state, "integration question",
+        allow_terminal=allow_terminal,
+    )
+    transaction = StateTransaction(analysis_state)
+    try:
+        if input_action == "stop_integration":
+            from ..services.execution_cycles import record_user_summary_request
+
+            record_user_summary_request(analysis_state, reason="User stopped at integration input readiness.")
+        elif input_action == "integrate_available":
+            sandbox = dict(analysis_state.sandbox_state or {})
+            sandbox["integration_scope_waivers"] = sorted(set(sandbox.get("integration_scope_waivers", []) or []) | set(missing))
+            analysis_state.sandbox_state = sandbox
+        if input_action:
+            from ..services.gate_decisions import mark_gate_protocol_ready
+
+            mark_gate_protocol_ready(analysis_state, "integration", ready=False)
+            summary = {**summary, "applied": True}
+        if running:
+            workflow._set_status(analysis_state, TaskStatus.RUNNING)
+        record_resolution(row, "consumed", summary)
+        await workflow._send_state_sync(
+            analysis_state, "integration_gate_consumed",
+            raise_on_save_error=True,
+        )
+    except BaseException:
+        transaction.rollback()
+        raise
+
+
+async def _wait_for_integration_answer(
+    workflow, analysis_state, row, *, what: str,
+) -> str:
+    """Wait for an explicit answer, preserving Pause, Stop and queue ownership."""
+    from ..services.escalations import promote_next_queued_escalation
+    from ..services.state_transaction import StateTransaction
+
+    while True:
+        if analysis_state.round_loop.user_summary_requested:
+            return "stopped"
+        _require_integration_owner(workflow, analysis_state, what)
+        pause_event = getattr(workflow, "_pause_event", None)
+        if analysis_state.status == TaskStatus.PAUSED or (
+            pause_event is not None and not pause_event.is_set()
+        ):
+            await asyncio.sleep(0.05)
+            continue
+        if row.status == "withdrawn":
+            return "stopped"
+        if row.status == "answered" and row.answer:
+            return "answered"
+        if row.status not in {"queued", "open"}:
+            raise WorkflowSupersededError("Integration has no valid user answer")
+        if row.status == "queued":
+            transaction = StateTransaction(analysis_state)
+            promoted = promote_next_queued_escalation(analysis_state)
+            if promoted is not None:
+                try:
+                    await workflow._send_state_sync(
+                        analysis_state, "gate_protocol_ready", raise_on_save_error=True,
+                    )
+                except BaseException:
+                    transaction.rollback()
+                    raise
+            else:
+                await asyncio.sleep(0.05)
+            continue
+        event = getattr(workflow, "_batch_review_event", None)
+        if event is None:
+            raise WorkflowSupersededError("Integration question has no live answer owner")
+        try:
+            await asyncio.wait_for(event.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            continue
+        event.clear()
+        answer = getattr(workflow, "_batch_review_answer", None)
+        if isinstance(answer, dict) and str(answer.get("escalation_id") or "") == str(row.id):
+            workflow._batch_review_answer = None
+
+
+async def _apply_integration_conclusion_action(
+    workflow, analysis_state, row, result, readiness, action: str,
+) -> None:
+    """Apply the user's exact conclusion choice and consume it durably."""
+    from ..services.conclusion_readiness import (
+        record_user_limitation_acceptance,
+    )
+    from ..services.escalations import record_resolution
+    from ..services.state_transaction import StateTransaction
+
+    _require_integration_owner(
+        workflow, analysis_state, "integration conclusion readiness",
+    )
+    if analysis_state.round_loop.user_summary_requested:
+        raise WorkflowTerminatedError(
+            "The user stopped the integration conclusion"
+        )
+    transaction = StateTransaction(analysis_state)
+    try:
+        if action == "finalize_with_limitations":
+            limitation = (
+                "Conclusion readiness was incomplete at the integration "
+                "cap/no-candidate path; the user explicitly finalized with "
+                "limitations: "
+                + "; ".join(list(readiness.missing or [])[:20])
+            )[:4000]
+            notes = list(getattr(result, "evidence_notes", None) or [])
+            if limitation not in notes:
+                notes.append(limitation)
+                result.evidence_notes = notes
+            # The answer route records this for live answers; recording it
+            # here too gives a cold answered row the same provenance.
+            record_user_limitation_acceptance(
+                analysis_state,
+                trigger_code="conclusion_not_ready",
+                trigger_detail=str(
+                    (row.result_summary or {}).get("trigger_detail") or ""
+                ),
+                round_number=int(row.round_number or 0),
+                lineage_id=str(
+                    (row.result_summary or {}).get("lineage_id") or "main"
+                ),
+            )
+        record_resolution(
+            row, "consumed",
+            {
+                **(row.result_summary or {}),
+                "action": action,
+                "applied": True,
+            },
+        )
+        analysis_state.final_report_requested = True
+        analysis_state.integration_gate_candidates = []
+        analysis_state.integration_gate_literature_evidence = []
+        workflow._set_status(analysis_state, TaskStatus.RUNNING)
+        await workflow._send_state_sync(
+            analysis_state, "integration_conclusion_readiness_consumed",
+            raise_on_save_error=True,
+        )
+    except BaseException:
+        transaction.rollback()
+        raise
+
+
+async def _finish_integration_conclusion(
+    workflow, analysis_state, row, result, readiness,
+) -> str:
+    """Park for the exact conclusion answer and apply it when present."""
+    from ..services.run_budget import (
+        park as budget_park, resume as budget_resume,
+    )
+
+    budget_park(analysis_state, "escalation", str(row.id))
+    budget_park(
+        analysis_state, "native_gate",
+        f"integration_conclusion:{row.gate_instance_id}",
+    )
+    try:
+        outcome = await _wait_for_integration_answer(
+            workflow, analysis_state, row,
+            what="integration conclusion readiness",
+        )
+    finally:
+        budget_resume(analysis_state, "escalation", str(row.id))
+        budget_resume(
+            analysis_state, "native_gate",
+            f"integration_conclusion:{row.gate_instance_id}",
+        )
+    if outcome == "stopped":
+        # A Stop leaves no actionable question behind: withdraw it before the
+        # consumption save so no client can answer it after the stop.
+        if row.status in {"open", "queued"}:
+            row.status = "withdrawn"
+        await _commit_integration_question(
+            workflow, analysis_state, row,
+            summary=row.result_summary or {},
+            allow_terminal=True,
+        )
+        return "stopped"
+    if analysis_state.round_loop.user_summary_requested:
+        # Stop may have arrived after the answer was stored.
+        if row.status in {"open", "queued"}:
+            row.status = "withdrawn"
+        await _commit_integration_question(
+            workflow, analysis_state, row,
+            summary=row.result_summary or {},
+            allow_terminal=True,
+        )
+        return "stopped"
+    action = str((row.answer or {}).get("action") or "")
+    if action not in {"finalize_with_limitations", "stop_integration"}:
+        raise WorkflowSupersededError("The integration conclusion answer is invalid")
+    await _apply_integration_conclusion_action(
+        workflow, analysis_state, row, result, readiness, action,
+    )
+    return action
+
+
+async def _resume_integration_conclusion(
+    workflow, state, analysis_state, row, result, readiness,
+):
+    """Finish a persisted conclusion gate without repeating synthesis."""
+    _require_integration_owner(
+        workflow, analysis_state, "integration conclusion readiness",
+    )
+    if (
+        row.status in {"open", "queued"}
+        and not analysis_state.round_loop.user_summary_requested
+    ):
+        # Re-expose the exact durable question. The state sync force-saves and
+        # acknowledges a host question before it becomes actionable.
+        await workflow._send_state_sync(
+            analysis_state, "integration_conclusion_readiness",
+            raise_on_save_error=True,
+        )
+    if row.resolution_phase != "consumed":
+        await _finish_integration_conclusion(workflow, analysis_state, row, result, readiness)
+    analysis_state.final_report_requested = True
+    analysis_state.integration_gate_candidates = []
+    analysis_state.integration_gate_literature_evidence = []
+    return {
+        **state,
+        "analysis_state": analysis_state,
+        # Consume any one-shot resume target that opened this node; the durable
+        # conclusion gate owns this transition.
+        "_resume_loop_target": None,
+        "integration_next": "stop",
+        "should_continue": False,
+    }
+
+
 class IntegrationMixin:
     """integration_synthesis node + _after_integration routing decision."""
 
@@ -52,7 +325,6 @@ class IntegrationMixin:
         self, state, analysis_state, readiness, directions_with_results,
     ) -> str:
         """Park missing integration inputs at the existing gate protocol."""
-        import asyncio
         import uuid
 
         from ..models.schemas import TaskStatus
@@ -60,9 +332,7 @@ class IntegrationMixin:
         from ..models.schema_parts.gate_decisions import (
             EscalationOption, EscalationQuestion,
         )
-        from ..services.escalations import (
-            enqueue_escalation, record_resolution,
-        )
+        from ..services.escalations import enqueue_escalation
         from ..services.gate_decisions import (
             begin_gate_context, bind_gate_mandate, effective_gate_mandate,
             gate_context, mark_gate_protocol_ready,
@@ -120,14 +390,15 @@ class IntegrationMixin:
                 and item.gate_instance_id == context.get("instance_id")
                 and (item.result_summary or {}).get("subcontext")
                 == "integration_readiness"
-                and item.status in {"open", "queued"}
+                and item.status in {"open", "queued", "answered"}
                 and item.resolution_phase != "consumed"
             ),
             None,
         )
-        if row is not None and str(
-            (row.result_summary or {}).get("input_fingerprint") or ""
-        ) != str(readiness.fingerprint):
+        if row is not None and (
+            str((row.result_summary or {}).get("input_fingerprint") or "") != str(readiness.fingerprint)
+            and (row.answer or {}).get("action") != "stop_integration"
+        ):
             # The input scope changed while parked. Retire the stale question;
             # a new durable question revision is required for the new facts.
             row.status = "withdrawn"
@@ -195,35 +466,32 @@ class IntegrationMixin:
             f"integration_readiness:{context.get('instance_id')}",
         )
         try:
-            while row.status == "open" and not analysis_state.round_loop.user_summary_requested:
-                event = getattr(self, "_batch_review_event", None)
-                if event is None:
-                    break
-                try:
-                    await asyncio.wait_for(event.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    continue
-                event.clear()
-                answer = getattr(self, "_batch_review_answer", None)
-                if isinstance(answer, dict) and str(answer.get("escalation_id") or "") == row.id:
-                    self._batch_review_answer = None
+            outcome = await _wait_for_integration_answer(
+                self, analysis_state, row, what="integration readiness",
+            )
         finally:
             budget_resume(analysis_state, "escalation", str(row.id))
             budget_resume(
                 analysis_state, "native_gate",
                 f"integration_readiness:{context.get('instance_id')}",
             )
-        if analysis_state.round_loop.user_summary_requested or row.status == "withdrawn":
-            record_resolution(row, "consumed", row.result_summary or {})
+        if outcome == "stopped":
+            if row.status in {"open", "queued"}:
+                row.status = "withdrawn"
+            await _commit_integration_question(
+                self, analysis_state, row, summary=row.result_summary or {},
+                allow_terminal=True,
+            )
             return "stop"
         action = str((row.answer or {}).get("action") or "")
         if action not in {
             "retry_integration_readiness", "integrate_available", "stop_integration",
         }:
-            action = "stop_integration"
-        record_resolution(row, "consumed", row.result_summary or {})
-        mark_gate_protocol_ready(analysis_state, "integration", ready=False)
-        self._set_status(analysis_state, TaskStatus.RUNNING)
+            raise WorkflowSupersededError("The integration readiness answer is invalid")
+        await _commit_integration_question(
+            self, analysis_state, row, summary=row.result_summary or {},
+            running=True, input_action=action, missing=readiness.missing,
+        )
         if action == "retry_integration_readiness":
             return "retry"
         if action == "integrate_available":
@@ -234,7 +502,6 @@ class IntegrationMixin:
         self, state, analysis_state, result, readiness,
     ) -> str:
         """User authority for a cap/no-candidate integration with incomplete readiness."""
-        import asyncio
         import uuid
 
         from ..models.schemas import TaskStatus
@@ -242,9 +509,7 @@ class IntegrationMixin:
         from ..models.schema_parts.gate_decisions import (
             EscalationOption, EscalationQuestion,
         )
-        from ..services.escalations import (
-            enqueue_escalation, record_resolution,
-        )
+        from ..services.escalations import enqueue_escalation
         from ..services.gate_decisions import effective_gate_mandate
 
         mandate = effective_gate_mandate(analysis_state, "integration")
@@ -320,51 +585,9 @@ class IntegrationMixin:
             analysis_state, "integration_conclusion_readiness",
             raise_on_save_error=True,
         )
-        from ..services.run_budget import (
-            park as budget_park, resume as budget_resume,
+        return await _finish_integration_conclusion(
+            self, analysis_state, row, result, readiness,
         )
-
-        budget_park(analysis_state, "escalation", str(row.id))
-        budget_park(
-            analysis_state, "native_gate",
-            f"integration_conclusion:{instance_id}",
-        )
-        try:
-            while row.status == "open" and not analysis_state.round_loop.user_summary_requested:
-                event = getattr(self, "_batch_review_event", None)
-                if event is None:
-                    break
-                try:
-                    await asyncio.wait_for(event.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    continue
-                event.clear()
-                answer = getattr(self, "_batch_review_answer", None)
-                if isinstance(answer, dict) and str(
-                    answer.get("escalation_id") or ""
-                ) == row.id:
-                    self._batch_review_answer = None
-        finally:
-            budget_resume(analysis_state, "escalation", str(row.id))
-            budget_resume(
-                analysis_state, "native_gate",
-                f"integration_conclusion:{instance_id}",
-            )
-        if (
-            analysis_state.round_loop.user_summary_requested
-            or row.status == "withdrawn"
-        ):
-            record_resolution(row, "consumed", row.result_summary or {})
-            return "stop"
-        action = str((row.answer or {}).get("action") or "")
-        if action not in {"finalize_with_limitations", "stop_integration"}:
-            action = "stop_integration"
-        record_resolution(
-            row, "consumed",
-            {**(row.result_summary or {}), "action": action, "applied": True},
-        )
-        self._set_status(analysis_state, TaskStatus.RUNNING)
-        return action
 
     @with_retry("integration_synthesis")
     async def _integration_synthesis(self, state: WorkflowState) -> WorkflowState:
@@ -378,8 +601,25 @@ class IntegrationMixin:
         data has not changed. This is by design — the cycle cap
         (max_integration_cycles) prevents infinite repetition.
         """
+        from .gate_recovery import bind_cold_gate_state
+
+        state = bind_cold_gate_state(self, state, "integration_synthesis")
         analysis_state = state["analysis_state"]
         session_id = self.session_id
+        if analysis_state.round_loop.user_summary_requested:
+            _require_integration_owner(self, analysis_state, "integration stop", allow_terminal=True)
+            return {**state, "_resume_loop_target": None, "integration_next": "stop", "should_continue": False}
+        # Cold/restart recovery of an unfinished conclusion gate happens before
+        # any budget check or model call. The committed integration result,
+        # claims, counters, report and the exact question already exist; only
+        # the user's answer and its durable consumption remain.
+        from .gate_recovery import pending_integration_conclusion_owner
+
+        conclusion_owner = pending_integration_conclusion_owner(analysis_state)
+        if conclusion_owner is not None:
+            return await _resume_integration_conclusion(
+                self, state, analysis_state, *conclusion_owner,
+            )
         from ..services.run_budget import check_run_budget
         from ..services.run_budget_gate import build_run_budget_row, run_budget_row
         from ..services.lineage_visibility import current_lineage_id
@@ -587,20 +827,11 @@ class IntegrationMixin:
         except Exception as exc:
             integration_claim_error = f"{type(exc).__name__}: {exc}"[:1000]
 
-        from backend.state import sessions
-        current_state = sessions.get(str(analysis_state.id))
-        if getattr(self, "_restore_superseded", False) is True:
-            raise WorkflowSupersededError("Integration workflow was replaced")
-        if current_state is not None and current_state is not analysis_state:
-            if current_state.round_loop.user_summary_requested or current_state.status == TaskStatus.STOPPED:
-                raise WorkflowTerminatedError("The current session stopped integration")
-            if (
-                current_state.lifecycle_generation != analysis_state.lifecycle_generation
-                or current_state.restore_branch_id != analysis_state.restore_branch_id
-                or current_state.current_round != analysis_state.current_round
-                or not current_state.pending_integration
-            ):
-                raise WorkflowSupersededError("The current session replaced integration")
+        # Matching generation/branch/round does not authorize overwriting a
+        # replacement cache object with a late proposal.
+        _require_integration_owner(
+            self, analysis_state, "integration after claim proposal",
+        )
         if analysis_state.round_loop.user_summary_requested:
             raise WorkflowTerminatedError("Integration stopped after claim proposal")
         if analysis_state.status in {
@@ -829,26 +1060,19 @@ class IntegrationMixin:
         if cap_reached or not scored_candidates:
             readiness = integration_result.conclusion_readiness
             if readiness is None:
-                from ..models.schema_parts.review import ConclusionReadiness
+                from ..services.conclusion_readiness import assessment_unavailable_readiness
 
-                readiness = ConclusionReadiness(
-                    checked_round=int(integration_result.round_number or 0),
-                    lineage_id=str(
-                        integration_result.lineage_id or "main"
-                    ),
-                    stage=str(
-                        getattr(analysis_state.current_plan, "stage", "") or ""
-                    ),
-                    scope="integration",
-                    ready=False,
-                    missing=["conclusion_readiness_assessment_unavailable"],
+                readiness = assessment_unavailable_readiness(
+                    analysis_state, integration_result,
+                    RuntimeError("conclusion_readiness_assessment_unavailable"),
                 )
                 integration_result.conclusion_readiness = readiness
             if not readiness.ready:
                 decision = await self._ask_integration_conclusion_readiness(
                     state, analysis_state, integration_result, readiness,
                 )
-                if decision == "stop":
+                if decision != "finalize_with_limitations":
+                    # Stop reports stored work without accepting limitations.
                     analysis_state.final_report_requested = True
                     analysis_state.integration_gate_candidates = []
                     analysis_state.integration_gate_literature_evidence = []
@@ -858,15 +1082,6 @@ class IntegrationMixin:
                         "integration_next": "stop",
                         "should_continue": False,
                     }
-                notes = list(integration_result.evidence_notes or [])
-                limitation = (
-                    "Conclusion readiness was incomplete at the integration "
-                    "cap/no-candidate path; the user explicitly finalized with "
-                    "limitations: " + "; ".join(readiness.missing[:20])
-                )
-                if limitation not in notes:
-                    notes.append(limitation[:4000])
-                    integration_result.evidence_notes = notes
             if cap_reached:
                 reason = "Reached the integration analysis limit; proceeding to the final report."
             elif candidate_failure:

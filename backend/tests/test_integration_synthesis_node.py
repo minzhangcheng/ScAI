@@ -211,6 +211,7 @@ def test_integration_with_candidates_opens_gate():
 
 def test_integration_cap_short_circuits_even_with_candidates():
     h = _Harness([{"direction": "NEW"}])
+    h.state_callback = _explicit_conclusion_stop
     s = _state_with_batch(); s.integration_cycle = 2; s.max_integration_cycles = 3
     out = asyncio.run(h._integration_synthesis({"analysis_state": s}))
     assert out["integration_next"] == "stop"
@@ -243,6 +244,7 @@ def test_integration_synthesis_generates_report_stop_path():
     """Verify _integration_synthesis generates integration report HTML and
     sets integration_report_html_path (empty-candidate stop path)."""
     h = _Harness([])
+    h.state_callback = _explicit_conclusion_stop
     s = _state_with_batch()
     with patch("backend.services.report.generate_integration_report_html",
                return_value="/tmp/test/integration_report.html") as mock_gen:
@@ -250,3 +252,14 @@ def test_integration_synthesis_generates_report_stop_path():
     assert out["integration_next"] == "stop"
     mock_gen.assert_called_once()
     assert s.integration_report_html_path == "/tmp/test/integration_report.html"
+
+
+async def _explicit_conclusion_stop(state, *, force=False):
+    """These stop-path tests supply a user answer; silence is not a decision."""
+    for row in state.escalations:
+        if row.status == "open" and (row.result_summary or {}).get("subcontext") == "integration_conclusion_readiness":
+            row.status = "answered"
+            row.answered_by = "user"
+            row.answer = {"action": "stop_integration"}
+            row.resolution_phase = "received"
+    return True

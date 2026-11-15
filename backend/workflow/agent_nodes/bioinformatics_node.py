@@ -132,6 +132,8 @@ async def run_bioinformatics_analysis(self, state):
     ctx = await prepare_bioinformatics_instruction(
         self, state, started["_continue"]
     )
+    # Budget and mid-batch exits use the same state as the prepared execution.
+    analysis_state = ctx["analysis_state"]
     result = await execute_bioinformatics_analysis(self, ctx)
     if ctx.get("run_budget_gate"):
         return {

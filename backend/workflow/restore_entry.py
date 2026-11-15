@@ -99,6 +99,11 @@ def build_restore_entry_plan(
             ),
         )
 
+    from .gate_recovery import pending_integration_conclusion_owner
+
+    if pending_integration_conclusion_owner(analysis_state) is not None:
+        return RestoreEntryPlan(intent="graph_node", target_node="integration_synthesis")
+
     # explicit_start from lifecycle POST /run on idle-restored sessions
     if start_intent == "explicit_start":
         return RestoreEntryPlan(
