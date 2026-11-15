@@ -19,11 +19,32 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
     captured_row = run_budget_row(analysis_state)
     row = captured_row
 
+    async def _publish_ready_question() -> None:
+        """Durably save, acknowledge and expose one open host question."""
+        from backend.services.escalations import acknowledge_host_questions
+        from .text_plan_batch import persist_review_state
+
+        transaction = StateTransaction(analysis_state)
+        try:
+            self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+            if not await persist_review_state(self, analysis_state):
+                raise RuntimeError("The run-budget question could not be saved; no new work was started.")
+        except BaseException:
+            transaction.rollback()
+            raise
+        acknowledge_host_questions(analysis_state)
+        send_sync = getattr(self, "_send_state_sync", None)
+        if callable(send_sync):
+            await send_sync(
+                analysis_state, "gate_protocol_ready", persist=False,
+            )
+
     async def _wait() -> None:
         from backend.services.run_budget import (
             park as budget_park, resume as budget_resume,
         )
 
+        published = False
         if row is not None and row.status in {"queued", "open"}:
             budget_park(analysis_state, "escalation", str(row.id))
             budget_park(
@@ -31,7 +52,7 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                 f"run_budget:{row.gate_instance_id}",
             )
         try:
-            while row is not None and row.status in {"queued", "open"}:
+            while row is not None:
                 from backend.state import sessions
 
                 owner = sessions.get(str(analysis_state.id))
@@ -42,6 +63,14 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                     )
                 if analysis_state.round_loop.user_summary_requested:
                     return
+                pause_event = getattr(self, "_pause_event", None)
+                if analysis_state.status == TaskStatus.PAUSED or (
+                    pause_event is not None and not pause_event.is_set()
+                ):
+                    await asyncio.sleep(0.05)
+                    continue
+                if row.status not in {"queued", "open"}:
+                    return
                 if row.status == "queued":
                     from backend.services.escalations import (
                         promote_next_queued_escalation,
@@ -49,31 +78,14 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
 
                     promoted = promote_next_queued_escalation(analysis_state)
                     if promoted is row:
-                        from .text_plan_batch import persist_review_state
-
-                        analysis_state.status = TaskStatus.WAITING_INPUT
-                        if not await persist_review_state(self, analysis_state):
-                            raise RuntimeError(
-                                "The promoted run-budget question could not be saved"
-                            )
-                        from backend.services.escalations import acknowledge_host_questions
-
-                        acknowledge_host_questions(analysis_state)
-                        send_sync = getattr(self, "_send_state_sync", None)
-                        if callable(send_sync):
-                            await send_sync(
-                                analysis_state, "gate_protocol_ready",
-                                persist=False,
-                            )
+                        await _publish_ready_question()
+                        published = True
                         continue
                     await asyncio.sleep(0.05)
                     continue
-                pause_event = getattr(self, "_pause_event", None)
-                if (
-                    pause_event is not None
-                    and not pause_event.is_set()
-                ):
-                    await pause_event.wait()
+                if not published:
+                    await _publish_ready_question()
+                    published = True
                     continue
                 event = getattr(self, "_batch_review_event", None)
                 if event is None:
@@ -228,10 +240,33 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
     action = dict(row.answer)
     transaction = StateTransaction(analysis_state)
     try:
-        if str(action.get("action") or "") == "extend_run_budget":
+        action_name = str(action.get("action") or "")
+        if action_name == "extend_run_budget":
             apply_run_budget_grant(analysis_state, row, action)
-        elif str(action.get("action") or "") == "accept_run_budget_limitations":
+        elif action_name == "accept_run_budget_limitations":
             accepted_limitations(analysis_state, row)
+        if action_name in {
+            "accept_run_budget_limitations", "stop_run_budget",
+        }:
+            # The user's terminal choice must also cancel the refused durable
+            # continuation. Otherwise a restart would re-dispatch or re-ask
+            # the work the user chose not to run. This uses the same user
+            # summary stop that ordinary Stop and mid-batch Stop record.
+            from backend.services.execution_cycles import (
+                record_user_summary_request,
+            )
+
+            record_user_summary_request(
+                analysis_state,
+                reason=(
+                    "User accepted the run-budget limitations before dispatch; "
+                    "the pending dispatch intent and review were cancelled."
+                    if action_name == "accept_run_budget_limitations"
+                    else "User stopped at the run-budget gate before dispatch; "
+                    "the pending dispatch intent and review were cancelled."
+                ),
+            )
+            target = "generate_final_report"
         record_resolution(
             row, "consumed",
             {
@@ -240,11 +275,6 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                 "applied": True,
             },
         )
-        if str(action.get("action") or "") in {
-            "accept_run_budget_limitations", "stop_run_budget",
-        }:
-            analysis_state.final_report_requested = True
-            target = "generate_final_report"
         self._set_status(analysis_state, TaskStatus.RUNNING)
         await self._send_state_sync(
             analysis_state, "run_budget_gate_consumed", raise_on_save_error=True,

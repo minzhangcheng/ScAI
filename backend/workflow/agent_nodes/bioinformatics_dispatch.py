@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 from backend.models.schema_parts.round_loop import PendingDispatchIntent
 from backend.models.plan_text import is_approved_text_plan
+from backend.models.schemas import AnalysisPhase
 from backend.services.execution_cycles import (
     DispatchAdmissionError,
     additional_cycles_remaining,
@@ -474,8 +475,21 @@ async def _bind_bioinformatics_dispatch_boundary(
         new_direction=False,
     )
     budget_config = getattr(intent.mandate_snapshot, "budget", None)
+    # Direction admission is recorded by the round initializer only for an
+    # innovation round, and applies only to an innovation plan. Exploration
+    # (round 1 stage 1) and same-round stage 2 dispatches are not direction
+    # rounds and must not be refused by max_direction_rounds.
+    direction_round_dispatch = (
+        getattr(analysis_state, "analysis_phase", None)
+        == AnalysisPhase.INNOVATION
+        and str(getattr(plan, "phase", "") or "")
+        == AnalysisPhase.INNOVATION.value
+        and str(getattr(intent, "plan_id", "") or "")
+        == str(getattr(plan, "id", "") or "")
+    )
     if (
-        budget_config is not None
+        direction_round_dispatch
+        and budget_config is not None
         and getattr(budget_config, "max_direction_rounds", None) is not None
         and not direction_identity_admitted(
             analysis_state, lineage, int(analysis_state.current_round or 0),

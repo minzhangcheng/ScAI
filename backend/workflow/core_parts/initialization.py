@@ -93,6 +93,14 @@ def _restore_entry(self, state: WorkflowState) -> WorkflowState:
     # Store the plan for the routing method.
     returned["_restore_entry_plan"] = plan.model_dump(mode="json")
 
+    self._cold_gate_owner_binding = None
+    if plan.intent == "graph_node" and plan.target_node in {
+        "run_budget_gate", "mid_batch_park", "integration_synthesis",
+    }:
+        from backend.workflow.gate_recovery import capture_cold_gate_owner
+
+        capture_cold_gate_owner(self, analysis_state, plan.target_node)
+
     return returned
 
 async def resume_restored_wait_state(self, analysis_state: AnalysisState) -> AnalysisState:

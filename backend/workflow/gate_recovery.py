@@ -8,6 +8,62 @@ from backend.services.gate_decisions import (
 from backend.services.state_transaction import StateTransaction
 
 
+def capture_cold_gate_owner(workflow, state, target):
+    from backend.state import sessions
+    from backend.workflow.helpers import WorkflowSupersededError
+
+    current = sessions.get(str(state.id))
+    if current is not None and current is not state:
+        raise WorkflowSupersededError("The cold gate owner changed before recovery")
+    binding = (target, state, current is state)
+    workflow._cold_gate_owner_binding = binding
+    return binding
+
+
+def bind_cold_gate_state(workflow, graph_state, node):
+    """Reconnect a checkpoint copy to the captured live owner exactly once."""
+    binding = getattr(workflow, "_cold_gate_owner_binding", None)
+    if binding is None or binding[0] != node:
+        return graph_state
+    from backend.state import sessions
+    from backend.workflow.helpers import WorkflowSupersededError
+
+    _, owner, was_cached = binding
+    current = sessions.get(str(owner.id))
+    if (current is not None and current is not owner) or (was_cached and current is None):
+        raise WorkflowSupersededError("The cold gate owner changed during recovery")
+    if getattr(workflow, "_restore_superseded", False) is True:
+        raise WorkflowSupersededError("The cold gate workflow was replaced")
+    workflow._cold_gate_owner_binding = None
+    workflow._consume_restore_routing_metadata(owner)
+    bound = {**graph_state, "analysis_state": owner}
+    workflow._current_analysis_state = owner
+    workflow._current_graph_state = bound
+    workflow._state = owner
+    return bound
+
+
+async def _resume_bound_graph_owner(workflow, state, seed, config, target):
+    """Keep the canonical owner across LangGraph checkpoint deserialization."""
+    from backend.workflow.core_parts.execution import _ainvoke_durably
+
+    binding = capture_cold_gate_owner(workflow, state, target)
+    seed["_restore_entry_plan"] = {"intent": "graph_node", "target_node": target}
+    transaction = StateTransaction(state)
+    try:
+        try:
+            workflow._consume_restore_routing_metadata(state)
+            await workflow.compiled_graph.aupdate_state(config, seed, as_node="restore_entry")
+        except BaseException:
+            transaction.rollback()
+            raise
+        final = await _ainvoke_durably(workflow.compiled_graph, None, config)
+        return final["analysis_state"]
+    finally:
+        if getattr(workflow, "_cold_gate_owner_binding", None) is binding:
+            workflow._cold_gate_owner_binding = None
+
+
 def pending_gate_supplementary(state, gate, context):
     """Find nonterminal requests by their durable audit's exact presentation."""
     ids = {record.id for record in state.gate_decision_records
@@ -55,6 +111,74 @@ def pending_integration_readiness_answer(state):
     return None
 
 
+def pending_integration_conclusion_owner(state):
+    """Return the exact saved conclusion gate owner, if it is still current.
+
+    The unfinished row, the committed integration result and its readiness
+    snapshot must agree on round, lineage, result identity and fingerprint.
+    A missing or replaced result is not recoverable: an answer must never be
+    applied to a result this session no longer retains.
+    """
+    from backend.services.lineage_visibility import current_lineage_id
+
+    lineage = current_lineage_id(state)
+    current_round = int(getattr(state, "current_round", 0) or 0)
+    for row in reversed(getattr(state, "escalations", None) or []):
+        summary = dict(row.result_summary or {})
+        if (
+            row.context != "gate"
+            or row.gate != "integration"
+            or summary.get("subcontext")
+            != "integration_conclusion_readiness"
+        ):
+            continue
+        unfinished = row.status in {"open", "queued"} or (
+            row.status in {"answered", "timed_out"}
+            and row.resolution_phase != "consumed"
+        )
+        committed_exit = (
+            row.status == "answered" and row.resolution_phase == "consumed"
+            and summary.get("applied") is True
+            and bool(state.final_report_requested)
+        )
+        if not unfinished and not committed_exit:
+            continue
+        if int(summary.get("round_number") or 0) != current_round:
+            continue
+        if str(summary.get("lineage_id") or "main") != lineage:
+            continue
+        identity = str(summary.get("result_identity") or "")
+        fingerprint = str(summary.get("fingerprint") or "")
+        if not identity or not fingerprint:
+            continue
+        result = next(
+            (
+                item
+                for item in reversed(getattr(state, "round_results", None) or [])
+                if str(getattr(item, "phase", "") or "") == "integration"
+                and int(getattr(item, "round_number", 0) or 0) == current_round
+                and str(getattr(item, "lineage_id", "main") or "main")
+                == lineage
+                and str(getattr(item, "result_identity_key", "") or "")
+                == identity
+            ),
+            None,
+        )
+        if result is None:
+            continue
+        readiness = getattr(result, "conclusion_readiness", None)
+        if (
+            readiness is None
+            or str(getattr(readiness, "scope", "") or "") != "integration"
+            or int(getattr(readiness, "checked_round", 0) or 0) != current_round
+            or bool(getattr(readiness, "ready", False))
+            or str(getattr(readiness, "fingerprint", "") or "") != fingerprint
+        ):
+            continue
+        return row, result, readiness
+    return None
+
+
 def pending_mid_batch_answer(state):
     from backend.workflow.agent_nodes.mid_batch import pending_mid_batch_park
 
@@ -77,6 +201,18 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
         return state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
     if pending_run_budget_answer(state) is not None:
         return state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
+    conclusion_owner = pending_integration_conclusion_owner(state)
+    if conclusion_owner is not None:
+        return (
+            state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
+            and (
+                conclusion_owner[0].resolution_phase != "consumed"
+                or not checkpoint
+                or not checkpoint.values
+                or not checkpoint.next
+                or "integration_synthesis" in checkpoint.next
+            )
+        )
     if pending_integration_readiness_answer(state) is not None:
         return (
             state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
@@ -167,56 +303,26 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
     if pending_mid is not None:
         if str(getattr(pending_mid, "status", "")) == "answered":
             _activate_answered_cold_wait(state)
-        seed["_restore_entry_plan"] = {
-            "intent": "graph_node", "target_node": "mid_batch_park",
-        }
-        transaction = StateTransaction(state)
-        try:
-            workflow._consume_restore_routing_metadata(state)
-            await workflow.compiled_graph.aupdate_state(
-                config, seed, as_node="restore_entry",
-            )
-        except BaseException:
-            transaction.rollback()
-            raise
-        final = await _ainvoke_durably(workflow.compiled_graph, None, config)
-        return final["analysis_state"]
+        return await _resume_bound_graph_owner(workflow, state, seed, config, "mid_batch_park")
     pending_budget = pending_run_budget_answer(state)
     if pending_budget is not None:
         if str(getattr(pending_budget, "status", "")) in {"answered", "timed_out"}:
             _activate_answered_cold_wait(state)
-        seed["_restore_entry_plan"] = {
-            "intent": "graph_node", "target_node": "run_budget_gate",
-        }
-        transaction = StateTransaction(state)
-        try:
-            workflow._consume_restore_routing_metadata(state)
-            await workflow.compiled_graph.aupdate_state(
-                config, seed, as_node="restore_entry",
-            )
-        except BaseException:
-            transaction.rollback()
-            raise
-        final = await _ainvoke_durably(workflow.compiled_graph, None, config)
-        return final["analysis_state"]
+        return await _resume_bound_graph_owner(workflow, state, seed, config, "run_budget_gate")
+    pending_conclusion = pending_integration_conclusion_owner(state)
+    if pending_conclusion is not None:
+        # The integration owner reuses the committed result/readiness snapshot
+        # and the exact persisted question. It must not repeat synthesis,
+        # claims, counters, reports or question creation.
+        row, _result, _readiness = pending_conclusion
+        if str(getattr(row, "status", "")) in {"answered", "timed_out"}:
+            _activate_answered_cold_wait(state)
+        return await _resume_bound_graph_owner(workflow, state, seed, config, "integration_synthesis")
     if pending_integration_readiness_answer(state) is not None:
         # The integration owner rechecks the persisted inputs and applies the
         # user's exact retry/subset/stop choice without replaying model calls.
         _activate_answered_cold_wait(state)
-        seed["_restore_entry_plan"] = {
-            "intent": "graph_node", "target_node": "integration_synthesis",
-        }
-        transaction = StateTransaction(state)
-        try:
-            workflow._consume_restore_routing_metadata(state)
-            await workflow.compiled_graph.aupdate_state(
-                config, seed, as_node="restore_entry",
-            )
-        except BaseException:
-            transaction.rollback()
-            raise
-        final = await _ainvoke_durably(workflow.compiled_graph, None, config)
-        return final["analysis_state"]
+        return await _resume_bound_graph_owner(workflow, state, seed, config, "integration_synthesis")
     pending_batch = pending_batch_review_answer(state)
     if pending_batch is not None:
         # Batch-review answers are consumed by the bioinformatics review owner,

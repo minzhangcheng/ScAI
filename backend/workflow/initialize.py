@@ -20,13 +20,15 @@ class InitializeMixin:
 
     async def _run_budget_gate(self, state: WorkflowState) -> WorkflowState:
         from .agent_nodes.run_budget_gate import run_budget_gate_node
+        from .gate_recovery import bind_cold_gate_state
 
-        return await run_budget_gate_node(self, state)
+        return await run_budget_gate_node(self, bind_cold_gate_state(self, state, "run_budget_gate"))
 
     async def _mid_batch_park(self, state: WorkflowState) -> WorkflowState:
         from .agent_nodes.mid_batch import mid_batch_park_node
+        from .gate_recovery import bind_cold_gate_state
 
-        return await mid_batch_park_node(self, state)
+        return await mid_batch_park_node(self, bind_cold_gate_state(self, state, "mid_batch_park"))
 
     @with_retry("initialize_round")
     async def _initialize_round(self, state: WorkflowState) -> WorkflowState:
@@ -48,6 +50,7 @@ class InitializeMixin:
                     "analysis_state": analysis_state,
                     "_preserve_round_on_initialize": False,
                     "_resume_loop_target": "mid_batch_park",
+                    "_resume_round_gate": False,
                     "current_round": analysis_state.current_round,
                     "should_continue": True,
                     "human_stop_requested": False,
@@ -65,6 +68,7 @@ class InitializeMixin:
                 **state,
                 "analysis_state": analysis_state,
                 "_preserve_round_on_initialize": False,
+                "_resume_loop_target": None,
                 "_resume_round_gate": True,
                 "current_round": analysis_state.current_round,
                 "should_continue": True,
@@ -88,6 +92,7 @@ class InitializeMixin:
                 "analysis_state": analysis_state,
                 "_preserve_round_on_initialize": False,
                 "_resume_loop_target": loop_target,
+                "_resume_round_gate": False,
                 "current_round": analysis_state.current_round,
                 "should_continue": not summary_stop,
                 "human_stop_requested": summary_stop,
@@ -109,6 +114,7 @@ class InitializeMixin:
                 "analysis_state": analysis_state,
                 "_preserve_round_on_initialize": False,
                 "_resume_loop_target": "run_budget_gate",
+                "_resume_round_gate": False,
                 "current_round": analysis_state.current_round,
                 "should_continue": True,
                 "human_stop_requested": False,
@@ -175,6 +181,7 @@ class InitializeMixin:
                     "analysis_state": analysis_state,
                     "_preserve_round_on_initialize": False,
                     "_resume_loop_target": "run_budget_gate",
+                    "_resume_round_gate": False,
                     "current_round": analysis_state.current_round,
                     "should_continue": True,
                     "human_stop_requested": False,
@@ -260,6 +267,7 @@ class InitializeMixin:
                     "analysis_state": analysis_state,
                     "_preserve_round_on_initialize": False,
                     "_resume_loop_target": "run_budget_gate",
+                    "_resume_round_gate": False,
                     "current_round": analysis_state.current_round,
                     "should_continue": True,
                     "human_stop_requested": False,
@@ -494,6 +502,10 @@ class InitializeMixin:
             # the node's return, so the explicit False is what consumes the
             # one-shot flag for every later node and invocation.
             "_preserve_round_on_initialize": False,
+            # Explicitly consume routing channels retained by LangGraph merges;
+            # a budget grant's initialize_round target must not route back here.
+            "_resume_loop_target": None,
+            "_resume_round_gate": False,
             "current_round": analysis_state.current_round,
             "human_guidance": human_guidance,
             "user_action": user_action,
