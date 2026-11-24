@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from backend.constants import LlmFailureAction
-from backend.models.schemas import AnalysisState, TaskStatus
+from backend.models.schemas import AnalysisState, SupplementaryCharge, TaskStatus
 from backend.utils.llm_client import UpstreamExhaustedError
 from backend.workflow.core import SingleCellAnalysisWorkflow
 from backend.workflow.core_parts import initialization, supplementary
@@ -86,7 +86,7 @@ def _supplementary_workflow(state, plan, literature_process):
 
 
 def _queued_state():
-    return AnalysisState(
+    state = AnalysisState(
         id="supp-hitl", user_id="user", current_round=1,
         sandbox_state={
             "supplementary_requests_v1": {
@@ -99,10 +99,29 @@ def _queued_state():
                     "status": "queued",
                     "created_at": "2026-09-20T00:00:00",
                     "updated_at": "2026-09-20T00:00:00",
+                    "charge_id": "supp-charge-request",
+                    "charge_actor": "user",
+                    "charge_counts_toward_budget": False,
                 },
             },
         },
     )
+    state.round_loop.supplementary_charges.append(
+        SupplementaryCharge(
+            id="supp-charge-request",
+            request_id="supp-request",
+            actor="user",
+            delegated_by="user",
+            gate="round_acceptance",
+            round_number=1,
+            budget_scope="r1:full",
+            counts_toward_budget=False,
+            run_scope_id="supp-scope",
+            settlement_scope_id="supp-scope",
+            source="test_persistence_fixture",
+        )
+    )
+    return state
 
 
 async def _capture_and_settle(*_args, before_state_save=None, **_kwargs):
