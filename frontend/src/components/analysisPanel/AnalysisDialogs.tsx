@@ -1,3 +1,5 @@
+import { useEffect, useRef } from 'react'
+
 import { AnnotationConfirmationDialog } from '../AnnotationConfirmationDialog'
 import ExplorationFailedDialog from '../ExplorationFailedDialog'
 import {
@@ -12,9 +14,13 @@ import { RoundFeedbackDialog } from '../RoundFeedbackDialog'
 import { StopDialog } from '../StopDialog'
 import { TextInputDialog } from '../TextInputDialog'
 import type { AnalysisPanelController } from './useAnalysisPanelController'
+import { apiFetch } from '../../hooks/useApi'
+import { useAppStore } from '../../stores/appStore'
 import { withReportBranch } from '../../utils/reportBranch'
+import { transformGateProtocol } from '../../utils/transformLoadResponse'
 import {
-  isNonLegacy, countdownSecondsFor, escalationForGate, planGateName,
+  isNonLegacy, countdownSecondsFor, escalationForGate, escalationRequiresExplicitUser,
+  planGateName,
 } from '../../utils/escalations'
 
 interface AnalysisDialogsProps {
@@ -22,6 +28,7 @@ interface AnalysisDialogsProps {
 }
 
 export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
+  const prepareKeyRef = useRef<string | null>(null)
   const {
     annotationData, clearSpeciesInputState, currentSession, explorationFailedInfo,
     explorationReportData, feedbackRoundData, finalizeFromIntegration,
@@ -49,6 +56,42 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
   const directionEscalation = escalationForGate(currentSession, 'direction')
   const integrationEscalation = escalationForGate(currentSession, 'integration')
   const roundEscalation = escalationForGate(currentSession, 'round_acceptance')
+  useEffect(() => {
+    if (!showPlanReviewDialog || !currentSession) return
+    const protocol = currentSession.gateProtocol
+    if (protocol?.presentationReady) return
+    const key = `${currentSession.id}:${protocol?.presentationRevision ?? 0}:${protocol?.instanceId ?? ''}`
+    if (prepareKeyRef.current === key) return
+    prepareKeyRef.current = key
+    Promise.resolve(apiFetch<any>(
+      `/session/${currentSession.id}/gate-presentation/prepare`,
+      { method: 'POST' },
+    )).then(response => {
+      const data = response?.data
+      if (!data?.gate) return
+      const gateProtocol = transformGateProtocol(data)
+      if (gateProtocol) {
+        useAppStore.getState().updateSession({ gateProtocol })
+      }
+    }).catch(() => {
+      // The dialog stays on the last saved identity; a stale answer is a 409.
+    })
+  }, [showPlanReviewDialog, currentSession?.id, currentSession?.gateProtocol])
+
+  const planProtocol = currentSession?.gateProtocol
+  const planHardWait = Boolean(
+    planProtocol?.hardWait || escalationRequiresExplicitUser(planEscalation),
+  )
+  const planRemainingSeconds = planProtocol?.remainingSeconds
+  const planCountdown = planHardWait
+    ? -1
+    : planRemainingSeconds != null
+      ? planRemainingSeconds
+      : planEscalation
+        ? countdownSecondsFor(planEscalation, -1)
+        : planReviewData?.wait_seconds != null
+          ? planReviewData.wait_seconds
+          : roundWaitSeconds
 
   return (
     <>
@@ -91,12 +134,13 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           phase={planReviewData.phase || ''}
           round={planReviewData.round || currentSession.currentRound || 1}
           stage={planReviewData.stage || 'full'}
-          countdownSeconds={planEscalation ? countdownSecondsFor(planEscalation, -1) : (planReviewData.wait_seconds != null ? planReviewData.wait_seconds : roundWaitSeconds)}
+          countdownSeconds={planCountdown}
           onApprove={handlePlanApprove}
           onSkip={handlePlanSkip}
           onModify={handlePlanModify}
           escalation={planEscalation}
-          autoSkipEnabled={!isNonLegacy(currentSession)}
+          hardWait={planHardWait}
+          autoSkipEnabled={!planHardWait && !isNonLegacy(currentSession)}
         />
       )}
 

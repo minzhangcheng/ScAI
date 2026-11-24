@@ -80,3 +80,33 @@ export function gateLabel(gate: string): string {
   }
   return labels[gate] || gate.replace(/_/g, ' ')
 }
+
+/**
+ * Identity of the plan-gate presentation the user is looking at. The server
+ * rejects a missing or stale identity with 409 so an old dialog can never
+ * answer a newer presentation.
+ */
+export function planPresentationIdentity(
+  session: Session | null | undefined,
+): Record<string, unknown> {
+  const protocol = session?.gateProtocol
+  return {
+    origin: 'user',
+    ...(protocol?.instanceId
+      ? { gate_instance_id: protocol.instanceId }
+      : {}),
+    ...(protocol?.presentationRevision != null
+      ? { presentation_revision: protocol.presentationRevision }
+      : {}),
+    ...(protocol?.planId ? { plan_id: protocol.planId } : {}),
+  }
+}
+
+export function escalationRequiresExplicitUser(
+  escalation: EscalationRequest | undefined,
+): boolean {
+  if (!escalation) return false
+  return escalation.category === 'hard'
+    || escalation.category === 'authority'
+    || Boolean(escalation.hardTrigger)
+}

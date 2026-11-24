@@ -343,6 +343,17 @@ export interface GateProtocol {
   mode: 'legacy' | 'manual' | 'tiered' | null
   ready: boolean
   questionRevision: number | null
+  presentationRevision?: number | null
+  planId?: string | null
+  waitSeconds?: number | null
+  deadlineAt?: string | null
+  remainingSeconds?: number | null
+  hardWait?: boolean
+  hardWaitReason?: string | null
+  requiresExplicitUser?: boolean
+  paused?: boolean
+  presentationReady?: boolean
+  originRequired?: boolean
 }
 
 export interface Session {

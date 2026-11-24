@@ -541,6 +541,17 @@ export function transformGateProtocol(raw?: RawGateProtocol | null) {
     mode: raw.mode ?? null,
     ready: !!raw.ready,
     questionRevision: raw.question_revision ?? null,
+    presentationRevision: raw.presentation_revision ?? null,
+    planId: raw.plan_id ?? null,
+    waitSeconds: raw.wait_seconds ?? null,
+    deadlineAt: raw.deadline_at ?? null,
+    remainingSeconds: raw.remaining_seconds ?? null,
+    hardWait: !!raw.hard_wait,
+    hardWaitReason: raw.hard_wait_reason ?? null,
+    requiresExplicitUser: !!raw.requires_explicit_user,
+    paused: !!raw.paused,
+    presentationReady: !!raw.presentation_ready,
+    originRequired: raw.origin_required !== false,
   }
 }
 
