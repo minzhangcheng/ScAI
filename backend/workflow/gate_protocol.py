@@ -19,6 +19,7 @@ from backend.services.escalations import (
 from backend.services.gate_decisions import (
     effective_gate_mandate,
     gate_context,
+    gate_presentation_remaining,
 )
 from backend.services.research_mandate import (
     early_stop_detail,
@@ -476,6 +477,73 @@ async def wait_for_escalation_or_pause(
             return "timeout"
         await asyncio.sleep(0)
     return "timeout"
+
+
+def pause_in_progress(workflow, state: AnalysisState) -> bool:
+    """True while the session Pause is landing or still in force."""
+    pause_event = getattr(workflow, "_pause_event", None)
+    transition = getattr(workflow, "_pause_transition_event", None)
+    return bool(
+        state.status == TaskStatus.PAUSED
+        or (pause_event is not None and not pause_event.is_set())
+        or (transition is not None and transition.is_set())
+    )
+
+
+async def wait_for_gate_presentation_or_pause(
+    workflow,
+    gate_event: asyncio.Event,
+    state: AnalysisState,
+    gate: str,
+) -> str:
+    """Wait on the persisted presentation deadline, Pause, or a gate signal.
+
+    The deadline was frozen when the presentation was published; nothing here
+    adds a grace period.  A Pause that lands while the clock runs suspends the
+    clock and this wait blocks until Resume re-arms the same remainder.
+    """
+    pause_event = getattr(workflow, "_pause_event", None)
+    transition = getattr(workflow, "_pause_transition_event", None)
+    while True:
+        if gate_event.is_set():
+            return "signaled"
+        if pause_event is not None and pause_in_progress(workflow, state):
+            await pause_event.wait()
+            if gate_event.is_set():
+                return "signaled"
+            continue
+        remaining = gate_presentation_remaining(state, gate)
+        timeout = None if remaining is None else max(0.0, float(remaining))
+        waiters = [asyncio.create_task(gate_event.wait())]
+        pause_task = (
+            asyncio.create_task(transition.wait())
+            if transition is not None
+            else None
+        )
+        if pause_task is not None:
+            waiters.append(pause_task)
+        try:
+            done, pending = await asyncio.wait(
+                waiters,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in waiters:
+                if not task.done():
+                    task.cancel()
+        if gate_event.is_set():
+            return "signaled"
+        if not done:
+            # Re-read before declaring expiry: Pause may have landed while the
+            # timeout fired.  Expiry must never act behind an active pause.
+            if pause_event is not None and pause_in_progress(workflow, state):
+                await pause_event.wait()
+                if gate_event.is_set():
+                    return "signaled"
+                continue
+            return "timeout"
+        await asyncio.sleep(0)
 
 
 async def send_decision_notice(workflow, record) -> None:

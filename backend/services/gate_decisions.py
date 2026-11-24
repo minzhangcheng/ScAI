@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from backend.constants import (
@@ -417,6 +418,205 @@ def mark_gate_protocol_ready(
         context["question_revision"] = int(question_revision)
     _set_active_gate(state, gate, context)
     return context
+
+
+# The UI receives an absolute deadline, but the browser and the server do not
+# share a clock.  A countdown submission may therefore arrive a little early;
+# this is the only slack the server allows.
+CLOCK_SKEW_TOLERANCE_SECONDS = 2.0
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_utc_datetime(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def gate_presentation_deadline(
+    state: AnalysisState, gate: GateKind,
+) -> Optional[datetime]:
+    return parse_utc_datetime(gate_context(state, gate).get("deadline_at"))
+
+
+def gate_presentation_remaining(
+    state: AnalysisState, gate: GateKind,
+) -> Optional[float]:
+    """Seconds left on the frozen presentation clock, if it has one."""
+    context = gate_context(state, gate)
+    paused = context.get("paused_remaining_seconds")
+    if paused is not None:
+        try:
+            return max(0.0, float(paused))
+        except (TypeError, ValueError):
+            return None
+    deadline = parse_utc_datetime(context.get("deadline_at"))
+    if deadline is None:
+        return None
+    return max(0.0, (deadline - _utcnow()).total_seconds())
+
+
+def publish_gate_presentation(
+    state: AnalysisState,
+    gate: GateKind,
+    *,
+    wait_seconds: int,
+    plan_id: Optional[str] = None,
+    hard_wait: bool = False,
+    hard_wait_reason: str = "",
+) -> Dict[str, Any]:
+    """Start one server-timed presentation of a gate.
+
+    The deadline is frozen here and persisted with the session.  This is the
+    single timer both the UI and the wait loop read; no server-side grace
+    period is added on top.  ``wait_seconds == -1`` means the presentation
+    never expires on its own (manual policy or a hard wait).
+    """
+    context = gate_context(state, gate)
+    if not context:
+        context = begin_gate_context(
+            state,
+            gate,
+            round_number=_state_round(state),
+            stage=_state_stage(state),
+            plan_id=plan_id,
+        )
+    if plan_id:
+        context["plan_id"] = str(plan_id)
+    wait = int(wait_seconds)
+    if hard_wait:
+        wait = -1
+    context["presentation_revision"] = int(
+        context.get("presentation_revision") or 0
+    ) + 1
+    context["presentation_published_at"] = _utcnow().isoformat()
+    context["presentation_plan_id"] = str(context.get("plan_id") or "")
+    context["wait_seconds"] = wait
+    context["hard_wait"] = bool(hard_wait)
+    context["hard_wait_reason"] = str(hard_wait_reason or "")
+    context["requires_explicit_user"] = bool(hard_wait)
+    context["origin_required"] = True
+    context["paused_remaining_seconds"] = None
+    context["presentation_resolved"] = False
+    if wait <= -1:
+        context["deadline_at"] = None
+    else:
+        context["deadline_at"] = (
+            _utcnow() + timedelta(seconds=max(0, wait))
+        ).isoformat()
+    _set_active_gate(state, gate, context)
+    return context
+
+
+def gate_presentation_error(
+    state: AnalysisState,
+    gate: GateKind,
+    *,
+    instance_id: Optional[str],
+    presentation_revision: Any,
+    plan_id: Optional[str] = None,
+) -> Optional[str]:
+    """Validate an answer against the presentation it claims to answer."""
+    context = gate_context(state, gate)
+    if not context or not context.get("instance_id"):
+        return "missing_presentation"
+    if not instance_id or context.get("instance_id") != str(instance_id):
+        return "stale_gate_instance"
+    current = context.get("presentation_revision")
+    try:
+        current_revision = int(current or 0)
+    except (TypeError, ValueError):
+        current_revision = 0
+    try:
+        requested_revision = int(presentation_revision or 0)
+    except (TypeError, ValueError):
+        requested_revision = 0
+    if current_revision <= 0 or requested_revision != current_revision:
+        return "stale_presentation_revision"
+    if plan_id and str(context.get("plan_id") or "") != str(plan_id):
+        return "stale_presentation_plan"
+    return None
+
+
+def snapshot_gate_presentation(
+    state: AnalysisState, gate: GateKind,
+) -> Dict[str, Any]:
+    """Capture the timing fields so a failed save can roll them back."""
+    context = gate_context(state, gate)
+    return {
+        "instance_id": context.get("instance_id"),
+        "deadline_at": context.get("deadline_at"),
+        "paused_remaining_seconds": context.get("paused_remaining_seconds"),
+        "wait_seconds": context.get("wait_seconds"),
+    }
+
+
+def restore_gate_presentation(
+    state: AnalysisState, gate: GateKind, snapshot: Dict[str, Any],
+) -> None:
+    context = gate_context(state, gate)
+    if not context or not snapshot:
+        return
+    if snapshot.get("instance_id") != context.get("instance_id"):
+        return
+    for key in ("deadline_at", "paused_remaining_seconds", "wait_seconds"):
+        if key in snapshot:
+            context[key] = snapshot[key]
+
+
+def suspend_gate_presentation(state: AnalysisState, gate: GateKind) -> bool:
+    """Freeze the presentation clock; resuming re-arms from the same remainder."""
+    context = gate_context(state, gate)
+    deadline = parse_utc_datetime(context.get("deadline_at"))
+    if deadline is None:
+        return False
+    context["paused_remaining_seconds"] = max(
+        0.0, (deadline - _utcnow()).total_seconds()
+    )
+    context["deadline_at"] = None
+    return True
+
+
+def rearm_gate_presentation(state: AnalysisState, gate: GateKind) -> bool:
+    context = gate_context(state, gate)
+    paused = context.get("paused_remaining_seconds")
+    if paused is None:
+        return False
+    try:
+        remaining = max(0.0, float(paused))
+    except (TypeError, ValueError):
+        return False
+    context["deadline_at"] = (
+        _utcnow() + timedelta(seconds=remaining)
+    ).isoformat()
+    context["paused_remaining_seconds"] = None
+    return True
+
+
+def suspend_active_gate_presentation(state: AnalysisState) -> bool:
+    gate, context = active_gate_context(state)
+    if not gate or not context:
+        return False
+    return suspend_gate_presentation(state, gate)
+
+
+def rearm_active_gate_presentation(state: AnalysisState) -> bool:
+    gate, context = active_gate_context(state)
+    if not gate or not context:
+        return False
+    return rearm_gate_presentation(state, gate)
 
 
 def republish_integration_readiness(state: AnalysisState) -> bool:

@@ -10,6 +10,7 @@ from ...services.gate_decisions import (
     gate_decision_id,
     mark_gate_context,
     mark_gate_protocol_ready,
+    publish_gate_presentation,
     record_gate_decision,
 )
 from ...services.gate_actions import (
@@ -33,6 +34,7 @@ from ..gate_protocol import (
     call_gate_model, decision_gate_context, early_stop_trigger,
     escalation_for_decision, predecision_trigger, publish_gate_question, republish_gate_question,
     send_decision_notice, wait_for_escalation_or_pause,
+    wait_for_gate_presentation_or_pause, pause_in_progress,
 )
 from ..helpers import WorkflowTerminatedError
 
@@ -489,8 +491,16 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         # Set plan status and notify frontend
         plan.status = "user_reviewing"
 
-        # Send plan to frontend
+        # Start the server-owned clock before the user can see the gate.  The
+        # deadline is persisted, so a reload or a pause/resume never restarts
+        # it and the client never decides how long the user may take.
         wait_seconds = resolve_plan_review_wait(analysis_state)
+        presentation = publish_gate_presentation(
+            analysis_state,
+            gate,
+            wait_seconds=wait_seconds,
+            plan_id=str(getattr(plan, "id", "") or ""),
+        )
         await self._send_message("plan_review", {
             "plan": plan.model_dump(mode="json"),
             "dialogue_html": dialogue_html,
@@ -498,6 +508,11 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             "round": analysis_state.current_round,
             "stage": state.get("planning_stage", "full"),
             "wait_seconds": wait_seconds,
+            "gate_instance_id": presentation.get("instance_id"),
+            "presentation_revision": presentation.get("presentation_revision"),
+            "plan_id": presentation.get("plan_id"),
+            "deadline_at": presentation.get("deadline_at"),
+            "origin_required": True,
         }, AgentType.PI)
 
         # Set waiting status and sync
@@ -524,18 +539,23 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             wait_owner = (
                 f"{gate}:{int(getattr(analysis_state, 'current_round', 0) or 0)}"
             )
-            wait_seconds = resolve_plan_review_wait(analysis_state)
             budget_park(analysis_state, "native_gate", wait_owner)
             try:
-                signaled = await wait_with_skip_time(
+                outcome = await wait_for_gate_presentation_or_pause(
+                    self,
                     self._plan_review_event,
-                    wait_seconds,
-                    self.session_id,
+                    analysis_state,
                     gate,
                 )
             finally:
                 budget_resume(analysis_state, "native_gate", wait_owner)
-            if not signaled:
+            if outcome == "timeout" and pause_in_progress(self, analysis_state):
+                # R21: the clock may have reached zero while Pause was landing.
+                # Do not inject a timer answer behind the pause; wait for the
+                # resume that re-arms the persisted remainder.
+                await self._pause_event.wait()
+                continue
+            if outcome == "timeout":
                 # Auto-skip on timeout regardless of auto_approve_plans,
                 # since the user chose a finite wait via round_wait_seconds
                 # or plan_review_wait_seconds — same semantics as round-wait.
