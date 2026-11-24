@@ -165,10 +165,12 @@ describe('AnalysisPanel integration gate lifecycle', () => {
     expect(screen.getByRole('dialog', { name: /Integration Analysis/i })).toBeInTheDocument()
     await act(async () => { await vi.advanceTimersByTimeAsync(600) })
 
-    expect(sessionMocks.apiFetch).toHaveBeenCalledTimes(1)
-    expect(sessionMocks.apiFetch).toHaveBeenCalledWith(
-      '/session/session-1/choose-direction',
-      expect.objectContaining({ body: JSON.stringify({ let_pi_decide: true }) }),
+    const answerCalls = sessionMocks.apiFetch.mock.calls.filter(
+      ([url]) => url === '/session/session-1/choose-direction',
+    )
+    expect(answerCalls).toHaveLength(1)
+    expect(JSON.parse(answerCalls[0][1].body)).toEqual(
+      expect.objectContaining({ let_pi_decide: true, origin: 'user' }),
     )
   })
 })

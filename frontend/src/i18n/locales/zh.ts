@@ -439,6 +439,7 @@ export const zh = {
     planReviewHardWaitBody: '因为涉及保留决策或队列变更，PI 不能替你批准该方案。跳过和自动批准已禁用。',
     planReviewHardWaitConfirm: '我已理解当前方案并明确批准。',
     planReviewSessionPauseHint: '暂停会话即可停止倒计时。',
+    roundFeedbackSessionPauseHint: '暂停会话即可停止倒计时。',
     planReviewStageExplore: '探索阶段',
     planReviewStageInnovate: '创新阶段',
     planReviewStage1: '阶段 1: QC+聚类+注释',

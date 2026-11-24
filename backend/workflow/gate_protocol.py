@@ -538,11 +538,12 @@ async def wait_for_escalation_or_pause(
 
 def pause_in_progress(workflow, state: AnalysisState) -> bool:
     """True while the session Pause is landing or still in force."""
-    pause_event = getattr(workflow, "_pause_event", None)
     transition = getattr(workflow, "_pause_transition_event", None)
+    # An unset ``_pause_event`` is also cleared during a controlled restart;
+    # it only means "paused" together with an active transition or the paused
+    # status the pause transaction commits.
     return bool(
         state.status == TaskStatus.PAUSED
-        or (pause_event is not None and not pause_event.is_set())
         or (transition is not None and transition.is_set())
     )
 

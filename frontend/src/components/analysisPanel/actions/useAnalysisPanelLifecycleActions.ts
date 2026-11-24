@@ -2,6 +2,7 @@ import { useCallback } from 'react'
 
 import { apiFetch, generateId } from '../../../hooks/useApi'
 import { useAppStore, type Session } from '../../../stores/appStore'
+import { gatePresentationIdentity } from '../../../utils/escalations'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import type { UploadedFileWithAgent } from '../../RoundFeedbackDialog'
 
@@ -219,7 +220,12 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       if (activeOwner() !== ownerKey) return
       const response = await apiFetch<any>(`/session/${session.id}/human-input`, {
         method: 'POST',
-        body: JSON.stringify({ message, uploaded_files: uploadedData, target_agent: 'pi' }),
+        body: JSON.stringify({
+          message,
+          uploaded_files: uploadedData,
+          target_agent: 'pi',
+          ...gatePresentationIdentity(session, 'round_acceptance'),
+        }),
       })
       inputAccepted = true
       if (activeOwner() !== ownerKey) return

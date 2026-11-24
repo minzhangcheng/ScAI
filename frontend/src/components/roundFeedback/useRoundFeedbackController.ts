@@ -64,10 +64,8 @@ export function useRoundFeedbackController({
   const [reportDownloadError, setReportDownloadError] = useState('')
   const [customTypeError, setCustomTypeError] = useState('')
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
-  const [timerPaused, setTimerPaused] = useState(false)
-  const hasTypedRef = useRef(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { timeRemaining, isPaused, pause, resume, hasCountdown } = useCountdownTimer({
+  const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
   })
   const [openDropdownIndex, setOpenDropdownIndex] = useState<number | null>(null)
@@ -80,26 +78,8 @@ export function useRoundFeedbackController({
       onSkipRef.current()
     }
   }, [shouldAutoSkip, sending])
-  useEffect(() => {
-    setTimerPaused(isPaused)
-  }, [isPaused])
-  useEffect(() => {
-    if (!hasCountdown) return
-    if (timerPaused) {
-      pause()
-    } else {
-      resume()
-    }
-  }, [timerPaused, hasCountdown, pause, resume])
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setUserInput(e.target.value)
-    if (!hasTypedRef.current && e.target.value.length > 0) {
-      hasTypedRef.current = true
-      setTimerPaused(true)
-    }
-  }, [])
-  const toggleTimerPause = useCallback(() => {
-    setTimerPaused(prev => !prev)
   }, [])
   const handleDownloadReport = useCallback(async () => {
     if (!reportUrl || downloadingReport) return
@@ -117,7 +97,6 @@ export function useRoundFeedbackController({
     await onSkip()
   }, [onSkip])
   const openSupplementaryInput = useCallback(() => {
-    setTimerPaused(true)
     setShowSupplementaryInput(true)
   }, [])
   const handleSend = useCallback(async () => {
@@ -148,10 +127,6 @@ export function useRoundFeedbackController({
       targetAgent: 'pi',
     }))
     setFiles(prev => [...prev, ...newFiles])
-    if (!hasTypedRef.current) {
-      hasTypedRef.current = true
-      setTimerPaused(true)
-    }
     if (fileInputRef.current) fileInputRef.current.value = ''
   }, [])
   const removeFile = useCallback((index: number) => {
@@ -205,7 +180,7 @@ export function useRoundFeedbackController({
     literatureFindings, onRequestSupplementary, onStopImmediate, onStopSummarize,
     openDropdownIndex, openSupplementaryInput, pathologyFindings, removeFile, roundNumber,
     roundSummary, sending, setCustomTypeError, setOpenDropdownIndex, setShowSupplementaryInput,
-    showSupplementaryInput, t, timerDisplay, timerPaused, timerUrgent, toggleTimerPause,
+    showSupplementaryInput, t, timerDisplay, timerUrgent,
     treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType, userInput,
     escalation,
   }

@@ -8,7 +8,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from backend.constants import PI_DECIDE_SIGNAL
-from backend.models.api_requests import DirectionChoice, HumanInputRequest
+from backend.models.api_requests import (
+    DirectionChoice,
+    HumanInputRequest,
+    IntegrationFinalizeRequest,
+)
 from backend.models.schemas import (
     AnalysisPhase,
     AnalysisState,
@@ -24,6 +28,25 @@ from backend.utils.llm_client import UpstreamExhaustedError
 from backend.workflow.integration import IntegrationMixin
 from backend.workflow.planning_parts import pi as planning_pi
 from backend.workflow.synthesis import SynthesisMixin
+
+
+def _identity(state):
+    from backend.services.gate_decisions import publish_gate_presentation
+
+    gate = (
+        "integration"
+        if state.analysis_phase == AnalysisPhase.INTEGRATION
+        else "direction"
+    )
+    context = gate_context(state, gate)
+    if context.get("presentation_revision") is None:
+        publish_gate_presentation(state, gate, wait_seconds=-1)
+        context = gate_context(state, gate)
+    return {
+        "origin": "user",
+        "gate_instance_id": context.get("instance_id"),
+        "presentation_revision": context.get("presentation_revision"),
+    }
 
 
 def _requires_record(saved):
@@ -77,7 +100,7 @@ async def test_user_direction_selection_records(monkeypatch):
     )
     await interaction._choose_direction_locked(
         "s", "owner",
-        DirectionChoice(directions=[{"direction": "A", "notes": "go"}]),
+        DirectionChoice(**_identity(state), directions=[{"direction": "A", "notes": "go"}]),
     )
     record = state.gate_decision_records[0]
     assert record.gate == "direction"
@@ -102,7 +125,7 @@ async def test_let_pi_decide_route_marks_context_without_record(monkeypatch):
     )
     _patch_route(monkeypatch, interaction, state)
     await interaction._choose_direction_locked(
-        "s", "owner", DirectionChoice(let_pi_decide=True),
+        "s", "owner", DirectionChoice(**_identity(state), let_pi_decide=True),
     )
     assert state.gate_decision_records == []
     assert gate_context(state, "direction")["delegated_by"] == "user"
@@ -122,7 +145,9 @@ async def test_integration_finalize_route_records_user(monkeypatch):
     _patch_route(
         monkeypatch, interaction, state, on_save=_requires_record,
     )
-    await interaction.finalize_from_integration("s", request)
+    await interaction.finalize_from_integration(
+        "s", request, IntegrationFinalizeRequest(**_identity(state)),
+    )
     record = state.gate_decision_records[0]
     assert record.gate == "integration"
     assert record.actor == "user"
@@ -158,7 +183,7 @@ async def test_parked_legacy_direction_ignores_mandate_edit_until_next_gate(monk
     _patch_route(monkeypatch, interaction, state, on_save=_requires_record)
     await interaction._choose_direction_locked(
         "s", "owner",
-        DirectionChoice(directions=[{"direction": "A", "notes": ""}]),
+        DirectionChoice(**_identity(state), directions=[{"direction": "A", "notes": ""}]),
     )
     record = state.gate_decision_records[0]
     assert record.actor == "user"
@@ -388,7 +413,7 @@ async def test_integration_explicit_selection_route_records(monkeypatch):
         monkeypatch, interaction, state, on_save=_requires_record,
     )
     await interaction._choose_direction_locked(
-        "s", "owner", DirectionChoice(directions=[{"direction": "A", "notes": ""}]),
+        "s", "owner", DirectionChoice(**_identity(state), directions=[{"direction": "A", "notes": ""}]),
     )
     record = state.gate_decision_records[0]
     assert record.gate == "integration"
@@ -409,7 +434,7 @@ async def test_integration_let_pi_route_then_pi_records_user_delegation(monkeypa
     )
     _patch_route(monkeypatch, interaction, state)
     await interaction._choose_direction_locked(
-        "s", "owner", DirectionChoice(let_pi_decide=True),
+        "s", "owner", DirectionChoice(**_identity(state), let_pi_decide=True),
     )
     assert state.gate_decision_records == []
     wf = SimpleNamespace(
@@ -536,7 +561,7 @@ async def test_early_integration_answer_does_not_create_round_acceptance_audit(
     async def answer_during_save(*args, **kwargs):
         await interaction._choose_direction_locked(
             "s", "owner",
-            DirectionChoice(directions=[{"direction": "A", "notes": ""}]),
+            DirectionChoice(**_identity(state), directions=[{"direction": "A", "notes": ""}]),
         )
 
     monkeypatch.setattr(
@@ -599,7 +624,7 @@ async def test_route_answer_during_integration_publication_uses_same_instance(
             )["instance_id"]
             await interaction._choose_direction_locked(
                 "s", "owner",
-                DirectionChoice(directions=[{"direction": "A", "notes": ""}]),
+                DirectionChoice(**_identity(state), directions=[{"direction": "A", "notes": ""}]),
             )
 
     workflow._send_message = send
@@ -633,7 +658,7 @@ async def test_early_direction_answer_keeps_matching_snapshot(monkeypatch, answe
 
     async def answer():
         await interaction._choose_direction_locked(
-            "s", "owner", DirectionChoice(directions=[{"direction": "A"}]),
+            "s", "owner", DirectionChoice(**_identity(state), directions=[{"direction": "A"}]),
         )
 
     async def save(*args, **kwargs):

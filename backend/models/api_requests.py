@@ -176,6 +176,9 @@ class HumanInputRequest(BaseModel):
     target_agent: str = "pi"  # Which agent to send the message to
     uploaded_files: List[UploadedFileInfo] = Field(default_factory=list)
     clear_queue: bool = False  # Clear remaining direction queue (multi-direction mode)
+    origin: Optional[Literal["user", "client_countdown"]] = None
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
 
 
 class AnnotationConfirmation(BaseModel):
@@ -201,6 +204,16 @@ class DirectionChoice(BaseModel):
     # Multi-direction support
     directions: List[Dict[str, Any]] = Field(default_factory=list)
     # Each dict: {"direction": str, "notes": str, "is_custom": bool}
+    origin: Optional[Literal["user", "client_countdown"]] = None
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
+
+
+class IntegrationFinalizeRequest(BaseModel):
+    """Request body for finalizing the integration gate."""
+    origin: Optional[Literal["user", "client_countdown"]] = None
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
 
 
 class LlmFailureActionRequest(BaseModel):

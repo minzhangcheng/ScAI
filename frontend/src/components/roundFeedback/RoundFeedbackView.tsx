@@ -1,6 +1,6 @@
 import {
   AlertTriangle, BookOpen, CheckCircle2, ChevronDown, Clock, Code2, Download, FlaskConical,
-  Loader2, Microscope, Pause, Play, Send, Square, Upload, Users, X,
+  Loader2, Microscope, Play, Send, Square, Upload, Users, X,
 } from 'lucide-react'
 
 import { AGENT_OPTIONS } from '../../constants/agents'
@@ -219,8 +219,8 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
     bioinformaticsFindings, biochemistryFindings, handleSkip, hasCountdown, hasDataRequests,
     isManualMode, isSupplementaryRunning, language, literatureFindings, onRequestSupplementary,
     onStopImmediate, onStopSummarize, pathologyFindings, roundNumber, roundSummary, sending,
-    setShowSupplementaryInput, showSupplementaryInput, t, timerDisplay, timerPaused,
-    timerUrgent, toggleTimerPause, escalation,
+    setShowSupplementaryInput, showSupplementaryInput, t, timerDisplay,
+    timerUrgent, escalation,
   } = controller
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
@@ -238,23 +238,14 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
                 <div className="flex items-center gap-2">
                   <Clock className={`w-4 h-4 ${timerUrgent ? 'text-red-500' : 'text-slate-500'}`} />
                   <span className={`font-mono text-lg tabular-nums ${
-                    timerUrgent ? 'text-red-600 animate-pulse' :
-                    timerPaused ? 'text-amber-600' : 'text-slate-700'
+                    timerUrgent ? 'text-red-600 animate-pulse' : 'text-slate-700'
                   }`}>
                     {timerDisplay}
                   </span>
-                  {timerPaused && (
-                    <span className="text-xs text-amber-600 font-medium">{t('timerPaused')}</span>
-                  )}
+                  <span className="text-xs text-slate-500">
+                    {t('roundFeedbackSessionPauseHint')}
+                  </span>
                 </div>
-                {/* Pause/Resume timer */}
-                <button
-                  onClick={toggleTimerPause}
-                  className="p-1.5 rounded-lg hover:bg-white/60 text-slate-600 hover:text-slate-800 transition-colors"
-                  title={timerPaused ? t('resumeTimer') : t('pauseTimer')}
-                >
-                  {timerPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-                </button>
               </>
             )}
             {/* Manual mode indicator */}

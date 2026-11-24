@@ -102,6 +102,17 @@ export function planPresentationIdentity(
   }
 }
 
+export function gatePresentationIdentity(
+  session: Session | null | undefined,
+  gate: string,
+): Record<string, unknown> {
+  const protocol = session?.gateProtocol
+  if (!protocol || (protocol.gate && protocol.gate !== gate)) {
+    return { origin: 'user' }
+  }
+  return planPresentationIdentity(session)
+}
+
 export function escalationRequiresExplicitUser(
   escalation: EscalationRequest | undefined,
 ): boolean {

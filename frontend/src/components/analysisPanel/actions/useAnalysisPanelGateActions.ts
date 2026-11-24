@@ -4,7 +4,8 @@ import { apiFetch } from '../../../hooks/useApi'
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import {
-  escalationForGate, openEscalation, planGateName, planPresentationIdentity,
+  escalationForGate, gatePresentationIdentity, openEscalation, planGateName,
+  planPresentationIdentity,
 } from '../../../utils/escalations'
 import { transformGateDecisionRecord } from '../../../utils/transformLoadResponse'
 import { useGateActionSubmission } from './useGateActionSubmission'
@@ -159,7 +160,11 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       token => {
         options.setShowAnnotationDialog(false)
         return apiFetch(`/session/${token.sessionId}/confirm-annotations`, {
-          method: 'POST', body: JSON.stringify({ annotations }),
+          method: 'POST',
+          body: JSON.stringify({
+            annotations,
+            ...gatePresentationIdentity(options.currentSession, 'annotation'),
+          }),
         })
       },
       (ownerKey) => {
@@ -274,7 +279,11 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       token => {
         options.setShowExplorationDialog(false)
         return apiFetch(`/session/${token.sessionId}/choose-direction`, {
-          method: 'POST', body: JSON.stringify({ directions: buildDirectionsPayload(directions) }),
+          method: 'POST',
+          body: JSON.stringify({
+            directions: buildDirectionsPayload(directions),
+            ...gatePresentationIdentity(options.currentSession, 'direction'),
+          }),
         })
       },
       (ownerKey) => {
@@ -298,7 +307,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       token => {
         options.setShowExplorationDialog(false)
         return apiFetch(`/session/${token.sessionId}/choose-direction`, {
-          method: 'POST', body: JSON.stringify({ direction: '', let_pi_decide: true }),
+          method: 'POST',
+          body: JSON.stringify({
+            direction: '',
+            let_pi_decide: true,
+            ...gatePresentationIdentity(options.currentSession, 'direction'),
+          }),
         })
       },
       (ownerKey) => {
@@ -338,6 +352,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
               notes: item.notes ?? '',
               isCustom: !!item.isCustom,
             }))),
+            ...gatePresentationIdentity(options.currentSession, 'integration'),
           }),
         })
       },
@@ -362,7 +377,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       'finalize_integration',
       token => {
         options.setShowIntegrationGateDialog(false)
-        return apiFetch(`/session/${token.sessionId}/finalize-from-integration`, { method: 'POST' })
+        return apiFetch(`/session/${token.sessionId}/finalize-from-integration`, {
+          method: 'POST',
+          body: JSON.stringify(
+            gatePresentationIdentity(options.currentSession, 'integration'),
+          ),
+        })
       },
       (ownerKey) => {
         options.setIntegrationGateData(null)
@@ -386,7 +406,11 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       token => {
         options.setShowIntegrationGateDialog(false)
         return apiFetch(`/session/${token.sessionId}/choose-direction`, {
-          method: 'POST', body: JSON.stringify({ let_pi_decide: true }),
+          method: 'POST',
+          body: JSON.stringify({
+            let_pi_decide: true,
+            ...gatePresentationIdentity(options.currentSession, 'integration'),
+          }),
         })
       },
       (ownerKey) => {

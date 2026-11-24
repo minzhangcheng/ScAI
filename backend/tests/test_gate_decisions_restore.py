@@ -146,8 +146,19 @@ async def test_restored_let_pi_decide_then_next_round_pi_records(monkeypatch):
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
     monkeypatch.setattr(_helpers, "send_analysis_json", AsyncMock())
 
+    from backend.services.gate_presentation import prepare_stopped_gate
+    from backend.services.gate_decisions import gate_context as _gate_context
+
+    prepare_stopped_gate(state, "direction")
+    _ctx = _gate_context(state, "direction")
     await interaction._choose_direction_locked(
-        "s", "owner", DirectionChoice(let_pi_decide=True),
+        "s", "owner",
+        DirectionChoice(
+            let_pi_decide=True,
+            origin="user",
+            gate_instance_id=_ctx.get("instance_id"),
+            presentation_revision=_ctx.get("presentation_revision"),
+        ),
     )
     assert state.gate_decision_records == []
     assert state.restore_resume_kind == "graph_node"
@@ -202,9 +213,19 @@ async def test_restored_direction_route_records_before_prepare(monkeypatch):
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
     monkeypatch.setattr(_helpers, "send_analysis_json", AsyncMock())
 
+    from backend.services.gate_presentation import prepare_stopped_gate
+    from backend.services.gate_decisions import gate_context as _gate_context
+
+    prepare_stopped_gate(state, "direction")
+    _ctx = _gate_context(state, "direction")
     await interaction._choose_direction_locked(
         "s", "owner",
-        DirectionChoice(directions=[{"direction": "A", "notes": ""}]),
+        DirectionChoice(
+            directions=[{"direction": "A", "notes": ""}],
+            origin="user",
+            gate_instance_id=_ctx.get("instance_id"),
+            presentation_revision=_ctx.get("presentation_revision"),
+        ),
     )
     record = state.gate_decision_records[0]
     assert record.gate == "direction"
