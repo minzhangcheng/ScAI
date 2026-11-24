@@ -62,6 +62,8 @@ async def test_T_SRC_RES_R2_text_planning_prompt_has_no_scope_schema():
 
     class Agent:
         _research_context_block = lambda self, state: ""
+        _plan_shared_context = lambda self, state, **kwargs: ""
+        _method_decision_guidance_block = lambda self, *parts: ""
 
         async def _call_text_plan_json(self, prompt, **kwargs):
             prompts.append(prompt)
