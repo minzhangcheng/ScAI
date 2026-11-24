@@ -186,6 +186,15 @@ def resolve_supplementary_scope(
     return stage_value, scope, round_number
 
 
+def _wall_clock_budget_error() -> SupplementaryBudgetError:
+    """The one wall-clock refusal shared by apply and start admission."""
+    return SupplementaryBudgetError(
+        "wall_clock_budget_exhausted",
+        "The wall-clock budget is exhausted; a supplementary analysis "
+        "cannot be started.",
+    )
+
+
 def validate_supplementary_admission(
     analysis_state: Any,
     *,
@@ -206,11 +215,7 @@ def validate_supplementary_admission(
         budget_scope_value=budget_scope_value, now=now,
     )
     if status["wall_clock_exhausted"]:
-        raise SupplementaryBudgetError(
-            "wall_clock_budget_exhausted",
-            "The wall-clock budget is exhausted; a supplementary analysis "
-            "cannot be started.",
-        )
+        raise _wall_clock_budget_error()
     if actor != "user" and int(status["cycles_remaining"]) <= 0:
         raise SupplementaryBudgetError(
             "supplementary_cycle_budget_exhausted",
@@ -236,8 +241,18 @@ def admit_supplementary_charge(
     source: str = "gate_action",
     mandate: Any = None,
     stage: Optional[str] = None,
+    budget_scope_value: Optional[str] = None,
+    plan_id: str = "",
+    plan_version: str = "",
+    dispatch_id: str = "",
 ) -> SupplementaryCharge:
-    """Append the one immutable charge for an admitted request (idempotent)."""
+    """Append the one immutable charge for an admitted request (idempotent).
+
+    ``budget_scope_value`` freezes a recovered request to the scope recorded at
+    admission time instead of the current plan/round; ``plan_id``/
+    ``plan_version``/``dispatch_id`` likewise record the original source when
+    it is known.
+    """
     existing = charge_for_request(analysis_state, request_id)
     if existing is not None:
         return existing
@@ -245,8 +260,28 @@ def admit_supplementary_charge(
     stage_value, scope, round_number = resolve_supplementary_scope(
         analysis_state, plan=plan, dispatch=dispatch, stage=stage,
     )
+    frozen_scope = str(budget_scope_value or "").strip()
+    if frozen_scope:
+        scope = frozen_scope
+        scope_round, _, scope_stage = frozen_scope.partition(":")
+        try:
+            round_number = int(scope_round[1:]) if scope_round.startswith("r") \
+                else int(scope_round)
+        except ValueError:
+            pass
+        if scope_stage in {"stage1", "stage2", "full"}:
+            stage_value = scope_stage
     source_plan = plan if plan is not None else getattr(
         analysis_state, "current_plan", None,
+    )
+    resolved_plan_id = str(plan_id or getattr(source_plan, "id", "") or "")
+    resolved_plan_version = str(
+        plan_version
+        or getattr(source_plan, "version", "")
+        or getattr(source_plan, "revision", "") or ""
+    )
+    resolved_dispatch_id = str(
+        dispatch_id or getattr(dispatch, "dispatch_id", "") or ""
     )
     charge = SupplementaryCharge(
         id=f"supp_charge_{uuid.uuid4().hex[:12]}",
@@ -263,12 +298,9 @@ def admit_supplementary_charge(
         round_number=round_number,
         stage=stage_value,
         budget_scope=scope,
-        plan_id=str(getattr(source_plan, "id", "") or ""),
-        plan_version=str(
-            getattr(source_plan, "version", "")
-            or getattr(source_plan, "revision", "") or ""
-        ),
-        dispatch_id=str(getattr(dispatch, "dispatch_id", "") or ""),
+        plan_id=resolved_plan_id,
+        plan_version=resolved_plan_version,
+        dispatch_id=resolved_dispatch_id,
         counts_toward_budget=(actor != "user"),
         budget_policy_digest=budget_policy_digest(mandate, KIND_CYCLES),
         mandate_snapshot=(mandate.model_copy(deep=True) if mandate is not None
@@ -312,6 +344,16 @@ def ensure_request_admission(
     existing = charge_for_request(analysis_state, request_id)
     if existing is not None:
         request_record["charge_id"] = existing.id
+        # An admitted charge is exempt from the cycle counter (its own usage
+        # must not reject it), but the wall-clock limit is independent and is
+        # re-checked here against the frozen scope before any work restarts.
+        mandate = mandate or getattr(analysis_state, "research_mandate", None)
+        status = budget_status(
+            analysis_state, mandate=mandate,
+            budget_scope_value=str(existing.budget_scope or "") or None,
+        )
+        if status["wall_clock_exhausted"]:
+            raise _wall_clock_budget_error()
         return existing
     decision = _decision_record(
         analysis_state, str(request_record.get("decision_id") or ""),
@@ -332,8 +374,18 @@ def ensure_request_admission(
             "gate; request the supplementary analysis again from a gate action.",
         )
     mandate = mandate or getattr(analysis_state, "research_mandate", None)
+    # Freeze the recovered charge to the budget scope recorded when the request
+    # was admitted. Recovery used to re-resolve against the *current* plan, so
+    # a request made in ``r1:stage1`` was charged to ``r2:stage2``. Old records
+    # without a recorded scope keep the historical fallback and say so.
+    recorded_scope = str(request_record.get("budget_scope") or "").strip()
+    if recorded_scope:
+        request_record["budget_scope_source"] = "recorded"
+    else:
+        request_record["budget_scope_source"] = "current"
     validate_supplementary_admission(
         analysis_state, actor=actor, mandate=mandate,
+        budget_scope_value=recorded_scope or None,
     )
     charge = admit_supplementary_charge(
         analysis_state,
@@ -355,6 +407,11 @@ def ensure_request_admission(
         settlement_scope_id=str(request_record.get("request_scope_id") or ""),
         source="recovered",
         mandate=mandate,
+        stage=str(request_record.get("stage") or "") or None,
+        budget_scope_value=recorded_scope or None,
+        plan_id=str(request_record.get("plan_id") or ""),
+        plan_version=str(request_record.get("plan_version") or ""),
+        dispatch_id=str(request_record.get("dispatch_id") or ""),
     )
     request_record["charge_id"] = charge.id
     request_record["charge_actor"] = actor

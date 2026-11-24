@@ -1663,6 +1663,11 @@ async def _nonlegacy_wait_gate(
                         gate_kind=gate_kind,
                         gate_instance_id=instance_id,
                     )
+                # A fresh supplementary has no durable gate decision id before
+                # it is applied: the apply step records the decision and puts
+                # its real id on the charge. Keep None instead of fabricating
+                # an id; a caller that already owns one passes it through and
+                # apply_gate_action replays onto the same request/charge.
                 decision_id = (
                     None if validated["action"] == "supplementary"
                     else gate_decision_id(

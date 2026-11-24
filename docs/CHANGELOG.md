@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.33` — Rechecks the wall clock at start and keeps recovery scope and
+  charge identity.
+
 - `0.65.32` — Makes the browser a faithful gate client for presentations,
   receipts, and conflicts.
 

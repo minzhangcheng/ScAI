@@ -462,6 +462,7 @@ def _apply_supplementary_action(
     rationale: str,
     context: Dict[str, Any],
     meta: Dict[str, Any],
+    decision_id: Optional[str] = None,
 ) -> GateApplyResult:
     mandate = getattr(state, "research_mandate", None)
     # Admission is the only enforcement boundary: a stale model/timer proposal
@@ -470,7 +471,10 @@ def _apply_supplementary_action(
         state, actor=actor, mandate=mandate,
     )
     request_id = f"supp_{uuid.uuid4().hex[:12]}"
-    decision_id = gate_decision_id(
+    # A caller that already owns a durable decision id passes it in, which lets
+    # apply_gate_action's replay branch collapse a repeated submission onto the
+    # one request/charge instead of appending a second charge.
+    decision_id = decision_id or gate_decision_id(
         state, gate, f"supplementary:{request_id}",
     )
     request_id = _create_supplementary(
@@ -559,7 +563,7 @@ def _apply_direction(
         return _apply_supplementary_action(
             state, gate, target=gate,
             action=action, actor=actor, rationale=rationale,
-            context=context, meta=meta,
+            context=context, meta=meta, decision_id=decision_id,
         )
     if kind == "let_pi_decide":
         if gate == "integration":
@@ -829,7 +833,7 @@ def _apply_gate_action_unchecked(
             return _apply_supplementary_action(
                 state, "annotation", target="annotation",
                 action=normalized, actor=actor, rationale=rationale,
-                context=context, meta=meta,
+                context=context, meta=meta, decision_id=decision_id,
             )
         if kind == "confirm":
             record = apply_annotation_confirmation(
@@ -879,7 +883,7 @@ def _apply_gate_action_unchecked(
         return _apply_supplementary_action(
             state, gate, target="round",
             action=normalized, actor=actor, rationale=rationale,
-            context=context, meta=meta,
+            context=context, meta=meta, decision_id=decision_id,
         )
     record_action = {"action": kind}
     if kind == "continue" and actor == "user":
