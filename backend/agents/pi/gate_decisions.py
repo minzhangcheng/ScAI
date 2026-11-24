@@ -218,7 +218,7 @@ Return JSON only:
   "claim_ids": [],
   "question": {{
     "text": "...", "options": [{{"label":"...","description":"","action":{{...}}}}],
-    "recommended": 0, "why_asking": "...", "impact_if_wrong": "..."
+    "recommended": null, "why_asking": "...", "impact_if_wrong": "..."
   }} | null,
   "proposed_category": "authority" | "judgement" | null
 }}

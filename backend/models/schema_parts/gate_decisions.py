@@ -45,7 +45,7 @@ class EscalationOption(BaseModel):
 class EscalationQuestion(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     options: List[EscalationOption] = Field(min_length=1, max_length=4)
-    recommended: Optional[int] = 0
+    recommended: Optional[int] = None
     why_asking: str = Field(default="", max_length=2000)
     impact_if_wrong: str = Field(default="", max_length=2000)
 

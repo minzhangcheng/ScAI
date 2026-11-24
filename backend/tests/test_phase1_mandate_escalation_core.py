@@ -316,7 +316,11 @@ def test_escalation_queue_and_withdraw():
     assert first.resolution_phase == "consumed"
 
 
-def test_escalation_timer_requires_a_listed_recommendation():
+@pytest.mark.parametrize(
+    "recommended, timed",
+    [("omitted", False), (None, False), (0, True)],
+)
+def test_escalation_timer_requires_a_listed_recommendation(recommended, timed):
     state = _state(
         current_round=1, analysis_phase=AnalysisPhase.INNOVATION,
     )
@@ -329,6 +333,7 @@ def test_escalation_timer_requires_a_listed_recommendation():
     )
     begin_gate_context(state, "direction", round_number=1, stage="exploration")
     bind_gate_mandate(state, "direction")
+    extra = {} if recommended == "omitted" else {"recommended": recommended}
     question = EscalationQuestion(
         text="Choose",
         options=[
@@ -344,8 +349,12 @@ def test_escalation_timer_requires_a_listed_recommendation():
                         "decision_outcome": "none_selected"},
             ),
         ],
-        recommended=None,
+        **extra,
     )
+    if not timed:
+        # An omitted recommendation is not an implied index 0; only an
+        # explicit in-range recommendation may arm the judgement timer.
+        assert question.recommended is None
     row = escalation_from_question(
         state, "direction", question,
         mandate=state.research_mandate,
@@ -353,8 +362,8 @@ def test_escalation_timer_requires_a_listed_recommendation():
         recommendation={"action": "let_pi_decide"},
     )
     assert row is not None
-    assert row.question.recommended is None
-    assert row.deadline_at is None
+    assert (row.deadline_at is not None) is timed
+    assert (row.soft_timeout_seconds == 5) is timed
 
 
 def test_escalation_model_question_requires_two_valid_options():
