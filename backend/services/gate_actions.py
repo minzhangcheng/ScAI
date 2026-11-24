@@ -304,6 +304,12 @@ def _consume_round_stop_recommendation(state: AnalysisState) -> None:
     stop = getattr(loop, "round_stop_recommendation", None)
     if stop is None or getattr(stop, "consumed", False):
         return
+    if getattr(stop, "resume_stage", None) == "stage2":
+        # The Stage 1 -> Stage 2 same-round continuation has its own owner,
+        # which consumes this recommendation together with the transition it
+        # commits.  Consuming it here would make that owner skip the
+        # transition and route an ordinary next round instead.
+        return
     from backend.services.lineage_visibility import current_lineage_id
 
     if int(getattr(stop, "round_number", -1)) != int(

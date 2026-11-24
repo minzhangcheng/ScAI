@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.65.23 · **Last updated**: 2026-11-24
+**Version**: 0.65.24 · **Last updated**: 2026-11-24
 
 ## Architecture and source map
 
@@ -73,6 +73,35 @@ separate recovery policy: the first two dialogs retry automatically and the
 third waits for an explicit action. Annotation-tool failures require an explicit
 Retry, Skip, or Terminate choice. These recovery paths do not change the routine
 wait setting.
+
+### Native gate presentation protocol and run budget (2026-11-24)
+
+Native decision gates (plan review/revision, annotation, direction, integration,
+round acceptance) now publish a server-owned presentation identity through
+`backend/services/gate_decisions.py`. Answers must carry `origin`
+(`user` or `client_countdown`), the current `gate_instance_id`, and the
+`presentation_revision`; missing or stale identity is rejected with HTTP 409
+before any mutation. Timer origins are accepted only for the action the timer
+owns and only at or after the persisted `deadline_at` (2-second skew tolerance);
+approval and modification always require a real user origin. The presentation
+also persists `deadline_at`, so a closed browser no longer grants the old
+60-second grace. Pausing a session freezes the remaining time in the same forced
+save and resuming re-arms it only after the save succeeds; gate waits consult
+the Pause transition before treating an expiry as authoritative.
+
+Cold sessions get their identity from the idempotent
+`POST /api/session/{session_id}/gate-presentation/prepare` route. `/load` and
+WebSocket reconnect remain read-only, and structured read-only sessions are
+never written. Plan gates additionally carry their plan id and may be hard waits
+(`wait_seconds=-1`) for reserved, cohort, authority, or other hard triggers;
+`hard_wait_confirmed` is required to approve through one.
+
+Supplementary analysis is recorded as immutable `SupplementaryCharge` rows on
+`RoundLoopState` (`backend/services/supplementary_budget.py`). Automatic co-PI
+or timer supplements consume the shared additional-execution-cycle budget
+(`backend/services/execution_cycles.py`); direct user requests are exempt from
+cycles but still blocked by the wall clock. Legacy `-1` batch-review timers
+inherit the round wait captured at review start; tiered `-1` stays indefinite.
 
 ## Scientific decisions and evidence
 
