@@ -135,6 +135,14 @@ def _compact_terminal_requests(state, request_map) -> bool:
             "target": str(record.get("target") or ""),
             "round_number": int(record.get("round_number") or 0),
             "status": str(record.get("status") or "failed"),
+            "charge_id": str(record.get("charge_id") or ""),
+            "decision_id": str(record.get("decision_id") or ""),
+            "charge_actor": str(record.get("charge_actor") or ""),
+            "charge_counts_toward_budget": record.get(
+                "charge_counts_toward_budget"
+            ),
+            "budget_scope": str(record.get("budget_scope") or ""),
+            "stage": str(record.get("stage") or ""),
             "adata_source_mode": str(
                 (source.get("mode") if isinstance(source, dict) else None)
                 or "current"

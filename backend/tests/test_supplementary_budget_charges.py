@@ -20,7 +20,10 @@ from backend.models.schemas import (
     TaskStatus,
 )
 from backend.services.execution_cycles import additional_cycles_used
-from backend.services.gate_actions import _apply_supplementary_action
+from backend.services.gate_actions import (
+    _apply_supplementary_action,
+    apply_gate_action,
+)
 from backend.services.gate_decisions import begin_gate_context
 from backend.services.supplementary_budget import (
     SupplementaryBudgetError,
@@ -59,6 +62,19 @@ def _charge(state, request_id: str, *, actor: str = "co_pi") -> None:
 def _exhaust_cycles(state, count: int = 3) -> None:
     for index in range(count):
         _charge(state, f"supp_used_{index}")
+
+
+def _wall_clock_exhausted_state() -> AnalysisState:
+    return _state(
+        research_mandate=ResearchMandate(
+            version=2,
+            budget={"max_wall_clock_minutes": 1},
+        ),
+        budget_usage=RunBudgetUsage(
+            accumulated_active_seconds=120,
+            active_since=datetime.now(timezone.utc),
+        ),
+    )
 
 
 def test_shared_cycle_projection_counts_charges_and_dispatches():
@@ -378,3 +394,190 @@ def test_schema_renderers_filter_only_when_asked():
     assert "supplementary" not in _render_user_options(
         "annotation", allow_supplementary=False,
     )
+
+
+def test_start_rechecks_wall_clock_for_an_already_admitted_charge():
+    state = _wall_clock_exhausted_state()
+    _charge(state, "supp_admitted")
+    record = {
+        "request_id": "supp_admitted",
+        "decision_id": "dec-supp_admitted",
+    }
+    with pytest.raises(SupplementaryBudgetError) as failure:
+        ensure_request_admission(state, record)
+    assert failure.value.code == "wall_clock_budget_exhausted"
+    assert record["charge_id"] == charge_for_request(
+        state, "supp_admitted",
+    ).id
+
+
+def test_start_does_not_reject_an_admitted_charge_with_its_own_cycles():
+    state = _state()
+    _exhaust_cycles(state, 3)
+    record = {
+        "request_id": "supp_used_0",
+        "decision_id": "dec-supp_used_0",
+    }
+    charge = ensure_request_admission(state, record)
+    assert charge.request_id == "supp_used_0"
+
+
+@pytest.mark.asyncio
+async def test_admitted_start_refuses_after_wall_clock_exhaustion(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from backend.workflow.core import SingleCellAnalysisWorkflow
+    from backend.workflow.core_parts import supplementary
+
+    now = datetime.now(timezone.utc).isoformat()
+    state = _wall_clock_exhausted_state()
+    _charge(state, "supp_paid")
+    paid = charge_for_request(state, "supp_paid")
+    state.sandbox_state = {
+        "supplementary_requests_v1": {
+            "supp_paid": {
+                "request_id": "supp_paid",
+                "charge_id": paid.id,
+                "request_text": "investigate",
+                "target": "annotation",
+                "round_number": 2,
+                "request_scope_id": "scope-paid",
+                "status": "queued",
+                "created_at": now,
+                "updated_at": now,
+            },
+        },
+    }
+    workflow = SingleCellAnalysisWorkflow.__new__(SingleCellAnalysisWorkflow)
+    workflow.session_id = str(state.id)
+    workflow._send_message = AsyncMock()
+    workflow.pi_agent = SimpleNamespace(
+        plan_supplementary_analysis=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "backend.services.session_store.async_save_session", AsyncMock(),
+    )
+
+    await supplementary._run_supplementary_analysis(
+        workflow, state, "supp_paid", "annotation",
+    )
+
+    record = state.sandbox_state["supplementary_requests_v1"]["supp_paid"]
+    assert record["status"] == "failed"
+    assert record["budget_blocked"] == "wall_clock_budget_exhausted"
+    workflow.pi_agent.plan_supplementary_analysis.assert_not_awaited()
+
+
+def test_start_freezes_recorded_budget_scope_on_recovery():
+    state = _state(current_round=2)
+    state.current_plan = AnalysisPlan(
+        id="plan-new", version="v9", phase="exploration", stage="stage2",
+        body="b" * 40,
+    )
+    state.gate_decision_records.append(
+        GateDecisionRecord(
+            id="dec-old", gate="annotation", actor="co_pi",
+            round_number=1, action={"action": "supplementary"},
+        )
+    )
+    # The *current* scope is exhausted; the recorded r1:stage1 scope is not.
+    _exhaust_cycles(state, 3)
+    record = {
+        "request_id": "supp_old_scope",
+        "decision_id": "dec-old",
+        "request_scope_id": "scope-old",
+        "round_number": 1,
+        "stage": "stage1",
+        "budget_scope": "r1:stage1",
+        "plan_id": "plan-old",
+        "plan_version": "v1",
+        "dispatch_id": "dispatch-old",
+    }
+    charge = ensure_request_admission(state, record)
+    assert charge.budget_scope == "r1:stage1"
+    assert charge.stage == "stage1"
+    assert charge.round_number == 1
+    assert charge.plan_id == "plan-old"
+    assert charge.plan_version == "v1"
+    assert charge.dispatch_id == "dispatch-old"
+    assert record["budget_scope_source"] == "recorded"
+
+
+def test_start_marks_unrecorded_scope_as_current_fallback():
+    state = _state()
+    state.gate_decision_records.append(
+        GateDecisionRecord(
+            id="dec-fallback", gate="annotation", actor="user",
+            round_number=2, action={"action": "supplementary"},
+        )
+    )
+    record = {"request_id": "supp_fallback", "decision_id": "dec-fallback"}
+    charge = ensure_request_admission(state, record)
+    assert record["budget_scope_source"] == "current"
+    assert charge.budget_scope == budget_status(state)["budget_scope"]
+
+
+def test_compaction_keeps_charge_and_decision_correlation():
+    from backend.workflow.core_parts.supplementary import _compact_terminal_requests
+
+    state = _state()
+    _charge(state, "supp_old")
+    charge = charge_for_request(state, "supp_old")
+    request_map = {
+        f"supp_{index}": {
+            "request_id": f"supp_{index}",
+            "status": "settled",
+            "target": "annotation",
+            "round_number": 2,
+            "request_scope_id": "scope",
+            "updated_at": f"2024-01-01T00:00:{index:02d}",
+        }
+        for index in range(101)
+    }
+    request_map["supp_old"] = {
+        "request_id": "supp_old",
+        "status": "settled",
+        "target": "annotation",
+        "round_number": 2,
+        "request_scope_id": "scope-old",
+        "charge_id": charge.id,
+        "decision_id": charge.decision_id,
+        "charge_actor": "co_pi",
+        "charge_counts_toward_budget": True,
+        "budget_scope": charge.budget_scope,
+        "stage": charge.stage,
+        "updated_at": "2023-12-31T00:00:00",
+    }
+    assert _compact_terminal_requests(state, request_map) is True
+    compacted = request_map["supp_old"]
+    assert compacted["compacted"] is True
+    assert compacted["charge_id"] == charge.id
+    assert compacted["decision_id"] == charge.decision_id
+    assert compacted["budget_scope"] == charge.budget_scope
+    # The typed charge is the source of truth, so correlation survives long
+    # after the request payload has been compacted away.
+    assert charge_for_request(state, "supp_old") is charge
+
+
+def test_apply_replay_with_an_existing_decision_id_is_protected():
+    state = _state()
+    context = begin_gate_context(state, "annotation", round_number=2)
+    action = {"action": "supplementary", "request_text": "profile X"}
+    first = apply_gate_action(
+        state, "annotation", action,
+        actor="co_pi", decision_id="dec-fixed-supp",
+        effective_context=context,
+    )
+    assert first.supplementary_request_id
+    second = apply_gate_action(
+        state, "annotation", action,
+        actor="co_pi", decision_id="dec-fixed-supp",
+        effective_context=context,
+    )
+    assert second.already_applied is True
+    assert second.supplementary_request_id == first.supplementary_request_id
+    assert len(state.round_loop.supplementary_charges) == 1
+    request_map = state.sandbox_state["supplementary_requests_v1"]
+    assert list(request_map) == [first.supplementary_request_id]
+    charge = charge_for_request(state, first.supplementary_request_id)
+    assert charge.decision_id == "dec-fixed-supp"
