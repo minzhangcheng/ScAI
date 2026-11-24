@@ -257,3 +257,124 @@ def test_legacy_reserved_gate_is_a_hard_wait():
     bind_gate_mandate(state, "plan_review", mandate=state.research_mandate)
     trigger = _legacy_plan_hard_wait(state, "plan_review", None)
     assert trigger["code"] == "reserved_decision"
+
+
+def test_reserved_plan_review_covers_the_revision_gate():
+    from backend.models.schemas import ResearchMandate
+    from backend.services.gate_decisions import bind_gate_mandate
+    from backend.services.research_mandate import evaluate_predecision_triggers
+    from backend.workflow.planning_parts.review import _legacy_plan_hard_wait
+
+    state = _state()
+    mandate = ResearchMandate(
+        autonomy="tiered", reserved_decisions=["plan_review"],
+    )
+    state.research_mandate = mandate
+    bind_gate_mandate(state, "plan_revision", mandate=mandate)
+
+    trigger = _legacy_plan_hard_wait(state, "plan_revision", None)
+    assert trigger["code"] == "reserved_decision"
+    predecision = evaluate_predecision_triggers(state, "plan_revision", mandate)
+    assert predecision["code"] == "reserved_decision"
+
+
+def test_legacy_cohort_precheck_uses_the_accepted_baseline(monkeypatch):
+    from backend.models.schemas import (
+        AnalysisPlan,
+        CohortDeclaration,
+        ResearchMandate,
+    )
+    from backend.services import cohort_design
+    from backend.services.gate_decisions import bind_gate_mandate
+    from backend.workflow.planning_parts.review import _legacy_plan_hard_wait
+
+    captured = {}
+
+    def fake_trigger(state, plan, declaration, *, baseline=None, mandate=None):
+        captured["baseline"] = baseline
+        return None
+
+    monkeypatch.setattr(
+        cohort_design, "evaluate_plan_cohort_trigger", fake_trigger,
+    )
+    state = _state()
+    mandate = ResearchMandate(objective="x", autonomy="legacy")
+    state.research_mandate = mandate
+    bind_gate_mandate(state, "plan_review", mandate=mandate)
+    plan = AnalysisPlan(
+        id="p1", phase="innovation", stage="stage1", body="# Plan",
+        status="draft",
+        cohort_declaration_draft={
+            "scope": "subset", "excluded_samples": ["s1"],
+        },
+    )
+    state.current_plan = plan
+    declaration = CohortDeclaration(
+        plan_id="p1", plan_version="p1", scope="subset",
+        excluded_samples=["s1"], mandate_version=int(mandate.version),
+        accepted_by="user",
+    )
+    state.cohort_declarations = [declaration]
+
+    assert _legacy_plan_hard_wait(state, "plan_review", plan) == {}
+    assert captured["baseline"] is declaration
+
+
+@pytest.mark.asyncio
+async def test_cold_revision_gate_answers_the_revision_context(monkeypatch):
+    """A reloaded revision gate must answer plan_revision, not plan_review."""
+    from backend.models.schemas import AnalysisPlan
+    from backend.services.gate_decisions import (
+        gate_context, prepare_gate_presentation,
+    )
+
+    state = _state()
+    state.status = TaskStatus.WAITING_PLAN_REVIEW
+    state.plan_format = "text"
+    state.current_plan = AnalysisPlan(
+        id="plan-2", phase="innovation", stage="stage2",
+        body="# Revised", status="user_reviewing", revision_of="plan-1",
+        change_explanation="Reworked the plan.",
+        cohort_declaration_draft={"scope": "full"},
+    )
+    state.plan_versions = [AnalysisPlan(
+        id="plan-1", phase="innovation", stage="stage2",
+        body="# Old", status="approved", approved_by="user",
+    )]
+    begin_gate_context(
+        state, "plan_revision", round_number=0, stage="stage2",
+        plan_id="plan-2",
+    )
+    context, _created = prepare_gate_presentation(
+        state, "plan_revision", wait_seconds=0, plan_id="plan-2",
+    )
+
+    async def owner(**kwargs):
+        return state
+
+    monkeypatch.setattr(interaction, "require_session_ownership", owner)
+    monkeypatch.setattr(interaction, "workflows", {})
+    monkeypatch.setattr(
+        interaction, "async_save_session", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
+
+    response = await interaction.submit_plan_review(
+        "session-1", _request(),
+        PlanReviewRequest(
+            action="approve", origin="user",
+            gate_instance_id=context["instance_id"],
+            presentation_revision=context["presentation_revision"],
+        ),
+    )
+    assert response.success is True
+    assert gate_context(state, "plan_revision")["terminal_recorded"] is True
+    records = [
+        record for record in state.gate_decision_records
+        if record.gate == "plan_revision"
+    ]
+    assert records and records[-1].actor == "user"
+    assert not [
+        record for record in state.gate_decision_records
+        if record.gate == "plan_review"
+    ]

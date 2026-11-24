@@ -1023,6 +1023,12 @@ async def _answer_escalation_locked(
                     raise RuntimeError("session save refused")
             except BaseException:
                 raise HTTPException(503, "Could not persist the gate answer")
+            # The answer is now durable.  ``async_save_session`` reports success
+            # by returning ``None``, so the pre-save ``saved = False`` sentinel
+            # must be cleared explicitly: otherwise any later await that raises
+            # would roll back the in-memory state (and overwrite the cache with
+            # the old snapshot) even though the answer is already on disk.
+            saved = True
             await _send_gate_state_sync(session_id, state, "gate_answer_applied")
             if human_notification is not None:
                 await send_analysis_json(session_id, {
@@ -2233,15 +2239,20 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                             status_code=404,
                             detail="No plan available to approve. Resume the session first.",
                         )
-                if not gate_context(state, "plan_review"):
+                if not gate_context(state, plan_gate):
                     begin_gate_context(
                         state,
-                        "plan_review",
+                        plan_gate,
                         round_number=state.current_round,
-                        stage="",
+                        stage=str(
+                            getattr(state.current_plan, "stage", "") or ""
+                        ),
+                        plan_id=str(
+                            getattr(state.current_plan, "id", "") or ""
+                        ),
                     )
                 decision_id = gate_decision_id(
-                    state, "plan_review", "terminal",
+                    state, plan_gate, "terminal",
                 )
                 if (
                     action in ("approve", "skip")
@@ -2256,8 +2267,8 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         complete_text_plan_approval,
                     )
 
-                    context = gate_context(state, "plan_review")
-                    mandate = effective_gate_mandate(state, "plan_review")
+                    context = gate_context(state, plan_gate)
+                    mandate = effective_gate_mandate(state, plan_gate)
                     try:
                         prepare_plan_approval(state, state.current_plan)
                         complete_text_plan_approval(
@@ -2274,7 +2285,7 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                             escalation_id=(
                                 getattr(
                                     escalation_for_gate(
-                                        state, "plan_review",
+                                        state, plan_gate,
                                     ),
                                     "id", None,
                                 )
@@ -2289,11 +2300,11 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         raise HTTPException(422, str(exc)) from exc
                 apply_gate_action(
                     state,
-                    "plan_review",
+                    plan_gate,
                     {"action": action},
                     actor="user",
                     decision_id=decision_id,
-                    effective_context=gate_context(state, "plan_review"),
+                    effective_context=gate_context(state, plan_gate),
                 )
                 await async_save_session(session_id, state)
                 await _pause_and_restart_ws(session_id, state)

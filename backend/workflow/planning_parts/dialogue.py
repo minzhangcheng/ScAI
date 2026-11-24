@@ -41,7 +41,9 @@ async def _approve_text_revision_directly(
         if pending is not None:
             pending.revision_mandate_snapshot = mandate.model_copy(deep=True)
 
-    def _return_to_user_gate(detail: str) -> bool:
+    async def _return_to_user_gate(
+        detail: str, *, hard_trigger: dict | None = None,
+    ) -> bool:
         from ...services.gate_decisions import (
             bind_gate_mandate, ensure_gate_context,
         )
@@ -54,6 +56,20 @@ async def _approve_text_revision_directly(
             plan_id=str(getattr(plan, "id", "") or ""),
             fresh_on_terminal=True,
         )
+        forced = (
+            dict(hard_trigger) if isinstance(hard_trigger, dict) else None
+        )
+        if forced is not None:
+            forced["detail"] = str(
+                forced.get("detail") or detail or ""
+            )[:1200]
+            # Persist the native hard-wait reason with the gate presentation.
+            # Without it the next review loop would only see timeout/reserved
+            # policy and could auto-skip a revision that cites mandate
+            # authority.
+            context["forced_hard_trigger"] = forced
+        else:
+            context.pop("forced_hard_trigger", None)
         bind_gate_mandate(analysis_state, "plan_revision", mandate=mandate)
         plan.status = "user_reviewing"
         state["plan_approved"] = False
@@ -62,10 +78,15 @@ async def _approve_text_revision_directly(
         state["plan_revision_gate_instance_id"] = context.get("instance_id")
         if detail:
             state["user_plan_feedback"] = detail[:1200]
+        # Durably commit the hard-wait facts before the presentation is
+        # republished.
+        await self._send_state_sync(
+            analysis_state, "plan_revision_gate", raise_on_save_error=True,
+        )
         return False
 
     if mandate.autonomy == "manual":
-        return _return_to_user_gate(
+        return await _return_to_user_gate(
             "Manual autonomy requires user review of this plan revision."
         )
 
@@ -111,7 +132,13 @@ async def _approve_text_revision_directly(
                     "the revision cites mandate authority (red line/objective)",
                 ) if item
             )
-        return _return_to_user_gate(detail)
+        return await _return_to_user_gate(
+            detail,
+            hard_trigger=(
+                hard_trigger
+                or {"code": "authority_reference", "detail": detail}
+            ),
+        )
 
     transaction = StateTransaction(analysis_state)
     try:
@@ -143,7 +170,13 @@ async def _approve_text_revision_directly(
         return True
     except PlanCohortTriggerError as exc:
         transaction.rollback()
-        return _return_to_user_gate(str(exc))
+        return await _return_to_user_gate(
+            str(exc),
+            hard_trigger=(
+                getattr(exc, "trigger", None)
+                or {"code": "cohort_declaration"}
+            ),
+        )
     except PlanPreparationError as exc:
         transaction.rollback()
         plan.status = "user_reviewing"
