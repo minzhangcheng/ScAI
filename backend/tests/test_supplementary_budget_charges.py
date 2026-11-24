@@ -194,12 +194,94 @@ def test_start_recovers_a_charge_from_decision_evidence():
     assert charge.decision_id == "dec-recovered"
 
 
-def test_start_records_uncertainty_instead_of_free_execution():
+def test_start_rejects_uncertain_provenance_without_free_execution():
     state = _state()
     record = {"request_id": "supp_unknown", "decision_id": ""}
-    assert ensure_request_admission(state, record) is None
+    with pytest.raises(SupplementaryBudgetError) as excinfo:
+        ensure_request_admission(state, record)
+    assert excinfo.value.code == "supplementary_admission_unknown"
     assert record["admission_uncertain"] is True
+    assert record["admission_source"] == "unknown"
     assert charge_for_request(state, "supp_unknown") is None
+    assert state.round_loop.supplementary_charges == []
+
+
+@pytest.mark.parametrize(("actor", "counts_toward_budget"), [
+    ("user", False),
+    ("co_pi", True),
+    ("timer", True),
+])
+def test_start_keeps_known_provenance_actor_behaviour(actor, counts_toward_budget):
+    state = _state()
+    state.gate_decision_records.append(
+        GateDecisionRecord(
+            id=f"dec-known-{actor}",
+            gate="annotation",
+            actor=actor,
+            round_number=2,
+            action={"action": "supplementary"},
+        )
+    )
+    record = {
+        "request_id": f"supp_known_{actor}",
+        "decision_id": f"dec-known-{actor}",
+        "request_scope_id": f"scope-known-{actor}",
+    }
+    charge = ensure_request_admission(state, record)
+    assert charge.request_id == f"supp_known_{actor}"
+    assert charge.actor == actor
+    assert charge.counts_toward_budget is counts_toward_budget
+    assert record["charge_id"] == charge.id
+    assert record["charge_actor"] == actor
+    assert record.get("admission_uncertain") is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_provenance_request_does_not_enter_planning(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from backend.workflow.core import SingleCellAnalysisWorkflow
+    from backend.workflow.core_parts import supplementary
+
+    now = datetime.now(timezone.utc).isoformat()
+    state = _state(
+        sandbox_state={
+            "supplementary_requests_v1": {
+                "supp_unknown": {
+                    "request_id": "supp_unknown",
+                    "request_text": "investigate unknown provenance",
+                    "target": "annotation",
+                    "round_number": 2,
+                    "request_scope_id": "scope-unknown",
+                    "status": "queued",
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            },
+        },
+    )
+    workflow = SingleCellAnalysisWorkflow.__new__(SingleCellAnalysisWorkflow)
+    workflow.session_id = str(state.id)
+    workflow._send_message = AsyncMock()
+    workflow.pi_agent = SimpleNamespace(
+        plan_supplementary_analysis=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "backend.services.session_store.async_save_session", AsyncMock(),
+    )
+
+    await supplementary._run_supplementary_analysis(
+        workflow, state, "supp_unknown", "annotation",
+    )
+
+    record = state.sandbox_state["supplementary_requests_v1"]["supp_unknown"]
+    assert record["status"] == "failed"
+    assert record["budget_blocked"] == "supplementary_admission_unknown"
+    assert state.round_loop.supplementary_charges == []
+    workflow.pi_agent.plan_supplementary_analysis.assert_not_awaited()
+    workflow._send_message.assert_awaited()
+    message = workflow._send_message.await_args.args[1]
+    assert "Supplementary analysis was not started" in message
 
 
 def test_start_blocks_a_recovered_automatic_request_without_cycles():

@@ -298,14 +298,15 @@ def ensure_request_admission(
     request_record: Dict[str, Any],
     *,
     mandate: Any = None,
-) -> Optional[SupplementaryCharge]:
+) -> SupplementaryCharge:
     """Bind an executing request to its one charge before any work starts.
 
     Requests created by this version already carry ``charge_id``.  Historical
-    requests are recovered from their decision evidence; when the provenance is
-    genuinely unknown the uncertainty is recorded instead of granting a free
-    execution.  A co-PI request that no longer fits the budget raises, and the
-    caller must return to the original gate instead of executing.
+    requests are recovered from their decision evidence.  When the provenance is
+    genuinely unknown the uncertainty is recorded and the request is refused,
+    because executing it would grant a free supplementary cycle.  An automatic
+    request that no longer fits the budget raises as well, and the caller must
+    return to the original gate instead of executing.
     """
     request_id = str(request_record.get("request_id") or "")
     existing = charge_for_request(analysis_state, request_id)
@@ -323,7 +324,13 @@ def ensure_request_admission(
     if actor not in {"user", "co_pi", "timer"}:
         request_record["admission_uncertain"] = True
         request_record["admission_source"] = "unknown"
-        return None
+        raise SupplementaryBudgetError(
+            "supplementary_admission_unknown",
+            "The supplementary request provenance could not be verified, so it "
+            "cannot run outside the shared execution-cycle budget. The "
+            "uncertainty is retained and the decision returns to the original "
+            "gate; request the supplementary analysis again from a gate action.",
+        )
     mandate = mandate or getattr(analysis_state, "research_mandate", None)
     validate_supplementary_admission(
         analysis_state, actor=actor, mandate=mandate,
