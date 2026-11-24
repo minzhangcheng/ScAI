@@ -46,7 +46,8 @@ def _question(*, control: str = "close_review", recommended: int | None = 0,
     )
 
 
-def _build(state, mandate, question, *, hard_trigger=None, category=None):
+def _build(state, mandate, question, *, hard_trigger=None, category=None,
+           round_wait_seconds=None):
     return build_batch_review_escalation(
         state,
         dispatch_id="disp-1",
@@ -58,6 +59,7 @@ def _build(state, mandate, question, *, hard_trigger=None, category=None):
         proposed_category=category,
         round_number=2,
         stage="stage2",
+        round_wait_seconds=round_wait_seconds,
     )
 
 
@@ -135,6 +137,52 @@ def test_invalid_or_illegal_recommendation_disables_inheritance():
         impact_if_wrong="i",
     )
     assert _build(_state(0), legacy, consent).deadline_at is None
+
+
+def test_legacy_inheritance_uses_review_captured_round_wait():
+    # The review-boundary capture wins over a later live session edit.
+    row = _build(
+        _state(0),
+        ResearchMandate(autonomy="legacy", soft_escalation_timeout_seconds=-1),
+        _question(),
+        round_wait_seconds=45,
+    )
+    assert row.timeout_source == "round_wait"
+    assert row.timeout_seconds == 45
+    assert row.captured_round_wait_seconds == 45
+    assert row.soft_timeout_seconds == 45
+    assert row.deadline_at is not None
+
+
+def test_legacy_inheritance_accepts_captured_indefinite_round_wait():
+    row = _build(
+        _state(30),
+        ResearchMandate(autonomy="legacy", soft_escalation_timeout_seconds=-1),
+        _question(),
+        round_wait_seconds=-1,
+    )
+    assert row.timeout_source == "round_wait"
+    assert row.timeout_seconds == -1
+    assert row.soft_timeout_seconds is None
+    assert row.deadline_at is None
+
+
+def test_pending_review_round_wait_round_trips_and_old_archives_default():
+    from backend.models.schema_parts.round_loop import PendingBatchReview
+
+    captured = PendingBatchReview(
+        batch_id="batch-1", dispatch_id="disp-1", round_number=2,
+        budget_scope="r2:stage1", plan_id="plan-1", review_id="review-1",
+        round_wait_seconds=45,
+    )
+    restored = PendingBatchReview.model_validate(
+        captured.model_dump(mode="json"),
+    )
+    assert restored.round_wait_seconds == 45
+
+    older = captured.model_dump(mode="json")
+    older.pop("round_wait_seconds")
+    assert PendingBatchReview.model_validate(older).round_wait_seconds is None
 
 
 def test_gate_decision_created_at_is_utc_aware():

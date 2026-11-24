@@ -921,8 +921,14 @@ def _batch_review_timeout_policy(
     question: EscalationQuestion,
     category: str,
     unknown_authority: bool,
+    *,
+    round_wait_seconds: Optional[int] = None,
 ) -> tuple[Optional[str], Optional[int], Optional[int]]:
     """Resolve the batch-review timer from the policy captured at review start.
+
+    ``round_wait_seconds`` is the review-boundary capture supplied by the
+    batch-review owner.  The live ``state.round_wait_seconds`` fallback only
+    serves historical rows and direct callers that have no review record.
 
     Returns ``(timeout_source, timeout_seconds, captured_round_wait_seconds)``.
     ``timeout_seconds`` is ``-1`` for an explicitly indefinite timer and ``None``
@@ -942,8 +948,12 @@ def _batch_review_timeout_policy(
     # the default -1 inherits the round wait captured when the review started.
     if mandate.soft_escalation_timeout_seconds >= 0:
         return "soft", int(mandate.soft_escalation_timeout_seconds), None
-    round_wait = int(state.round_wait_seconds)
-    return "round_wait", round_wait, round_wait
+    captured_round_wait = (
+        int(round_wait_seconds)
+        if round_wait_seconds is not None
+        else int(state.round_wait_seconds)
+    )
+    return "round_wait", captured_round_wait, captured_round_wait
 
 
 def build_batch_review_escalation(
@@ -959,8 +969,13 @@ def build_batch_review_escalation(
     context_extra: Optional[Dict[str, Any]] = None,
     round_number: Optional[int] = None,
     stage: str = "",
+    round_wait_seconds: Optional[int] = None,
 ) -> EscalationRequest:
-    """Build one batch-review question with the review's captured policy."""
+    """Build one batch-review question with the review's captured policy.
+
+    ``round_wait_seconds`` must be the value captured when the review began so
+    a later session edit cannot move the inherited legacy timer.
+    """
     citations = classify_escalation(
         mandate, question.why_asking, proposed_category=proposed_category,
     )
@@ -995,6 +1010,7 @@ def build_batch_review_escalation(
     source, timeout_seconds, captured_wait = _batch_review_timeout_policy(
         state, mandate, question, category,
         citations["unknown_authority_reference"],
+        round_wait_seconds=round_wait_seconds,
     )
     row.timeout_source = source
     row.timeout_seconds = timeout_seconds

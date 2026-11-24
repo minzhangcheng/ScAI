@@ -82,6 +82,12 @@ class PendingBatchReview(BaseModel):
     # ResearchMandate().  False means migrate an older row once from the
     # then-effective state; True means this review's snapshot is authoritative.
     mandate_captured: bool = False
+    # Frozen once at the review boundary (not at dispatch admission).  Legacy
+    # batch-review timers inherit this value, so editing the session round
+    # wait while the review is running cannot change the inherited wait of
+    # this review's later questions.  ``None`` marks an older persisted row
+    # whose value must migrate once from the then-effective state on entry.
+    round_wait_seconds: Optional[int] = None
     # Durable cursor: only a fully validated final review may fast-return.
     decision_finalized: bool = False
     proposal_recorded: bool = False

@@ -20,6 +20,7 @@ from backend.models.schema_parts.round_loop import (
 )
 from backend.models.schemas import (
     AgentType,
+    DEFAULT_ROUND_WAIT_SECONDS,
     MessageRole,
     ResearchMandate,
     TaskStatus,
@@ -102,6 +103,23 @@ def _review_mandate_snapshot(state: Any) -> ResearchMandate:
     return getattr(state, "research_mandate", ResearchMandate()).model_copy(
         deep=True
     )
+
+
+def _capture_review_round_wait(
+    pending: PendingBatchReview, state: Any,
+) -> int:
+    """Freeze the effective round wait once, at the review boundary.
+
+    Legacy batch-review timers inherit this value, so a later session edit
+    cannot change the inherited wait of this review's later questions.  Older
+    persisted rows carry ``None`` and migrate exactly once from the
+    then-effective state.
+    """
+    if pending.round_wait_seconds is None:
+        pending.round_wait_seconds = int(
+            getattr(state, "round_wait_seconds", DEFAULT_ROUND_WAIT_SECONDS)
+        )
+    return int(pending.round_wait_seconds)
 
 
 def _legal_continuation(stage: str, continuation: Any) -> Optional[str]:
@@ -504,6 +522,7 @@ async def ask_batch_review_question(
     """Publish one batch question, park, and return its user answer action."""
     transaction = StateTransaction(state)
     loop = state.round_loop
+    round_wait_seconds = _capture_review_round_wait(pending, state)
     row = build_batch_review_escalation(
         state,
         dispatch_id=pending.dispatch_id,
@@ -520,6 +539,7 @@ async def ask_batch_review_question(
         },
         round_number=pending.round_number,
         stage=str(getattr(_stage_plan(state), "stage", "") or ""),
+        round_wait_seconds=round_wait_seconds,
     )
     row = enqueue_escalation(state, row)
     pending.escalation_id = row.id
@@ -2168,6 +2188,12 @@ async def _run_text_plan_batch_review(
             review_id=f"review_{uuid.uuid4().hex}",
             mandate_snapshot=_review_mandate_snapshot(analysis_state),
             mandate_captured=True,
+            round_wait_seconds=int(
+                getattr(
+                    analysis_state, "round_wait_seconds",
+                    DEFAULT_ROUND_WAIT_SECONDS,
+                )
+            ),
         )
     else:
         pending.review_id = pending.review_id or f"review_{uuid.uuid4().hex}"
@@ -2176,6 +2202,10 @@ async def _run_text_plan_batch_review(
             # exactly once, then never refresh on later re-entry.
             pending.mandate_snapshot = _review_mandate_snapshot(analysis_state)
             pending.mandate_captured = True
+        # Historical rows also predate the captured round wait.  Freeze the
+        # then-effective value once so later session edits cannot move the
+        # inherited legacy timer of this review's remaining questions.
+        _capture_review_round_wait(pending, analysis_state)
     loop.pending_execution_review = pending
     # Every later calculation, dossier field, question row and continuation
     # for this review uses the same captured full mandate.

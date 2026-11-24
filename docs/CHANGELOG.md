@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.28` — Freezes the legacy batch-review round wait when the review
+  starts.
+
 - `0.65.27` — Discloses the bounded plan context and aligns the guidance
   limits.
 
