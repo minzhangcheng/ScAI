@@ -1,6 +1,8 @@
 """Lifecycle run resume action owners."""
 from __future__ import annotations
 
+import logging
+
 from backend.constants import CONTINUE_SIGNAL, PI_DECIDE_SIGNAL
 from backend.models.schemas import TaskStatus
 from backend.services.gate_decisions import (
@@ -14,9 +16,17 @@ from backend.services.gate_decisions import (
     gate_kind_for_wait_gate,
     mark_gate_context,
     record_gate_decision,
+    rearm_gate_presentation,
+    restore_gate_presentation,
+    snapshot_gate_presentation,
+    suspend_gate_presentation,
 )
 from backend.services.round_snapshots.gates import round_boundary_gate
-from backend.services.escalations import open_escalation, withdraw_escalations
+from backend.services.escalations import (
+    open_escalation,
+    rearm_paused_timer,
+    withdraw_escalations,
+)
 
 
 def _boundary_stage(state, gate_kind: str) -> str:
@@ -327,6 +337,39 @@ async def pause_analysis(session_id: str, request: Request):
     async with sess_lock:
         return await _pause_analysis_locked(session_id, user_id)
 
+
+logger = logging.getLogger(__name__)
+
+
+def _rollback_pause_freeze(
+    state,
+    *,
+    gate,
+    presentation_snapshot,
+    suspended_timer,
+    previous_status,
+    previous_pre_pause,
+) -> None:
+    """Put the clock fields and status back after a failed forced save."""
+    if gate and presentation_snapshot:
+        restore_gate_presentation(state, gate, presentation_snapshot)
+    if suspended_timer is not None:
+        row, deadline_at, paused_remaining = suspended_timer
+        row.deadline_at = deadline_at
+        row.paused_remaining_seconds = paused_remaining
+    state.status = previous_status
+    state.pre_pause_status = previous_pre_pause
+
+
+async def _signal_runtime_resume(workflow, session_id: str) -> None:
+    try:
+        workflow.signal_resume()
+    except Exception:
+        logger.exception(
+            "Failed to roll back runtime pause for %s", session_id
+        )
+
+
 async def _pause_analysis_locked(session_id: str, user_id: str):
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
 
@@ -344,20 +387,55 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
             detail=f"Cannot pause from status '{state.status}'"
         )
 
+    previous_status = state.status
+    previous_pre_pause = state.pre_pause_status
     if state.status in WAITING_HITL_STATUSES:
         state.pre_pause_status = state.status
     else:
         state.pre_pause_status = None
     from backend.services.escalations import suspend_open_timer
 
+    gate, _presentation = active_gate_context(state)
+    presentation_snapshot = (
+        snapshot_gate_presentation(state, gate) if gate else {}
+    )
+    timer_row = open_escalation(state)
+    suspended_timer = (
+        (timer_row, timer_row.deadline_at, timer_row.paused_remaining_seconds)
+        if timer_row is not None
+        else None
+    )
     suspend_open_timer(state)
+    if gate:
+        suspend_gate_presentation(state, gate)
     # Grab workflow reference under lock to avoid race with cleanup_stale_sessions
     async with _state_lock:
         workflow = bindings.workflows.get(session_id)
     if workflow:
         result = await workflow.pause(session_id, analysis_state=state)
         await bindings._update_session_cache(session_id, state)
-        await bindings.async_save_session(session_id, state, force=not result.get("success", True))
+        try:
+            # Same forced save freezes the gate clock; a partial save must not
+            # leave PAUSED on disk with a running deadline (or vice versa).
+            await bindings.async_save_session(session_id, state, force=True)
+        except BaseException:
+            _rollback_pause_freeze(
+                state,
+                gate=gate,
+                presentation_snapshot=presentation_snapshot,
+                suspended_timer=suspended_timer,
+                previous_status=previous_status,
+                previous_pre_pause=previous_pre_pause,
+            )
+            await bindings._update_session_cache(session_id, state)
+            await _signal_runtime_resume(workflow, session_id)
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Pause could not persist the frozen gate clock; the "
+                    "session was left unchanged."
+                ),
+            )
         if not result.get("success", True):
             return APIResponse(
                 success=False,
@@ -371,7 +449,25 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     else:
         state.status = TaskStatus.PAUSED
         await bindings._update_session_cache(session_id, state)
-        await bindings.async_save_session(session_id, state)
+        try:
+            await bindings.async_save_session(session_id, state, force=True)
+        except BaseException:
+            _rollback_pause_freeze(
+                state,
+                gate=gate,
+                presentation_snapshot=presentation_snapshot,
+                suspended_timer=suspended_timer,
+                previous_status=previous_status,
+                previous_pre_pause=previous_pre_pause,
+            )
+            await bindings._update_session_cache(session_id, state)
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Pause could not persist the frozen gate clock; the "
+                    "session was left unchanged."
+                ),
+            )
 
     return APIResponse(
         success=True,
@@ -813,6 +909,24 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
                     "node_name": state.sandbox_state["failed_node"], "skip": False,
                 },
             }
+        previous_status = state.status
+        previous_pre_pause = state.pre_pause_status
+        gate, _presentation = active_gate_context(state)
+        presentation_snapshot = (
+            snapshot_gate_presentation(state, gate) if gate else {}
+        )
+        timer_row = open_escalation(state)
+        suspended_timer = (
+            (timer_row, timer_row.deadline_at, timer_row.paused_remaining_seconds)
+            if timer_row is not None
+            else None
+        )
+        if gate:
+            # Re-arm before the save so the persisted deadline is the one the
+            # workflow will read after signal_resume().
+            rearm_gate_presentation(state, gate)
+        if timer_row is not None:
+            rearm_paused_timer(timer_row)
         if state.pre_pause_status in WAITING_HITL_STATUSES:
             restored_status = state.pre_pause_status
             state.status = restored_status
@@ -821,9 +935,25 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
             state.status = TaskStatus.RUNNING
             state.pre_pause_status = None
         await bindings._update_session_cache(session_id, state)
-        await bindings.async_save_session(
-            session_id, state, force=bool((state.sandbox_state or {}).get("node_retry")),
-        )
+        try:
+            await bindings.async_save_session(session_id, state, force=True)
+        except BaseException:
+            _rollback_pause_freeze(
+                state,
+                gate=gate,
+                presentation_snapshot=presentation_snapshot,
+                suspended_timer=suspended_timer,
+                previous_status=previous_status,
+                previous_pre_pause=previous_pre_pause,
+            )
+            await bindings._update_session_cache(session_id, state)
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Resume could not persist the re-armed gate clock; the "
+                    "session remains paused."
+                ),
+            )
         async with _state_lock:
             workflow = bindings.workflows.get(session_id)
         if workflow:

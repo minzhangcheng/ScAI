@@ -11,7 +11,7 @@ from pydantic import (
     model_validator,
 )
 from typing import Optional, List, Dict, Any, Literal
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 import uuid
 import asyncio
@@ -699,7 +699,12 @@ class AnalysisState(BaseModel):
                 context = candidate
         if not context:
             return {"gate": None, "instance_id": None, "mode": None,
-                    "ready": False, "question_revision": None}
+                    "ready": False, "question_revision": None,
+                    "presentation_revision": None, "plan_id": None,
+                    "wait_seconds": None, "deadline_at": None,
+                    "remaining_seconds": None, "hard_wait": False,
+                    "requires_explicit_user": False, "paused": False,
+                    "origin_required": True}
         instance_id = context.get("instance_id")
         open_row = next(
             (
@@ -711,6 +716,26 @@ class AnalysisState(BaseModel):
             ),
             None,
         )
+        paused_remaining = context.get("paused_remaining_seconds")
+        remaining: Optional[float] = None
+        if paused_remaining is not None:
+            try:
+                remaining = max(0.0, float(paused_remaining))
+            except (TypeError, ValueError):
+                remaining = None
+        elif context.get("deadline_at"):
+            try:
+                deadline = datetime.fromisoformat(
+                    str(context["deadline_at"]).replace("Z", "+00:00")
+                )
+                if deadline.tzinfo is None:
+                    deadline = deadline.replace(tzinfo=timezone.utc)
+                remaining = max(
+                    0.0,
+                    (deadline - datetime.now(timezone.utc)).total_seconds(),
+                )
+            except (TypeError, ValueError):
+                remaining = None
         return {
             "gate": gate,
             "instance_id": instance_id,
@@ -722,6 +747,17 @@ class AnalysisState(BaseModel):
             "question_revision": (
                 open_row.question_revision if open_row is not None else None
             ),
+            "presentation_revision": context.get("presentation_revision"),
+            "plan_id": context.get("plan_id"),
+            "wait_seconds": context.get("wait_seconds"),
+            "deadline_at": context.get("deadline_at"),
+            "remaining_seconds": remaining,
+            "hard_wait": bool(context.get("hard_wait")),
+            "requires_explicit_user": bool(
+                context.get("requires_explicit_user")
+            ),
+            "paused": paused_remaining is not None,
+            "origin_required": bool(context.get("origin_required")),
         }
 
     # --- Data helper methods ---
