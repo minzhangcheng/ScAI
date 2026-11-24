@@ -13,58 +13,97 @@ from ...models.schemas import (
 from ...utils.direction_payload import investigated_direction_texts
 from .gate_context import render_gate_context
 
-_ACTION_SCHEMA = {
+_ACTION_ALTS = {
     "plan_review": (
-        '{"action":"approve"} or {"action":"skip"}'
+        '{"action":"approve"}', '{"action":"skip"}',
     ),
     "annotation": (
-        '{"action":"accept_pi_labels"} or '
-        '{"action":"supplementary","request_text":"<bounded request>"}'
+        '{"action":"accept_pi_labels"}',
+        '{"action":"supplementary","request_text":"<bounded request>"}',
     ),
     "direction": (
         '{"action":"select","selections":[{"direction":"<exact candidate text>",'
         '"notes":"..."}],"rejected_directions":[],"decision_outcome":'
-        '"selected|none_selected"} or '
-        '{"action":"supplementary","request_text":"<bounded request>"}'
+        '"selected|none_selected"}',
+        '{"action":"supplementary","request_text":"<bounded request>"}',
     ),
     "round_acceptance": (
-        '{"action":"continue"} or {"action":"stop"} or '
-        '{"action":"supplementary","request_text":"<bounded request>"}'
+        '{"action":"continue"}', '{"action":"stop"}',
+        '{"action":"supplementary","request_text":"<bounded request>"}',
     ),
     "integration": (
         '{"action":"select","selections":[{"direction":"<exact candidate text>",'
-        '"notes":"..."}],"rejected_directions":[]} or {"action":"finalize"}'
+        '"notes":"..."}],"rejected_directions":[]}',
+        '{"action":"finalize"}',
     ),
 }
 
-_USER_OPTION_SCHEMA = {
+_USER_OPTION_ALTS = {
     "plan_review": (
-        '{"action":"approve"}, {"action":"skip"}, or '
-        '{"action":"modify","user_input":"<bounded instruction>"}'
+        '{"action":"approve"}', '{"action":"skip"}',
+        '{"action":"modify","user_input":"<bounded instruction>"}',
     ),
     "annotation": (
-        '{"action":"confirm","overrides":[]} or '
-        '{"action":"supplementary","request_text":"<bounded request>"}'
+        '{"action":"confirm","overrides":[]}',
+        '{"action":"supplementary","request_text":"<bounded request>"}',
     ),
     "direction": (
         '{"action":"select","selections":[...],"decision_outcome":'
-        '"selected|none_selected"} or '
-        '{"action":"supplementary","request_text":"<bounded request>"}; '
-        'judgement questions may also offer {"action":"let_pi_decide"}'
+        '"selected|none_selected"}',
+        '{"action":"supplementary","request_text":"<bounded request>"}',
+        # Judgement questions may also offer let_pi_decide.
     ),
     "round_acceptance": (
-        '{"action":"continue"} or {"action":"stop"} or '
-        '{"action":"supplementary","request_text":"<bounded request>"}'
+        '{"action":"continue"}', '{"action":"stop"}',
+        '{"action":"supplementary","request_text":"<bounded request>"}',
     ),
     "integration": (
-        '{"action":"select","selections":[...]} or {"action":"finalize"}; '
-        'judgement questions may also offer {"action":"let_pi_decide"}'
+        '{"action":"select","selections":[...]}', '{"action":"finalize"}',
     ),
 }
 
+_ACTION_ALTS["plan_revision"] = _ACTION_ALTS["plan_review"]
+_USER_OPTION_ALTS["plan_revision"] = _USER_OPTION_ALTS["plan_review"]
 
-_ACTION_SCHEMA["plan_revision"] = _ACTION_SCHEMA["plan_review"]
-_USER_OPTION_SCHEMA["plan_revision"] = _USER_OPTION_SCHEMA["plan_review"]
+
+def _is_supplementary(alternative: str) -> bool:
+    return '"action":"supplementary"' in alternative
+
+
+def _render_alternatives(
+    gate: str, *, allow_supplementary: bool = True,
+) -> str:
+    return " or ".join(
+        alternative for alternative in _ACTION_ALTS[gate]
+        if allow_supplementary or not _is_supplementary(alternative)
+    )
+
+
+def _render_user_options(
+    gate: str, *, allow_supplementary: bool = True,
+) -> str:
+    rendered = " or ".join(
+        alternative for alternative in _USER_OPTION_ALTS[gate]
+        if allow_supplementary or not _is_supplementary(alternative)
+    )
+    if gate == "direction":
+        rendered += (
+            '; judgement questions may also offer {"action":"let_pi_decide"}'
+        )
+    elif gate == "integration":
+        rendered += (
+            '; judgement questions may also offer {"action":"let_pi_decide"}'
+        )
+    return rendered
+
+
+_ACTION_SCHEMA = {
+    gate: _render_alternatives(gate) for gate in _ACTION_ALTS
+}
+_USER_OPTION_SCHEMA = {
+    gate: _render_user_options(gate) for gate in _USER_OPTION_ALTS
+}
+
 
 
 class GateDecisionMixin:
@@ -188,21 +227,49 @@ plan-revision contract. Do not claim a scientific result is valid/invalid.
         gate_context: Optional[Dict[str, Any]] = None,
     ) -> Optional[GateDecision]:
         context = gate_context or {}
-        mandate = context.get("mandate")
+        mandate = context.get("mandate") or getattr(
+            state, "research_mandate", None,
+        )
+        from ...services.supplementary_budget import budget_status
+
+        status = budget_status(state, mandate=mandate)
+        remaining = int(status.get("cycles_remaining") or 0)
+        wall_exhausted = bool(status.get("wall_clock_exhausted"))
+        allow_automatic_extras = remaining > 0 and not wall_exhausted
+        budget_line = (
+            "Shared execution-cycle budget (batch re-executions and automatic "
+            f"supplementary analysis use the same allowance): {remaining} "
+            f"cycle(s) remaining of {status.get('cycles_limit')}."
+        )
+        if wall_exhausted:
+            budget_line += (
+                " The wall-clock budget is exhausted: do not propose a "
+                "supplementary analysis or an extension; decide with the "
+                "available evidence or escalate a limited decision."
+            )
+        elif remaining <= 0:
+            budget_line += (
+                " Automatic supplementary analysis is unavailable; you may "
+                "still escalate so the PI can explicitly request one, and any "
+                "such request does not consume a cycle."
+            )
         prompt = f"""{render_gate_context(state, gate, mandate=mandate, gate_context=context)}
+
+## Budget
+{budget_line}
 
 ## Gate evidence
 {evidence}
 
 ## Decision
 Choose exactly one control action from the allowed schema:
-{_ACTION_SCHEMA[gate]}
+{_render_alternatives(gate, allow_supplementary=allow_automatic_extras)}
 
 You may instead escalate one structured question to the PI. Escalation questions
 must have 2-4 actionable user options, an in-range recommended index (or null),
 why_asking, and impact_if_wrong. Each option.action must be one of the PI-facing
 actions for this gate:
-{_USER_OPTION_SCHEMA[gate]}
+{_render_user_options(gate, allow_supplementary=not wall_exhausted)}
 Cite [red_line:<id>] or [objective:<objective_id>] in why_asking when authority
 is required. Do not offer let_pi_decide for a hard-trigger or authority
 question; the PI must answer concretely there.

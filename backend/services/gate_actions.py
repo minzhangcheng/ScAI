@@ -26,6 +26,11 @@ from backend.services.gate_decisions import (
     mark_gate_context,
     record_gate_decision,
 )
+from backend.services.supplementary_budget import (
+    SupplementaryBudgetError,
+    admit_supplementary_charge,
+    validate_supplementary_admission,
+)
 from backend.services.interaction_record_capture import (
     get_or_open_direction_record,
     map_selections,
@@ -432,6 +437,15 @@ def _create_supplementary(
     return request_id
 
 
+def _supplementary_cleanup(state: AnalysisState, request_id: str) -> None:
+    """Drop an unadmitted request record created for a refused proposal."""
+    sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
+    request_map = dict(sandbox_state.get("supplementary_requests_v1") or {})
+    if request_map.pop(str(request_id), None) is not None:
+        sandbox_state["supplementary_requests_v1"] = request_map
+        state.sandbox_state = sandbox_state
+
+
 def _apply_supplementary_action(
     state: AnalysisState,
     gate: str,
@@ -443,6 +457,12 @@ def _apply_supplementary_action(
     context: Dict[str, Any],
     meta: Dict[str, Any],
 ) -> GateApplyResult:
+    mandate = getattr(state, "research_mandate", None)
+    # Admission is the only enforcement boundary: a stale model/timer proposal
+    # must never create a request record that later bypasses the budget.
+    validate_supplementary_admission(
+        state, actor=actor, mandate=mandate,
+    )
     request_id = f"supp_{uuid.uuid4().hex[:12]}"
     decision_id = gate_decision_id(
         state, gate, f"supplementary:{request_id}",
@@ -453,14 +473,49 @@ def _apply_supplementary_action(
         decision_id=decision_id,
         request_id=request_id,
     )
-    # Keep the durable request id aligned with the audit slot.
+    request_map = dict(
+        (getattr(state, "sandbox_state", None) or {}).get(
+            "supplementary_requests_v1"
+        ) or {}
+    )
+    request_scope_id = str(
+        (request_map.get(request_id) or {}).get("request_scope_id") or ""
+    )
+    if request_id in request_map:
+        request_map[request_id]["decision_id"] = decision_id
+        sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
+        sandbox_state["supplementary_requests_v1"] = request_map
+        state.sandbox_state = sandbox_state
+    charge = admit_supplementary_charge(
+        state,
+        request_id=request_id,
+        gate=gate,
+        decision_id=decision_id,
+        actor=actor,
+        delegated_by=(
+            "user" if actor == "user"
+            else str(context.get("delegated_by") or "co_pi")
+        ),
+        gate_instance_id=str(meta.get("gate_instance_id") or ""),
+        run_scope_id=request_scope_id,
+        settlement_scope_id=request_scope_id,
+        source="gate_action",
+        mandate=mandate,
+        stage=str(context.get("stage") or "") or None,
+    )
     request_map = dict(
         (getattr(state, "sandbox_state", None) or {}).get(
             "supplementary_requests_v1"
         ) or {}
     )
     if request_id in request_map:
-        request_map[request_id]["decision_id"] = decision_id
+        request_map[request_id].update({
+            "charge_id": charge.id,
+            "charge_actor": actor,
+            "charge_counts_toward_budget": charge.counts_toward_budget,
+            "budget_scope": charge.budget_scope,
+            "stage": charge.stage,
+        })
         sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
         sandbox_state["supplementary_requests_v1"] = request_map
         state.sandbox_state = sandbox_state

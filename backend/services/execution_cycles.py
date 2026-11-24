@@ -83,9 +83,15 @@ def additional_cycles_used(
     *,
     budget_scope: str,
 ) -> int:
+    """Unified cycle count: ordinary additional dispatches plus charges.
+
+    Admitted automatic supplementary requests share the same budget as batch
+    re-executions; a direct user-requested supplement is recorded but exempt
+    from the cycle count.
+    """
     from backend.services.lineage_visibility import record_visible_for_state
 
-    return sum(
+    used = sum(
         1
         for record in dispatch_records(
             analysis_state, budget_scope=budget_scope,
@@ -93,6 +99,20 @@ def additional_cycles_used(
         if str(record.kind or "") == KIND_ADDITIONAL
         and record_visible_for_state(record, analysis_state)
     )
+    charges = list(
+        getattr(
+            getattr(analysis_state, "round_loop", None),
+            "supplementary_charges", None,
+        ) or []
+    )
+    used += sum(
+        1
+        for charge in charges
+        if bool(getattr(charge, "counts_toward_budget", False))
+        and str(getattr(charge, "budget_scope", "") or "") == str(budget_scope)
+        and record_visible_for_state(charge, analysis_state)
+    )
+    return used
 
 
 def budget_extension_total(

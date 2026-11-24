@@ -181,6 +181,41 @@ class DirectionRoundAdmission(BaseModel):
     dispatch_id: str = ""
 
 
+class SupplementaryCharge(BaseModel):
+    """Immutable fact that one supplementary request was admitted.
+
+    The charge is the budget-accounting record only; request execution state
+    stays in ``sandbox_state["supplementary_requests_v1"]`` and is linked back
+    with ``checkpoint_id``.  A charge id is never a dispatch or execution id.
+    """
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    id: str
+    request_id: str
+    decision_id: str = ""
+    actor: Literal["user", "co_pi", "timer"] = "co_pi"
+    delegated_by: Literal["user", "co_pi", "timer"] = "co_pi"
+    gate: str = ""
+    gate_instance_id: str = ""
+    lineage_id: str = "main"
+    round_number: int = 0
+    stage: str = "full"
+    budget_scope: str = ""
+    plan_id: str = ""
+    plan_version: str = ""
+    dispatch_id: str = ""
+    counts_toward_budget: bool = True
+    admitted_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+    budget_policy_digest: str = ""
+    mandate_snapshot: ResearchMandate = Field(default_factory=ResearchMandate)
+    run_scope_id: str = ""
+    settlement_scope_id: str = ""
+    source: str = ""
+
+
 class BudgetExtension(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
@@ -306,6 +341,7 @@ class RoundLoopState(BaseModel):
     round_stop_recommendation: Optional[RoundStopRecommendation] = None
     user_summary_requested: bool = False
     additional_execution_dispatches: List[DispatchRecord] = Field(default_factory=list)
+    supplementary_charges: List[SupplementaryCharge] = Field(default_factory=list)
     budget_extensions: List[BudgetExtension] = Field(default_factory=list)
     direction_round_admissions: List[DirectionRoundAdmission] = Field(
         default_factory=list,
