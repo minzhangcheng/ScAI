@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { AnnotationConfirmationDialog } from '../AnnotationConfirmationDialog'
 import ExplorationFailedDialog from '../ExplorationFailedDialog'
@@ -20,7 +20,7 @@ import { withReportBranch } from '../../utils/reportBranch'
 import { transformGateProtocol } from '../../utils/transformLoadResponse'
 import {
   isNonLegacy, countdownSecondsFor, escalationForGate, escalationRequiresExplicitUser,
-  planGateName,
+  planGateName, protocolCountdownSeconds, sessionGatePaused,
 } from '../../utils/escalations'
 
 interface AnalysisDialogsProps {
@@ -56,9 +56,25 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
   const directionEscalation = escalationForGate(currentSession, 'direction')
   const integrationEscalation = escalationForGate(currentSession, 'integration')
   const roundEscalation = escalationForGate(currentSession, 'round_acceptance')
+
+  const [preparedKey, setPreparedKey] = useState<string | null>(null)
+  const [prepareFailedKey, setPrepareFailedKey] = useState<string | null>(null)
+  const anyGateOpen = showPlanReviewDialog || showAnnotationDialog
+    || showExplorationDialog || showIntegrationGateDialog || showFeedbackDialog
+  const gateProtocol = currentSession?.gateProtocol
+  const gateKey = currentSession
+    ? `${currentSession.id}:${gateProtocol?.gate ?? ''}:${gateProtocol?.presentationRevision ?? 0}:${gateProtocol?.instanceId ?? ''}`
+    : ''
+  const prepareRequired = Boolean(currentSession) && anyGateOpen
+    && currentSession?.planFormat !== 'structured' && !gateProtocol?.presentationReady
+  const actionsReady = !prepareRequired || preparedKey === gateKey
+  const prepareFailed = prepareRequired && prepareFailedKey === gateKey
+  const gatePaused = Boolean(currentSession && sessionGatePaused(currentSession, gateProtocol))
+  const actionReadiness = prepareFailed
+    ? 'failed' as const
+    : actionsReady ? 'ready' as const : 'preparing' as const
+
   useEffect(() => {
-    const anyGateOpen = showPlanReviewDialog || showAnnotationDialog
-      || showExplorationDialog || showIntegrationGateDialog
     if (!anyGateOpen || !currentSession) return
     if (currentSession.planFormat === 'structured') return
     const protocol = currentSession.gateProtocol
@@ -71,34 +87,59 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
       { method: 'POST' },
     )).then(response => {
       const data = response?.data
-      if (!data?.gate) return
-      const gateProtocol = transformGateProtocol(data)
-      if (gateProtocol) {
-        useAppStore.getState().updateSession({ gateProtocol })
+      if (data?.gate) {
+        const nextProtocol = transformGateProtocol(data)
+        if (nextProtocol) {
+          useAppStore.getState().updateSession({ gateProtocol: nextProtocol })
+        }
       }
+      setPreparedKey(key)
+      setPrepareFailedKey(current => (current === key ? null : current))
     }).catch(() => {
-      // The dialog stays on the last saved identity; a stale answer is a 409.
+      // Keep the gate actions disabled: the server never prepared this
+      // presentation, so an answer on it is guaranteed to be rejected.
+      setPrepareFailedKey(key)
     })
-  }, [
-    showPlanReviewDialog, showAnnotationDialog, showExplorationDialog,
-    showIntegrationGateDialog, currentSession?.id, currentSession?.planFormat,
-    currentSession?.gateProtocol,
-  ])
+  }, [anyGateOpen, currentSession?.id, currentSession?.planFormat,
+    currentSession?.gateProtocol])
 
-  const planProtocol = currentSession?.gateProtocol
+  // Allow a retry after a failed prepare once the user reopens the gate.
+  useEffect(() => {
+    if (!anyGateOpen) prepareKeyRef.current = null
+  }, [anyGateOpen])
+
   const planHardWait = Boolean(
-    planProtocol?.hardWait || escalationRequiresExplicitUser(planEscalation),
+    gateProtocol?.hardWait
+    || planReviewData?.hard_wait
+    || planReviewData?.requires_explicit_user
+    || escalationRequiresExplicitUser(planEscalation),
   )
-  const planRemainingSeconds = planProtocol?.remainingSeconds
+  const planLegacyFallback = planEscalation
+    ? countdownSecondsFor(planEscalation, -1)
+    : planReviewData?.wait_seconds != null
+      ? planReviewData.wait_seconds
+      : roundWaitSeconds
   const planCountdown = planHardWait
     ? -1
-    : planRemainingSeconds != null
-      ? planRemainingSeconds
-      : planEscalation
-        ? countdownSecondsFor(planEscalation, -1)
-        : planReviewData?.wait_seconds != null
-          ? planReviewData.wait_seconds
-          : roundWaitSeconds
+    : protocolCountdownSeconds(
+      gateProtocol, planGateName(currentSession), planLegacyFallback,
+    )
+  const annotationCountdown = protocolCountdownSeconds(
+    gateProtocol, 'annotation',
+    annotationEscalation ? countdownSecondsFor(annotationEscalation, -1) : roundWaitSeconds,
+  )
+  const directionCountdown = protocolCountdownSeconds(
+    gateProtocol, 'direction_selection',
+    directionEscalation ? countdownSecondsFor(directionEscalation, -1) : roundWaitSeconds,
+  )
+  const integrationCountdown = protocolCountdownSeconds(
+    gateProtocol, 'integration_selection',
+    integrationEscalation ? countdownSecondsFor(integrationEscalation, -1) : roundWaitSeconds,
+  )
+  const roundCountdown = protocolCountdownSeconds(
+    gateProtocol, 'round_wait',
+    roundEscalation ? countdownSecondsFor(roundEscalation, -1) : roundWaitSeconds,
+  )
 
   return (
     <>
@@ -119,13 +160,15 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           proportionGroupLabels={annotationData.proportion_group_labels || []}
           proportionDimension={annotationData.proportion_dimension || 'group'}
           language={language}
-          countdownSeconds={annotationEscalation ? countdownSecondsFor(annotationEscalation, -1) : roundWaitSeconds}
+          countdownSeconds={annotationCountdown}
           onConfirm={handleConfirmAnnotations}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'annotation')}
           isSupplementaryRunning={isSupplementaryRunning}
           budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
           escalation={annotationEscalation}
           autoSkipEnabled={!isNonLegacy(currentSession)}
+          actionReadiness={actionReadiness}
+          paused={gatePaused}
           onClose={() => setShowAnnotationDialog(false)}
         />
       )}
@@ -149,6 +192,8 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           escalation={planEscalation}
           hardWait={planHardWait}
           autoSkipEnabled={!planHardWait && !isNonLegacy(currentSession)}
+          actionReadiness={actionReadiness}
+          paused={gatePaused}
         />
       )}
 
@@ -160,7 +205,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           explorationReportUrl={withReportBranch(explorationReportData.html_url || '', currentSession.restoreBranchId) || undefined}
           detailedReportUrl={withReportBranch(explorationReportData.detailed_report_url || '', currentSession.restoreBranchId) || undefined}
           language={language}
-          countdownSeconds={directionEscalation ? countdownSecondsFor(directionEscalation, -1) : roundWaitSeconds}
+          countdownSeconds={directionCountdown}
           onChooseDirections={handleChooseDirections}
           onLetPiDecide={handleLetPiDecide}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'direction')}
@@ -168,6 +213,8 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
           escalation={directionEscalation}
           autoSkipEnabled={!isNonLegacy(currentSession)}
+          actionReadiness={actionReadiness}
+          paused={gatePaused}
           onClose={() => setShowExplorationDialog(false)}
         />
       )}
@@ -179,13 +226,15 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           onSubmit={submitIntegrationDirections}
           onFinalize={finalizeFromIntegration}
           onLetPiDecide={handleLetPiDecideIntegration}
-          countdownSeconds={integrationEscalation ? countdownSecondsFor(integrationEscalation, -1) : roundWaitSeconds}
+          countdownSeconds={integrationCountdown}
           language={language}
           reportUrl={withReportBranch(integrationGateData.html_url || '', currentSession?.restoreBranchId) || undefined}
           onClose={() => setShowIntegrationGateDialog(false)}
           open={showIntegrationGateDialog}
           escalation={integrationEscalation}
           autoSkipEnabled={!isNonLegacy(currentSession)}
+          actionReadiness={actionReadiness}
+          paused={gatePaused}
         />
       )}
 
@@ -207,7 +256,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
               currentSession.restoreBranchId,
             ) : undefined}
           language={language}
-          countdownSeconds={roundEscalation ? countdownSecondsFor(roundEscalation, -1) : roundWaitSeconds}
+          countdownSeconds={roundCountdown}
           treatmentGroups={currentSession.treatmentGroups || []}
           onSend={handleDialogSend}
           onSkip={handleDialogSkip}
@@ -218,6 +267,8 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           onStopSummarize={() => handleStop('summarize')}
           escalation={roundEscalation}
           autoSkipEnabled={!isNonLegacy(currentSession)}
+          actionReadiness={actionReadiness}
+          paused={gatePaused}
         />
       )}
 

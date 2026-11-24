@@ -88,10 +88,11 @@ export function gateLabel(gate: string): string {
  */
 export function planPresentationIdentity(
   session: Session | null | undefined,
+  origin: PlanPresentationOrigin = 'user',
 ): Record<string, unknown> {
   const protocol = session?.gateProtocol
   return {
-    origin: 'user',
+    origin,
     ...(protocol?.instanceId
       ? { gate_instance_id: protocol.instanceId }
       : {}),
@@ -100,6 +101,57 @@ export function planPresentationIdentity(
       : {}),
     ...(protocol?.planId ? { plan_id: protocol.planId } : {}),
   }
+}
+
+export type PlanPresentationOrigin = 'user' | 'client_countdown'
+
+/**
+ * Seconds the browser should display for one gate presentation.
+ *
+ * The server freezes ``deadline_at`` when it publishes a presentation, so the
+ * deadline is authoritative. ``remaining_seconds`` is only a snapshot taken at
+ * projection time and a client-side ``round_wait_seconds`` restart is the last
+ * resort for an older server that does not publish a deadline yet.
+ */
+export function protocolCountdownSeconds(
+  protocol: Session['gateProtocol'] | null | undefined,
+  gate: string,
+  legacyFallback: number,
+): number {
+  if (!protocol || (protocol.gate && normalizeGateKind(protocol.gate) !== normalizeGateKind(gate))) return legacyFallback
+  if (protocol.hardWait || protocol.requiresExplicitUser) return -1
+  if (protocol.deadlineAt) {
+    const deadline = new Date(protocol.deadlineAt).getTime()
+    if (!Number.isNaN(deadline)) {
+      return Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+    }
+  }
+  if (protocol.remainingSeconds != null) return protocol.remainingSeconds
+  if (protocol.waitSeconds != null) return protocol.waitSeconds
+  return legacyFallback
+}
+
+/**
+ * Normalize a UI gate name (``direction_selection``) and the gate name the
+ * server publishes on the presentation (``direction``) to one comparison key.
+ */
+const GATE_KIND_ALIASES: Record<string, string> = {
+  direction_selection: 'direction',
+  integration_selection: 'integration',
+  round_wait: 'round_acceptance',
+  annotation_confirmation: 'annotation',
+}
+
+function normalizeGateKind(gate: string): string {
+  return GATE_KIND_ALIASES[gate] ?? gate
+}
+
+/** True when the server paused the session or this gate presentation. */
+export function sessionGatePaused(
+  session: Session | null | undefined,
+  protocol: Session['gateProtocol'] | null | undefined,
+): boolean {
+  return session?.status === 'paused' || Boolean(protocol?.paused)
 }
 
 export function gatePresentationIdentity(

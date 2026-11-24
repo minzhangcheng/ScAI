@@ -144,7 +144,7 @@ describe('AnalysisPanel integration gate lifecycle', () => {
     expect(reconnect).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the original countdown deadline while the integration modal is closed', async () => {
+  it('does not answer the integration gate on the browser countdown', async () => {
     vi.useFakeTimers()
     useAppStore.setState({
       currentSession: makeSession('waiting_input'),
@@ -165,12 +165,11 @@ describe('AnalysisPanel integration gate lifecycle', () => {
     expect(screen.getByRole('dialog', { name: /Integration Analysis/i })).toBeInTheDocument()
     await act(async () => { await vi.advanceTimersByTimeAsync(600) })
 
+    // The legacy integration timeout is applied by the server with
+    // delegated_by="timer"; the browser must not submit a user decision.
     const answerCalls = sessionMocks.apiFetch.mock.calls.filter(
       ([url]) => url === '/session/session-1/choose-direction',
     )
-    expect(answerCalls).toHaveLength(1)
-    expect(JSON.parse(answerCalls[0][1].body)).toEqual(
-      expect.objectContaining({ let_pi_decide: true, origin: 'user' }),
-    )
+    expect(answerCalls).toHaveLength(0)
   })
 })

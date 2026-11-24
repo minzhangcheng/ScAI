@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react'
 
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import type { Language } from '../../i18n/translations'
+import type { GateActionReadiness } from '../analysisPanel/types'
 
 export interface ExplorationReport {
   cluster_overview: string
@@ -135,6 +136,8 @@ export interface ExplorationReportDialogProps {
   budgetBlocked?: boolean
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
+  actionReadiness?: GateActionReadiness
+  paused?: boolean
 }
 
 export function useExplorationReportController({
@@ -151,9 +154,11 @@ export function useExplorationReportController({
   isSupplementaryRunning = false,
   budgetBlocked = false,
   escalation = null,
-  autoSkipEnabled = true,
+  actionReadiness = 'ready',
+  paused = false,
 }: ExplorationReportDialogProps) {
   const isZh = language === 'zh'
+  const actionsReady = actionReadiness === 'ready'
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set())
   const [candidateNotes, setCandidateNotes] = useState<Record<number, string>>({})
   const [customDirections, setCustomDirections] = useState<Array<{ direction: string; notes: string }>>([])
@@ -170,16 +175,20 @@ export function useExplorationReportController({
     })
   }
   const handlePiDecide = useCallback(async () => {
+    if (!actionsReady || paused) return
     setSubmitting(true)
     try {
       await onLetPiDecide()
     } finally {
       setSubmitting(false)
     }
-  }, [onLetPiDecide])
+  }, [actionsReady, onLetPiDecide, paused])
+  // Display only: a legacy direction timeout is applied by the server with
+  // delegated_by="timer". Submitting "let PI decide" from the browser would
+  // record a user decision before the server timer fires.
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
-    onExpire: autoSkipEnabled ? handlePiDecide : () => {},
+    paused,
   })
   const toggleCandidate = (index: number) => {
     setSelectedIndices(prev => {
@@ -207,6 +216,7 @@ export function useExplorationReportController({
   const totalSelected = selectedIndices.size + customDirections.filter(d => d.direction.trim()).length
   const canSubmit = totalSelected > 0 && !submitting
   const handleSubmit = useCallback(async () => {
+    if (!actionsReady || paused) return
     setSubmitting(true)
     try {
       const directions: SelectedDirection[] = []
@@ -248,7 +258,7 @@ export function useExplorationReportController({
     removeCustomDirection, report, roundSummary, selectedIndices, setShowFullReport,
     setShowSupplementaryInput, showFullReport, showSupplementaryInput, submitting,
     timeRemaining, toggleCandidate, toggleEvidence, totalSelected, updateCandidateNote,
-    updateCustomDirection, escalation,
+    updateCustomDirection, escalation, actionReadiness,
   }
 }
 

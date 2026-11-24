@@ -10,22 +10,22 @@ const candidates = [
 
 describe('IntegrationGatePanel', () => {
 
-  it('does not retry a rejected no-wait PI decision, but lets the user retry manually', async () => {
-    const onLetPiDecide = vi.fn().mockRejectedValue(new Error('upstream unavailable'))
+  it('does not answer a no-wait gate on its own but lets the user let PI decide', async () => {
+    const onLetPiDecide = vi.fn().mockResolvedValue(undefined)
     render(<IntegrationGatePanel cycle={1} candidates={candidates}
       onSubmit={async () => {}} onFinalize={async () => {}} onLetPiDecide={onLetPiDecide}
       onClose={() => {}} countdownSeconds={0} language="en" />)
 
-    expect(await screen.findByText(/Action failed: upstream unavailable/i)).toBeInTheDocument()
-
-    // Flush the state transition from rejection and verify it did not schedule another auto-call.
+    // A zero wait is resolved by the server gate timer (delegated_by=timer);
+    // the browser must not submit the user decision by itself.
     await act(async () => {})
-    expect(onLetPiDecide).toHaveBeenCalledTimes(1)
-    expect(screen.getByRole('button', { name: /let co-PI decide/i })).not.toBeDisabled()
+    expect(onLetPiDecide).not.toHaveBeenCalled()
+    const button = screen.getByRole('button', { name: /let co-PI decide/i })
+    expect(button).not.toBeDisabled()
 
-    fireEvent.click(screen.getByRole('button', { name: /let co-PI decide/i }))
+    fireEvent.click(button)
     await waitFor(() => {
-      expect(onLetPiDecide).toHaveBeenCalledTimes(2)
+      expect(onLetPiDecide).toHaveBeenCalledTimes(1)
     })
   })
 

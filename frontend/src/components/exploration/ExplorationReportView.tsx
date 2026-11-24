@@ -210,7 +210,9 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
     language, onClose, onRequestSupplementary, removeCustomDirection, report, roundSummary,
     setShowFullReport, setShowSupplementaryInput, showFullReport, showSupplementaryInput,
     submitting, timeRemaining, totalSelected, updateCustomDirection, escalation,
+    actionReadiness,
   } = controller
+  const actionsReady = actionReadiness === 'ready'
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal max-w-4xl w-full mx-4 max-h-[90vh] flex flex-col animate-scale-in">
@@ -239,6 +241,13 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
               language={isZh ? 'zh' : 'en'}
               countdown={countdownSecondsFor(escalation, -1)}
             />
+          </div>
+        )}
+        {!actionsReady && (
+          <div className="mx-6 mt-4 rounded-lg border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200">
+            {actionReadiness === 'failed'
+              ? (isZh ? '无法准备本轮的展示身份，请刷新后重试。' : 'This presentation could not be prepared. Refresh to retry.')
+              : (isZh ? '正在准备本轮展示…' : 'Preparing this presentation…')}
           </div>
         )}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-5">
@@ -373,7 +382,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             )}
             <button
               onClick={handlePiDecide}
-              disabled={submitting || isSupplementaryRunning}
+              disabled={submitting || isSupplementaryRunning || !actionsReady}
               className="px-5 py-2.5 rounded-xl text-sm font-medium border border-accent-300 text-accent-700 hover:bg-accent-50 transition-all disabled:opacity-50"
             >
               <div className="flex items-center gap-2">
@@ -390,7 +399,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             )}
             <button
               onClick={() => setShowSupplementaryInput(true)}
-              disabled={submitting || isSupplementaryRunning || budgetBlocked}
+              disabled={submitting || isSupplementaryRunning || budgetBlocked || !actionsReady}
               className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
             >
               {isSupplementaryRunning
@@ -404,7 +413,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             )}
             <button
               onClick={handleSubmit}
-              disabled={!canSubmit || isSupplementaryRunning}
+              disabled={!canSubmit || isSupplementaryRunning || !actionsReady}
               className={`px-6 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2 ${
                 !canSubmit || isSupplementaryRunning
                   ? 'bg-slate-200 text-slate-400 cursor-not-allowed'

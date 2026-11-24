@@ -4,6 +4,7 @@ import { useCountdownTimer } from '../hooks/useCountdownTimer'
 import { EscalationBanner } from './escalation/EscalationBanner'
 import { countdownSecondsFor } from '../utils/escalations'
 import type { EscalationRequest } from '../stores/domain'
+import type { GateActionReadiness } from './analysisPanel/types'
 import { useTranslation } from '../i18n/translations'
 import { ErrorBanner } from './shared/ErrorBanner'
 
@@ -26,6 +27,8 @@ export interface IntegrationGatePanelProps {
   open?: boolean
   escalation?: EscalationRequest | null
   autoSkipEnabled?: boolean
+  actionReadiness?: GateActionReadiness
+  paused?: boolean
 }
 
 export function IntegrationGatePanel({
@@ -40,9 +43,11 @@ export function IntegrationGatePanel({
   onClose,
   open = true,
   escalation = null,
-  autoSkipEnabled = true,
+  actionReadiness = 'ready',
+  paused = false,
 }: IntegrationGatePanelProps) {
   const { t } = useTranslation(language === 'zh' ? 'zh' : 'en')
+  const actionsReady = actionReadiness === 'ready'
   const [sel, setSel] = useState<Record<string, boolean>>({})
   const [submitting, setSubmitting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -57,7 +62,7 @@ export function IntegrationGatePanel({
   }, [cycle, candidateKey])
   const toggle = (id: string) => setSel((s) => ({ ...s, [id]: !s[id] }))
   const runAction = async (action: () => Promise<void>) => {
-    if (submitting) return
+    if (submitting || !actionsReady || paused) return
     setSubmitting(true)
     setActionError(null)
     try {
@@ -87,38 +92,17 @@ export function IntegrationGatePanel({
     await runAction(onLetPiDecide)
   }
 
-  // Countdown timer: on expire, let PI decide (same pattern as ExplorationReportDialog)
-  const expiredRef = useRef(false)
-  const noWaitAttemptedRef = useRef(false)
-  useEffect(() => {
-    expiredRef.current = false
-    noWaitAttemptedRef.current = false
-  }, [cycle, candidateKey])
-  const handleAutoDecide = () => {
-    if (!autoSkipEnabled) return
-    if (!submitting && !expiredRef.current) {
-      expiredRef.current = true
-      handleLetPiDecide()
-    }
-  }
+  // Display only: a legacy integration timeout is applied by the server with
+  // delegated_by="timer"; the browser must not submit "let PI decide" for it.
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
-    onExpire: handleAutoDecide,
+    paused,
     resetKey: `${cycle}-${candidateKey}`,
   })
 
   const minutes = Math.floor(timeRemaining / 60)
   const seconds = timeRemaining % 60
   const timerDisplay = hasCountdown ? `${minutes}:${seconds.toString().padStart(2, '0')}` : null
-
-  // No-wait mode: auto-trigger PI decide immediately (at most once per gate identity)
-  const isNoWait = countdownSeconds === 0
-  useEffect(() => {
-    if (autoSkipEnabled && isNoWait && !submitting && !noWaitAttemptedRef.current) {
-      noWaitAttemptedRef.current = true
-      void handleLetPiDecide()
-    }
-  }, [autoSkipEnabled, isNoWait, submitting])
 
   useEffect(() => {
     if (open) {
@@ -186,6 +170,13 @@ export function IntegrationGatePanel({
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
+        {!actionsReady && (
+          <div className="mx-6 mt-4 rounded-lg border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200">
+            {actionReadiness === 'failed'
+              ? t('gatePresentationPrepareFailed')
+              : t('gatePresentationPreparing')}
+          </div>
+        )}
         {escalation && (
           <div className="px-6 pt-4">
             <EscalationBanner
@@ -237,7 +228,7 @@ export function IntegrationGatePanel({
           <button
             type="button"
             onClick={handleLetPiDecide}
-            disabled={submitting}
+            disabled={submitting || !actionsReady}
             className="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-surface-900 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {t('integrationGateLetPiDecide')}
@@ -245,7 +236,7 @@ export function IntegrationGatePanel({
           <button
             type="button"
             onClick={handleFinalize}
-            disabled={submitting}
+            disabled={submitting || !actionsReady}
             className="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-surface-900 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {t('integrationGateFinalize')}
@@ -253,7 +244,7 @@ export function IntegrationGatePanel({
           <button
             type="button"
             onClick={submit}
-            disabled={submitting}
+            disabled={submitting || !actionsReady}
             className="rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {t('integrationGateContinue')}

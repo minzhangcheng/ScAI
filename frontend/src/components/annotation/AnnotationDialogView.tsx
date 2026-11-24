@@ -74,6 +74,7 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
     lowConfidenceClusters, onClose, onRequestSupplementary, organism, proportionDimension,
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,
+    actionReadiness,
     toggleExpanded, validationResult, validationSummary, validationTextSummary,
     escalation,
   } = controller
@@ -108,6 +109,19 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
               language={language}
               countdown={countdownSecondsFor(escalation, -1)}
             />
+          </div>
+        )}
+        {actionReadiness !== 'ready' && (
+          <div className={`mx-6 mt-4 rounded-lg border px-4 py-2 text-sm ${
+            actionReadiness === 'failed'
+              ? 'border-amber-300 bg-amber-50 text-amber-900'
+              : 'border-slate-300 bg-slate-50 text-slate-700'
+          }`}>
+            {actionReadiness === 'failed'
+              ? (language === 'zh'
+                ? '无法准备本轮的展示身份，请刷新后重试。'
+                : 'This presentation could not be prepared. Refresh to retry.')
+              : (language === 'zh' ? '正在准备本轮展示…' : 'Preparing this presentation…')}
           </div>
         )}
         <div className="flex-1 flex overflow-hidden">
@@ -167,8 +181,8 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
                   <Clock className="w-5 h-5 text-blue-500" />
                   <span className="text-sm text-blue-700">
                     {language === 'zh'
-                      ? `所有注释置信度较高，${countdown} 秒后自动确认...`
-                      : `All annotations have high/medium confidence. Auto-confirming in ${countdown}s...`}
+                      ? `所有注释置信度较高，服务端将在 ${countdown} 秒后自动处理...`
+                      : `All annotations have high/medium confidence. The server decides in ${countdown}s...`}
                   </span>
                 </div>
               )}
@@ -330,7 +344,8 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
                 </button>
                 <button
                   onClick={handleConfirmAll}
-                  disabled={submitting || isSupplementaryRunning || (hasLowConfidence && !allLowConfidenceConfirmed)}
+                  disabled={submitting || isSupplementaryRunning || actionReadiness !== 'ready'
+                    || (hasLowConfidence && !allLowConfidenceConfirmed)}
                   className={`px-6 py-2.5 rounded-xl text-sm font-medium transition-all ${
                     submitting || isSupplementaryRunning || (hasLowConfidence && !allLowConfidenceConfirmed)
                       ? 'bg-slate-200 text-slate-400 cursor-not-allowed'

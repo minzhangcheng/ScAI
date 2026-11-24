@@ -3,6 +3,9 @@ import type { AnnotationData } from '../../utils/annotationGate'
 import type { AnalysisPlan } from '../PlanReviewDialog'
 import type { ExplorationReport } from '../ExplorationReportDialog'
 
+/** Whether the gate actions may be answered for the current presentation. */
+export type GateActionReadiness = 'ready' | 'preparing' | 'failed'
+
 export interface PlanReviewData {
   plan?: AnalysisPlan | null
   dialogue_html?: string
@@ -10,6 +13,15 @@ export interface PlanReviewData {
   round?: number
   stage?: string
   wait_seconds?: number
+  // Presentation identity / hard-wait fields carried by the plan_review
+  // message itself, so the dialog is correct even when state_sync is late.
+  gate_instance_id?: string | null
+  presentation_revision?: number | null
+  plan_id?: string | null
+  deadline_at?: string | null
+  hard_wait?: boolean
+  hard_wait_reason?: string | null
+  requires_explicit_user?: boolean
 }
 
 export interface ExplorationReportData extends Partial<ExplorationReport> {
