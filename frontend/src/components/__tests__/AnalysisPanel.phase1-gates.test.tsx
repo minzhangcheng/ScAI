@@ -228,6 +228,44 @@ describe('Phase 1 live gate consumers', () => {
     expect(options.setShowPlanReviewDialog).toHaveBeenCalledWith(false)
   })
 
+  it('submits the plan presentation identity and explicit hard-wait confirmation', async () => {
+    const base = makeSession()
+    const session = makeSession({
+      status: 'waiting_plan_review',
+      planFormat: 'text',
+      escalations: [],
+      gateProtocol: {
+        ...base.gateProtocol!,
+        gate: 'plan_review',
+        presentationRevision: 3,
+        planId: 'plan-9',
+        hardWait: true,
+      },
+    })
+    useAppStore.setState({ currentSession: session })
+    sessionMocks.apiFetch.mockResolvedValue({ success: true, data: {} })
+    const options = { currentSession: session, wsConnected: true, wsConnect: null,
+      setShowAnnotationDialog: vi.fn(), setShowPlanReviewDialog: vi.fn(),
+      setShowExplorationDialog: vi.fn(), setShowIntegrationGateDialog: vi.fn(),
+      setIntegrationGateData: vi.fn(), setIsSupplementaryRunning: vi.fn(),
+      roundSupplementaryPendingRef: { current: false },
+    }
+    const { result } = renderHook(() => useAnalysisPanelGateActions(options))
+    await act(async () => { await result.current.handlePlanApprove(true) })
+    const call = sessionMocks.apiFetch.mock.calls.find(
+      ([path]) => path === '/session/session-1/plan-review',
+    )
+    expect(call).toBeTruthy()
+    expect(JSON.parse(call![1].body)).toMatchObject({
+      action: 'approve',
+      origin: 'user',
+      gate_instance_id: 'gate-1',
+      presentation_revision: 3,
+      plan_id: 'plan-9',
+      hard_wait_confirmed: true,
+    })
+  })
+
   it('submits a ready batch question using dispatch/review identity without a gate protocol', async () => {
     const base = makeSession()
     const session = makeSession({ planFormat: 'text', gateProtocol: undefined,

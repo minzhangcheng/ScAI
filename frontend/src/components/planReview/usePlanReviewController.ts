@@ -49,11 +49,12 @@ export interface PlanReviewDialogProps {
   round: number
   stage: string
   countdownSeconds: number
-  onApprove: () => Promise<void>
+  onApprove: (hardWaitConfirmed: boolean) => Promise<void>
   onSkip: () => Promise<void>
   onModify: (userInput: string) => Promise<void>
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
+  hardWait?: boolean
 }
 
 function digestText(value: string): string {
@@ -79,6 +80,7 @@ export function usePlanReviewController({
   onModify,
   escalation = null,
   autoSkipEnabled = true,
+  hardWait = false,
 }: PlanReviewDialogProps) {
   const [userInput, setUserInput] = useState('')
   const language = useAppStore(s => s.language)
@@ -86,35 +88,33 @@ export function usePlanReviewController({
   const [expandedSteps, setExpandedSteps] = useState<Set<number>>(new Set())
   const [submitting, setSubmitting] = useState(false)
   const [showModifyInput, setShowModifyInput] = useState(false)
+  const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
   const expiredRef = useRef(false)
   useEffect(() => {
     if (open) {
       expiredRef.current = false
+      setHardWaitConfirmed(false)
     }
-  }, [open, countdownSeconds])
+  }, [open, countdownSeconds, hardWait])
   const handleAutoSkip = useCallback(() => {
-    if (!autoSkipEnabled) return
+    if (!autoSkipEnabled || hardWait) return
     if (!submitting && !expiredRef.current) {
       expiredRef.current = true
       onSkip()
     }
-  }, [autoSkipEnabled, onSkip, submitting])
+  }, [autoSkipEnabled, hardWait, onSkip, submitting])
   const planFingerprint = plan
     ? `${plan.id}|${plan.status}|${plan.stage}|${digestText(plan.body || '')}|${(plan.body || '').length}|${plan.steps.map(s => `${s.id}:${s.status}`).join(',')}`
     : 'no-plan'
-  const { timeRemaining: countdown, isPaused, pause, resume, hasCountdown } = useCountdownTimer({
-    countdownSeconds,
+  const { timeRemaining: countdown, hasCountdown } = useCountdownTimer({
+    countdownSeconds: hardWait ? -1 : countdownSeconds,
     onExpire: handleAutoSkip,
-    resetKey: `${open}-${countdownSeconds}-${planFingerprint}`,
+    resetKey: `${open}-${hardWait}-${countdownSeconds}-${planFingerprint}`,
   })
   const minutes = Math.floor(countdown / 60)
   const seconds = countdown % 60
   const timerDisplay = `${minutes}:${seconds.toString().padStart(2, '0')}`
   const timerUrgent = countdown > 0 && countdown <= 30
-  const toggleTimerPause = useCallback(() => {
-    if (isPaused) resume()
-    else pause()
-  }, [isPaused, pause, resume])
   const phaseLabel = phase === 'exploration' ? t('planReviewStageExplore') : t('planReviewStageInnovate')
   const stageLabel = stage === 'stage1' ? t('planReviewStage1')
                      : stage === 'stage2' ? t('planReviewStage2') : t('planReviewStageFull')
@@ -141,10 +141,11 @@ export function usePlanReviewController({
   }
   const handleApprove = async () => {
     if (expiredRef.current || submitting) return
+    if (hardWait && !hardWaitConfirmed) return
     expiredRef.current = true
     setSubmitting(true)
     try {
-      await onApprove()
+      await onApprove(hardWait ? hardWaitConfirmed : false)
     } catch {
       expiredRef.current = false
     } finally {
@@ -152,7 +153,7 @@ export function usePlanReviewController({
     }
   }
   const handleSkip = async () => {
-    if (expiredRef.current || submitting) return
+    if (expiredRef.current || submitting || hardWait) return
     expiredRef.current = true
     setSubmitting(true)
     try {
@@ -175,10 +176,9 @@ export function usePlanReviewController({
   }
   return {
     cohortDeclaration, dialogueHtml, expandedSteps, handleApprove, handleDownloadDialogue, handleSkip,
-    handleSubmitModify, hasCountdown, isPaused, phaseLabel, plan, round,
-    setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
-    timerDisplay, timerUrgent, toggleStep, toggleTimerPause, userInput,
-    escalation,
+    handleSubmitModify, hasCountdown, phaseLabel, plan, round, hardWait, hardWaitConfirmed,
+    setHardWaitConfirmed, setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
+    timerDisplay, timerUrgent, toggleStep, userInput, escalation,
   }
 }
 

@@ -1,5 +1,5 @@
 import {
-  CheckCircle2, ChevronDown, ChevronUp, Clock, Edit3, FileDown, Pause, Play,
+  AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Clock, Edit3, FileDown,
 } from 'lucide-react'
 
 import type { PlanReviewController } from './usePlanReviewController'
@@ -14,9 +14,9 @@ interface PlanReviewViewProps {
 export function PlanReviewView({ controller }: PlanReviewViewProps) {
   const {
     cohortDeclaration, expandedSteps, handleApprove, handleDownloadDialogue, handleSkip, handleSubmitModify,
-    hasCountdown, isPaused, phaseLabel, plan, round, setShowModifyInput, setUserInput,
-    showModifyInput, stageLabel, submitting, t, timerDisplay, timerUrgent, toggleStep,
-    toggleTimerPause, userInput, escalation,
+    hasCountdown, hardWait, hardWaitConfirmed, phaseLabel, plan, round, setHardWaitConfirmed,
+    setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t, timerDisplay,
+    timerUrgent, toggleStep, userInput, escalation,
   } = controller
   if (!plan) return null
   const hasTextBody = Boolean(plan.body && plan.body.trim())
@@ -35,22 +35,14 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
                 <div className="flex items-center gap-2">
                   <Clock className={`w-4 h-4 ${timerUrgent ? 'text-red-500' : 'text-slate-500 dark:text-slate-400'}`} />
                   <span className={`font-mono text-lg tabular-nums ${
-                    timerUrgent ? 'text-red-600 animate-pulse' :
-                    isPaused ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-200'
+                    timerUrgent ? 'text-red-600 animate-pulse' : 'text-slate-700 dark:text-slate-200'
                   }`}>
                     {timerDisplay}
                   </span>
-                  {isPaused && (
-                    <span className="text-xs text-amber-600 font-medium">{t('timerPaused')}</span>
-                  )}
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {t('planReviewSessionPauseHint')}
+                  </span>
                 </div>
-                <button
-                  onClick={toggleTimerPause}
-                  className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-slate-100 transition-colors"
-                  title={isPaused ? t('resumeTimer') : t('pauseTimer')}
-                >
-                  {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-                </button>
               </>
             )}
             <button
@@ -68,6 +60,26 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
               escalation={escalation}
               countdown={countdownSecondsFor(escalation, -1)}
             />
+          </div>
+        )}
+        {hardWait && (
+          <div className="mx-6 mt-4 rounded-lg border border-amber-300 bg-amber-50 p-4 dark:border-amber-700 dark:bg-amber-950/40">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-2 text-sm text-amber-900 dark:text-amber-200">
+                <p className="font-medium">{t('planReviewHardWaitTitle')}</p>
+                <p>{t('planReviewHardWaitBody')}</p>
+                <label className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    className="mt-1"
+                    checked={hardWaitConfirmed}
+                    onChange={event => setHardWaitConfirmed(event.target.checked)}
+                  />
+                  <span>{t('planReviewHardWaitConfirm')}</span>
+                </label>
+              </div>
+            </div>
           </div>
         )}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
@@ -267,20 +279,22 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
               {t('planReviewModify')}
             </button>
           )}
-          <button
-            onClick={handleSkip}
-            disabled={submitting}
-            className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50"
-          >
-            {t('planReviewSkip')}
-          </button>
+          {!hardWait && (
+            <button
+              onClick={handleSkip}
+              disabled={submitting}
+              className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50"
+            >
+              {t('planReviewSkip')}
+            </button>
+          )}
           <button
             onClick={handleApprove}
-            disabled={submitting}
+            disabled={submitting || (hardWait && !hardWaitConfirmed)}
             className="flex items-center gap-1.5 px-4 py-2 text-sm bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 transition-colors"
           >
             <CheckCircle2 className="w-4 h-4" />
-            {t('planReviewApprove')}
+            {hardWait ? t('planReviewApproveHardWait') : t('planReviewApprove')}
           </button>
         </div>
       </div>

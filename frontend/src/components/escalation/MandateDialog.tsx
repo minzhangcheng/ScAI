@@ -19,6 +19,11 @@ const GATES = [
   ['integration', 'Integration'],
 ]
 
+// Legacy keeps its existing round-wait behaviour; the mandate only changes the
+// timing of plan review/revision, where cohort, reserved and authority
+// conditions still stop for an explicit answer.
+const LEGACY_RELEVANT_GATES = new Set(['plan_review', 'plan_revision'])
+
 export function MandateDialog({
   session, language = 'en', onClose, onSaved,
 }: Props) {
@@ -163,6 +168,11 @@ export function MandateDialog({
                   : prev.filter(item => item !== gate))}
               />
               {label}
+              {autonomy === 'legacy' && !LEGACY_RELEVANT_GATES.has(gate) && (
+                <span className="text-[10px] text-slate-400">
+                  {zh ? '（legacy 下不生效）' : '(ineffective in legacy)'}
+                </span>
+              )}
             </label>
           ))}
         </div>
@@ -172,10 +182,19 @@ export function MandateDialog({
           value={autonomy}
           onChange={event => setAutonomy(event.target.value as any)}
         >
-          <option value="legacy">Legacy (unchanged)</option>
+          <option value="legacy">
+            {zh ? 'Legacy（沿用现有等待时长）' : 'Legacy (existing timing)'}
+          </option>
           <option value="manual">Manual (always ask the PI)</option>
           <option value="tiered">Tiered (co-PI decides within the mandate)</option>
         </select>
+        {autonomy === 'legacy' && (
+          <p className="mb-3 rounded bg-slate-50 p-2 text-xs text-slate-600 dark:bg-surface-800 dark:text-slate-300">
+            {zh
+              ? 'Legacy 沿用现有的轮次等待时长，除计划评审/修订外不使用本授权。计划门的队列变更、保留决定和授权条件仍会停下来等待你明确答复。'
+              : 'Legacy keeps the existing round wait. It does not use this mandate for gates other than plan review/revision: plan-gate cohort changes, reserved decisions and authority conditions still stop for your explicit answer.'}
+          </p>
+        )}
         <label className="mb-1 block text-sm font-medium">
           {zh ? '允许排除的样本（每行一个）' : 'Allowed excluded samples (one per line)'}
         </label>

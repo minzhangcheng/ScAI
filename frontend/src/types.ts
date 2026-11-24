@@ -694,4 +694,15 @@ export interface RawGateProtocol {
   mode: 'legacy' | 'manual' | 'tiered' | null
   ready: boolean
   question_revision: number | null
+  presentation_revision?: number | null
+  plan_id?: string | null
+  wait_seconds?: number | null
+  deadline_at?: string | null
+  remaining_seconds?: number | null
+  hard_wait?: boolean
+  hard_wait_reason?: string | null
+  requires_explicit_user?: boolean
+  paused?: boolean
+  presentation_ready?: boolean
+  origin_required?: boolean
 }

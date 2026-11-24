@@ -4,7 +4,7 @@ import { apiFetch } from '../../../hooks/useApi'
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import {
-  escalationForGate, openEscalation, planGateName,
+  escalationForGate, openEscalation, planGateName, planPresentationIdentity,
 } from '../../../utils/escalations'
 import { transformGateDecisionRecord } from '../../../utils/transformLoadResponse'
 import { useGateActionSubmission } from './useGateActionSubmission'
@@ -168,7 +168,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowAnnotationDialog(true))
   }, [options.currentSession, options.setShowAnnotationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
-  const handlePlanApprove = useCallback(async () => {
+  const handlePlanApprove = useCallback(async (hardWaitConfirmed = false) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
       planGateName(options.currentSession), { action: 'approve' },
@@ -183,7 +183,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       token => {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {
-          method: 'POST', body: JSON.stringify({ action: 'approve' }),
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'approve',
+            ...planPresentationIdentity(options.currentSession),
+            ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
+          }),
         })
       },
       (ownerKey) => {
@@ -207,7 +212,11 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       token => {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {
-          method: 'POST', body: JSON.stringify({ action: 'skip' }),
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'skip',
+            ...planPresentationIdentity(options.currentSession),
+          }),
         })
       },
       (ownerKey) => {
@@ -232,7 +241,11 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {
           method: 'POST',
-          body: JSON.stringify({ action: 'modify', user_input: userInput }),
+          body: JSON.stringify({
+            action: 'modify',
+            user_input: userInput,
+            ...planPresentationIdentity(options.currentSession),
+          }),
         })
       },
       (ownerKey) => reconnectIfNeeded(ownerKey),
