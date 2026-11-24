@@ -2,6 +2,7 @@
 
 Extracted from backend/main.py to decouple human-in-the-loop route handlers.
 """
+import copy
 import hashlib
 import json
 import logging
@@ -74,6 +75,7 @@ from backend.services.gate_decisions import (
     gate_presentation_error,
     has_captured_gate_mandate,
 )
+from backend.services.gate_presentation import prepare_stopped_plan_gate
 
 logger = logging.getLogger(__name__)
 
@@ -189,7 +191,7 @@ def _nonlegacy_open_row(state, gate: str):
     )
 
 
-def _plan_presentation_error(state, gate: str, body) -> str:
+def _plan_presentation_error(state, gate: str, body, *, live: bool = True) -> str:
     """Why this answer cannot address the presentation on screen, if any."""
     origin = getattr(body, "origin", None)
     if origin not in ("user", "client_countdown"):
@@ -239,6 +241,12 @@ def _plan_presentation_error(state, gate: str, body) -> str:
             return "hard_wait_skip_not_allowed"
         if not getattr(body, "hard_wait_confirmed", False):
             return "hard_wait_confirmation_required"
+    if (
+        not live
+        and context.get("presentation_revision") is not None
+        and not context.get("presentation_prepared")
+    ):
+        return "presentation_not_prepared"
     return ""
 
 
@@ -2015,6 +2023,81 @@ async def request_human_input(session_id: str, request: Request):
     return APIResponse(success=True, message="Human input requested")
 
 
+def _prepare_gate_for_state(state) -> str:
+    """The native gate a stopped session is parked at, if any."""
+    pointer = (state.pending_gate_context or {}).get("_active") or {}
+    active = str(pointer.get("gate") or "")
+    for gate, status in _WAIT_STATUS_BY_GATE.items():
+        if state.status != status:
+            continue
+        if gate in ("plan_review", "plan_revision"):
+            return _current_plan_gate(state)
+        context = gate_context(state, gate)
+        if active == gate and context:
+            return gate
+        if context and not context.get("terminal_recorded"):
+            return gate
+    return ""
+
+
+@router.post("/{session_id}/gate-presentation/prepare")
+async def prepare_gate_presentation_route(session_id: str, request: Request):
+    """Idempotently republish a cold gate presentation without touching /load."""
+    user_id = getattr(request.state, "user_id", "")
+    async with get_session_lock(session_id):
+        state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
+        gate = _prepare_gate_for_state(state)
+        if not gate:
+            return APIResponse(
+                success=True,
+                message="No native gate presentation to prepare",
+                data={"prepared": False, "reason": "not_waiting_at_native_gate"},
+            )
+        workflow = workflows.get(session_id)
+        if workflow is not None:
+            data = dict(state.public_gate_protocol())
+            live_ready = bool(data.get("presentation_revision"))
+            data.update({
+                "prepared": live_ready,
+                "created": False,
+                "live": True,
+                "presentation_ready": live_ready,
+                "gate": gate,
+            })
+            return APIResponse(
+                success=True, message="Live gate presentation", data=data,
+            )
+        if gate not in ("plan_review", "plan_revision"):
+            return APIResponse(
+                success=True,
+                message="Gate presentation prepare is not required for this gate",
+                data={"prepared": False, "reason": "unsupported_gate", "gate": gate},
+            )
+
+        before = copy.deepcopy(state.pending_gate_context or {})
+        try:
+            _, created = prepare_stopped_plan_gate(state, gate)
+            if created:
+                await async_save_session(session_id, state, force=True)
+                await _update_session_cache(session_id, state)
+        except BaseException:
+            state.pending_gate_context = before
+            logger.exception(
+                "Failed to prepare gate presentation for %s", session_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Gate presentation could not be prepared",
+            )
+
+        data = dict(state.public_gate_protocol())
+        data.update({"prepared": True, "created": created, "gate": gate})
+        return APIResponse(
+            success=True, message="Gate presentation prepared", data=data,
+        )
+
+
 @router.post("/{session_id}/plan-review")
 async def submit_plan_review(session_id: str, request: Request, body: PlanReviewRequest):
     """Submit user's review decision for an analysis plan."""
@@ -2035,7 +2118,10 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
             )
 
         plan_gate = _current_plan_gate(state)
-        presentation_error = _plan_presentation_error(state, plan_gate, body)
+        presentation_error = _plan_presentation_error(
+            state, plan_gate, body,
+            live=session_id in workflows,
+        )
         if presentation_error:
             raise HTTPException(
                 status_code=409,

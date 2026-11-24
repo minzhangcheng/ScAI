@@ -706,6 +706,7 @@ class AnalysisState(BaseModel):
                     "hard_wait_reason": "", "trigger_code": "",
                     "trigger_detail": "", "trigger_input_digest": "",
                     "requires_explicit_user": False, "paused": False,
+                    "presentation_ready": False,
                     "origin_required": True}
         instance_id = context.get("instance_id")
         open_row = next(
@@ -765,6 +766,9 @@ class AnalysisState(BaseModel):
                 context.get("requires_explicit_user")
             ),
             "paused": paused_remaining is not None,
+            "presentation_ready": bool(
+                context.get("presentation_prepared")
+            ),
             "origin_required": bool(context.get("origin_required")),
         }
 
