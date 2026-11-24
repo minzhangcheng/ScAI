@@ -365,6 +365,7 @@ export const zh = {
     removeFile: '移除',
     roundRequestSupplementary: '请求补充分析',
     roundSupplementaryRunning: '补充分析中...',
+    supplementaryBudgetBlocked: '运行预算已用尽：不能再请求补充分析。',
     roundSupplementaryHint: '立即执行并返回本审阅节点，不会结束本轮分析。',
     roundSupplementaryPlaceholder: '例如：请针对本轮的关键发现补充一项对比分析，并检索相关文献',
 
@@ -423,6 +424,8 @@ export const zh = {
     batchPlanBodyUnavailable: '该历史计划没有可读正文。',
     batchReviewReasoning: '评审理由',
     batchReviewContinuation: '后续动作',
+    batchCyclesSharedHint: '含补充分析',
+    wallClockBudgetExhaustedNote: '运行时长预算已用尽：不能再请求补充分析或延长预算。请基于当前结果决策或停止。',
     batchCycles: '周期',
     readOnlyLegacySession: '此旧版结构化会话为只读；结果、报告和导出仍可使用。',
     planReviewKeyDecisions: '关键决策点',

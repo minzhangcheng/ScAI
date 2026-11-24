@@ -20,7 +20,7 @@ interface RoundFeedbackViewProps {
 function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
   const {
     customTypeError, dropdownRef, fileInputRef, files, handleFileSelect, handleInputChange,
-    handleSend, isLastRound, isSupplementaryRunning, language, openDropdownIndex,
+    budgetBlocked, handleSend, isLastRound, isSupplementaryRunning, language, openDropdownIndex,
     openSupplementaryInput, removeFile, sending, setCustomTypeError, setOpenDropdownIndex,
     t, treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType,
     userInput,
@@ -182,14 +182,16 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
           <div className="flex items-center gap-3">
             <button
               onClick={openSupplementaryInput}
-              disabled={sending || isSupplementaryRunning}
+              disabled={sending || isSupplementaryRunning || budgetBlocked}
               className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
             >
               {isSupplementaryRunning
                 ? t('roundSupplementaryRunning')
                 : t('roundRequestSupplementary')}
             </button>
-            <span className="text-xs text-slate-500">{t('roundSupplementaryHint')}</span>
+            <span className="text-xs text-slate-500">
+              {budgetBlocked ? t('supplementaryBudgetBlocked') : t('roundSupplementaryHint')}
+            </span>
           </div>
 
           {/* Sending status */}

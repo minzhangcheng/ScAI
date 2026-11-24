@@ -34,6 +34,7 @@ export interface RoundFeedbackDialogProps {
   isSupplementaryRunning?: boolean
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
+  budgetBlocked?: boolean
 }
 
 export function useRoundFeedbackController({
@@ -52,6 +53,7 @@ export function useRoundFeedbackController({
   isSupplementaryRunning = false,
   escalation = null,
   autoSkipEnabled = true,
+  budgetBlocked = false,
 }: RoundFeedbackDialogProps) {
   const { t } = useTranslation(language)
   const isManualMode = countdownSeconds === -1
@@ -173,6 +175,7 @@ export function useRoundFeedbackController({
     roundSummary.dataRequests.other?.length > 0
   )
   return {
+    budgetBlocked,
     reportUrl, downloadingReport, reportDownloadError, handleDownloadReport,
     bioinformaticsFindings, biochemistryFindings, customTypeError, dropdownRef, fileInputRef,
     files, handleFileSelect, handleInputChange, handleSend, handleSkip, hasCountdown,

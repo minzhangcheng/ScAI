@@ -543,6 +543,8 @@ export interface RoundLoopPublic {
   additionalExecutionCyclesUsed?: number | null
   additionalExecutionCyclesLimit?: number | null
   budgetScope?: string | null
+  wallClockExhausted?: boolean
+  budgetBlockedCodes?: string[]
   currentPlanId?: string | null
   currentPlanStage?: string | null
   currentPlanApprovedBy?: string | null
