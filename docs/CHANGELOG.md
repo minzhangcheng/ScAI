@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.25` — Drops the trailing blank line from the route snapshot.
+
 - `0.65.24` — Leaves a same-round stage-2 stop to its transition owner.
 
 - `0.65.23` — Surfaces the shared cycle budget and blocks supplementary
