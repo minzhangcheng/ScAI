@@ -157,6 +157,20 @@ def republish_batch_review_readiness(state: AnalysisState) -> bool:
     return True
 
 
+def _start_open_timer(row: EscalationRequest) -> None:
+    """Start a queued question's answer window exactly when it becomes open.
+
+    The captured timeout is stored at creation; a queued row must not consume
+    it, and an old queued row's stale absolute deadline is replaced by the full
+    captured window once, when it is first published.
+    """
+    timeout = row.soft_timeout_seconds
+    if timeout is None:
+        return
+    row.paused_remaining_seconds = None
+    row.deadline_at = utcnow() + timedelta(seconds=max(0, int(timeout)))
+
+
 def enqueue_escalation(
     state: AnalysisState, escalation: EscalationRequest,
 ) -> EscalationRequest:
@@ -168,8 +182,14 @@ def enqueue_escalation(
         ):
             if open_escalation(state) is None:
                 row.status = "open"
+                _start_open_timer(row)
             return row
     escalation.status = "queued" if open_escalation(state) else "open"
+    if escalation.status == "queued":
+        escalation.deadline_at = None
+        escalation.paused_remaining_seconds = None
+    elif escalation.deadline_at is None:
+        _start_open_timer(escalation)
     state.escalations.append(escalation)
     return escalation
 
@@ -187,6 +207,7 @@ def promote_queued_escalation(
             and row.gate_instance_id == instance_id
         ):
             row.status = "open"
+            _start_open_timer(row)
             return row
     return None
 
@@ -221,6 +242,7 @@ def promote_next_queued_escalation(
             if park is None:
                 continue
             row.status = "open"
+            _start_open_timer(row)
             return row
         summary = row.result_summary or {}
         subcontext = str(summary.get("subcontext") or "")
@@ -243,6 +265,7 @@ def promote_next_queued_escalation(
                 if not summary.get("fingerprint"):
                     continue
             row.status = "open"
+            _start_open_timer(row)
             return row
         if not isinstance(contexts, dict):
             continue
@@ -257,6 +280,7 @@ def promote_next_queued_escalation(
             if context.get("terminal_recorded") or context.get("stop_recorded"):
                 continue
             row.status = "open"
+            _start_open_timer(row)
             return row
         context = contexts.get(row.gate)
         if not isinstance(context, dict):
@@ -266,6 +290,7 @@ def promote_next_queued_escalation(
         if context.get("terminal_recorded") or context.get("stop_recorded"):
             continue
         row.status = "open"
+        _start_open_timer(row)
         return row
     return None
 

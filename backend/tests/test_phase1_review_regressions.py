@@ -516,6 +516,57 @@ async def test_stop_cancels_queued_and_answered_continuations(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_stop_summarize_rolls_back_when_persistence_refuses(monkeypatch):
+    from backend.models.schemas import RoundStopRecommendation
+    from backend.routes import lifecycle
+    from backend.routes.lifecycle_parts import run_resume
+
+    run_resume.bind_facade(lifecycle)
+    state = _direction_state()
+    state.status = TaskStatus.WAITING_INPUT
+    state.round_wait_seconds = -1
+    state.round_loop.round_stop_recommendation = RoundStopRecommendation(
+        round_number=state.current_round, lineage_id="main",
+    )
+    signal = AsyncMock()
+    bindings = SimpleNamespace(
+        require_session_ownership=AsyncMock(return_value=state),
+        workflows={state.id: SimpleNamespace(signal_continue=signal)},
+        _update_session_cache=AsyncMock(),
+        async_save_session=AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(run_resume, "bindings", bindings)
+    monkeypatch.setattr(
+        run_resume, "_resume_workflow",
+        AsyncMock(side_effect=RuntimeError("not signalled")),
+    )
+    before = state.model_dump(mode="json")
+    with pytest.raises(RuntimeError, match="not signalled"):
+        await run_resume._stop_analysis_locked(
+            state.id, "owner", SimpleNamespace(action="summarize"),
+        )
+    signal.assert_not_awaited()
+    assert state.model_dump(mode="json") == before
+
+
+@pytest.mark.asyncio
+async def test_resume_helper_does_not_signal_when_save_refuses(monkeypatch):
+    from backend.routes.lifecycle_parts import shared
+
+    state = _direction_state()
+    signal = AsyncMock()
+    bindings = SimpleNamespace(
+        _update_session_cache=AsyncMock(),
+        async_save_session=AsyncMock(return_value=False),
+        workflows={state.id: SimpleNamespace(signal_continue=signal)},
+    )
+    monkeypatch.setattr(shared, "bindings", bindings)
+    with pytest.raises(RuntimeError, match="not signalled"):
+        await shared._resume_workflow(state.id, state, signal_fn=signal)
+    signal.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_plan_pause_during_model_await_does_not_apply():
     from backend.models.schemas import AnalysisPlan, PlanStep
     from backend.workflow import SingleCellAnalysisWorkflow

@@ -96,6 +96,103 @@ async def test_ambiguous_interpreted_answer_never_applies_and_followup_is_durabl
     assert state.escalations[0].status == "open"
 
 
+def _integration_question_state():
+    from backend.models.schema_parts.escalations import EscalationRequest
+
+    state = _state(status=TaskStatus.WAITING_INPUT)
+    row = EscalationRequest(
+        id="integration-question", context="gate", gate="integration",
+        question={
+            "text": "Choose how to proceed",
+            "options": [{
+                "label": "Retry readiness",
+                "action": {"action": "retry_integration_readiness"},
+            }],
+        },
+        result_summary={"subcontext": "integration_readiness"},
+    )
+    state.escalations = [row]
+    return state, row
+
+
+def _patch_text_answer_route(monkeypatch, state, interpreted):
+    from backend.routes import interaction
+
+    pi = SimpleNamespace(interpret_escalation_answer=AsyncMock(
+        return_value=interpreted,
+    ))
+    monkeypatch.setitem(interaction.workflows, state.id, SimpleNamespace(pi_agent=pi))
+    monkeypatch.setattr(interaction, "validate_session_id", lambda value: None)
+    monkeypatch.setattr(
+        interaction, "require_session_ownership", AsyncMock(return_value=state),
+    )
+    monkeypatch.setattr(interaction, "_validate_free_text_target", AsyncMock())
+    monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
+    monkeypatch.setattr(interaction, "_send_gate_state_sync", AsyncMock())
+    return pi
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interpreted", [
+    {"option_index": 9},
+    {"action": {"action": "not_allowed"}},
+    {"option_index": 0, "followup_question": "Which one?"},
+    {"option_index": True, "followup_question": "Which one?"},
+    {"bogus": "value"},
+])
+async def test_integration_readiness_ambiguous_interpretation_only_follows_up(
+    monkeypatch, interpreted,
+):
+    from backend.models.api_requests import EscalationAnswerRequest
+    from backend.routes import interaction
+
+    state, row = _integration_question_state()
+    _patch_text_answer_route(monkeypatch, state, interpreted)
+    handler = AsyncMock()
+    monkeypatch.setattr(
+        interaction, "_answer_integration_readiness_locked", handler,
+    )
+    request = SimpleNamespace(state=SimpleNamespace(user_id=state.user_id))
+    result = await interaction.answer_escalation(
+        state.id, row.id, request, EscalationAnswerRequest(text="that one"),
+    )
+    assert result["data"]["status"] == "needs_followup"
+    assert row.free_text_followup_count == 1
+    assert row.question_revision == 2
+    handler.assert_not_awaited()
+
+    # Re-submitting the same text is idempotent and never adds a second turn.
+    again = await interaction.answer_escalation(
+        state.id, row.id, request, EscalationAnswerRequest(text="that one"),
+    )
+    assert again["data"]["status"] == "needs_followup"
+    assert row.question_revision == 2
+
+
+@pytest.mark.asyncio
+async def test_integration_readiness_interpreted_action_reaches_owner(monkeypatch):
+    from backend.models.api_requests import EscalationAnswerRequest
+    from backend.routes import interaction
+
+    state, row = _integration_question_state()
+    _patch_text_answer_route(monkeypatch, state, {"option_index": 0})
+    handler = AsyncMock(return_value={"data": {"status": "answered"}})
+    monkeypatch.setattr(
+        interaction, "_answer_integration_readiness_locked", handler,
+    )
+    request = SimpleNamespace(state=SimpleNamespace(user_id=state.user_id))
+    result = await interaction.answer_escalation(
+        state.id, row.id, request, EscalationAnswerRequest(text="retry it"),
+    )
+    assert result["data"]["status"] == "answered"
+    handler.assert_awaited_once()
+    assert handler.await_args.kwargs["action"] == {
+        "action": "retry_integration_readiness",
+    }
+    assert row.question_revision == 1
+
+
 @pytest.mark.asyncio
 async def test_new_session_persists_reviewer_setting_in_creation(monkeypatch):
     from backend.routes import sessions as route

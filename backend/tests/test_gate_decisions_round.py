@@ -57,6 +57,34 @@ async def test_user_continue_records_has_input():
 
 
 @pytest.mark.asyncio
+async def test_user_continue_consumes_the_matching_stop_recommendation():
+    from backend.models.schemas import RoundStopRecommendation
+
+    workflow = _Harness()
+    state = _state(pending_human_input="more data")
+    state.round_loop.round_stop_recommendation = RoundStopRecommendation(
+        round_number=2, lineage_id="main",
+    )
+    workflow._continue_event.set()
+    await workflow._wait_for_user_input({"analysis_state": state})
+    assert state.round_loop.round_stop_recommendation.consumed is True
+
+
+@pytest.mark.asyncio
+async def test_user_continue_leaves_another_round_stop_untouched():
+    from backend.models.schemas import RoundStopRecommendation
+
+    workflow = _Harness()
+    state = _state(pending_human_input="more data")
+    state.round_loop.round_stop_recommendation = RoundStopRecommendation(
+        round_number=7, lineage_id="main",
+    )
+    workflow._continue_event.set()
+    await workflow._wait_for_user_input({"analysis_state": state})
+    assert state.round_loop.round_stop_recommendation.consumed is False
+
+
+@pytest.mark.asyncio
 async def test_timeout_round_records_timer_continue():
     workflow = _Harness()
     state = _state(round_wait_seconds=0)

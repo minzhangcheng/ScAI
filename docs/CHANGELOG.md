@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.16` — Keeps free-text answers, queued timing, and stop requests
+  durable across reloads.
+
 - `0.65.15` — Gives both plan prompts the same bounded input facts.
 
 - `0.65.14` — Sends presentation identity from the plan dialog.
