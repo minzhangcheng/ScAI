@@ -137,7 +137,9 @@ async def test_method_decision_must_cite_current_bulk_execution(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_trajectory_method_decision_records_agent_judgment_without_bulk_gate():
+@pytest.mark.parametrize("legacy_plan_step_id", [15, "S2_Step_0", {"bad": 1}])
+async def test_trajectory_method_decision_records_agent_judgment_without_bulk_gate(
+    legacy_plan_step_id,):
     executor_registration.bind_facade(bio_facade)
     state = AnalysisState(
         id="trajectory-decision",
@@ -183,7 +185,7 @@ async def test_trajectory_method_decision_records_agent_judgment_without_bulk_ga
         id="call-trajectory",
         arguments={
             "modality": "single_cell_trajectory",
-            "plan_step_id": 15,
+            "plan_step_id": legacy_plan_step_id,
             "claim_level": "descriptive",
             "decision_status": "inconclusive",
             "method": "RNA velocity model",
@@ -207,7 +209,7 @@ async def test_trajectory_method_decision_records_agent_judgment_without_bulk_ga
     decision = state.method_decisions[0]
     assert decision.modality == "single_cell_trajectory"
     assert decision.input_profile_id is None
-    assert decision.plan_step_id == 15
+    assert decision.plan_step_id is None
     assert decision.decision_status == "inconclusive"
     assert decision.execution_id == execution.id
     assert decision.pi_consultation_id == consultation.id

@@ -1,10 +1,8 @@
 """Technical Innovation scope and accepted-foundation identity contracts."""
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
-import pytest
 
 from backend.models.schemas import (
     AcceptedFoundationInventory,
@@ -13,19 +11,13 @@ from backend.models.schemas import (
     AnalysisPlan,
     AnalysisState,
     CodeExecution,
-    FoundationReference,
-    PlanAnalysisScope,
     PlanStep,
 )
 from backend.models.schema_parts.adata_checkpoints import (
     AdataCheckpointRecord,
     canonical_id_set_digest,
 )
-from backend.services.plan_scope import (
-    PlanScopeValidationError,
-    resolve_foundation_inventory,
-    validate_innovation_plan_scope,
-)
+from backend.services.plan_scope import resolve_foundation_inventory
 
 
 def _production_candidate_receipt(
@@ -98,128 +90,6 @@ def _state(*, lineage_id: str = "main") -> AnalysisState:
     )
     state.restore_branch_id = None if lineage_id == "main" else lineage_id
     return state
-
-
-def _reference(**updates) -> FoundationReference:
-    payload = {
-        "inventory_id": "foundation-v1-r1",
-        "round_number": 1,
-        "plan_id": "round1-plan",
-        "plan_step_ids": [4],
-        "execution_ids": ["receipt-r1-step4"],
-        "checkpoint_id": "checkpoint-r1",
-    }
-    payload.update(updates)
-    return FoundationReference(**payload)
-
-
-_DEFAULT_SCOPE = object()
-
-
-def _plan(scope: PlanAnalysisScope | None = _DEFAULT_SCOPE, **updates) -> AnalysisPlan:
-    if scope is _DEFAULT_SCOPE:
-        scope = PlanAnalysisScope(
-            relationship="reuse",
-            cohort_scope="subset",
-            foundation_refs=[_reference()],
-            reason="Recluster the defined Cluster 18 subset using the accepted measurements.",
-        )
-    payload = {
-        "phase": "innovation",
-        "stage": "full",
-        "scope_contract_version": 1,
-        "foundation_inventory_id": "foundation-v1-r1",
-        "steps": [PlanStep(
-            id=1,
-            title="Cluster 18 sensitivity",
-            method="scanpy.tl.leiden",
-            analysis_scope=scope,
-        )],
-    }
-    payload.update(updates)
-    return AnalysisPlan(**payload)
-
-
-@pytest.mark.parametrize(
-    "scope, message",
-    [
-        (None, "missing analysis_scope"),
-        (
-            PlanAnalysisScope(
-                relationship="reuse",
-                cohort_scope="subset",
-                foundation_refs=[_reference(plan_step_ids=[99])],
-                reason="Reuse the selected subset.",
-            ),
-            "unknown plan_step_ids",
-        ),
-        (
-            PlanAnalysisScope(
-                relationship="reuse",
-                cohort_scope="subset",
-                foundation_refs=[_reference(execution_ids=["missing-receipt"])],
-                reason="Reuse the selected subset.",
-            ),
-            "execution_ids not retained",
-        ),
-        (
-            PlanAnalysisScope(
-                relationship="revise",
-                cohort_scope="full",
-                foundation_refs=[_reference()],
-                reason="",
-                requested_by=None,
-            ),
-            "without requested_by",
-        ),
-        (
-            PlanAnalysisScope(
-                relationship="revise",
-                cohort_scope="full",
-                foundation_refs=[],
-                reason="Reevaluate a retained result outside the foundation inventory.",
-            ),
-            "without requested_by",
-        ),
-        (
-            PlanAnalysisScope(
-                relationship="revise",
-                cohort_scope="full",
-                foundation_refs=[],
-                requested_by="pi",
-                reason="   ",
-            ),
-            "without a reason",
-        ),
-        (
-            PlanAnalysisScope(
-                relationship="revise",
-                cohort_scope="full",
-                foundation_refs=[_reference(checkpoint_id="non-foundation-checkpoint")],
-                requested_by="pi",
-                reason="Reevaluate a prior result while claiming a foundation reference.",
-            ),
-            "foundation checkpoint_id does not match inventory",
-        ),
-    ],
-)
-def test_invalid_declarations_and_references_fail_as_technical_errors(scope, message):
-    with pytest.raises(PlanScopeValidationError, match=message):
-        validate_innovation_plan_scope(_state(), _plan(scope))
-
-
-def test_legacy_approved_plan_can_resume_without_invented_scope_fields():
-    state = _state()
-    legacy = AnalysisPlan(
-        phase="innovation",
-        stage="full",
-        status="approved",
-        steps=[PlanStep(id=1, title="Legacy", method="scanpy")],
-    )
-
-    validate_innovation_plan_scope(state, legacy, allow_legacy_approved=True)
-    assert legacy.scope_contract_version is None
-    assert legacy.foundation_inventory_id is None
 
 
 def test_reconstruction_uses_approved_plan_checkpoint_and_successful_receipts():

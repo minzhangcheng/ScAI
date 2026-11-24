@@ -100,7 +100,6 @@ _AFFECTED_STEPS_BUDGET = 28_000
 
 from .planning_support import (
     render_pi_modifications,
-    _normalize_plan_boundary,
     REJECTED_PLAN_POLICY,
     _planner_modality_line,
 )
@@ -288,41 +287,6 @@ def _validate_text_plan_envelope(payload: Dict[str, Any]) -> Tuple[str, Dict[str
             "the cohort declaration must declare scope full or subset",
         )
     return body, raw_draft
-
-
-def _plan_scope_prompt(state: Any, phase: str) -> dict[str, Any]:
-    from ...services.plan_scope import (
-        innovation_inventory_id,
-        is_innovation_scope,
-        render_innovation_scope_context,
-    )
-
-    contract_version = 1 if is_innovation_scope(state, phase=phase) else None
-    inventory_id = innovation_inventory_id(state) if contract_version else None
-    context = render_innovation_scope_context(state, phase=phase)
-    return {
-        "context": f"\n{context}\n",
-        "step_instruction": (
-            "\n- **analysis_scope**: Required in Innovation; declare relationship, "
-            "cohort_scope, exact foundation_refs, reason, and requested_by for revise."
-            if contract_version else ""
-        ),
-        "step_schema": (
-            ',\n            "analysis_scope": {"relationship": "new", '
-            '"cohort_scope": "full", "foundation_refs": [], '
-            '"reason": "", "requested_by": null}'
-            if contract_version else ""
-        ),
-        "plan_schema": (
-            ",\n    \"scope_contract_version\": 1, "
-            f"\"foundation_inventory_id\": {json.dumps(inventory_id)}"
-            if contract_version else ""
-        ),
-        "plan_fields": {
-            "scope_contract_version": contract_version,
-            "foundation_inventory_id": inventory_id,
-        },
-    }
 
 
 class PlanningMixin:
@@ -664,218 +628,6 @@ in key_decision_points for PI review.
             )
         return context
 
-    @staticmethod
-    def _prepare_plan_data(
-        plan_data: dict,
-        *,
-        reserved_step_ids: Optional[set[int]] = None,
-        require_complete_steps: bool = False,
-    ) -> dict:
-        """Normalize LLM plan identifiers and validate every step.
-
-        Models occasionally emit label-style identifiers such as
-        ``"S2_Step_0"`` even though :class:`PlanStep` uses integer IDs.  Map
-        those labels to deterministic positive integers and rewrite dependency
-        references before schema validation.  Invalid structures are converted
-        into the same ``parse_error`` shape used by JSON parsing so the caller
-        can request one bounded repair instead of leaking a Pydantic exception
-        into workflow routing.
-        """
-        from ...models.schemas import PlanStep
-
-        # Check the raw payload before normalization can add its own diagnosis.
-        # JSON cannot manufacture the internal string subtype, including when
-        # it supplies the legacy _incomplete_plan_json marker itself.
-        if isinstance(plan_data, dict) and "parse_error" in plan_data:
-            detail = plan_data["parse_error"]
-            if not isinstance(detail, _HostPlanDiagnostic):
-                detail = _HostPlanDiagnostic(
-                    "Invalid plan schema: parse_error is reserved for host parsing; "
-                    f"model signal: {detail}"
-                )
-            return {
-                **plan_data,
-                "steps": [],
-                "parse_error": detail,
-            }
-
-        plan_data = _normalize_plan_boundary(plan_data)
-        if "parse_error" in plan_data:
-            return {**plan_data, "parse_error": _HostPlanDiagnostic(plan_data["parse_error"])}
-
-        raw_steps = plan_data.get("steps")
-        if not isinstance(raw_steps, list) or not raw_steps:
-            return {
-                **plan_data,
-                "steps": [],
-                "parse_error": _HostPlanDiagnostic(
-                    "Invalid plan schema: steps must be a non-empty JSON array"
-                ),
-            }
-
-        reserved = set(reserved_step_ids or set())
-        used_ids: set[int] = set()
-        raw_to_normalized: Dict[str, int] = {}
-        normalized_ids: List[Optional[int]] = []
-
-        def _raw_key(value: Any) -> str:
-            if isinstance(value, bool):
-                raise ValueError("boolean step IDs are not supported")
-            return str(value)
-
-        def _positive_int(value: Any) -> Optional[int]:
-            if isinstance(value, bool):
-                return None
-            if isinstance(value, int):
-                return value if value > 0 else None
-            if isinstance(value, str) and value.strip().isdigit():
-                parsed = int(value.strip())
-                return parsed if parsed > 0 else None
-            return None
-
-        try:
-            # Reserve every valid numeric ID before assigning label-style IDs,
-            # so a label that appears first cannot steal a later numeric ID.
-            for index, raw_step in enumerate(raw_steps):
-                if not isinstance(raw_step, dict):
-                    raise ValueError(f"step {index + 1} must be an object")
-                raw_id = raw_step.get("id", f"__missing_{index}")
-                key = _raw_key(raw_id)
-                if key in raw_to_normalized:
-                    raise ValueError(f"duplicate step ID: {raw_id!r}")
-
-                normalized_id = _positive_int(raw_id)
-                if normalized_id is not None:
-                    if normalized_id in used_ids:
-                        raise ValueError(f"duplicate numeric step ID: {normalized_id}")
-                    used_ids.add(normalized_id)
-                    raw_to_normalized[key] = normalized_id
-                normalized_ids.append(normalized_id)
-
-            # Label-style or missing IDs receive the smallest available
-            # integer, excluding IDs of locked completed steps during revision.
-            next_id = 1
-            for index, normalized_id in enumerate(normalized_ids):
-                if normalized_id is not None:
-                    continue
-                while next_id in used_ids or next_id in reserved:
-                    next_id += 1
-                normalized_id = next_id
-                next_id += 1
-                raw_id = raw_steps[index].get("id", f"__missing_{index}")
-                used_ids.add(normalized_id)
-                raw_to_normalized[_raw_key(raw_id)] = normalized_id
-                normalized_ids[index] = normalized_id
-
-            missing_reserved = reserved - used_ids
-            if missing_reserved:
-                raise ValueError(
-                    "revised plan omitted locked completed step IDs: "
-                    f"{sorted(missing_reserved)}"
-                )
-
-            normalized_steps = []
-            for index, raw_step in enumerate(raw_steps):
-                step = dict(raw_step)
-                step["id"] = normalized_ids[index]
-                raw_dependencies = step.get("depends_on", [])
-                if not isinstance(raw_dependencies, list):
-                    raise ValueError(
-                        f"depends_on for step {step['id']} must be an array"
-                    )
-
-                dependencies: List[int] = []
-                for dependency in raw_dependencies:
-                    key = _raw_key(dependency)
-                    if key in raw_to_normalized:
-                        dependencies.append(raw_to_normalized[key])
-                        continue
-                    numeric_dependency = _positive_int(dependency)
-                    if numeric_dependency is not None and (
-                        numeric_dependency in used_ids
-                        or numeric_dependency in reserved
-                    ):
-                        dependencies.append(numeric_dependency)
-                        continue
-                    raise ValueError(
-                        f"step {step['id']} references unknown dependency "
-                        f"{dependency!r}"
-                    )
-
-                step["depends_on"] = dependencies
-                # Validate all fields now, while a repair retry is still
-                # possible. The canonical objects are constructed by callers.
-                PlanStep.model_validate(step)
-                normalized_steps.append(step)
-
-            return {**plan_data, "steps": normalized_steps}
-        except Exception as exc:
-            logger.warning("[Bioinformatics] Invalid plan schema: %s", exc)
-            return {
-                **plan_data,
-                "steps": [],
-                "parse_error": _HostPlanDiagnostic(f"Invalid plan schema: {exc}"),
-            }
-
-    async def _retry_on_parse_failure(
-        self,
-        prompt: str,
-        plan_data: dict,
-        *,
-        warn_on_double_failure: bool = True,
-        caller_name: str = "",
-        reserved_step_ids: Optional[set[int]] = None,
-        require_complete_steps: bool = False,
-    ) -> dict:
-        """Normalize and validate a plan, retrying one malformed response."""
-        plan_data = self._prepare_plan_data(
-            plan_data,
-            reserved_step_ids=reserved_step_ids,
-            require_complete_steps=require_complete_steps,
-        )
-        if not isinstance(plan_data, dict):
-            plan_data = {
-                "steps": [],
-                "parse_error": "Invalid plan schema: normalizer returned a non-object",
-            }
-        if "parse_error" not in plan_data and plan_data.get("steps"):
-            return plan_data
-
-        validation_error = str(plan_data.get("parse_error") or "")[:4000]
-        retry_prompt = (
-            prompt
-            + f"\n\nIMPORTANT: Use valid JSON only. Numeric fields must be numbers, "
-            f"e.g. \"id\": 1 and \"depends_on\": [1, 2]. "
-            f"Do not add stray quotes after numbers. "
-            f"Double-check JSON syntax before responding. "
-            f"Validation error to correct: {validation_error or 'missing or invalid steps'}"
-            f"\n[retry:{uuid.uuid4().hex[:8]}]"
-        )
-        # The retry prompt contains the complete original request, so it must not
-        # inherit unrelated planning/validation turns from BaseAgent history.
-        resp2 = await self._call_planning_llm(retry_prompt, temperature=0.3)
-        data2 = self._parse_plan_response(resp2)
-        data2 = self._prepare_plan_data(
-            data2,
-            reserved_step_ids=reserved_step_ids,
-            require_complete_steps=require_complete_steps,
-        )
-        if not isinstance(data2, dict):
-            data2 = {
-                "steps": [],
-                "parse_error": "Invalid plan schema: normalizer returned a non-object",
-            }
-        if "parse_error" not in data2 and data2.get("steps"):
-            return data2
-
-        if warn_on_double_failure:
-            logger.warning(
-                "[Bioinformatics] %s: retry also failed to parse; "
-                "returning original result (caller will handle)",
-                caller_name or self.__class__.__name__,
-            )
-        return data2 if data2.get("_incomplete_plan_json") else plan_data
-
     async def generate_analysis_plan(
         self,
         state: AnalysisState,
@@ -924,7 +676,6 @@ in key_decision_points for PI review.
         previous_results: Optional[Dict[str, Any]],
         existing_plan: Optional['AnalysisPlan'],
     ) -> 'AnalysisPlan':
-        from ...models.plan_text import structured_payload_as_text
         from ...models.schemas import AdataSourceSelection, AnalysisPlan
         from ...services.plan_scope import render_innovation_text_context
 

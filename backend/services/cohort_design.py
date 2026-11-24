@@ -48,10 +48,6 @@ def known_samples(state: Any) -> set[str]:
     samples: set[str] = set()
     for design_map in getattr(state, "design_maps", None) or []:
         samples.update(str(value) for value in (design_map.sample_to_group or {}))
-    for record in getattr(state, "detected_sample_counts", None) or []:
-        evidence = str(getattr(record, "evidence", "") or "")
-        if not evidence:
-            continue
     return {value for value in samples if value}
 
 

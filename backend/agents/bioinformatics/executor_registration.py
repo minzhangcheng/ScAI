@@ -63,22 +63,9 @@ async def handle_register_method_decision(context, tool_call) -> ToolAction:
     elif profile_id and profile is None:
         error = "input_profile_id does not identify a current host profile"
 
-    raw_step_id = args.get("plan_step_id")
+    # Legacy step bindings are tolerated and ignored: execution identity now
+    # comes from the text plan and the dispatch, never from an authored step ID.
     plan_step_id = None
-    if raw_step_id is not None and str(
-        getattr(state, "plan_format", "structured")
-    ) != "text":
-        try:
-            plan_step_id = int(raw_step_id)
-        except (TypeError, ValueError):
-            error = error or "plan_step_id must be a positive integer"
-        else:
-            if plan_step_id < 1:
-                error = error or "plan_step_id must be a positive integer"
-            elif state.current_plan is not None and not any(
-                int(step.id) == plan_step_id for step in state.current_plan.steps
-            ):
-                error = error or "plan_step_id does not identify a current plan step"
 
     pi_consultation_id = str(args.get("pi_consultation_id") or "").strip() or None
     if pi_consultation_id is not None and not any(
