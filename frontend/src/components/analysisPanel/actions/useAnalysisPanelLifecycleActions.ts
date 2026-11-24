@@ -267,7 +267,7 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
     blockForwardResume,
   ])
 
-  const handleDialogSkip = useCallback(async () => {
+  const handleDialogSkip = useCallback(async (hardWaitConfirmed = false) => {
     const session = options.currentSession
     const ownerKey = chatOwnerKey(session?.id, session?.restoreBranchId)
     if (!session || !ownerKey || activeOwner() !== ownerKey) return
@@ -281,11 +281,21 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       const row = (useAppStore.getState().currentSession?.escalations || [])
         .find(item => item.status === 'open' && item.gate === 'round_acceptance')
       if (row) {
+        const protocol = useAppStore.getState().currentSession?.gateProtocol
         await apiFetch(
           `/session/${session.id}/escalations/${row.id}/answer`,
           {
             method: 'POST',
-            body: JSON.stringify({ action: { action: 'continue' } }),
+            body: JSON.stringify({
+              action: { action: 'continue' },
+              origin: 'user',
+              expected_question_revision: row.questionRevision,
+              expected_gate_instance_id: row.gateInstanceId ?? protocol?.instanceId,
+              ...(protocol?.presentationRevision != null
+                ? { presentation_revision: protocol.presentationRevision }
+                : {}),
+              ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
+            }),
           },
         )
         if (activeOwner() === ownerKey && !options.wsConnected) {

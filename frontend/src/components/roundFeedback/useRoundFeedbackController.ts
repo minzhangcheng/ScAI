@@ -1,8 +1,9 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { useClickOutside } from '../../hooks/useClickOutside'
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation, type Language } from '../../i18n/translations'
+import { escalationRequiresExplicitUser } from '../../utils/escalations'
 import type { TreatmentGroup } from '../../stores/appStore'
 import type { RoundSummary } from '../../types'
 import type { GateActionReadiness } from '../analysisPanel/types'
@@ -28,7 +29,7 @@ export interface RoundFeedbackDialogProps {
   countdownSeconds: number  // -1=manual skip only, 0=no wait (auto-skip), positive=countdown
   treatmentGroups: TreatmentGroup[]
   onSend: (message: string, files: UploadedFileWithAgent[]) => Promise<void>
-  onSkip: () => Promise<void>
+  onSkip: (hardWaitConfirmed: boolean) => Promise<void>
   onRequestSupplementary: (requestText: string) => Promise<void>
   onStopImmediate?: () => void
   onStopSummarize?: () => void
@@ -38,6 +39,8 @@ export interface RoundFeedbackDialogProps {
   budgetBlocked?: boolean
   actionReadiness?: GateActionReadiness
   paused?: boolean
+  /** True when the server-published presentation is a hard-wait gate. */
+  hardWait?: boolean
 }
 
 export function useRoundFeedbackController({
@@ -58,9 +61,15 @@ export function useRoundFeedbackController({
   budgetBlocked = false,
   actionReadiness = 'ready',
   paused = false,
+  hardWait = false,
 }: RoundFeedbackDialogProps) {
   const { t } = useTranslation(language)
   const actionsReady = actionReadiness === 'ready'
+  const hardWaitRequired = hardWait || escalationRequiresExplicitUser(escalation ?? undefined)
+  const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
+  useEffect(() => {
+    setHardWaitConfirmed(false)
+  }, [escalation?.id, escalation?.questionRevision])
   const isManualMode = countdownSeconds === -1
   const [userInput, setUserInput] = useState('')
   const [files, setFiles] = useState<UploadedFileWithAgent[]>([])
@@ -96,8 +105,9 @@ export function useRoundFeedbackController({
   }, [reportUrl, roundNumber, downloadingReport])
   const handleSkip = useCallback(async () => {
     if (!actionsReady || paused) return
-    await onSkip()
-  }, [actionsReady, onSkip, paused])
+    if (hardWaitRequired && !hardWaitConfirmed) return
+    await onSkip(hardWaitConfirmed)
+  }, [actionsReady, hardWaitConfirmed, hardWaitRequired, onSkip, paused])
   const openSupplementaryInput = useCallback(() => {
     setShowSupplementaryInput(true)
   }, [])
@@ -185,7 +195,7 @@ export function useRoundFeedbackController({
     roundSummary, sending, setCustomTypeError, setOpenDropdownIndex, setShowSupplementaryInput,
     showSupplementaryInput, t, timerDisplay, timerUrgent,
     treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType, userInput,
-    escalation, actionReadiness,
+    escalation, actionReadiness, hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
   }
 }
 

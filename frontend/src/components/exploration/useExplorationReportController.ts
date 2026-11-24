@@ -1,7 +1,8 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import type { Language } from '../../i18n/translations'
+import { escalationRequiresExplicitUser } from '../../utils/escalations'
 import type { GateActionReadiness } from '../analysisPanel/types'
 
 export interface ExplorationReport {
@@ -128,8 +129,8 @@ export interface ExplorationReportDialogProps {
   detailedReportUrl?: string
   language: Language
   countdownSeconds: number  // -1=manual, 0=no wait, >0=countdown
-  onChooseDirections: (directions: SelectedDirection[]) => Promise<void>
-  onLetPiDecide: () => Promise<void>
+  onChooseDirections: (directions: SelectedDirection[], hardWaitConfirmed: boolean) => Promise<void>
+  onLetPiDecide: (hardWaitConfirmed: boolean) => Promise<void>
   onRequestSupplementary: (requestText: string) => Promise<void>
   onClose: () => void
   isSupplementaryRunning?: boolean
@@ -138,6 +139,8 @@ export interface ExplorationReportDialogProps {
   autoSkipEnabled?: boolean
   actionReadiness?: GateActionReadiness
   paused?: boolean
+  /** True when the server-published presentation is a hard-wait gate. */
+  hardWait?: boolean
 }
 
 export function useExplorationReportController({
@@ -156,9 +159,15 @@ export function useExplorationReportController({
   escalation = null,
   actionReadiness = 'ready',
   paused = false,
+  hardWait = false,
 }: ExplorationReportDialogProps) {
   const isZh = language === 'zh'
   const actionsReady = actionReadiness === 'ready'
+  const hardWaitRequired = hardWait || escalationRequiresExplicitUser(escalation ?? undefined)
+  const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
+  useEffect(() => {
+    setHardWaitConfirmed(false)
+  }, [escalation?.id, escalation?.questionRevision])
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set())
   const [candidateNotes, setCandidateNotes] = useState<Record<number, string>>({})
   const [customDirections, setCustomDirections] = useState<Array<{ direction: string; notes: string }>>([])
@@ -176,13 +185,14 @@ export function useExplorationReportController({
   }
   const handlePiDecide = useCallback(async () => {
     if (!actionsReady || paused) return
+    if (hardWaitRequired && !hardWaitConfirmed) return
     setSubmitting(true)
     try {
-      await onLetPiDecide()
+      await onLetPiDecide(hardWaitConfirmed)
     } finally {
       setSubmitting(false)
     }
-  }, [actionsReady, onLetPiDecide, paused])
+  }, [actionsReady, hardWaitConfirmed, hardWaitRequired, onLetPiDecide, paused])
   // Display only: a legacy direction timeout is applied by the server with
   // delegated_by="timer". Submitting "let PI decide" from the browser would
   // record a user decision before the server timer fires.
@@ -217,6 +227,7 @@ export function useExplorationReportController({
   const canSubmit = totalSelected > 0 && !submitting
   const handleSubmit = useCallback(async () => {
     if (!actionsReady || paused) return
+    if (hardWaitRequired && !hardWaitConfirmed) return
     setSubmitting(true)
     try {
       const directions: SelectedDirection[] = []
@@ -240,12 +251,12 @@ export function useExplorationReportController({
         }
       }
       if (directions.length > 0) {
-        await onChooseDirections(directions)
+        await onChooseDirections(directions, hardWaitConfirmed)
       }
     } finally {
       setSubmitting(false)
     }
-  }, [selectedIndices, candidateNotes, customDirections, report, onChooseDirections])
+  }, [selectedIndices, candidateNotes, customDirections, report, hardWaitConfirmed, hardWaitRequired, onChooseDirections])
   const formatTime = (s: number) => {
     const m = Math.floor(s / 60)
     const sec = s % 60
@@ -258,7 +269,8 @@ export function useExplorationReportController({
     removeCustomDirection, report, roundSummary, selectedIndices, setShowFullReport,
     setShowSupplementaryInput, showFullReport, showSupplementaryInput, submitting,
     timeRemaining, toggleCandidate, toggleEvidence, totalSelected, updateCandidateNote,
-    updateCustomDirection, escalation, actionReadiness,
+    updateCustomDirection, escalation, actionReadiness, hardWaitConfirmed, hardWaitRequired,
+    setHardWaitConfirmed,
   }
 }
 

@@ -48,6 +48,26 @@ describe('useGateActionSubmission 409 handling', () => {
     expect(onGateActionError).toHaveBeenCalledWith(error, 'plan_review')
   })
 
+  it('refreshes the presentation when the annotation gate answers presentation_republished', async () => {
+    const onPresentationStale = vi.fn()
+    const { result } = renderHook(() => useGateActionSubmission({
+      currentSession: useAppStore.getState().currentSession,
+      stateVersion: 1,
+      wsConnect: null,
+      onGateActionError: vi.fn(),
+      onPresentationStale,
+    }))
+    const error = new ApiError(409, 'presentation_republished', 'presentation republished')
+    await act(async () => {
+      await expect(result.current.submitGateAction(
+        'annotation_confirmation',
+        () => Promise.reject(error),
+        () => {},
+      )).rejects.toBe(error)
+    })
+    expect(onPresentationStale).toHaveBeenCalledWith(error, 'annotation_confirmation')
+  })
+
   it('does not treat other failures as stale presentations', async () => {
     const onPresentationStale = vi.fn()
     const { result } = renderHook(() => useGateActionSubmission({

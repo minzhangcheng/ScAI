@@ -44,6 +44,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
 
   const submitEscalationAnswer = useCallback(async (
     payload: { action?: Record<string, unknown>; text?: string },
+    hardWaitConfirmed = false,
   ) => {
     const session = options.currentSession
     const current = useAppStore.getState().currentSession
@@ -84,8 +85,15 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         `/session/${token.sessionId}/escalations/${row.id}/answer`,
         { method: 'POST', body: JSON.stringify({
           ...payload,
+          // Manual answers are always user decisions; the gate instance and
+          // revisions prove the user is answering the presentation they saw.
+          origin: 'user',
           expected_question_revision: row.questionRevision,
-          expected_gate_instance_id: row.gateInstanceId,
+          expected_gate_instance_id: row.gateInstanceId ?? protocol?.instanceId,
+          ...(protocol?.presentationRevision != null
+            ? { presentation_revision: protocol.presentationRevision }
+            : {}),
+          ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
         }) },
       )
       if (response?.success === false) throw new Error(response.message || 'Answer failed')
@@ -130,11 +138,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     gate: string,
     action: Record<string, unknown>,
     onSent: () => void,
+    hardWaitConfirmed = false,
   ) => {
     const row = escalationForGate(options.currentSession, gate)
     if (!row) return null
     const ownerKey = chatOwnerKey(options.currentSession?.id, options.currentSession?.restoreBranchId)
-    return { row, run: submitEscalationAnswer({ action }).then(() => {
+    return { row, run: submitEscalationAnswer({ action }, hardWaitConfirmed).then(() => {
       const current = useAppStore.getState().currentSession
       if (chatOwnerKey(current?.id, current?.restoreBranchId) === ownerKey) onSent()
     }).catch(error => {
@@ -145,12 +154,14 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
 
   const handleConfirmAnnotations = useCallback(async (
     annotations: Array<{ cluster_id: string; user_override?: string; user_confirmed: boolean }>,
+    hardWaitConfirmed = false,
   ) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
       'annotation',
       { action: 'confirm', overrides: annotations },
       () => options.setShowAnnotationDialog(false),
+      hardWaitConfirmed,
     )
     if (escalated) {
       await escalated.run.catch(() => options.setShowAnnotationDialog(true))
@@ -179,6 +190,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     const escalated = answerEscalation(
       planGateName(options.currentSession), { action: 'approve' },
       () => options.setShowPlanReviewDialog(false),
+      hardWaitConfirmed,
     )
     if (escalated) {
       await escalated.run.catch(() => options.setShowPlanReviewDialog(true))
@@ -239,6 +251,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     const escalated = answerEscalation(
       planGateName(options.currentSession), { action: 'modify', user_input: userInput },
       () => options.setShowPlanReviewDialog(false),
+      hardWaitConfirmed,
     )
     if (escalated) {
       await escalated.run.catch(() => options.setShowPlanReviewDialog(true))
@@ -264,6 +277,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
 
   const handleChooseDirections = useCallback(async (
     directions: Array<{ direction: string; notes: string; isCustom: boolean }>,
+    hardWaitConfirmed = false,
   ) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
@@ -274,6 +288,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         decision_outcome: 'selected',
       },
       () => options.setShowExplorationDialog(false),
+      hardWaitConfirmed,
     )
     if (escalated) {
       await escalated.run.catch(() => options.setShowExplorationDialog(true))
@@ -297,11 +312,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowExplorationDialog(true))
   }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
-  const handleLetPiDecide = useCallback(async () => {
+  const handleLetPiDecide = useCallback(async (hardWaitConfirmed = false) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
       'direction', { action: 'let_pi_decide' },
       () => options.setShowExplorationDialog(false),
+      hardWaitConfirmed,
     )
     if (escalated) {
       await escalated.run.catch(() => options.setShowExplorationDialog(true))
@@ -326,7 +342,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowExplorationDialog(true))
   }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
-  const submitIntegrationDirections = async (selected: any[]) => {
+  const submitIntegrationDirections = async (selected: any[], hardWaitConfirmed = false) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
       'integration',
@@ -340,6 +356,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         decision_outcome: 'selected',
       },
       () => options.setShowIntegrationGateDialog(false),
+      hardWaitConfirmed,
     )
     if (escalated) {
       await escalated.run.catch(() => options.setShowIntegrationGateDialog(true))
@@ -368,11 +385,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowIntegrationGateDialog(true))
   }
 
-  const finalizeFromIntegration = async () => {
+  const finalizeFromIntegration = async (hardWaitConfirmed = false) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
       'integration', { action: 'finalize' },
       () => options.setShowIntegrationGateDialog(false),
+      hardWaitConfirmed,
     )
     if (escalated) {
       await escalated.run.catch(() => options.setShowIntegrationGateDialog(true))
@@ -396,11 +414,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowIntegrationGateDialog(true))
   }
 
-  const handleLetPiDecideIntegration = async () => {
+  const handleLetPiDecideIntegration = async (hardWaitConfirmed = false) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
       'integration', { action: 'let_pi_decide' },
       () => options.setShowIntegrationGateDialog(false),
+      hardWaitConfirmed,
     )
     if (escalated) {
       await escalated.run.catch(() => options.setShowIntegrationGateDialog(true))

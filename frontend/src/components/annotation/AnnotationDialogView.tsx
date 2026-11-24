@@ -10,6 +10,7 @@ import type {
 } from './useAnnotationDialogController'
 import { StageReviewReportDownload } from '../report/StageReviewReportDownload'
 import { EscalationBanner } from '../escalation/EscalationBanner'
+import { HardWaitConfirm } from '../escalation/HardWaitConfirm'
 import { countdownSecondsFor } from '../../utils/escalations'
 
 interface AnnotationDialogViewProps {
@@ -74,10 +75,11 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
     lowConfidenceClusters, onClose, onRequestSupplementary, organism, proportionDimension,
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,
-    actionReadiness,
+    actionReadiness, hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
     toggleExpanded, validationResult, validationSummary, validationTextSummary,
     escalation,
   } = controller
+  const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal max-w-[95vw] w-[1120px] mx-4 max-h-[85vh] flex flex-col animate-scale-in">
@@ -328,6 +330,13 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
                 </div>
               </div>
               <div className="flex items-center gap-3">
+                {hardWaitRequired && (
+                  <HardWaitConfirm
+                    language={language}
+                    confirmed={hardWaitConfirmed}
+                    onChange={setHardWaitConfirmed}
+                  />
+                )}
                 {budgetBlocked && (
                   <span className="text-xs text-amber-700">
                     {language === 'zh' ? '运行预算已用尽：不能再请求补充分析。' : 'Run budget exhausted: supplementary analysis is unavailable.'}
@@ -345,7 +354,7 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
                 <button
                   onClick={handleConfirmAll}
                   disabled={submitting || isSupplementaryRunning || actionReadiness !== 'ready'
-                    || (hasLowConfidence && !allLowConfidenceConfirmed)}
+                    || hardWaitBlocked || (hasLowConfidence && !allLowConfidenceConfirmed)}
                   className={`px-6 py-2.5 rounded-xl text-sm font-medium transition-all ${
                     submitting || isSupplementaryRunning || (hasLowConfidence && !allLowConfidenceConfirmed)
                       ? 'bg-slate-200 text-slate-400 cursor-not-allowed'

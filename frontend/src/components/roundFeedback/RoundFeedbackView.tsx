@@ -10,6 +10,7 @@ import {
 import { CustomTypeInput } from '../shared/CustomTypeInput'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import { EscalationBanner } from '../escalation/EscalationBanner'
+import { HardWaitConfirm } from '../escalation/HardWaitConfirm'
 import { countdownSecondsFor } from '../../utils/escalations'
 import type { RoundFeedbackController } from './useRoundFeedbackController'
 
@@ -224,7 +225,9 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
     onStopImmediate, onStopSummarize, pathologyFindings, roundNumber, roundSummary, sending,
     setShowSupplementaryInput, showSupplementaryInput, t, timerDisplay,
     timerUrgent, escalation, actionReadiness,
+    hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
   } = controller
+  const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal w-full max-w-4xl mx-4 max-h-[85vh] flex flex-col overflow-hidden animate-scale-in">
@@ -260,7 +263,7 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
             {/* Continue button (renamed from Skip) */}
             <button
               onClick={handleSkip}
-              disabled={sending || isSupplementaryRunning || actionReadiness !== 'ready'}
+              disabled={sending || isSupplementaryRunning || actionReadiness !== 'ready' || hardWaitBlocked}
               className="flex items-center gap-1 px-3 py-1.5 text-sm rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 transition-colors disabled:opacity-50"
             >
               <Play className="w-3.5 h-3.5" />
@@ -299,6 +302,15 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
             {actionReadiness === 'failed'
               ? t('gatePresentationPrepareFailed')
               : t('gatePresentationPreparing')}
+          </div>
+        )}
+        {hardWaitRequired && (
+          <div className="mx-6 mt-4">
+            <HardWaitConfirm
+              language={language === 'zh' ? 'zh' : 'en'}
+              confirmed={hardWaitConfirmed}
+              onChange={setHardWaitConfirmed}
+            />
           </div>
         )}
         {/* Content area — top 2/3 scrollable */}
