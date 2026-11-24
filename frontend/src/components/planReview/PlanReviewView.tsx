@@ -16,8 +16,9 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
     cohortDeclaration, expandedSteps, handleApprove, handleDownloadDialogue, handleSkip, handleSubmitModify,
     hasCountdown, hardWait, hardWaitConfirmed, phaseLabel, plan, round, setHardWaitConfirmed,
     setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t, timerDisplay,
-    timerUrgent, toggleStep, userInput, escalation,
+    timerUrgent, toggleStep, userInput, escalation, actionReadiness,
   } = controller
+  const actionsReady = actionReadiness === 'ready'
   if (!plan) return null
   const hasTextBody = Boolean(plan.body && plan.body.trim())
   return (
@@ -60,6 +61,13 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
               escalation={escalation}
               countdown={countdownSecondsFor(escalation, -1)}
             />
+          </div>
+        )}
+        {!actionsReady && (
+          <div className="mx-6 mt-4 rounded-lg border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200">
+            {actionReadiness === 'failed'
+              ? t('gatePresentationPrepareFailed')
+              : t('gatePresentationPreparing')}
           </div>
         )}
         {hardWait && (
@@ -260,7 +268,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
                 </button>
                 <button
                   onClick={handleSubmitModify}
-                  disabled={submitting || !userInput.trim()}
+                  disabled={submitting || !userInput.trim() || !actionsReady || (hardWait && !hardWaitConfirmed)}
                   className="px-4 py-1.5 text-sm bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                 >
                   {submitting ? t('planReviewSubmitting') : t('planReviewSubmitFeedback')}
@@ -282,7 +290,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
           {!hardWait && (
             <button
               onClick={handleSkip}
-              disabled={submitting}
+              disabled={submitting || !actionsReady}
               className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50"
             >
               {t('planReviewSkip')}
@@ -290,7 +298,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
           )}
           <button
             onClick={handleApprove}
-            disabled={submitting || (hardWait && !hardWaitConfirmed)}
+            disabled={submitting || !actionsReady || (hardWait && !hardWaitConfirmed)}
             className="flex items-center gap-1.5 px-4 py-2 text-sm bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 transition-colors"
           >
             <CheckCircle2 className="w-4 h-4" />

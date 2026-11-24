@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { Language } from '../../i18n/translations'
+import type { GateActionReadiness } from '../analysisPanel/types'
 
 export interface AnnotationCitation {
   pmid: string
@@ -60,6 +61,8 @@ export interface AnnotationConfirmationDialogProps {
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
   budgetBlocked?: boolean
+  actionReadiness?: GateActionReadiness
+  paused?: boolean
 }
 
 export function useAnnotationDialogController({
@@ -82,9 +85,11 @@ export function useAnnotationDialogController({
   onClose,
   isSupplementaryRunning = false,
   escalation = null,
-  autoSkipEnabled = true,
   budgetBlocked = false,
+  actionReadiness = 'ready',
+  paused = false,
 }: AnnotationConfirmationDialogProps) {
+  const actionsReady = actionReadiness === 'ready'
   const [annotations, setAnnotations] = useState(initialAnnotations)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
   const [editingCluster, setEditingCluster] = useState<string | null>(null)
@@ -110,6 +115,7 @@ export function useAnnotationDialogController({
   const allLowConfidenceConfirmed = lowConfidenceClusters.every(a => a.user_confirmed)
   const hasLowConfidence = lowConfidenceClusters.length > 0
   const handleConfirmAll = useCallback(async () => {
+    if (!actionsReady || paused) return
     setSubmitting(true)
     try {
       const payload = annotations.map(a => ({
@@ -121,25 +127,19 @@ export function useAnnotationDialogController({
     } finally {
       setSubmitting(false)
     }
-  }, [annotations, onConfirm])
-  const confirmAllRef = useRef(handleConfirmAll)
-  useEffect(() => { confirmAllRef.current = handleConfirmAll }, [handleConfirmAll])
+  }, [actionsReady, annotations, onConfirm, paused])
   useEffect(() => {
-    if (countdownSeconds <= 0 || hasLowConfidence || !autoSkipEnabled) return
+    // Display only: the server owns gate expiry and records an automatic
+    // annotation acceptance as a timer decision. The browser must not submit a
+    // user_confirmed confirmation on its own countdown.
+    if (countdownSeconds <= 0 || hasLowConfidence || paused) return
     intervalRef.current = setInterval(() => {
-      setCountdown(prev => {
-        if (prev <= 1) {
-          if (intervalRef.current) clearInterval(intervalRef.current)
-          confirmAllRef.current()
-          return 0
-        }
-        return prev - 1
-      })
+      setCountdown(prev => (prev <= 1 ? 0 : prev - 1))
     }, 1000)
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
-  }, [countdownSeconds, hasLowConfidence, autoSkipEnabled])
+  }, [countdownSeconds, hasLowConfidence, paused])
   const stopCountdown = () => {
     setCountdown(0)
     if (intervalRef.current) {
@@ -185,7 +185,7 @@ export function useAnnotationDialogController({
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,
     toggleExpanded, validationResult, validationSummary, validationTextSummary,
-    escalation,
+    escalation, actionReadiness,
   }
 }
 

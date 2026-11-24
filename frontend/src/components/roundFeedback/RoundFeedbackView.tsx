@@ -23,7 +23,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
     budgetBlocked, handleSend, isLastRound, isSupplementaryRunning, language, openDropdownIndex,
     openSupplementaryInput, removeFile, sending, setCustomTypeError, setOpenDropdownIndex,
     t, treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType,
-    userInput,
+    userInput, actionReadiness,
   } = controller
   return (
     <div className="border-t border-slate-200 px-6 py-4 space-y-3 bg-slate-50">
@@ -153,7 +153,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
               placeholder={t('roundInputPlaceholder')}
               className="flex-1 resize-none rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-transparent"
               rows={3}
-              disabled={sending}
+              disabled={sending || actionReadiness !== 'ready'}
             />
             <div className="flex flex-col gap-2">
               {/* Upload button */}
@@ -168,7 +168,8 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
               {/* Send button */}
               <button
                 onClick={handleSend}
-                disabled={sending || isSupplementaryRunning || (!userInput.trim() && files.length === 0)}
+                disabled={sending || isSupplementaryRunning || actionReadiness !== 'ready'
+                  || (!userInput.trim() && files.length === 0)}
                 className="p-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:bg-slate-300"
                 title={t('sendInput')}
               >
@@ -182,7 +183,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
           <div className="flex items-center gap-3">
             <button
               onClick={openSupplementaryInput}
-              disabled={sending || isSupplementaryRunning || budgetBlocked}
+              disabled={sending || isSupplementaryRunning || budgetBlocked || actionReadiness !== 'ready'}
               className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
             >
               {isSupplementaryRunning
@@ -222,7 +223,7 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
     isManualMode, isSupplementaryRunning, language, literatureFindings, onRequestSupplementary,
     onStopImmediate, onStopSummarize, pathologyFindings, roundNumber, roundSummary, sending,
     setShowSupplementaryInput, showSupplementaryInput, t, timerDisplay,
-    timerUrgent, escalation,
+    timerUrgent, escalation, actionReadiness,
   } = controller
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
@@ -259,7 +260,7 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
             {/* Continue button (renamed from Skip) */}
             <button
               onClick={handleSkip}
-              disabled={sending || isSupplementaryRunning}
+              disabled={sending || isSupplementaryRunning || actionReadiness !== 'ready'}
               className="flex items-center gap-1 px-3 py-1.5 text-sm rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 transition-colors disabled:opacity-50"
             >
               <Play className="w-3.5 h-3.5" />
@@ -293,6 +294,13 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
           </div>
         </div>
 
+        {actionReadiness !== 'ready' && (
+          <div className="mx-6 mt-4 rounded-lg border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200">
+            {actionReadiness === 'failed'
+              ? t('gatePresentationPrepareFailed')
+              : t('gatePresentationPreparing')}
+          </div>
+        )}
         {/* Content area — top 2/3 scrollable */}
         {escalation && (
           <div className="px-6 pt-4">

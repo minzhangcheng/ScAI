@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation } from '../../i18n/translations'
 import { useAppStore } from '../../stores/appStore'
+import type { GateActionReadiness } from '../analysisPanel/types'
 
 interface FigureRequirement {
   figure_type: string
@@ -50,11 +51,13 @@ export interface PlanReviewDialogProps {
   stage: string
   countdownSeconds: number
   onApprove: (hardWaitConfirmed: boolean) => Promise<void>
-  onSkip: () => Promise<void>
-  onModify: (userInput: string) => Promise<void>
+  onSkip: (origin?: 'user' | 'client_countdown') => Promise<void>
+  onModify: (userInput: string, hardWaitConfirmed: boolean) => Promise<void>
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
   hardWait?: boolean
+  actionReadiness?: GateActionReadiness
+  paused?: boolean
 }
 
 function digestText(value: string): string {
@@ -81,7 +84,10 @@ export function usePlanReviewController({
   escalation = null,
   autoSkipEnabled = true,
   hardWait = false,
+  actionReadiness = 'ready',
+  paused = false,
 }: PlanReviewDialogProps) {
+  const actionsReady = actionReadiness === 'ready'
   const [userInput, setUserInput] = useState('')
   const language = useAppStore(s => s.language)
   const { t } = useTranslation(language)
@@ -97,19 +103,23 @@ export function usePlanReviewController({
     }
   }, [open, countdownSeconds, hardWait])
   const handleAutoSkip = useCallback(() => {
-    if (!autoSkipEnabled || hardWait) return
+    if (!autoSkipEnabled || hardWait || paused || !actionsReady) return
     if (!submitting && !expiredRef.current) {
       expiredRef.current = true
-      onSkip()
+      // The browser only ever fires its own timer, so the origin is explicit:
+      // the server verifies the presentation deadline and Pause state and
+      // attributes the decision to a timer, never to the user.
+      onSkip('client_countdown')
     }
-  }, [autoSkipEnabled, hardWait, onSkip, submitting])
+  }, [actionReadiness, actionsReady, autoSkipEnabled, hardWait, onSkip, paused, submitting])
   const planFingerprint = plan
     ? `${plan.id}|${plan.status}|${plan.stage}|${digestText(plan.body || '')}|${(plan.body || '').length}|${plan.steps.map(s => `${s.id}:${s.status}`).join(',')}`
     : 'no-plan'
   const { timeRemaining: countdown, hasCountdown } = useCountdownTimer({
     countdownSeconds: hardWait ? -1 : countdownSeconds,
     onExpire: handleAutoSkip,
-    resetKey: `${open}-${hardWait}-${countdownSeconds}-${planFingerprint}`,
+    paused,
+    resetKey: `${open}-${hardWait}-${paused}-${countdownSeconds}-${planFingerprint}`,
   })
   const minutes = Math.floor(countdown / 60)
   const seconds = countdown % 60
@@ -140,7 +150,7 @@ export function usePlanReviewController({
     URL.revokeObjectURL(url)
   }
   const handleApprove = async () => {
-    if (expiredRef.current || submitting) return
+    if (expiredRef.current || submitting || !actionsReady) return
     if (hardWait && !hardWaitConfirmed) return
     expiredRef.current = true
     setSubmitting(true)
@@ -153,7 +163,7 @@ export function usePlanReviewController({
     }
   }
   const handleSkip = async () => {
-    if (expiredRef.current || submitting || hardWait) return
+    if (expiredRef.current || submitting || hardWait || !actionsReady) return
     expiredRef.current = true
     setSubmitting(true)
     try {
@@ -165,10 +175,13 @@ export function usePlanReviewController({
     }
   }
   const handleSubmitModify = async () => {
-    if (!userInput.trim()) return
+    if (!userInput.trim() || !actionsReady) return
+    // A hard wait requires the same explicit confirmation for "modify" as for
+    // "approve"; without it the server rejects the answer with 409.
+    if (hardWait && !hardWaitConfirmed) return
     setSubmitting(true)
     try {
-      await onModify(userInput.trim())
+      await onModify(userInput.trim(), hardWait ? hardWaitConfirmed : false)
     } finally {
       setSubmitting(false)
       setShowModifyInput(false)
@@ -178,7 +191,7 @@ export function usePlanReviewController({
     cohortDeclaration, dialogueHtml, expandedSteps, handleApprove, handleDownloadDialogue, handleSkip,
     handleSubmitModify, hasCountdown, phaseLabel, plan, round, hardWait, hardWaitConfirmed,
     setHardWaitConfirmed, setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
-    timerDisplay, timerUrgent, toggleStep, userInput, escalation,
+    timerDisplay, timerUrgent, toggleStep, userInput, escalation, actionReadiness,
   }
 }
 

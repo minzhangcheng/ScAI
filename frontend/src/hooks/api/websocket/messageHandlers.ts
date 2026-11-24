@@ -10,6 +10,7 @@ import { apiFetch, generateId } from '../client'
 import { mergeRealtimeMessages } from '../realtimeHistory'
 import { notifySnapshotListingChanged } from '../snapshots'
 import { reloadSessionState } from './sessionReload'
+import { mergeGateSnapshotFromMessage } from '../../../utils/gateSnapshot'
 import type { MessageHandlerContext } from './types'
 
 const contextRefreshes = new WeakMap<WebSocket, Map<AgentType, symbol>>()
@@ -563,6 +564,11 @@ export function handleWebSocketMessage(
     }
 
     useAppStore.getState().addMessage(message)
+
+    // Gate messages are sent before the matching state_sync. Merge the
+    // presentation identity / hard-wait snapshot immediately so a delayed or
+    // lost sync cannot leave the dialog on a stale (answerable) presentation.
+    mergeGateSnapshotFromMessage(message)
 
     // Update session status based on message
     if (data.type === 'completed') {

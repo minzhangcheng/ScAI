@@ -5,7 +5,7 @@ import { useAppStore, type Session } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import {
   escalationForGate, gatePresentationIdentity, openEscalation, planGateName,
-  planPresentationIdentity,
+  planPresentationIdentity, type PlanPresentationOrigin,
 } from '../../../utils/escalations'
 import { transformGateDecisionRecord } from '../../../utils/transformLoadResponse'
 import { useGateActionSubmission } from './useGateActionSubmission'
@@ -35,6 +35,7 @@ interface GateActionOptions {
   setIsSupplementaryRunning: (running: boolean) => void
   roundSupplementaryPendingRef: MutableRefObject<boolean>
   onGateActionError?: (error: unknown, action: string) => void
+  onPresentationStale?: (error: unknown, action: string) => void
 }
 
 export function useAnalysisPanelGateActions(options: GateActionOptions) {
@@ -202,7 +203,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowPlanReviewDialog(true))
   }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
-  const handlePlanSkip = useCallback(async () => {
+  const handlePlanSkip = useCallback(async (origin: PlanPresentationOrigin = 'user') => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
       planGateName(options.currentSession), { action: 'skip' },
@@ -220,7 +221,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
           method: 'POST',
           body: JSON.stringify({
             action: 'skip',
-            ...planPresentationIdentity(options.currentSession),
+            ...planPresentationIdentity(options.currentSession, origin),
           }),
         })
       },
@@ -230,7 +231,10 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowPlanReviewDialog(true))
   }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
-  const handlePlanModify = useCallback(async (userInput: string) => {
+  const handlePlanModify = useCallback(async (
+    userInput: string,
+    hardWaitConfirmed = false,
+  ) => {
     if (!options.currentSession) return
     const escalated = answerEscalation(
       planGateName(options.currentSession), { action: 'modify', user_input: userInput },
@@ -250,6 +254,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
             action: 'modify',
             user_input: userInput,
             ...planPresentationIdentity(options.currentSession),
+            ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
           }),
         })
       },

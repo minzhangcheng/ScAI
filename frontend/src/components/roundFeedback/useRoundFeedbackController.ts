@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 
 import { useClickOutside } from '../../hooks/useClickOutside'
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation, type Language } from '../../i18n/translations'
 import type { TreatmentGroup } from '../../stores/appStore'
 import type { RoundSummary } from '../../types'
+import type { GateActionReadiness } from '../analysisPanel/types'
 import { fetchAndDownload } from '../../utils/download'
 import {
   CUSTOM_TYPE_SENTINEL, getTypeOptions, hasCustomOption,
@@ -35,6 +36,8 @@ export interface RoundFeedbackDialogProps {
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
   budgetBlocked?: boolean
+  actionReadiness?: GateActionReadiness
+  paused?: boolean
 }
 
 export function useRoundFeedbackController({
@@ -52,13 +55,13 @@ export function useRoundFeedbackController({
   onStopSummarize,
   isSupplementaryRunning = false,
   escalation = null,
-  autoSkipEnabled = true,
   budgetBlocked = false,
+  actionReadiness = 'ready',
+  paused = false,
 }: RoundFeedbackDialogProps) {
   const { t } = useTranslation(language)
+  const actionsReady = actionReadiness === 'ready'
   const isManualMode = countdownSeconds === -1
-  const isNoWait = countdownSeconds === 0
-  const shouldAutoSkip = isNoWait && autoSkipEnabled
   const [userInput, setUserInput] = useState('')
   const [files, setFiles] = useState<UploadedFileWithAgent[]>([])
   const [sending, setSending] = useState(false)
@@ -69,17 +72,13 @@ export function useRoundFeedbackController({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
+    paused,
   })
   const [openDropdownIndex, setOpenDropdownIndex] = useState<number | null>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)
   const isLastRound = roundNumber >= (roundSummary.maxRounds ?? maxRounds)
-  const onSkipRef = useRef(onSkip)
-  onSkipRef.current = onSkip
-  useEffect(() => {
-    if (shouldAutoSkip && !sending) {
-      onSkipRef.current()
-    }
-  }, [shouldAutoSkip, sending])
+  // A zero wait is resolved by the server round timer (delegated_by="timer");
+  // the browser must not submit a "continue" as a user decision first.
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setUserInput(e.target.value)
   }, [])
@@ -96,13 +95,14 @@ export function useRoundFeedbackController({
     }
   }, [reportUrl, roundNumber, downloadingReport])
   const handleSkip = useCallback(async () => {
+    if (!actionsReady || paused) return
     await onSkip()
-  }, [onSkip])
+  }, [actionsReady, onSkip, paused])
   const openSupplementaryInput = useCallback(() => {
     setShowSupplementaryInput(true)
   }, [])
   const handleSend = useCallback(async () => {
-    if (sending) return
+    if (sending || !actionsReady || paused) return
     if (!userInput.trim() && files.length === 0) return
     const invalidFile = files.find(f =>
       hasCustomOption(getTypeOptions(f.targetAgent)) &&
@@ -185,7 +185,7 @@ export function useRoundFeedbackController({
     roundSummary, sending, setCustomTypeError, setOpenDropdownIndex, setShowSupplementaryInput,
     showSupplementaryInput, t, timerDisplay, timerUrgent,
     treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType, userInput,
-    escalation,
+    escalation, actionReadiness,
   }
 }
 

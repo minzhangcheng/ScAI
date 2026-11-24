@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { ApiError } from '../../../hooks/api/client'
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 
@@ -23,6 +24,8 @@ interface GateActionSubmissionOptions {
   stateVersion?: number
   wsConnect: (() => void) | null
   onGateActionError?: (error: unknown, action: string) => void
+  /** A 409 means the dialog answered a stale presentation: refresh identity. */
+  onPresentationStale?: (error: unknown, action: string) => void
 }
 
 // A post-redrive state must be authoritative before it can settle a pending
@@ -199,13 +202,16 @@ export function useGateActionSubmission(options: GateActionSubmissionOptions) {
       if (!reconcileAfterAwait(token.ownerKey, token.generation)) return false
       clearInFlight(token.ownerKey, token.generation)
       clearVisiblePending(token.ownerKey, token.generation)
+      if (error instanceof ApiError && error.status === 409) {
+        options.onPresentationStale?.(error, action)
+      }
       options.onGateActionError?.(error, action)
       console.error(`Gate action failed (${action}):`, error)
       throw error
     }
   }, [
     beginGateAction, clearInFlight, clearVisiblePending, reconcileAfterAwait,
-    options.onGateActionError,
+    options.onGateActionError, options.onPresentationStale,
   ])
 
   return { gateContinuationPending, reconnectIfNeeded, submitGateAction }

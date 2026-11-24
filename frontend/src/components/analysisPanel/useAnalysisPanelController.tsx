@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Code2, Eye, FlaskConical, Microscope, Palette, Users, Wrench } from 'lucide-react'
 
-import { generateId, useConfig, useSession, useUserConfig } from '../../hooks/useApi'
+import { apiFetch, generateId, useConfig, useSession, useUserConfig } from '../../hooks/useApi'
+import { reloadSessionState } from '../../hooks/api/websocket/sessionReload'
+import { transformGateProtocol } from '../../utils/transformLoadResponse'
 import { openEscalation } from '../../utils/escalations'
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation } from '../../i18n/translations'
@@ -281,6 +283,33 @@ export function useAnalysisPanelController() {
     })
   }, [store.language, store.addMessage])
 
+  const refreshGatePresentation = useCallback(async (sessionId: string) => {
+    try {
+      await reloadSessionState(sessionId, () => true)
+    } catch {
+      // The prepare below still runs against the server-owned identity.
+    }
+    try {
+      const response = await apiFetch<any>(
+        `/session/${sessionId}/gate-presentation/prepare`,
+        { method: 'POST' },
+      )
+      const data = response?.data
+      if (data?.gate) {
+        const gateProtocol = transformGateProtocol(data)
+        if (gateProtocol) store.updateSession({ gateProtocol })
+      }
+    } catch {
+      // Keep the dialog open; the visible message below tells the user to retry.
+    }
+    store.addMessage({
+      id: generateId(),
+      type: 'error',
+      content: t('gatePresentationStaleRefresh'),
+      timestamp: new Date().toISOString(),
+    })
+  }, [store, t])
+
   const gateActions = useAnalysisPanelGateActions({
     currentSession: store.currentSession,
     stateVersion: store.stateVersion,
@@ -296,6 +325,10 @@ export function useAnalysisPanelController() {
         content: `${action}: ${detail}`,
         timestamp: new Date().toISOString(),
       })
+    },
+    onPresentationStale: () => {
+      const sessionId = store.currentSession?.id
+      if (sessionId) void refreshGatePresentation(sessionId)
     },
   })
   const startActions = useAnalysisPanelStartActions({
