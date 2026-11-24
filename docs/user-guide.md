@@ -69,10 +69,10 @@ Prefer a focused objective such as “Characterize cell-state differences betwee
 Set **Round Wait Time** according to how closely you want to supervise the analysis:
 
 - **No wait** automatically continues when a round finishes and does not provide a routine feedback window.
-- A positive countdown opens a time-limited feedback window. Typing or adding a file pauses the timer displayed in the browser, but does not reliably extend the server-side waiting deadline.
+- A positive countdown opens a time-limited feedback window. The countdown comes from the server, so typing or adding a file does not extend it. Use the session **Pause** control when you need to stop the clock.
 - A manual-wait option, when selected, keeps the workflow at the feedback gate until you act.
 
-Use the manual-wait option when a decision must remain open until an expert responds. `Round Wait Time` also affects timed plan and feedback dialogs, so do not choose **No wait** for a study that requires approval at every decision point. A paused browser timer should not be treated as unlimited review time.
+Use the manual-wait option when a decision must remain open until an expert responds. `Round Wait Time` also affects timed plan and feedback dialogs, so do not choose **No wait** for a study that requires approval at every decision point. Pausing the session freezes the remaining server time; resuming continues from the same remainder.
 
 ## Define Experimental Groups and Upload Data
 
@@ -196,7 +196,7 @@ Choose one of three actions:
 
 ![Providing feedback to modify an analysis plan](images/plan-modify.png)
 
-Plan Review includes a countdown. The pause control stops the timer displayed in the browser but does not reliably extend the server-side waiting deadline. If the deadline expires without an action, ScAI uses the dialog's automatic skip behavior. Use manual wait, and respond before the deadline, when the plan contains decisions that require expert review.
+Plan Review normally includes a server-owned countdown. There is no separate browser pause; pause the session if you need to stop the clock, and resume to continue from the remaining time. If the deadline expires without an action, ScAI uses the dialog's automatic skip behavior. When the plan needs a decision the mandate reserves for you or changes the declared cohort, Plan Review becomes a hard wait: no countdown, skip is unavailable, and you must confirm the change when approving. Use manual wait, and respond before any deadline, when the plan contains decisions that require expert review.
 
 ### Confirm cell annotations
 
@@ -216,7 +216,7 @@ Select **Request More Analysis** when the evidence is insufficient. This opens *
 
 ![Requesting supplementary analysis during cell annotation review](images/addition_analysis.png)
 
-Describe a bounded supplementary task, including the relevant cluster IDs and the question to resolve, such as comparing marker expression for two plausible labels, checking cluster-specific differential expression, or consulting relevant literature. Select **Submit** to send the request; the PI coordinates agents to perform the supplementary work and update the review report. **Cancel** returns to annotation review without submitting the request.
+Describe a bounded supplementary task, including the relevant cluster IDs and the question to resolve, such as comparing marker expression for two plausible labels, checking cluster-specific differential expression, or consulting relevant literature. Supplementary runs requested by the co-PI automatically share the same additional-execution-cycle budget as ordinary follow-up batches; a request you submit directly is exempt from that cycle count but still stops when the wall-clock budget is exhausted. Select **Submit** to send the request; the PI coordinates agents to perform the supplementary work and update the review report. **Cancel** returns to annotation review without submitting the request.
 
 Reassess the updated evidence before confirming. Annotation labels remain analytical interpretations and should be validated independently when they support a central claim.
 
@@ -246,12 +246,12 @@ At the end of a round, the **Round Feedback** dialog presents the PI summary, ke
 
 At this gate you can:
 
-- Enter guidance for the next round, including corrections, priorities, alternative explanations, or requested sensitivity analyses.
+- Enter guidance for the next round, including corrections, priorities, alternative explanations, or requested sensitivity analyses. Supplementary analysis shares the round's additional-execution-cycle budget, and the request controls are disabled when the wall-clock budget is exhausted.
 - Upload supplementary data and assign each file to the relevant agent, group, sample, and data type.
 - Continue without guidance using the skip/continue action.
 - Stop immediately, or stop and summarize completed work when that option is offered.
 
-The browser countdown pauses when you begin typing or add a file, and it can also be paused manually; this does not reliably extend the server-side deadline. **No wait** continues immediately. With a finite wait, expiry ultimately continues without unsent guidance or files, after a short server-side buffer. Before sending supplementary data, verify its sample identity and target agent.
+The countdown is owned by the server; typing, adding a file, or opening this dialog does not pause it, and there is no local timer pause. Pause the session to freeze the remaining time. **No wait** continues immediately. With a finite wait, expiry continues without unsent guidance or files. Before sending supplementary data, verify its sample identity and target agent.
 
 ### Review integration choices
 

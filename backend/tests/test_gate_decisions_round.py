@@ -85,6 +85,27 @@ async def test_user_continue_leaves_another_round_stop_untouched():
 
 
 @pytest.mark.asyncio
+async def test_gate_answer_leaves_same_round_stage2_recommendation_to_its_owner():
+    from backend.models.schemas import RoundStopRecommendation
+    from backend.services.gate_actions import apply_gate_action
+
+    state = _state()
+    begin_gate_context(state, "round_acceptance", round_number=2, stage="stage1")
+    state.round_loop.round_stop_recommendation = RoundStopRecommendation(
+        round_number=2, lineage_id="main", resume_stage="stage2",
+    )
+    result = apply_gate_action(
+        state, "round_acceptance", {"action": "continue"},
+        actor="user", decision_id="decision-stage1-continue",
+    )
+    assert result.applied is True
+    # The Stage 1 -> Stage 2 same-round transition owner consumes this
+    # recommendation together with the transition it commits.  Consuming it
+    # at answer time would make that owner skip the transition.
+    assert state.round_loop.round_stop_recommendation.consumed is False
+
+
+@pytest.mark.asyncio
 async def test_timeout_round_records_timer_continue():
     workflow = _Harness()
     state = _state(round_wait_seconds=0)
