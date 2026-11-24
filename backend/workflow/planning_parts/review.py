@@ -102,6 +102,34 @@ async def _report_direction_coverage_gaps(self, analysis_state) -> None:
         AgentType.PI,
     )
 
+def _forced_plan_hard_trigger(analysis_state, gate: str) -> dict:
+    """Hard-wait reason recorded when an automatic revision returned to the gate.
+
+    Authority/red-line citations and reserved decisions must keep their native
+    hard wait after the dialogue hands the revision back to the user; a mere
+    status message would let the legacy countdown auto-skip it.
+    """
+    from ...services.gate_decisions import gate_context
+
+    context = gate_context(analysis_state, gate) or {}
+    forced = context.get("forced_hard_trigger")
+    return dict(forced) if isinstance(forced, dict) else {}
+
+
+def _plan_declaration_baseline(analysis_state, plan, mandate):
+    """Latest user-accepted declaration baseline for this plan version."""
+    from ...services.cohort_design import accepted_declaration_baseline
+
+    return accepted_declaration_baseline(
+        analysis_state,
+        stage=str(getattr(plan, "stage", "") or ""),
+        lineage_id=str(
+            getattr(analysis_state, "restore_branch_id", None) or "main"
+        ),
+        mandate_version=int(getattr(mandate, "version", 0) or 0),
+    )
+
+
 def _legacy_plan_hard_wait(analysis_state, gate: str, plan) -> dict:
     """Cohort or reserved-decision reasons a plan gate needs an explicit answer.
 
@@ -115,12 +143,18 @@ def _legacy_plan_hard_wait(analysis_state, gate: str, plan) -> dict:
     )
     from ...services.plan_versions import cohort_declaration_for_plan
 
+    forced = _forced_plan_hard_trigger(analysis_state, gate)
+    if forced:
+        return forced
     mandate = effective_gate_mandate(analysis_state, gate)
     reserved = {
         str(kind)
         for kind in (getattr(mandate, "reserved_decisions", None) or [])
     }
-    if gate in reserved:
+    # "reserved plan_review" covers the initial review and revisions.
+    if gate in reserved or (
+        gate == "plan_revision" and "plan_review" in reserved
+    ):
         return {
             "code": "reserved_decision",
             "detail": (
@@ -139,7 +173,11 @@ def _legacy_plan_hard_wait(analysis_state, gate: str, plan) -> dict:
                 getattr(plan, "cohort_declaration_draft", None),
             )
         return evaluate_plan_cohort_trigger(
-            analysis_state, plan, declaration, mandate=mandate,
+            analysis_state,
+            plan,
+            declaration,
+            baseline=_plan_declaration_baseline(analysis_state, plan, mandate),
+            mandate=mandate,
         ) or {}
     except Exception:
         # An invalid declaration is reported by the approval transaction,
@@ -780,11 +818,15 @@ async def _nonlegacy_plan_review_gate(
                     raise_on_save_error=True,
                 )
                 return state
+        gate_mandate = effective_gate_mandate(analysis_state, gate)
         cohort_trigger = evaluate_plan_cohort_trigger(
             analysis_state,
             plan,
             declaration,
-            mandate=effective_gate_mandate(analysis_state, gate),
+            baseline=_plan_declaration_baseline(
+                analysis_state, plan, gate_mandate,
+            ),
+            mandate=gate_mandate,
         )
     else:
         cohort_trigger = None
@@ -1074,6 +1116,8 @@ async def _nonlegacy_plan_review_gate(
         if row is None:
             gate_ctx = decision_gate_context(analysis_state, gate)
             trigger = predecision_trigger(analysis_state, gate)
+            if trigger is None:
+                trigger = _forced_plan_hard_trigger(analysis_state, gate) or None
             if trigger is None and cohort_trigger is not None:
                 trigger = cohort_trigger
             decision = None

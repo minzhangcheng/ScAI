@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.30` — Keeps durable answers, accepted baselines, and native hard
+  waits across reconnects.
+
 - `0.65.29` — Commits stop withdrawal and cross-owner promotions atomically.
 
 - `0.65.28` — Freezes the legacy batch-review round wait when the review

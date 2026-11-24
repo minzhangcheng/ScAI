@@ -132,9 +132,21 @@ def evaluate_predecision_triggers(
     if gate not in MANDATE_GATES:
         return None
     details: List[str] = []
-    reserved = gate in set(mandate.reserved_decisions or [])
+    reserved_names = set(mandate.reserved_decisions or [])
+    # "reserved plan_review" covers the initial review and every revision
+    # (plan_revision); "reserved plan_revision" covers revisions only.
+    reserved_name = (
+        gate
+        if gate in reserved_names
+        else (
+            "plan_review"
+            if gate == "plan_revision" and "plan_review" in reserved_names
+            else None
+        )
+    )
+    reserved = reserved_name is not None
     if reserved:
-        details.append(f"reserved decision: {gate}")
+        details.append(f"reserved decision: {reserved_name}")
     annotation_risk: List[str] = []
     if gate == "annotation":
         annotation_risk = annotation_risk_details(state)

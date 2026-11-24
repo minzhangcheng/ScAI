@@ -94,3 +94,38 @@ async def test_manual_revision_goes_to_user_gate_and_keeps_request():
     assert state.current_plan.id == "plan-1"
     assert state.round_loop.pending_execution_review is not None
     assert state.round_loop.pending_text_revision_dispatch is None
+
+
+@pytest.mark.asyncio
+async def test_authority_revision_keeps_native_hard_wait():
+    from backend.models.schemas import RedLine
+    from backend.services.gate_decisions import gate_context
+    from backend.services.gate_presentation import plan_gate_presentation_spec
+    from backend.workflow.planning_parts.review import _legacy_plan_hard_wait
+
+    state = _state("tiered")
+    state.research_mandate = ResearchMandate(
+        objective="x", autonomy="tiered",
+        red_lines=[RedLine(id="red-1", text="Do not change the cohort.")],
+    )
+    plan = _revision()
+    plan.change_explanation += " [red_line:red-1]"
+    owner = SimpleNamespace(
+        _send_state_sync=AsyncMock(), session_id="s",
+    )
+    approved = await _approve_text_revision_directly(
+        owner, {}, state, plan, previous_plan=state.current_plan,
+    )
+    assert approved is False
+    context = gate_context(state, "plan_revision")
+    assert context is not None
+    assert context["forced_hard_trigger"]["code"] == "authority_reference"
+    trigger = _legacy_plan_hard_wait(state, "plan_revision", plan)
+    assert trigger["code"] == "authority_reference"
+    (
+        wait_seconds, hard, reason, spec_trigger, _plan_id, _question_revision,
+    ) = plan_gate_presentation_spec(state, "plan_revision")
+    assert wait_seconds == -1
+    assert hard is True
+    assert reason == "authority_reference"
+    assert spec_trigger["code"] == "authority_reference"

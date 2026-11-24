@@ -290,6 +290,40 @@ async def test_save_failure_rolls_back_every_answer_mutation(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_post_save_failure_keeps_the_durable_answer(monkeypatch):
+    """A later await must not roll back an answer that is already on disk."""
+    state, row = _state()
+    workflow = MagicMock()
+    saves = []
+
+    async def save(session_id, saved_state, **kwargs):
+        saves.append(saved_state.state_version)
+        return None
+
+    def fail_after_save(*args, **kwargs):
+        raise RuntimeError("post-save signal failed")
+
+    _patch_answer_route(monkeypatch, state, workflow, save)
+    monkeypatch.setattr(interaction, "_signal_gate_answer", fail_after_save)
+    with pytest.raises(RuntimeError):
+        await interaction.answer_escalation(
+            "s", row.id, _request(),
+            EscalationAnswerRequest(
+                action={
+                    "action": "select",
+                    "selections": [{"direction": "A", "notes": ""}],
+                },
+            ),
+        )
+    assert len(saves) == 1
+    assert row.status == "answered"
+    assert row.resolution_phase == "applied"
+    assert state.gate_decision_records[0].actor == "user"
+    assert state.escalations[0].status == "answered"
+    workflow.signal_continue.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_free_text_answer_uses_model_then_applies_once(monkeypatch):
     state, row = _state()
     workflow = MagicMock()
