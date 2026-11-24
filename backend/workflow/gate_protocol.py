@@ -542,8 +542,15 @@ def pause_in_progress(workflow, state: AnalysisState) -> bool:
     # An unset ``_pause_event`` is also cleared during a controlled restart;
     # it only means "paused" together with an active transition or the paused
     # status the pause transaction commits.
+    #
+    # The HTTP pause route freezes the gate clock and the open timer before it
+    # calls ``workflow.pause()``, and that call only sets the transition event
+    # after an ``await``.  ``pre_pause_status`` is assigned before the freeze,
+    # so it marks the pause as already landing and closes that window: a
+    # deadline that fires in between must not consume the row.
     return bool(
         state.status == TaskStatus.PAUSED
+        or getattr(state, "pre_pause_status", None) is not None
         or (transition is not None and transition.is_set())
     )
 
