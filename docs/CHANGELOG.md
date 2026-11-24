@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.27` — Discloses the bounded plan context and aligns the guidance
+  limits.
+
 - `0.65.26` — Refuses supplementary requests with unknown provenance.
 
 - `0.65.25` — Drops the trailing blank line from the route snapshot.

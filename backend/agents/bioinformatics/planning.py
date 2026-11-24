@@ -392,8 +392,8 @@ class PlanningMixin:
 ## Non-binding Method Decision Guidance
 The retrieved guidance compares unranked approaches. Use observed facts to choose
 and justify an executable method and its material parameters. Do not treat a
-card as a required method or threshold. Put unresolved material alternatives
-in key_decision_points for PI review.
+card as a required method or threshold. Explain any unresolved material
+alternative and its consequence in the plan body for PI review.
 
 {guidance}"""
 
@@ -519,7 +519,7 @@ in key_decision_points for PI review.
 
         verified_maps = []
         unverified_maps = []
-        for design_map in list(getattr(state, "design_maps", None) or [])[:8]:
+        for design_map in list(getattr(state, "design_maps", None) or []):
             pairs = list((design_map.sample_to_group or {}).items())
             if len(pairs) > 60:
                 pairs = pairs[:60]
@@ -538,7 +538,12 @@ in key_decision_points for PI review.
                 unverified_maps.append(line)
         if verified_maps:
             identity_lines.append("Verified sample-to-group maps (exact case preserved):")
-            identity_lines.extend(verified_maps)
+            identity_lines.extend(verified_maps[:8])
+            if len(verified_maps) > 8:
+                identity_lines.append(
+                    f"[... {len(verified_maps) - 8} further verified sample-to-group "
+                    "maps omitted; their exact labels are not shown ...]"
+                )
         else:
             identity_lines.append(
                 "No verified sample-to-group map is recorded. Exact sample labels "
@@ -550,7 +555,12 @@ in key_decision_points for PI review.
             identity_lines.append(
                 "Unverified or stale maps (provenance only; not current facts):"
             )
-            identity_lines.extend(unverified_maps)
+            identity_lines.extend(unverified_maps[:8])
+            if len(unverified_maps) > 8:
+                identity_lines.append(
+                    f"[... {len(unverified_maps) - 8} further unverified sample-to-group "
+                    "maps omitted; their exact labels are not shown ...]"
+                )
         parts.append(bounded("sample and group identity", "\n".join(identity_lines), 5_000))
 
         try:
@@ -574,6 +584,11 @@ in key_decision_points for PI review.
                     f"- accepted step {step.plan_step_id}: {step.title!r} "
                     f"(method={step.method!r}; "
                     f"evidence={list(step.evidence_execution_ids or [])})"
+                )
+            if len(inventory.steps or []) > 30:
+                foundation_lines.append(
+                    f"[... {len(inventory.steps) - 30} further accepted foundation "
+                    "steps omitted ...]"
                 )
             if inventory.observed_adata_structure:
                 foundation_lines.append(
@@ -605,14 +620,20 @@ in key_decision_points for PI review.
             "Do not plan new profiling, external dataset retrieval, or downloads to "
             "assemble this plan; if a fact is unavailable, record the limitation.",
         ]
+        parts.append(
+            bounded("method and evidence boundary", "\n\n".join(method_lines), 3_200)
+        )
         if guidance:
-            method_lines.append(guidance)
-        parts.append(bounded("method guidance", "\n\n".join(method_lines), 3_000))
+            # The card body is the useful part: method_decision_cards renders at
+            # most two cards of ~2.6-3.3k characters, so it needs its own budget
+            # instead of sharing one cap with the fixed policy text above.
+            parts.append(bounded("method decision guidance", guidance, 6_000))
 
         tasks_text = "\n".join(f"- {item}" for item in (pi_tasks or []))
+        overview_text = bounded("PI overview", overview, 4_000)
         intent_lines = [
             "## PI intent",
-            "PI overview: " + (str(overview or "").strip() or "(none)"),
+            "PI overview: " + (overview_text or "(none)"),
             "PI tasks:",
             bounded("PI tasks", tasks_text, 6_000) or "(none beyond the research context)",
         ]
