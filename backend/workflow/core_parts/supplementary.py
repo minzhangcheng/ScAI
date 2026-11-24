@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from backend.constants import LlmFailureAction
+from backend.models.schemas import AgentType
 from backend.agents.literature.research import (
     literature_provenance_disclosure,
     literature_technical_failure,
@@ -252,6 +253,28 @@ async def _run_supplementary_analysis(
             "error_summary": None,
         }
         _request_map[request_id] = _durable
+    from ...services.supplementary_budget import (
+        SupplementaryBudgetError,
+        ensure_request_admission,
+    )
+
+    try:
+        ensure_request_admission(state, _durable)
+    except SupplementaryBudgetError as exc:
+        _durable["status"] = "failed"
+        _durable["error_summary"] = str(exc)[:500]
+        _durable["budget_blocked"] = exc.code
+        _durable["updated_at"] = datetime.now().isoformat()
+        _request_map[request_id] = _durable
+        await _persist_request_map(state, _request_map)
+        await self._send_message(
+            "status",
+            "Supplementary analysis was not started: "
+            f"{str(exc)} The decision returns to the original gate.",
+            AgentType.PI,
+        )
+        return
+    _request_map[request_id] = _durable
     await _persist_request_map(state, _request_map)
     await self._send_message(
         "status",

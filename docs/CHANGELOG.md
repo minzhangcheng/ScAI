@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.17` — Shares the execution-cycle budget with supplementary requests.
+
 - `0.65.16` — Keeps free-text answers, queued timing, and stop requests
   durable across reloads.
 

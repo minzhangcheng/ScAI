@@ -573,6 +573,7 @@ def _capture_inherited_execution_bindings(state, source_lineage_id: str) -> None
         ("budget_extension", loop.budget_extensions),
         ("gate_decision", state.gate_decision_records),
         ("direction_admission", loop.direction_round_admissions),
+        ("supplementary_charge", loop.supplementary_charges),
     ):
         for record in records:
             lineage = str(

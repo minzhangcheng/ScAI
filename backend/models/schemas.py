@@ -129,6 +129,7 @@ from .schema_parts.round_loop import (  # noqa: F401
     ReviewContinuation,
     RoundLoopState,
     RoundStopRecommendation,
+    SupplementaryCharge,
 )
 from .schema_parts.escalations import EscalationRequest  # noqa: F401
 from .schema_parts.session import (  # noqa: F401
