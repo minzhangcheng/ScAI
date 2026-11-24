@@ -433,6 +433,237 @@ in key_decision_points for PI review.
 
 {guidance}"""
 
+    def _plan_shared_context(
+        self,
+        state: AnalysisState,
+        *,
+        phase: str,
+        planning_stage: PlanStage,
+        pi_tasks: Optional[List[Any]],
+        overview: str,
+    ) -> str:
+        """Bounded host facts shared by initial and revised text-plan prompts.
+
+        Every block is truncated on its own so a long sample map cannot crowd
+        out the PI's current feedback, and a cut list is labelled as incomplete
+        rather than presented as the full cohort.
+        """
+        from ...services.sample_design import samples_per_group_by_modality
+
+        def bounded(label: str, text: Any, cap: int) -> str:
+            value = str(text or "").strip()
+            if not value:
+                return ""
+            if len(value) > cap:
+                value = (
+                    value[:cap]
+                    + f"\n[... {label} truncated at {cap} characters; the "
+                    "omitted part is not shown and must not be assumed ...]"
+                )
+            return value
+
+        parts: List[str] = []
+        research = bounded(
+            "research context", self._research_context_block(state), 3_000,
+        )
+        if research:
+            parts.append(research)
+
+        try:
+            modalities = samples_per_group_by_modality(state)
+        except Exception:
+            logger.warning("[Bioinformatics] Could not resolve planning modality design", exc_info=True)
+            modalities = {}
+        modality_lines: List[str] = []
+        for modality in sorted(modalities):
+            counts = modalities.get(modality) or {}
+            if counts:
+                rendered = ", ".join(f"{name}={count}" for name, count in counts.items())
+                modality_lines.append(f"- {modality}: {rendered}")
+            else:
+                modality_lines.append(
+                    f"- {modality}: presence recorded, independent-unit counts "
+                    "unresolved for at least one declared group"
+                )
+        stage_lines = [
+            "## Stage and observed modalities",
+            f"Planning stage: {planning_stage}",
+            f"Phase: {phase}",
+        ]
+        if modality_lines:
+            stage_lines.extend(modality_lines)
+        else:
+            stage_lines.append("- No sequencing modality is recorded in the uploaded design.")
+        if "scRNA-seq" not in modalities:
+            stage_lines.append(
+                "Single-cell checklist items apply only when scRNA-seq is actually "
+                "present; do not add them to a bulk-only design."
+            )
+        parts.append("\n".join(stage_lines))
+
+        design = bounded(
+            "experimental design",
+            state.build_experimental_design_summary(),
+            4_000,
+        )
+        if design:
+            parts.append(f"## Experimental design (declared vs observed)\n{design}")
+
+        sequencing = bounded(
+            "measured sequencing design", sequencing_design_instruction(state), 3_000,
+        )
+        if sequencing:
+            parts.append(
+                "## Measured sequencing design (facts, not a method choice)\n"
+                + sequencing
+            )
+
+        if getattr(state, "bulk_input_profiles", None):
+            profile_lines = []
+            for profile in state.bulk_input_profiles[:12]:
+                profile_lines.append(
+                    f"- source_file_id={profile.source_file_id}; shape={profile.shape}; "
+                    f"candidate_sample_columns={profile.candidate_sample_columns}; "
+                    f"annotation_columns={profile.annotation_columns}; "
+                    f"declared_scale={profile.declared_scale}; "
+                    f"profile_status={profile.profile_status}"
+                )
+            if len(state.bulk_input_profiles) > 12:
+                profile_lines.append(
+                    f"[... {len(state.bulk_input_profiles) - 12} further bulk "
+                    "input profiles omitted ...]"
+                )
+            parts.append(
+                "## Host-observed bulk input profiles (input facts)\n"
+                "These profiles describe what the files contain. They do not choose "
+                "a statistical method; state any unresolved method choice and its "
+                "consequence in the plan.\n"
+                + bounded("bulk input profiles", "\n".join(profile_lines), 3_000)
+            )
+
+        identity_lines = ["## Sample and group identity (exact labels)"]
+        groups = list(getattr(state, "treatment_groups", None) or [])
+        if groups:
+            for group in sorted(groups, key=lambda item: getattr(item, "order", 0)):
+                identity_lines.append(
+                    f"- group name={group.name!r}; id={group.id!r}; "
+                    f"declared_samples={group.sample_count}; "
+                    f"description={getattr(group, 'description', '')!r}"
+                )
+        else:
+            identity_lines.append("- No treatment groups are defined.")
+
+        verified_maps = []
+        unverified_maps = []
+        for design_map in list(getattr(state, "design_maps", None) or [])[:8]:
+            pairs = list((design_map.sample_to_group or {}).items())
+            if len(pairs) > 60:
+                pairs = pairs[:60]
+                more = " ... [sample map truncated; remaining labels are not shown]"
+            else:
+                more = ""
+            rendered = ", ".join(f"{label!r} -> {group!r}" for label, group in pairs)
+            line = (
+                f"- object={design_map.object_name!r}; data_type={design_map.data_type!r}; "
+                f"source={design_map.source!r}; verified={bool(design_map.verified)}; "
+                f"labels: {rendered or '(empty)'}{more}"
+            )
+            if getattr(design_map, "verified", False):
+                verified_maps.append(line)
+            else:
+                unverified_maps.append(line)
+        if verified_maps:
+            identity_lines.append("Verified sample-to-group maps (exact case preserved):")
+            identity_lines.extend(verified_maps)
+        else:
+            identity_lines.append(
+                "No verified sample-to-group map is recorded. Exact sample labels "
+                "cannot be verified: do not invent labels, do not treat file names "
+                "as sample labels, and do not refuse planning solely because the map "
+                "is missing."
+            )
+        if unverified_maps:
+            identity_lines.append(
+                "Unverified or stale maps (provenance only; not current facts):"
+            )
+            identity_lines.extend(unverified_maps)
+        parts.append(bounded("sample and group identity", "\n".join(identity_lines), 5_000))
+
+        try:
+            from ...services.plan_scope import resolve_foundation_inventory
+
+            inventory = resolve_foundation_inventory(state, reconstruct=True)
+        except Exception:
+            logger.warning("[Bioinformatics] Could not resolve foundation inventory", exc_info=True)
+            inventory = None
+        if inventory is not None:
+            foundation_lines = [
+                "## Current verifiable work (accepted foundation)",
+                f"- inventory_id={inventory.inventory_id}; provenance={inventory.provenance}; "
+                f"round={inventory.round_number}; planning_stage={inventory.planning_stage}; "
+                f"plan_id={inventory.plan_id}",
+                f"- checkpoint_id={inventory.adata_checkpoint_id or 'none'}; "
+                f"cohort_digest={str(inventory.cohort_digest or '')[:16] or 'none'}",
+            ]
+            for step in inventory.steps[:30]:
+                foundation_lines.append(
+                    f"- accepted step {step.plan_step_id}: {step.title!r} "
+                    f"(method={step.method!r}; "
+                    f"evidence={list(step.evidence_execution_ids or [])})"
+                )
+            if inventory.observed_adata_structure:
+                foundation_lines.append(
+                    f"- observed structure: {json.dumps(inventory.observed_adata_structure, default=str)[:1_000]}"
+                )
+            foundation_lines.append(
+                "Reuse only the recorded objects/steps above and cite their evidence "
+                "when claiming prior work. Do not assert that any other object or "
+                "result is still loaded in the kernel without such evidence."
+            )
+        else:
+            foundation_lines = [
+                "## Current verifiable work (accepted foundation)",
+                "No accepted foundation inventory is recorded for this lineage. Do not "
+                "claim that prior results or objects are currently loaded.",
+            ]
+        parts.append("\n".join(foundation_lines))
+
+        guidance = self._method_decision_guidance_block(
+            str(getattr(state, "initial_instruction", "") or "")[:2_000],
+            phase,
+            "\n".join(str(task) for task in (pi_tasks or [])[:20]),
+            overview,
+        )
+        method_lines = [
+            "## Method and evidence boundary",
+            MECHANISM_EVIDENCE_POLICY,
+            "Available data and citation resources are those recorded by the host. "
+            "Do not plan new profiling, external dataset retrieval, or downloads to "
+            "assemble this plan; if a fact is unavailable, record the limitation.",
+        ]
+        if guidance:
+            method_lines.append(guidance)
+        parts.append(bounded("method guidance", "\n\n".join(method_lines), 3_000))
+
+        tasks_text = "\n".join(f"- {item}" for item in (pi_tasks or []))
+        intent_lines = [
+            "## PI intent",
+            "PI overview: " + (str(overview or "").strip() or "(none)"),
+            "PI tasks:",
+            bounded("PI tasks", tasks_text, 6_000) or "(none beyond the research context)",
+        ]
+        parts.append("\n".join(intent_lines))
+
+        context = "\n\n".join(parts)
+        if len(context) > 32_000:
+            context = (
+                context[:20_000]
+                + f"\n[... plan input context truncated; {len(context) - 32_000} "
+                "characters omitted from the middle ...]\n"
+                + context[-12_000:]
+            )
+        return context
+
     @staticmethod
     def _prepare_plan_data(
         plan_data: dict,
@@ -697,10 +928,6 @@ in key_decision_points for PI review.
         from ...models.schemas import AdataSourceSelection, AnalysisPlan
         from ...services.plan_scope import render_innovation_text_context
 
-        tasks_text = truncate_for_llm(
-            "\n".join(f"- {item}" for item in (pi_tasks or [])),
-            max_chars=8_000,
-        )
         previous_text = truncate_for_llm(
             json.dumps(previous_results or {}, indent=2, default=str),
             max_chars=6_000,
@@ -712,16 +939,9 @@ in key_decision_points for PI review.
         )
         prompt = f"""You are writing the scientific analysis plan for one Bioinformatics batch.
 
-Research context:
-{self._research_context_block(state)}
-
 {render_innovation_text_context(state, plan=existing_plan, phase=phase, planning_stage=planning_stage)}
 
-Stage: {planning_stage}
-Phase: {phase}
-PI overview: {truncate_for_llm(str(overview or ''), 4_000)}
-PI tasks:
-{tasks_text or '(none beyond the research context)'}
+{self._plan_shared_context(state, phase=phase, planning_stage=planning_stage, pi_tasks=pi_tasks, overview=overview)}
 
 Previous results available at this boundary:
 {previous_text or '(none)'}
@@ -801,9 +1021,6 @@ change_explanation describing what changed and why.
             revision_of=previous.id if previous is not None else None,
             revision_reason=(
                 str(getattr(previous, "revision_reason", "") or "")
-                or str((getattr(state, "sandbox_state", None) or {}).get(
-                    "pending_revision_reason", ""
-                ) or "")
             )[:500] if previous is not None else None,
             change_explanation=change_explanation,
             cohort_declaration_draft=draft.model_dump(mode="json"),
@@ -843,18 +1060,16 @@ change_explanation describing what changed and why.
         from ...models.schemas import AnalysisPlan
         from ...services.plan_scope import render_innovation_text_context
 
-        revision_context = dict(
-            (getattr(state, "sandbox_state", None) or {}).get(
-                "pending_revision_context", {}
-            ) or {}
-        )
         feedback = truncate_for_llm(str(pi_feedback or ""), 12_000)
         modifications = render_pi_modifications(pi_modifications)
+        plan_stage = str(getattr(current_plan, "stage", "") or "full")
+        if plan_stage not in ("stage1", "stage2"):
+            plan_stage = "full"
         prompt = f"""Revise the complete text analysis plan before the next charged batch.
 
-{self._research_context_block(state)}
+{render_innovation_text_context(state, plan=current_plan, phase=str(getattr(current_plan, "phase", "") or ""), planning_stage=plan_stage)}
 
-{render_innovation_text_context(state, plan=current_plan, phase=str(getattr(current_plan, "phase", "") or ""), planning_stage=str(getattr(current_plan, "stage", "") or ""))}
+{self._plan_shared_context(state, phase=str(getattr(current_plan, "phase", "") or ""), planning_stage=plan_stage, pi_tasks=pi_tasks, overview=overview)}
 
 ## Current plan document
 {truncate_for_llm(str(getattr(current_plan, "body", "") or ""), 24_000)}
@@ -863,9 +1078,6 @@ change_explanation describing what changed and why.
 {feedback or '(none)'}
 
 {modifications}
-
-## Execution context at the request
-{truncate_for_llm(json.dumps(revision_context, default=str), 6_000)}
 
 Return the COMPLETE revised Markdown plan in `body`, a non-empty
 `change_explanation`, and the full updated cohort declaration draft. Do not

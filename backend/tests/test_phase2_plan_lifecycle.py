@@ -9,6 +9,7 @@ import pytest
 
 from backend.agents.bioinformatics_agent import BioinformaticsAgent
 from backend.agents.bioinformatics import planning as planning_module
+from backend.agents.bioinformatics.planning import PlanningMixin
 from backend.models.plan_text import plan_body, structured_payload_as_text
 from backend.models.schemas import (
     AnalysisPlan,
@@ -17,6 +18,18 @@ from backend.models.schemas import (
     ResearchMandate,
     TaskStatus,
 )
+from backend.models.schema_parts.analysis import (
+    BulkInputProfile,
+    DataFile,
+    SampleCountRecord,
+    TreatmentGroup,
+)
+from backend.models.schema_parts.session import (
+    AcceptedFoundationInventory,
+    AcceptedFoundationStep,
+)
+from backend.models.schema_parts.working_memory import DesignMap
+from backend.models.schema_parts.round_loop import PendingBatchReview
 from backend.services.gate_decisions import (
     begin_gate_context,
     bind_gate_mandate,
@@ -56,8 +69,9 @@ def _plan(stage="full", **overrides) -> AnalysisPlan:
     return AnalysisPlan(**payload)
 
 
-class _PlanAgent:
+class _PlanAgent(PlanningMixin):
     _research_context_block = lambda self, state: ""
+    _method_decision_guidance_block = lambda self, *parts: ""
     _call_text_plan_json = AsyncMock()
 
     async def _notify(self, *args, **kwargs):
@@ -333,3 +347,285 @@ async def test_text_finalizer_withdrawal_closes_without_dispatch_or_charge(
     assert state.round_loop.additional_execution_dispatches == []
     assert state.round_loop.budget_extensions == []
     assert workflow_state["plan_approved"] is False
+
+
+def _design_state() -> AnalysisState:
+    state = _state()
+    control = TreatmentGroup(id="g1", name="Control", sample_count=3)
+    treated = TreatmentGroup(id="g2", name="Treatment_A", sample_count=2, order=1)
+    state.treatment_groups = [control, treated]
+    state.data_files = [
+        DataFile(
+            id="f1", filename="SAMPLE_bulk_counts.csv", file_path="/tmp/f1.csv",
+            section="sequencing", data_type="bulk RNA-seq", group_id="g1",
+        ),
+        DataFile(
+            id="f2", filename="SAMPLE_bulk_counts2.csv", file_path="/tmp/f2.csv",
+            section="sequencing", data_type="bulk RNA-seq", group_id="g2",
+        ),
+    ]
+    state.detected_sample_counts = [
+        SampleCountRecord(
+            group_id="g1", group_name="Control", section="sequencing",
+            data_type="bulk RNA-seq", detected_count=3, declared_count=3,
+        ),
+        SampleCountRecord(
+            group_id="g2", group_name="Treatment_A", section="sequencing",
+            data_type="bulk RNA-seq", detected_count=2, declared_count=2,
+        ),
+    ]
+    state.design_maps = [DesignMap(
+        data_type="bulk RNA-seq",
+        object_name="adata",
+        sample_key={"sample_id": "obs_names"},
+        sample_to_group={"Ctrl_1": "Control", "Ctrl_2": "Control", "TrtA_1": "Treatment_A"},
+        verified=True,
+        source="profiling",
+        evidence="obs column sample_id",
+    )]
+    state.bulk_input_profiles = [BulkInputProfile(
+        source_file_id="f1", shape=[120, 4],
+        candidate_sample_columns=["Ctrl_1", "Ctrl_2", "TrtA_1"],
+        declared_scale="counts", profile_status="complete",
+    )]
+    state.accepted_foundation_inventories = [AcceptedFoundationInventory(
+        inventory_id="inv-1", round_number=1, plan_id="plan-stage1",
+        planning_stage="stage1",
+        steps=[AcceptedFoundationStep(
+            plan_step_id=1, title="QC", method="scanpy",
+            evidence_execution_ids=["exec-1"],
+        )],
+    )]
+    return state
+
+
+def test_shared_plan_context_carries_host_facts_without_file_names_as_labels():
+    agent = _PlanAgent()
+    state = _design_state()
+    block = agent._plan_shared_context(
+        state, phase="exploration", planning_stage="full",
+        pi_tasks=["compare treated against control"],
+        overview="use the observed bulk design",
+    )
+    assert "compare treated against control" in block
+    assert "use the observed bulk design" in block
+    assert "Ctrl_1" in block and "'Ctrl_1' -> 'Control'" in block
+    assert "group name='Control'" in block
+    assert "Bulk RNA-seq independent-unit counts" in block
+    assert "Host-observed bulk input profiles" in block
+    assert "inventory_id=inv-1" in block and "'QC'" in block
+    assert "evidence=['exec-1']" in block
+    assert "Do not assert that any other object or result is still loaded" in block
+    assert "SAMPLE_bulk_counts.csv" not in block
+
+
+def test_shared_plan_context_marks_missing_sample_map_unverifiable():
+    agent = _PlanAgent()
+    state = _state()
+    state.data_files = [DataFile(
+        id="f1", filename="counts.csv", file_path="/tmp/f1.csv",
+        section="sequencing", data_type="bulk RNA-seq",
+    )]
+    block = agent._plan_shared_context(
+        state, phase="exploration", planning_stage="full",
+        pi_tasks=[], overview="",
+    )
+    assert "Exact sample labels cannot be verified" in block
+    assert "counts.csv" not in block
+
+
+@pytest.mark.asyncio
+async def test_revision_prompt_uses_pi_intent_and_drops_dead_sandbox_context():
+    agent = _PlanAgent()
+    agent._call_text_plan_json = AsyncMock(return_value={
+        "body": "# Revised plan\n\nUse the requested contrast.",
+        "change_explanation": "added the requested contrast",
+        "cohort_declaration": {"scope": "full"},
+    })
+    state = _design_state()
+    state.sandbox_state = {
+        "pending_revision_context": {"legacy": "DEAD-CONTEXT"},
+        "pending_revision_reason": "DEAD-REASON",
+    }
+    plan = await BioinformaticsAgent._revise_text_analysis_plan(
+        agent, state,
+        current_plan=_plan(),
+        pi_feedback="requested change: add the treated-versus-control contrast",
+        pi_tasks=["TASK-ALPHA"],
+        overview="OVERVIEW-BETA",
+        pi_modifications=[],
+    )
+    prompt = agent._call_text_plan_json.await_args.args[0]
+    assert "TASK-ALPHA" in prompt
+    assert "OVERVIEW-BETA" in prompt
+    assert "requested change: add the treated-versus-control contrast" in prompt
+    assert "Execution context at the request" not in prompt
+    assert "DEAD-CONTEXT" not in prompt
+    assert "DEAD-REASON" not in prompt
+    assert plan.revision_reason.startswith("requested change")
+
+
+def test_shared_plan_context_follows_the_observed_modality():
+    agent = _PlanAgent()
+    bulk = _design_state()
+    bulk_block = agent._plan_shared_context(
+        bulk, phase="exploration", planning_stage="full", pi_tasks=[], overview="",
+    )
+    assert "bulk RNA-seq:" in bulk_block
+    assert "Control=3" in bulk_block and "Treatment_A=2" in bulk_block
+    assert "scRNA-seq:" not in bulk_block
+
+    single = _state()
+    single.treatment_groups = [
+        TreatmentGroup(id="g1", name="Control", sample_count=2),
+        TreatmentGroup(id="g2", name="Treated", sample_count=2, order=1),
+    ]
+    single.data_files = [DataFile(
+        id="f1", filename="single.loom", file_path="/tmp/single.loom",
+        section="sequencing", data_type="loom",
+    )]
+    single.detected_sample_counts = [
+        SampleCountRecord(
+            group_id="g1", group_name="Control", section="sequencing",
+            data_type="loom", detected_count=2,
+        ),
+        SampleCountRecord(
+            group_id="g2", group_name="Treated", section="sequencing",
+            data_type="loom", detected_count=2,
+        ),
+    ]
+    single_block = agent._plan_shared_context(
+        single, phase="exploration", planning_stage="full", pi_tasks=[], overview="",
+    )
+    assert "scRNA-seq:" in single_block
+    assert "Control=2" in single_block and "Treated=2" in single_block
+    assert "bulk RNA-seq: " not in single_block
+
+
+@pytest.mark.asyncio
+async def test_initial_prompt_carries_stage_phase_and_pi_intent():
+    agent = _PlanAgent()
+    agent._call_text_plan_json = AsyncMock(return_value={
+        "body": "# Stage2 plan\n\nCompare the treated group against control "
+                "using the observed bulk design and report the inferential limits.",
+        "cohort_declaration": {"scope": "full"},
+    })
+    state = _design_state()
+    await BioinformaticsAgent._generate_text_analysis_plan(
+        agent, state,
+        pi_tasks=["TASK-STAGE2"], overview="OVERVIEW-STAGE2",
+        phase="innovation", planning_stage="stage2",
+        previous_results={}, existing_plan=None,
+    )
+    prompt = agent._call_text_plan_json.await_args.args[0]
+    assert "Planning stage: stage2" in prompt
+    assert "Phase: innovation" in prompt
+    assert "TASK-STAGE2" in prompt and "OVERVIEW-STAGE2" in prompt
+    assert "do not emit a step schema" in prompt.lower()
+
+
+@pytest.mark.asyncio
+async def test_execution_request_changes_reaches_the_revision_prompt(monkeypatch):
+    from backend.workflow.planning_parts import dialogue
+    import backend.workflow.planning as planning_facade
+
+    dialogue.bind_facade(planning_facade)
+    captured = {}
+
+    class _RevisionAgent(PlanningMixin):
+        model = "test-model"
+
+        def reset_history(self):
+            return None
+
+        async def revise_plan_incrementally(self, **kwargs):
+            captured.update(kwargs)
+            return await BioinformaticsAgent._revise_text_analysis_plan(
+                self,
+                kwargs["state"],
+                current_plan=kwargs["current_plan"],
+                pi_feedback=kwargs["pi_feedback"],
+                pi_tasks=kwargs["pi_tasks"],
+                overview=kwargs["overview"],
+                pi_modifications=kwargs["pi_modifications"],
+            )
+
+    agent = _RevisionAgent()
+    agent._call_text_plan_json = AsyncMock(return_value={
+        "body": "# Revised plan\n\nAdd the treated-versus-control contrast and "
+                "state the inferential limits.",
+        "change_explanation": "Added the requested contrast.",
+        "cohort_declaration": {"scope": "full"},
+    })
+
+    state = _design_state()
+    state.current_plan = _plan(stage="stage2", status="approved")
+    state.research_mandate = ResearchMandate(objective="x", autonomy="manual")
+    wf = SimpleNamespace(
+        session_id="s",
+        bioinformatics_agent=agent,
+        pi_agent=SimpleNamespace(
+            review_bioinfo_plan=AsyncMock(return_value={
+                "decision": "approved", "feedback": "ok", "modifications": [],
+            }),
+        ),
+        _require_core_agent=AsyncMock(return_value=None),
+        _build_planning_context=lambda st: {"batch_results": "QC done"},
+        _send_message=AsyncMock(),
+        _send_state_sync=AsyncMock(),
+        _wait_for_llm_intervention=AsyncMock(),
+    )
+    workflow_state = {
+        "analysis_state": state,
+        "pi_instructions": {
+            "bioinformatics_tasks": ["TASK-ALPHA"],
+            "overview": "OVERVIEW-BETA",
+        },
+        "planning_stage": "stage2",
+        "plan_revision_needed": True,
+        "plan_revision_context": {
+            "control_action": "request_changes",
+            "requested_change": "add the treated-versus-control contrast",
+            "reasoning": "the current plan omits the key contrast",
+            "review_id": "review-1",
+            "dispatch_id": "dispatch-1",
+        },
+    }
+    ctx = await dialogue.prepare_planning_dialogue(wf, workflow_state)
+    assert "add the treated-versus-control contrast" in ctx["execution_revision_feedback"]
+    assert "review-1" in ctx["execution_revision_feedback"]
+
+    await dialogue.run_planning_dialogue_rounds(wf, ctx, workflow_state)
+    assert captured["pi_tasks"] == ["TASK-ALPHA"]
+    prompt = agent._call_text_plan_json.await_args.args[0]
+    assert "add the treated-versus-control contrast" in prompt
+    assert "the current plan omits the key contrast" in prompt
+    assert "review-1" in prompt
+    assert "TASK-ALPHA" in prompt and "OVERVIEW-BETA" in prompt
+    assert "Execution context at the request" not in prompt
+
+
+def test_cold_recovery_repopulates_the_execution_revision_request():
+    from backend.services.loop_recovery import hydrate_continuation_channels
+
+    state = _design_state()
+    state.current_plan = _plan(stage="stage2", status="approved")
+    state.round_loop.pending_execution_review = PendingBatchReview(
+        batch_id="b1", dispatch_id="dispatch-1", round_number=2,
+        budget_scope="r2:stage2", plan_id="plan-stage2",
+        plan_version_text="plan-stage2", review_id="review-1",
+        review={
+            "control_action": "request_changes",
+            "requested_change": "add the treated-versus-control contrast",
+            "reasoning": "the current plan omits the key contrast",
+            "issues": "missing contrast",
+        },
+    )
+    workflow_state = {}
+    hydrate_continuation_channels(state, workflow_state)
+    context = workflow_state["plan_revision_context"]
+    assert workflow_state["plan_revision_needed"] is True
+    assert context["review_id"] == "review-1"
+    assert context["dispatch_id"] == "dispatch-1"
+    assert context["requested_change"] == "add the treated-versus-control contrast"
+    assert context["reasoning"] == "the current plan omits the key contrast"

@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.15` — Gives both plan prompts the same bounded input facts.
+
 - `0.65.14` — Sends presentation identity from the plan dialog.
 
 - `0.65.13` — Republishes cold gate presentations idempotently after a
