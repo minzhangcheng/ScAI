@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.19` — Keeps an expiring gate behind a landing pause until the pause
+  settles.
+
 - `0.65.18` — Inherits the review-round wait in legacy batch timers.
 
 - `0.65.17` — Shares the execution-cycle budget with supplementary requests.
