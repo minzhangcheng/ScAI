@@ -9,14 +9,14 @@ import logging
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 
 from backend.models.api_requests import (
     HumanInputRequest, AnnotationConfirmation, SupplementaryAnalysisRequest,
-    DirectionChoice, PlanReviewRequest, SpeciesInputRequest,
-    EscalationAnswerRequest,
+    DirectionChoice, IntegrationFinalizeRequest, PlanReviewRequest,
+    SpeciesInputRequest, EscalationAnswerRequest,
 )
 from backend.models.schemas import AnalysisPhase, APIResponse, TaskStatus
 from backend.services.escalations import (
@@ -75,7 +75,7 @@ from backend.services.gate_decisions import (
     gate_presentation_error,
     has_captured_gate_mandate,
 )
-from backend.services.gate_presentation import prepare_stopped_plan_gate
+from backend.services.gate_presentation import prepare_stopped_gate
 
 logger = logging.getLogger(__name__)
 
@@ -1501,6 +1501,26 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
         # stop-and-summarize, choose-direction) already refuses here; only the
         # producer-aware retry/skip/terminate handlers may clear the gate.
 
+        round_context = gate_context(state, "round_acceptance")
+        if (
+            state.status == TaskStatus.WAITING_INPUT
+            and round_context
+            and round_context.get("presentation_revision") is not None
+            and not round_context.get("presentation_resolved")
+        ):
+            from backend.services.gate_presentation import presentation_error
+
+            code = presentation_error(
+                state, "round_acceptance",
+                origin=getattr(body, "origin", None),
+                gate_instance_id=getattr(body, "gate_instance_id", None),
+                presentation_revision=getattr(
+                    body, "presentation_revision", None,
+                ),
+            )
+            if code:
+                raise HTTPException(409, code)
+
         state.pending_human_input = body.message
         state.pending_uploaded_files = [f.model_dump() for f in body.uploaded_files]
         state.human_input_requested = False
@@ -1794,6 +1814,17 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
                     "(post-exploration or integration). For mid-analysis input use "
                     "/supplementary-analysis or /human-input."),
         )
+    from backend.services.gate_presentation import presentation_error
+
+    code = presentation_error(
+        state,
+        "integration" if integration_gate else "direction",
+        origin=getattr(body, "origin", None),
+        gate_instance_id=getattr(body, "gate_instance_id", None),
+        presentation_revision=getattr(body, "presentation_revision", None),
+    )
+    if code:
+        raise HTTPException(409, code)
     if integration_gate and (body.direction and not body.directions):
         # Single direction string not allowed at integration gate;
         # use directions list, let_pi_decide, or /finalize-from-integration.
@@ -1935,7 +1966,11 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
 
 
 @router.post("/{session_id}/finalize-from-integration")
-async def finalize_from_integration(session_id: str, request: Request):
+async def finalize_from_integration(
+    session_id: str,
+    request: Request,
+    body: Optional[IntegrationFinalizeRequest] = None,
+):
     """User stops the integration loop and proceeds to the final report."""
     validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
@@ -1948,6 +1983,17 @@ async def finalize_from_integration(session_id: str, request: Request):
                 status_code=400,
                 detail="finalize-from-integration is only valid at the integration gate.",
             )
+        from backend.services.gate_presentation import presentation_error
+
+        body = body or IntegrationFinalizeRequest()
+        code = presentation_error(
+            state, "integration",
+            origin=getattr(body, "origin", None),
+            gate_instance_id=getattr(body, "gate_instance_id", None),
+            presentation_revision=getattr(body, "presentation_revision", None),
+        )
+        if code:
+            raise HTTPException(409, code)
         if effective_gate_mode(state, "integration") != "legacy":
             row = _nonlegacy_open_row(state, "integration")
             if row is None:
@@ -2082,16 +2128,9 @@ async def prepare_gate_presentation_route(session_id: str, request: Request):
             return APIResponse(
                 success=True, message="Live gate presentation", data=data,
             )
-        if gate not in ("plan_review", "plan_revision"):
-            return APIResponse(
-                success=True,
-                message="Gate presentation prepare is not required for this gate",
-                data={"prepared": False, "reason": "unsupported_gate", "gate": gate},
-            )
-
         before = copy.deepcopy(state.pending_gate_context or {})
         try:
-            _, created = prepare_stopped_plan_gate(state, gate)
+            _, created = prepare_stopped_gate(state, gate)
             if created:
                 await async_save_session(session_id, state, force=True)
                 await _update_session_cache(session_id, state)

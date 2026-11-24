@@ -125,3 +125,87 @@ def prepare_stopped_plan_gate(
         trigger=trigger,
         question_revision=question_revision,
     )
+
+
+def stopped_gate_presentation_spec(
+    state: Any, gate: str,
+) -> Tuple[int, bool, str, Optional[Dict[str, Any]], str, Optional[int]]:
+    """Rebuild the wait facts of a cold presentation for any native gate."""
+    if gate in ("plan_review", "plan_revision"):
+        return plan_gate_presentation_spec(state, gate)
+    row = _open_nonlegacy_row(state, gate)
+    if row is not None:
+        hard = bool(
+            getattr(row, "category", "") in ("hard", "authority")
+            or getattr(row, "hard_trigger", None)
+        )
+        reason = str(
+            getattr(row, "hard_trigger", "")
+            or getattr(row, "category", "")
+            or ""
+        )
+        trigger = {"code": reason, "detail": ""} if hard else None
+        return (
+            -1, hard, reason, trigger,
+            str(getattr(row, "plan_id", "") or ""),
+            row.question_revision,
+        )
+    wait_seconds = int(getattr(state, "round_wait_seconds", 0) or 0)
+    return (wait_seconds, False, "", None, "", None)
+
+
+def prepare_stopped_gate(
+    state: Any, gate: str,
+) -> Tuple[Dict[str, Any], bool]:
+    """Publish (or return) the identity of a cold presentation for any gate."""
+    if gate in ("plan_review", "plan_revision"):
+        return prepare_stopped_plan_gate(state, gate)
+    if not gate_context(state, gate):
+        ensure_gate_context(
+            state,
+            gate,
+            round_number=getattr(state, "current_round", 0),
+            stage="",
+        )
+    (
+        wait_seconds, hard, reason, trigger, plan_id, question_revision,
+    ) = stopped_gate_presentation_spec(state, gate)
+    return prepare_gate_presentation(
+        state,
+        gate,
+        wait_seconds=wait_seconds,
+        plan_id=plan_id,
+        hard_wait=hard,
+        hard_wait_reason=reason,
+        trigger=trigger,
+        question_revision=question_revision,
+    )
+
+
+def presentation_error(
+    state: Any,
+    gate: str,
+    *,
+    origin: Optional[str],
+    gate_instance_id: Optional[str],
+    presentation_revision: Optional[int],
+) -> str:
+    """Why an answer does not match the current published presentation."""
+    if origin not in ("user", "client_countdown"):
+        return "missing_presentation_origin"
+    context = gate_context(state, gate)
+    if not context or context.get("presentation_revision") is None:
+        return "missing_presentation"
+    if gate_instance_id and str(
+        context.get("instance_id") or ""
+    ) != str(gate_instance_id):
+        return "stale_gate_instance"
+    if presentation_revision is None:
+        return "missing_presentation_revision"
+    if int(context.get("presentation_revision") or 0) != int(
+        presentation_revision
+    ):
+        return "stale_presentation_revision"
+    if context.get("presentation_resolved"):
+        return "stale_presentation_revision"
+    return ""

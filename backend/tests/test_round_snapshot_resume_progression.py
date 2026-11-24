@@ -274,10 +274,23 @@ async def test_real_state_graph_routes_restored_direction_through_next_round(bun
         gate=GATE_DIRECTION_SELECTION, round_number=1,
     )
     request = types.SimpleNamespace(state=types.SimpleNamespace(user_id=OWNER))
+    from backend.services.gate_decisions import gate_context as _gate_context
+    from backend.services.gate_presentation import (
+        prepare_stopped_gate as _prepare_stopped_gate,
+    )
+
+    _state = await _current(new_id)
+    _prepare_stopped_gate(_state, "direction")
+    _ctx = _gate_context(_state, "direction")
     response = await choose_direction(
         new_id,
         request,
-        DirectionChoice(directions=[{"direction": "Kupffer heterogeneity", "notes": ""}]),
+        DirectionChoice(
+            directions=[{"direction": "Kupffer heterogeneity", "notes": ""}],
+            origin="user",
+            gate_instance_id=_ctx.get("instance_id"),
+            presentation_revision=_ctx.get("presentation_revision"),
+        ),
     )
     assert response.success
 

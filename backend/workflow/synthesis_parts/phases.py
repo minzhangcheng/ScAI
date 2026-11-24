@@ -32,8 +32,9 @@ from backend.services.escalations import (
 )
 from backend.workflow.gate_protocol import (
     call_gate_model, decision_gate_context, early_stop_trigger,
-    escalation_for_decision, predecision_trigger, publish_gate_question, republish_gate_question,
-    send_decision_notice, wait_for_escalation_or_pause,
+    escalation_for_decision, predecision_trigger, publish_gate_identity,
+    publish_gate_question, republish_gate_question,
+    send_decision_notice, wait_for_escalation_or_pause, wait_for_gate_presentation_or_pause,
 )
 from backend.utils.bioinformatics_evidence import render_evidence_briefs
 
@@ -2181,14 +2182,20 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 analysis_state, "round_wait",
                 f"{int(analysis_state.current_round or 0)}:{instance_id}",
             )
-            signaled = await wait_with_skip_time(
-                self._continue_event, wait_seconds, self.session_id, "integration_gate",
-            )
+            while True:
+                outcome = await wait_for_gate_presentation_or_pause(
+                    self, self._continue_event, analysis_state,
+                    "integration",
+                )
+                if outcome != "paused":
+                    break
+                await self._pause_event.wait()
             budget_resume(analysis_state, "native_gate", wait_owner)
             budget_resume(
                 analysis_state, "round_wait",
                 f"{int(analysis_state.current_round or 0)}:{instance_id}",
             )
+            signaled = outcome == "signaled"
             if not signaled:
                 if not active_resolved:
                     mark_gate_context(
@@ -2271,6 +2278,15 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         self._set_status(analysis_state, TaskStatus.RUNNING)
         await self._send_state_sync(analysis_state, "auto_continue")
     else:
+        # Publish the identity before the status sync so any answer that
+        # arrives while the dialog is painting joins this presentation. If the
+        # boundary was already answered during the save above there is no
+        # dialog to present, and republishing would move the active gate away
+        # from the answered one.
+        if not active_resolved:
+            publish_gate_identity(
+                analysis_state, gate_kind, wait_seconds=int(wait_seconds),
+            )
         if analysis_state.status != TaskStatus.WAITING_INPUT:
             self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
             await self._send_state_sync(analysis_state, "waiting_input")
@@ -2293,17 +2309,18 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 analysis_state, "round_wait",
                 f"{int(analysis_state.current_round or 0)}:{instance_id}",
             )
-            signaled = await wait_with_skip_time(
-                self._continue_event,
-                wait_seconds,
-                self.session_id,
-                GATE_DIRECTION_SELECTION if is_direction_gate else GATE_ROUND_WAIT,
+            outcome = await wait_for_gate_presentation_or_pause(
+                self, self._continue_event, analysis_state, gate_kind,
             )
             budget_resume(analysis_state, "native_gate", wait_owner)
             budget_resume(
                 analysis_state, "round_wait",
                 f"{int(analysis_state.current_round or 0)}:{instance_id}",
             )
+            if outcome == "paused":
+                await self._pause_event.wait()
+                continue
+            signaled = outcome == "signaled"
             if not signaled:
                 # Auto-skip on timeout
                 if is_direction_gate and not analysis_state.user_chosen_direction:

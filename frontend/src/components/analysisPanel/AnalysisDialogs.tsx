@@ -57,10 +57,13 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
   const integrationEscalation = escalationForGate(currentSession, 'integration')
   const roundEscalation = escalationForGate(currentSession, 'round_acceptance')
   useEffect(() => {
-    if (!showPlanReviewDialog || !currentSession) return
+    const anyGateOpen = showPlanReviewDialog || showAnnotationDialog
+      || showExplorationDialog || showIntegrationGateDialog
+    if (!anyGateOpen || !currentSession) return
+    if (currentSession.planFormat === 'structured') return
     const protocol = currentSession.gateProtocol
     if (protocol?.presentationReady) return
-    const key = `${currentSession.id}:${protocol?.presentationRevision ?? 0}:${protocol?.instanceId ?? ''}`
+    const key = `${currentSession.id}:${protocol?.gate ?? ''}:${protocol?.presentationRevision ?? 0}:${protocol?.instanceId ?? ''}`
     if (prepareKeyRef.current === key) return
     prepareKeyRef.current = key
     Promise.resolve(apiFetch<any>(
@@ -76,7 +79,11 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     }).catch(() => {
       // The dialog stays on the last saved identity; a stale answer is a 409.
     })
-  }, [showPlanReviewDialog, currentSession?.id, currentSession?.gateProtocol])
+  }, [
+    showPlanReviewDialog, showAnnotationDialog, showExplorationDialog,
+    showIntegrationGateDialog, currentSession?.id, currentSession?.planFormat,
+    currentSession?.gateProtocol,
+  ])
 
   const planProtocol = currentSession?.gateProtocol
   const planHardWait = Boolean(

@@ -439,6 +439,7 @@ export const en = {
     planReviewHardWaitBody: 'The PI cannot approve this plan on your behalf because a reserved decision or cohort change requires you. Skip and automatic approval are disabled.',
     planReviewHardWaitConfirm: 'I understand the current plan and approve it explicitly.',
     planReviewSessionPauseHint: 'Pause the session to stop the clock.',
+    roundFeedbackSessionPauseHint: 'Pause the session to stop the clock.',
     planReviewStageExplore: 'Explore',
     planReviewStageInnovate: 'Innovate',
     planReviewStage1: 'Stage 1: QC+Clustering+Annotation',

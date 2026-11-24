@@ -1154,9 +1154,21 @@ class IntegrationMixin:
                 AgentType.PI,
             )
         else:
+            from .gate_protocol import publish_gate_identity
+
+            identity = publish_gate_identity(
+                analysis_state, "integration",
+                wait_seconds=int(analysis_state.round_wait_seconds),
+            )
             await self._send_message(
                 "integration_gate",
-                build_integration_gate_payload(analysis_state, session_id),
+                {
+                    **build_integration_gate_payload(
+                        analysis_state, session_id,
+                    ),
+                    **identity,
+                    "gate_protocol": analysis_state.public_gate_protocol(),
+                },
                 AgentType.PI,
             )
             await self._send_state_sync(analysis_state, "integration_gate")

@@ -10,6 +10,7 @@ import backend.routes.lifecycle as lifecycle
 from backend.constants import WaitInputReason
 from backend.models.api_requests import (
     AnnotationConfirmation,
+    IntegrationFinalizeRequest,
     HumanInputRequest,
     LlmFailureActionRequest,
     PlanReviewRequest,
@@ -144,32 +145,43 @@ async def test_plan_review_rejects_missing_origin(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "phase", "change_type", "route_call", "signal_name"),
+    ("status", "phase", "gate", "change_type", "action", "signal_name"),
     [
         (
             TaskStatus.WAITING_ANNOTATION,
             AnalysisPhase.EXPLORATION,
+            "annotation",
             "annotation_confirmation_received",
-            lambda request: interaction.confirm_annotations(
-                "session-1", request, AnnotationConfirmation(),
-            ),
+            "confirm",
             "signal_annotation_confirmed",
         ),
         (
             TaskStatus.WAITING_INPUT,
             AnalysisPhase.INTEGRATION,
+            "integration",
             "integration_finalize_received",
-            lambda request: interaction.finalize_from_integration(
-                "session-1", request,
-            ),
+            "finalize",
             "signal_continue",
         ),
     ],
 )
 async def test_persisted_gates_sync_running_before_signalling(
-    monkeypatch, status, phase, change_type, route_call, signal_name,
+    monkeypatch, status, phase, gate, change_type, action, signal_name,
 ):
+    from backend.services.gate_decisions import (
+        gate_context,
+        publish_gate_presentation,
+    )
+
     state = AnalysisState(user_id="user-1", status=status, analysis_phase=phase, plan_format="text")
+    publish_gate_presentation(state, gate, wait_seconds=-1)
+    identity = {
+        "origin": "user",
+        "gate_instance_id": gate_context(state, gate).get("instance_id"),
+        "presentation_revision": gate_context(
+            state, gate,
+        ).get("presentation_revision"),
+    }
     workflow = MagicMock()
     events = []
 
@@ -192,7 +204,16 @@ async def test_persisted_gates_sync_running_before_signalling(
     monkeypatch.setattr(interaction, "workflows", {"session-1": workflow})
     monkeypatch.setattr(route_helpers, "send_analysis_json", fake_send)
 
-    response = await route_call(_request())
+    if action == "confirm":
+        response = await interaction.confirm_annotations(
+            "session-1", _request(),
+            AnnotationConfirmation(**identity),
+        )
+    else:
+        response = await interaction.finalize_from_integration(
+            "session-1", _request(),
+            IntegrationFinalizeRequest(**identity),
+        )
 
     assert response.success is True
     assert state.status == TaskStatus.RUNNING
