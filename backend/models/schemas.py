@@ -1282,6 +1282,7 @@ class AnalysisState(BaseModel):
         from backend.services.lineage_visibility import (
             current_lineage_id, record_visible_for_state,
         )
+        from backend.services.run_budget import check_run_budget
 
         loop = self.round_loop
         pending = loop.pending_execution_review
@@ -1308,6 +1309,19 @@ class AnalysisState(BaseModel):
         plan = self.current_plan
         stop = loop.round_stop_recommendation
         read_only = is_structured_read_only(self)
+        _budget_issues: List[Dict[str, Any]] = []
+        if budget_mandate is not None:
+            try:
+                _budget_issues = check_run_budget(
+                    self,
+                    mandate=budget_mandate,
+                    admission_identity=(
+                        lineage, int(self.current_round or 0),
+                    ),
+                    new_direction=False,
+                ) or []
+            except Exception:
+                _budget_issues = []
         return {
             "round_number": int(self.current_round or 0),
             "lineage_id": lineage,
@@ -1330,6 +1344,13 @@ class AnalysisState(BaseModel):
                 if has_dispatch else None
             ),
             "budget_source": budget_source if has_dispatch else None,
+            "wall_clock_exhausted": any(
+                str(issue.get("limit_kind") or "") == "wall_clock"
+                for issue in _budget_issues
+            ),
+            "budget_blocked_codes": [
+                str(issue.get("code") or "") for issue in _budget_issues[:4]
+            ],
             "current_plan_id": getattr(plan, "id", None),
             "current_plan_stage": getattr(plan, "stage", None),
             "current_plan_approved_by": getattr(plan, "approved_by", None),

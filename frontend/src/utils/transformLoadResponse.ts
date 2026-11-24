@@ -458,6 +458,10 @@ export function transformRoundLoopPublic(raw: unknown): import('../stores/appSto
     additionalExecutionCyclesUsed: value.additional_execution_cycles_used == null ? null : Number(value.additional_execution_cycles_used),
     additionalExecutionCyclesLimit: value.additional_execution_cycles_limit == null ? null : Number(value.additional_execution_cycles_limit),
     budgetScope: (value.budget_scope as string | null | undefined) ?? null,
+    wallClockExhausted: Boolean(value.wall_clock_exhausted),
+    budgetBlockedCodes: Array.isArray(value.budget_blocked_codes)
+      ? value.budget_blocked_codes.map(String)
+      : [],
     currentPlanId: (value.current_plan_id as string | null | undefined) ?? null,
     currentPlanStage: (value.current_plan_stage as string | null | undefined) ?? null,
     currentPlanApprovedBy: (value.current_plan_approved_by as string | null | undefined) ?? null,

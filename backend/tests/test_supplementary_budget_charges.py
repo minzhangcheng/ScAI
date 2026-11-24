@@ -91,6 +91,24 @@ def test_automatic_supplementary_is_blocked_at_zero_remaining_cycles():
     assert failure.value.code == "supplementary_cycle_budget_exhausted"
 
 
+def test_loop_projection_exposes_shared_and_wall_clock_budget():
+    state = _state(
+        research_mandate=ResearchMandate(
+            version=2,
+            budget={"max_wall_clock_minutes": 1},
+        ),
+        budget_usage=RunBudgetUsage(
+            accumulated_active_seconds=120,
+            active_since=datetime.now(timezone.utc),
+        ),
+    )
+    _exhaust_cycles(state, 1)
+    projection = state.public_loop_projection()
+    assert projection["wall_clock_exhausted"] is True
+    assert "wall_clock_budget_exhausted" in projection["budget_blocked_codes"]
+    assert projection["additional_execution_cycles_used"] in {None, 1}
+
+
 def test_wall_clock_exhaustion_blocks_even_a_user_request():
     state = _state(
         research_mandate=ResearchMandate(

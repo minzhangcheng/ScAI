@@ -132,6 +132,7 @@ export interface ExplorationReportDialogProps {
   onRequestSupplementary: (requestText: string) => Promise<void>
   onClose: () => void
   isSupplementaryRunning?: boolean
+  budgetBlocked?: boolean
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
 }
@@ -148,6 +149,7 @@ export function useExplorationReportController({
   onRequestSupplementary,
   onClose,
   isSupplementaryRunning = false,
+  budgetBlocked = false,
   escalation = null,
   autoSkipEnabled = true,
 }: ExplorationReportDialogProps) {
@@ -242,7 +244,7 @@ export function useExplorationReportController({
   return {
     addCustomDirection, canSubmit, candidateNotes, customDirections, detailedReportUrl,
     expandedEvidence, explorationReportUrl, formatTime, handlePiDecide, handleSubmit,
-    hasCountdown, isSupplementaryRunning, isZh, language, onClose, onRequestSupplementary,
+    budgetBlocked, hasCountdown, isSupplementaryRunning, isZh, language, onClose, onRequestSupplementary,
     removeCustomDirection, report, roundSummary, selectedIndices, setShowFullReport,
     setShowSupplementaryInput, showFullReport, showSupplementaryInput, submitting,
     timeRemaining, toggleCandidate, toggleEvidence, totalSelected, updateCandidateNote,

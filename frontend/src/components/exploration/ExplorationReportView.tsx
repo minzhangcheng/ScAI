@@ -206,7 +206,7 @@ function DirectionCandidates({ controller }: ExplorationReportViewProps) {
 export function ExplorationReportView({ controller }: ExplorationReportViewProps) {
   const {
     addCustomDirection, canSubmit, customDirections, explorationReportUrl,
-    formatTime, handlePiDecide, handleSubmit, hasCountdown, isSupplementaryRunning, isZh,
+    budgetBlocked, formatTime, handlePiDecide, handleSubmit, hasCountdown, isSupplementaryRunning, isZh,
     language, onClose, onRequestSupplementary, removeCustomDirection, report, roundSummary,
     setShowFullReport, setShowSupplementaryInput, showFullReport, showSupplementaryInput,
     submitting, timeRemaining, totalSelected, updateCustomDirection, escalation,
@@ -383,9 +383,14 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             </button>
           </div>
           <div className="flex items-center gap-3">
+            {budgetBlocked && (
+              <span className="text-xs text-amber-700">
+                {isZh ? '运行预算已用尽：不能再请求补充分析。' : 'Run budget exhausted: supplementary analysis is unavailable.'}
+              </span>
+            )}
             <button
               onClick={() => setShowSupplementaryInput(true)}
-              disabled={submitting || isSupplementaryRunning}
+              disabled={submitting || isSupplementaryRunning || budgetBlocked}
               className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
             >
               {isSupplementaryRunning

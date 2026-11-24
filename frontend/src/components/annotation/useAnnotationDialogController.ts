@@ -59,6 +59,7 @@ export interface AnnotationConfirmationDialogProps {
   isSupplementaryRunning?: boolean
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
+  budgetBlocked?: boolean
 }
 
 export function useAnnotationDialogController({
@@ -82,6 +83,7 @@ export function useAnnotationDialogController({
   isSupplementaryRunning = false,
   escalation = null,
   autoSkipEnabled = true,
+  budgetBlocked = false,
 }: AnnotationConfirmationDialogProps) {
   const [annotations, setAnnotations] = useState(initialAnnotations)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
@@ -178,7 +180,7 @@ export function useAnnotationDialogController({
   return {
     allLowConfidenceConfirmed, annotations, countdown, detailedReportUrl, editingCluster,
     editValue, expandedClusters, handleConfirmAll, handleConfirmCluster, handleEdit,
-    handleSaveEdit, hasLowConfidence, initialAnnotations, isSupplementaryRunning, language,
+    budgetBlocked, handleSaveEdit, hasLowConfidence, initialAnnotations, isSupplementaryRunning, language,
     lowConfidenceClusters, onClose, onRequestSupplementary, organism, proportionDimension,
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,

@@ -1738,12 +1738,34 @@ async def request_supplementary_analysis(
                 },
             )
 
+        from backend.services.supplementary_budget import (
+            SupplementaryBudgetError,
+            admit_supplementary_charge,
+            validate_supplementary_admission,
+        )
+
+        try:
+            validate_supplementary_admission(state, actor="user")
+        except SupplementaryBudgetError as exc:
+            raise HTTPException(409, exc.code) from exc
+
         request_id = f"supp_{uuid.uuid4().hex[:12]}"
         request_scope_id = f"supp_scope_{uuid.uuid4().hex[:12]}"
+        charge = admit_supplementary_charge(
+            state,
+            request_id=request_id,
+            gate=gate_for_target,
+            actor="user",
+            delegated_by="user",
+            run_scope_id=request_scope_id,
+            settlement_scope_id=request_scope_id,
+            source="supplementary_route",
+        )
         sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
         request_map = dict(sandbox_state.get("supplementary_requests_v1") or {})
         request_map[request_id] = {
             "request_id": request_id,
+            "decision_id": "",
             "request_text": str(body.request_text or "")[:2000],
             "target": str(body.target or ""),
             "round_number": int(getattr(state, "current_round", 0) or 0),
@@ -1752,6 +1774,11 @@ async def request_supplementary_analysis(
             "adata_source": None,
             "source_selection_signature": None,
             "adata_source_preparation_id": None,
+            "charge_id": charge.id,
+            "charge_actor": "user",
+            "charge_counts_toward_budget": False,
+            "budget_scope": charge.budget_scope,
+            "stage": charge.stage,
             "created_at": datetime.now().isoformat(),
             "updated_at": datetime.now().isoformat(),
             "error_summary": None,

@@ -334,15 +334,24 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
 
         {!!(currentSession.batchSummaries?.length || currentSession.currentRound > 1) && (
           <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-4">
+            {currentSession.roundLoopPublic?.wallClockExhausted && (
+              <div className="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                {t('wallClockBudgetExhaustedNote')}
+              </div>
+            )}
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {t('batchViewTitle')}
               </h3>
               {currentSession.roundLoopPublic?.additionalExecutionCyclesUsed != null && (
                 <span className="text-xs text-slate-500">
+                  {t('batchCycles')}
+                  {': '}
                   {currentSession.roundLoopPublic.additionalExecutionCyclesUsed}
                   {' / '}
                   {currentSession.roundLoopPublic.additionalExecutionCyclesLimit ?? 0}
+                  {' '}
+                  <span className="text-slate-400">({t('batchCyclesSharedHint')})</span>
                 </span>
               )}
               {currentSession.currentRound > 1 && (

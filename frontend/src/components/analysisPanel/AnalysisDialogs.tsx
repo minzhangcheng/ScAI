@@ -123,6 +123,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           onConfirm={handleConfirmAnnotations}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'annotation')}
           isSupplementaryRunning={isSupplementaryRunning}
+          budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
           escalation={annotationEscalation}
           autoSkipEnabled={!isNonLegacy(currentSession)}
           onClose={() => setShowAnnotationDialog(false)}
@@ -164,6 +165,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           onLetPiDecide={handleLetPiDecide}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'direction')}
           isSupplementaryRunning={isSupplementaryRunning}
+          budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
           escalation={directionEscalation}
           autoSkipEnabled={!isNonLegacy(currentSession)}
           onClose={() => setShowExplorationDialog(false)}
@@ -211,6 +213,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           onSkip={handleDialogSkip}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'round')}
           isSupplementaryRunning={isSupplementaryRunning}
+          budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
           onStopImmediate={() => handleStop('immediate')}
           onStopSummarize={() => handleStop('summarize')}
           escalation={roundEscalation}
