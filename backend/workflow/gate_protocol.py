@@ -19,7 +19,9 @@ from backend.services.escalations import (
 from backend.services.gate_decisions import (
     effective_gate_mandate,
     gate_context,
+    gate_presentation_deadline,
     gate_presentation_remaining,
+    publish_gate_presentation,
 )
 from backend.services.research_mandate import (
     early_stop_detail,
@@ -447,6 +449,36 @@ async def publish_gate_question(
         question_revision=row.question_revision,
         instance_id=row.gate_instance_id or context.get("instance_id"),
     )
+
+
+def publish_gate_identity(
+    state: AnalysisState,
+    gate: str,
+    *,
+    wait_seconds: int,
+    plan_id: Any = None,
+) -> Dict[str, Any]:
+    """Publish the server-owned presentation for a legacy native gate.
+
+    The caller embeds the returned identity in the gate message; answers must
+    carry it back, and the deadline (not a client countdown) owns expiry.
+    """
+    publish_gate_presentation(
+        state,
+        gate,
+        wait_seconds=int(wait_seconds),
+        plan_id=plan_id,
+    )
+    context = gate_context(state, gate)
+    return {
+        "gate_instance_id": context.get("instance_id"),
+        "presentation_revision": context.get("presentation_revision"),
+        "plan_id": context.get("presentation_plan_id"),
+        "deadline_at": gate_presentation_deadline(state, gate),
+        "remaining_seconds": gate_presentation_remaining(state, gate),
+        "wait_seconds": int(wait_seconds),
+        "origin_required": True,
+    }
 
 
 async def republish_gate_question(workflow, state, gate, row, transaction):

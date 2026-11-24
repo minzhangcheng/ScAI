@@ -1578,6 +1578,19 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
         if state.status != TaskStatus.WAITING_ANNOTATION:
             raise HTTPException(status_code=400, detail="Session is not waiting for annotation confirmation")
 
+        from backend.services.gate_presentation import presentation_error
+
+        code = presentation_error(
+            state, "annotation",
+            origin=body.origin,
+            gate_instance_id=body.gate_instance_id,
+            presentation_revision=body.presentation_revision,
+        )
+        if not code and body.origin == "client_countdown":
+            code = "countdown_not_allowed"
+        if code:
+            raise HTTPException(409, code)
+
         nonlegacy_row = _nonlegacy_open_row(state, "annotation")
         if nonlegacy_row is not None:
             prepared = _sanitize_gate_action(
