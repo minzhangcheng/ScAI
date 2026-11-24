@@ -160,3 +160,100 @@ async def test_missing_origin_is_rejected(monkeypatch):
         )
     assert caught.value.status_code == 409
     assert caught.value.detail == "missing_presentation_origin"
+
+
+def _hard_state() -> AnalysisState:
+    from backend.models.schemas import ResearchMandate
+
+    state = _state()
+    state.research_mandate = ResearchMandate(
+        autonomy="legacy", reserved_decisions=["plan_review"],
+    )
+    from backend.services.gate_decisions import bind_gate_mandate
+    bind_gate_mandate(state, "plan_review", mandate=state.research_mandate)
+    publish_gate_presentation(
+        state, "plan_review", wait_seconds=-1, hard_wait=True,
+        hard_wait_reason="reserved_decision",
+        trigger={"code": "reserved_decision", "detail": "reserved"},
+    )
+    return state
+
+
+@pytest.mark.asyncio
+async def test_hard_wait_rejects_skip(monkeypatch):
+    state = _hard_state()
+    context = state.pending_gate_context["plan_review"]
+
+    with pytest.raises(Exception) as caught:
+        await _submit(
+            monkeypatch, state,
+            PlanReviewRequest(
+                action="skip", origin="user",
+                gate_instance_id=context["instance_id"],
+                presentation_revision=context["presentation_revision"],
+            ),
+        )
+    assert caught.value.status_code == 409
+    assert caught.value.detail == "hard_wait_skip_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_hard_wait_requires_explicit_confirmation(monkeypatch):
+    state = _hard_state()
+    context = state.pending_gate_context["plan_review"]
+
+    with pytest.raises(Exception) as caught:
+        await _submit(
+            monkeypatch, state,
+            PlanReviewRequest(
+                action="approve", origin="user",
+                gate_instance_id=context["instance_id"],
+                presentation_revision=context["presentation_revision"],
+            ),
+        )
+    assert caught.value.status_code == 409
+    assert caught.value.detail == "hard_wait_confirmation_required"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_hard_wait_approval_reaches_the_workflow(monkeypatch):
+    state = _hard_state()
+    context = state.pending_gate_context["plan_review"]
+    workflow = MagicMock()
+    workflow.signal_plan_review.return_value = True
+    received = AsyncMock()
+
+    async def fake_owner(session_id, user_id):
+        return state
+
+    monkeypatch.setattr(interaction, "require_session_ownership", fake_owner)
+    monkeypatch.setattr(interaction, "workflows", {"session-1": workflow})
+    monkeypatch.setattr(interaction, "send_gate_action_received", received)
+
+    response = await interaction.submit_plan_review(
+        "session-1",
+        _request(),
+        PlanReviewRequest(
+            action="approve", origin="user",
+            gate_instance_id=context["instance_id"],
+            presentation_revision=context["presentation_revision"],
+            hard_wait_confirmed=True,
+        ),
+    )
+
+    assert response.success is True
+    workflow.signal_plan_review.assert_called_once_with("approve", "")
+
+
+def test_legacy_reserved_gate_is_a_hard_wait():
+    from backend.models.schemas import ResearchMandate
+    from backend.workflow.planning_parts.review import _legacy_plan_hard_wait
+
+    state = _state()
+    state.research_mandate = ResearchMandate(
+        autonomy="legacy", reserved_decisions=["plan_review"],
+    )
+    from backend.services.gate_decisions import bind_gate_mandate
+    bind_gate_mandate(state, "plan_review", mandate=state.research_mandate)
+    trigger = _legacy_plan_hard_wait(state, "plan_review", None)
+    assert trigger["code"] == "reserved_decision"

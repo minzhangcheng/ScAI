@@ -428,7 +428,7 @@ async def publish_gate_question(
             wait_seconds=-1,
             plan_id=str(context.get("plan_id") or ""),
             hard_wait=bool(
-                getattr(row, "category", "") == "hard"
+                getattr(row, "category", "") in ("hard", "authority")
                 or getattr(row, "hard_trigger", None)
             ),
             hard_wait_reason=str(
