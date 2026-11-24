@@ -224,3 +224,42 @@ async def test_expiry_during_pause_landing_returns_paused(monkeypatch):
         workflow, asyncio.Event(), state, row,
     )
     assert outcome == "paused"
+
+
+@pytest.mark.asyncio
+async def test_expiry_wait_respects_the_pause_landing_gap():
+    """The route freezes the clock before workflow.pause sets its event.
+
+    ``pre_pause_status`` is assigned before the freeze, so it marks the pause
+    as already landing: a deadline that fires in the await gap must not let the
+    expiry path consume the row.
+    """
+    state = _state()
+    _publish(state, wait_seconds=0.05)
+    # The HTTP route assigns the landing marker before it freezes the clock.
+    state.pre_pause_status = TaskStatus.WAITING_PLAN_REVIEW
+    workflow = SimpleNamespace(
+        _pause_event=asyncio.Event(),
+        _pause_transition_event=asyncio.Event(),
+    )
+    assert pause_in_progress(workflow, state) is True
+
+    gate_event = asyncio.Event()
+    waiter = asyncio.create_task(
+        wait_for_gate_presentation_or_pause(
+            workflow, gate_event, state, "plan_review",
+        )
+    )
+    await asyncio.sleep(0)
+    # Now the freeze lands, before workflow.pause() sets its transition event.
+    assert suspend_gate_presentation(state, "plan_review") is True
+    await asyncio.sleep(0.15)
+    assert not waiter.done(), "expiry must wait while the pause is landing"
+
+    # Resume clears the landing marker and releases the waiter; only then may
+    # the frozen/overshot clock report a timeout.
+    assert rearm_gate_presentation(state, "plan_review") is True
+    state.pre_pause_status = None
+    state.status = TaskStatus.WAITING_PLAN_REVIEW
+    workflow._pause_event.set()
+    assert await asyncio.wait_for(waiter, timeout=2) == "timeout"

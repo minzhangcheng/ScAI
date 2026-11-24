@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.31` — Treats a landing pause as in progress.
+
 - `0.65.30` — Keeps durable answers, accepted baselines, and native hard
   waits across reconnects.
 
