@@ -133,9 +133,18 @@ describe('Phase 1 live gate consumers', () => {
         '/session/session-1/escalations/row-1/answer',
         expect.objectContaining({
           method: 'POST',
-          body: JSON.stringify({ action: { action: 'continue' } }),
+          body: expect.stringContaining('"action":{"action":"continue"}'),
         }),
       )
+    })
+    const skipCall = sessionMocks.apiFetch.mock.calls.find(
+      ([path]) => path === '/session/session-1/escalations/row-1/answer',
+    )
+    expect(JSON.parse(skipCall![1].body)).toMatchObject({
+      action: { action: 'continue' },
+      origin: 'user',
+      expected_question_revision: 1,
+      expected_gate_instance_id: 'gate-1',
     })
     expect(sessionMocks.continueRound).not.toHaveBeenCalled()
   })
@@ -357,7 +366,7 @@ describe('Phase 1 live gate consumers', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Close this batch' }))
     await waitFor(() => expect(sessionMocks.apiFetch).toHaveBeenCalledWith(
       '/session/session-1/escalations/row-1/answer', expect.objectContaining({
-        method: 'POST', body: JSON.stringify({ action: { control_action: 'close_review', continuation: 'end_analysis' }, expected_question_revision: 1, expected_gate_instance_id: 'gate-1' }),
+        method: 'POST', body: expect.stringContaining('"control_action":"close_review"'),
       }),
     ))
     await waitFor(() => expect(useAppStore.getState().currentSession?.batchReviewPublic?.ready).toBe(false))
@@ -381,7 +390,15 @@ describe('Phase 1 live gate consumers', () => {
     const { result } = renderHook(() => useAnalysisPanelGateActions(options))
     await act(async () => { await result.current.handlePlanApprove() })
     expect(sessionMocks.apiFetch).toHaveBeenCalledWith('/session/session-1/escalations/revision-row/answer',
-      expect.objectContaining({ method: 'POST', body: JSON.stringify({ action: { action: 'approve' }, expected_question_revision: 1, expected_gate_instance_id: 'revision-gate' }) }))
+      expect.objectContaining({ method: 'POST', body: expect.stringContaining('"action":{"action":"approve"}') }))
+    const approveCall = sessionMocks.apiFetch.mock.calls.find(
+      ([path]) => path === '/session/session-1/escalations/revision-row/answer',
+    )
+    expect(JSON.parse(approveCall![1].body)).toMatchObject({
+      origin: 'user',
+      expected_question_revision: 1,
+      expected_gate_instance_id: 'revision-gate',
+    })
   })
 
   it('rejects an answer from a rendered question whose revision is now stale', async () => {

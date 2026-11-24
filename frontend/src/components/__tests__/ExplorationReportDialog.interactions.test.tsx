@@ -49,6 +49,6 @@ describe('ExplorationReportDialog interactions', () => {
     await waitFor(() => expect(onChooseDirections).toHaveBeenCalledWith([
       { direction: 'Candidate direction', notes: 'Candidate note', isCustom: false },
       { direction: 'Custom direction', notes: 'Custom note', isCustom: true },
-    ]))
+    ], false))
   })
 })

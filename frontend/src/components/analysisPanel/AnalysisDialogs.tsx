@@ -108,6 +108,11 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     if (!anyGateOpen) prepareKeyRef.current = null
   }, [anyGateOpen])
 
+  // Any gate presentation flagged as hard wait must show the explicit
+  // confirmation control even when the row itself is not a hard/authority row.
+  const gateHardWait = Boolean(
+    gateProtocol?.hardWait || gateProtocol?.requiresExplicitUser,
+  )
   const planHardWait = Boolean(
     gateProtocol?.hardWait
     || planReviewData?.hard_wait
@@ -169,6 +174,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           autoSkipEnabled={!isNonLegacy(currentSession)}
           actionReadiness={actionReadiness}
           paused={gatePaused}
+          hardWait={gateHardWait}
           onClose={() => setShowAnnotationDialog(false)}
         />
       )}
@@ -215,6 +221,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           autoSkipEnabled={!isNonLegacy(currentSession)}
           actionReadiness={actionReadiness}
           paused={gatePaused}
+          hardWait={gateHardWait}
           onClose={() => setShowExplorationDialog(false)}
         />
       )}
@@ -235,6 +242,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           autoSkipEnabled={!isNonLegacy(currentSession)}
           actionReadiness={actionReadiness}
           paused={gatePaused}
+          hardWait={gateHardWait}
         />
       )}
 
@@ -269,6 +277,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           autoSkipEnabled={!isNonLegacy(currentSession)}
           actionReadiness={actionReadiness}
           paused={gatePaused}
+          hardWait={gateHardWait}
         />
       )}
 

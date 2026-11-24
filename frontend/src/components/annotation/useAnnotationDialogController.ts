@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { Language } from '../../i18n/translations'
 import type { GateActionReadiness } from '../analysisPanel/types'
+import { escalationRequiresExplicitUser } from '../../utils/escalations'
 
 export interface AnnotationCitation {
   pmid: string
@@ -54,7 +55,7 @@ export interface AnnotationConfirmationDialogProps {
   proportionDimension?: string
   language: Language
   countdownSeconds: number  // countdown for high-confidence auto-confirm
-  onConfirm: (annotations: Array<{ cluster_id: string; user_override?: string; user_confirmed: boolean }>) => Promise<void>
+  onConfirm: (annotations: Array<{ cluster_id: string; user_override?: string; user_confirmed: boolean }>, hardWaitConfirmed: boolean) => Promise<void>
   onRequestSupplementary: (requestText: string) => Promise<void>
   onClose: () => void
   isSupplementaryRunning?: boolean
@@ -63,6 +64,8 @@ export interface AnnotationConfirmationDialogProps {
   budgetBlocked?: boolean
   actionReadiness?: GateActionReadiness
   paused?: boolean
+  /** True when the server-published presentation is a hard-wait gate. */
+  hardWait?: boolean
 }
 
 export function useAnnotationDialogController({
@@ -88,8 +91,14 @@ export function useAnnotationDialogController({
   budgetBlocked = false,
   actionReadiness = 'ready',
   paused = false,
+  hardWait = false,
 }: AnnotationConfirmationDialogProps) {
   const actionsReady = actionReadiness === 'ready'
+  const hardWaitRequired = hardWait || escalationRequiresExplicitUser(escalation ?? undefined)
+  const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
+  useEffect(() => {
+    setHardWaitConfirmed(false)
+  }, [escalation?.id, escalation?.questionRevision])
   const [annotations, setAnnotations] = useState(initialAnnotations)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
   const [editingCluster, setEditingCluster] = useState<string | null>(null)
@@ -116,6 +125,7 @@ export function useAnnotationDialogController({
   const hasLowConfidence = lowConfidenceClusters.length > 0
   const handleConfirmAll = useCallback(async () => {
     if (!actionsReady || paused) return
+    if (hardWaitRequired && !hardWaitConfirmed) return
     setSubmitting(true)
     try {
       const payload = annotations.map(a => ({
@@ -123,11 +133,11 @@ export function useAnnotationDialogController({
         user_override: a.user_override || undefined,
         user_confirmed: true
       }))
-      await onConfirm(payload)
+      await onConfirm(payload, hardWaitConfirmed)
     } finally {
       setSubmitting(false)
     }
-  }, [actionsReady, annotations, onConfirm, paused])
+  }, [actionsReady, annotations, hardWaitConfirmed, hardWaitRequired, onConfirm, paused])
   useEffect(() => {
     // Display only: the server owns gate expiry and records an automatic
     // annotation acceptance as a timer decision. The browser must not submit a
@@ -185,7 +195,7 @@ export function useAnnotationDialogController({
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,
     toggleExpanded, validationResult, validationSummary, validationTextSummary,
-    escalation, actionReadiness,
+    escalation, actionReadiness, hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
   }
 }
 

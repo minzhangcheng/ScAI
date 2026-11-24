@@ -8,6 +8,7 @@ import { StageReviewReportDownload } from '../report/StageReviewReportDownload'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import type { ExplorationReportController } from './useExplorationReportController'
 import { EscalationBanner } from '../escalation/EscalationBanner'
+import { HardWaitConfirm } from '../escalation/HardWaitConfirm'
 import { countdownSecondsFor } from '../../utils/escalations'
 
 function ScoreBadge({ text }: { text?: string }) {
@@ -210,9 +211,10 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
     language, onClose, onRequestSupplementary, removeCustomDirection, report, roundSummary,
     setShowFullReport, setShowSupplementaryInput, showFullReport, showSupplementaryInput,
     submitting, timeRemaining, totalSelected, updateCustomDirection, escalation,
-    actionReadiness,
+    actionReadiness, hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
   } = controller
   const actionsReady = actionReadiness === 'ready'
+  const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal max-w-4xl w-full mx-4 max-h-[90vh] flex flex-col animate-scale-in">
@@ -372,6 +374,13 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
         </div>
         <div className="flex items-center justify-between px-6 py-4 border-t bg-slate-50 rounded-b-2xl">
           <div className="flex items-center gap-3">
+            {hardWaitRequired && (
+              <HardWaitConfirm
+                language={language}
+                confirmed={hardWaitConfirmed}
+                onChange={setHardWaitConfirmed}
+              />
+            )}
             {hasCountdown && (
               <div className="flex items-center gap-1.5 text-sm text-slate-500">
                 <Clock className="w-4 h-4" />
@@ -382,7 +391,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             )}
             <button
               onClick={handlePiDecide}
-              disabled={submitting || isSupplementaryRunning || !actionsReady}
+              disabled={submitting || isSupplementaryRunning || !actionsReady || hardWaitBlocked}
               className="px-5 py-2.5 rounded-xl text-sm font-medium border border-accent-300 text-accent-700 hover:bg-accent-50 transition-all disabled:opacity-50"
             >
               <div className="flex items-center gap-2">
@@ -413,7 +422,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             )}
             <button
               onClick={handleSubmit}
-              disabled={!canSubmit || isSupplementaryRunning || !actionsReady}
+              disabled={!canSubmit || isSupplementaryRunning || !actionsReady || hardWaitBlocked}
               className={`px-6 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2 ${
                 !canSubmit || isSupplementaryRunning
                   ? 'bg-slate-200 text-slate-400 cursor-not-allowed'

@@ -64,3 +64,19 @@ export interface AnalysisPanelDialogState {
   integrationGateData: any
   planReviewData: PlanReviewData | null
 }
+
+/** Body accepted by POST /session/{id}/escalations/{row_id}/answer.
+ *  The identity fields are required by the backend for native gates; the
+ *  browser always submits user decisions with origin='user'. */
+export interface EscalationAnswerRequest {
+  option_index?: number
+  action?: Record<string, unknown>
+  text?: string
+  expected_question_revision?: number | null
+  expected_gate_instance_id?: string | null
+  origin?: 'user' | 'client_countdown'
+  /** The backend ignores this extra field today; it is sent so the request
+   *  carries the same presentation identity as native gate routes. */
+  presentation_revision?: number | null
+  hard_wait_confirmed?: boolean
+}

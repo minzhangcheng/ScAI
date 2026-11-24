@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { useCountdownTimer } from '../hooks/useCountdownTimer'
 import { EscalationBanner } from './escalation/EscalationBanner'
-import { countdownSecondsFor } from '../utils/escalations'
+import { countdownSecondsFor, escalationRequiresExplicitUser } from '../utils/escalations'
 import type { EscalationRequest } from '../stores/domain'
 import type { GateActionReadiness } from './analysisPanel/types'
 import { useTranslation } from '../i18n/translations'
 import { ErrorBanner } from './shared/ErrorBanner'
+import { HardWaitConfirm } from './escalation/HardWaitConfirm'
 
 export interface IntegrationCandidate {
   direction: string
@@ -17,9 +18,9 @@ export interface IntegrationCandidate {
 export interface IntegrationGatePanelProps {
   cycle: number
   candidates: IntegrationCandidate[]
-  onSubmit: (selected: IntegrationCandidate[]) => Promise<void>
-  onFinalize: () => Promise<void>
-  onLetPiDecide: () => Promise<void>
+  onSubmit: (selected: IntegrationCandidate[], hardWaitConfirmed: boolean) => Promise<void>
+  onFinalize: (hardWaitConfirmed: boolean) => Promise<void>
+  onLetPiDecide: (hardWaitConfirmed: boolean) => Promise<void>
   countdownSeconds: number  // -1=manual, 0=no-wait, >0=countdown
   language: string
   reportUrl?: string | null
@@ -29,6 +30,8 @@ export interface IntegrationGatePanelProps {
   autoSkipEnabled?: boolean
   actionReadiness?: GateActionReadiness
   paused?: boolean
+  /** True when the server-published presentation is a hard-wait gate. */
+  hardWait?: boolean
 }
 
 export function IntegrationGatePanel({
@@ -45,9 +48,16 @@ export function IntegrationGatePanel({
   escalation = null,
   actionReadiness = 'ready',
   paused = false,
+  hardWait = false,
 }: IntegrationGatePanelProps) {
   const { t } = useTranslation(language === 'zh' ? 'zh' : 'en')
   const actionsReady = actionReadiness === 'ready'
+  const hardWaitRequired = hardWait || escalationRequiresExplicitUser(escalation ?? undefined)
+  const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
+  const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
+  useEffect(() => {
+    setHardWaitConfirmed(false)
+  }, [escalation?.id, escalation?.questionRevision])
   const [sel, setSel] = useState<Record<string, boolean>>({})
   const [submitting, setSubmitting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -61,12 +71,13 @@ export function IntegrationGatePanel({
     setActionError(null)
   }, [cycle, candidateKey])
   const toggle = (id: string) => setSel((s) => ({ ...s, [id]: !s[id] }))
-  const runAction = async (action: () => Promise<void>) => {
+  const runAction = async (action: (hardWaitConfirmed: boolean) => Promise<void>) => {
     if (submitting || !actionsReady || paused) return
+    if (hardWaitRequired && !hardWaitConfirmed) return
     setSubmitting(true)
     setActionError(null)
     try {
-      await action()
+      await action(hardWaitConfirmed)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       setActionError(t('integrationGateActionFailed', { message }))
@@ -81,15 +92,15 @@ export function IntegrationGatePanel({
       setActionError(t('integrationGateSelectRequired'))
       return
     }
-    await runAction(() => onSubmit(selected))
+    await runAction(confirmed => onSubmit(selected, confirmed))
   }
 
   const handleFinalize = async () => {
-    await runAction(onFinalize)
+    await runAction(confirmed => onFinalize(confirmed))
   }
 
   const handleLetPiDecide = async () => {
-    await runAction(onLetPiDecide)
+    await runAction(confirmed => onLetPiDecide(confirmed))
   }
 
   // Display only: a legacy integration timeout is applied by the server with
@@ -224,11 +235,20 @@ export function IntegrationGatePanel({
             })}
           </ul>
         </div>
-        <div className="flex flex-wrap justify-end gap-3 border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-surface-950 px-6 py-4">
+        <div className="flex flex-wrap items-end justify-end gap-3 border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-surface-950 px-6 py-4">
+          {hardWaitRequired && (
+            <div className="mr-auto w-full sm:w-1/2">
+              <HardWaitConfirm
+                language={language === 'zh' ? 'zh' : 'en'}
+                confirmed={hardWaitConfirmed}
+                onChange={setHardWaitConfirmed}
+              />
+            </div>
+          )}
           <button
             type="button"
             onClick={handleLetPiDecide}
-            disabled={submitting || !actionsReady}
+            disabled={submitting || !actionsReady || hardWaitBlocked}
             className="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-surface-900 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {t('integrationGateLetPiDecide')}
@@ -236,7 +256,7 @@ export function IntegrationGatePanel({
           <button
             type="button"
             onClick={handleFinalize}
-            disabled={submitting || !actionsReady}
+            disabled={submitting || !actionsReady || hardWaitBlocked}
             className="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-surface-900 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {t('integrationGateFinalize')}
@@ -244,7 +264,7 @@ export function IntegrationGatePanel({
           <button
             type="button"
             onClick={submit}
-            disabled={submitting || !actionsReady}
+            disabled={submitting || !actionsReady || hardWaitBlocked}
             className="rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {t('integrationGateContinue')}
