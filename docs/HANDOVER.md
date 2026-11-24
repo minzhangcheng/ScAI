@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.65.35 · **Last updated**: 2026-11-25
+**Version**: 0.65.36 · **Last updated**: 2026-11-25
 
 ## Architecture and source map
 
@@ -92,16 +92,28 @@ the Pause transition before treating an expiry as authoritative.
 Cold sessions get their identity from the idempotent
 `POST /api/session/{session_id}/gate-presentation/prepare` route. `/load` and
 WebSocket reconnect remain read-only, and structured read-only sessions are
-never written. Plan gates additionally carry their plan id and may be hard waits
-(`wait_seconds=-1`) for reserved, cohort, authority, or other hard triggers;
-`hard_wait_confirmed` is required to approve through one.
+never written. A live publish records the same prepared key as the cold prepare
+route, so preparing unchanged material after a restart keeps the frozen
+`deadline_at` instead of restarting the clock. Plan gates additionally carry
+their plan id and may be hard waits (`wait_seconds=-1`) for reserved, cohort,
+authority, or other hard triggers; `hard_wait_confirmed` is required to approve
+through one. The same identity and confirmation also apply to answers on the
+four escalation-backed gates, which send `origin`, `gate_instance_id`,
+question/presentation revisions, and `hard_wait_confirmed`; countdown answers
+are recorded with `actor="timer"`, and a cold annotation answer may receive one
+409 `presentation_republished` after the server republishes its identity, which
+the client resolves by refreshing the presentation.
 
 Supplementary analysis is recorded as immutable `SupplementaryCharge` rows on
 `RoundLoopState` (`backend/services/supplementary_budget.py`). Automatic co-PI
 or timer supplements consume the shared additional-execution-cycle budget
 (`backend/services/execution_cycles.py`); direct user requests are exempt from
-cycles but still blocked by the wall clock. Legacy `-1` batch-review timers
-inherit the round wait captured at review start; tiered `-1` stays indefinite.
+cycles but still blocked by the wall clock. A request whose provenance cannot be
+determined is refused rather than executed without a charge, and an
+already-admitted charge rechecks the wall clock when it starts. Recovery keeps
+the recorded budget scope and charge identity when they are present. Legacy
+`-1` batch-review timers inherit the round wait captured when the review
+started; tiered `-1` stays indefinite.
 
 ## Scientific decisions and evidence
 
