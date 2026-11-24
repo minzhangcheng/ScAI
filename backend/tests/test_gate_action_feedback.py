@@ -29,14 +29,6 @@ def _request():
     ("status", "change_type", "route_call", "signal_name"),
     [
         (
-            TaskStatus.WAITING_PLAN_REVIEW,
-            "plan_review_received",
-            lambda request: interaction.submit_plan_review(
-                "session-1", request, PlanReviewRequest(action="approve"),
-            ),
-            "signal_plan_review",
-        ),
-        (
             TaskStatus.WAITING_SPECIES_INPUT,
             "species_input_received",
             lambda request: interaction.species_input(
@@ -75,6 +67,80 @@ async def test_active_review_gates_publish_running(
     assert sent[-1]["content"]["status"] == "running"
     getattr(workflow, signal_name).assert_called_once()
 
+
+
+@pytest.mark.asyncio
+async def test_plan_review_gate_publishes_running(monkeypatch):
+    from backend.services.gate_decisions import (
+        begin_gate_context,
+        gate_context,
+        publish_gate_presentation,
+    )
+
+    state = AnalysisState(
+        user_id="user-1",
+        status=TaskStatus.WAITING_PLAN_REVIEW,
+        plan_format="text",
+    )
+    begin_gate_context(
+        state, "plan_review", round_number=0, stage="stage1",
+    )
+    context = publish_gate_presentation(
+        state, "plan_review", wait_seconds=30,
+    )
+    workflow = MagicMock()
+    workflow.signal_plan_review.return_value = True
+    sent = []
+
+    async def fake_owner(session_id, user_id):
+        return state
+
+    async def fake_send(session_id, message):
+        sent.append(message)
+        return True
+
+    monkeypatch.setattr(interaction, "require_session_ownership", fake_owner)
+    monkeypatch.setattr(interaction, "workflows", {"session-1": workflow})
+    monkeypatch.setattr(route_helpers, "send_analysis_json", fake_send)
+
+    response = await interaction.submit_plan_review(
+        "session-1",
+        _request(),
+        PlanReviewRequest(
+            action="approve",
+            origin="user",
+            gate_instance_id=context["instance_id"],
+            presentation_revision=context["presentation_revision"],
+        ),
+    )
+
+    assert response.success is True
+    assert state.status == TaskStatus.RUNNING
+    assert sent[-1]["content"]["change_type"] == "plan_review_received"
+    workflow.signal_plan_review.assert_called_once_with("approve", "")
+    assert gate_context(state, "plan_review")
+
+
+@pytest.mark.asyncio
+async def test_plan_review_rejects_missing_origin(monkeypatch):
+    state = AnalysisState(
+        user_id="user-1",
+        status=TaskStatus.WAITING_PLAN_REVIEW,
+        plan_format="text",
+    )
+
+    async def fake_owner(session_id, user_id):
+        return state
+
+    monkeypatch.setattr(interaction, "require_session_ownership", fake_owner)
+    monkeypatch.setattr(interaction, "workflows", {})
+
+    with pytest.raises(Exception) as caught:
+        await interaction.submit_plan_review(
+            "session-1", _request(), PlanReviewRequest(action="approve"),
+        )
+    assert getattr(caught.value, "status_code", None) == 409
+    assert caught.value.detail == "missing_presentation_origin"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

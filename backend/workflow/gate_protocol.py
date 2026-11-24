@@ -414,9 +414,29 @@ async def publish_gate_question(
     from backend.services.gate_decisions import (
         gate_context,
         mark_gate_protocol_ready,
+        publish_gate_presentation,
     )
 
     context = gate_context(state, gate)
+    if gate in ("plan_review", "plan_revision"):
+        # Nonlegacy expiry is owned by the escalation row's timer; the
+        # presentation itself never expires on the client, so no countdown
+        # origin can answer it.  The identity below is what the user saw.
+        publish_gate_presentation(
+            state,
+            gate,
+            wait_seconds=-1,
+            plan_id=str(context.get("plan_id") or ""),
+            hard_wait=bool(
+                getattr(row, "category", "") == "hard"
+                or getattr(row, "hard_trigger", None)
+            ),
+            hard_wait_reason=str(
+                getattr(row, "hard_trigger", "")
+                or getattr(row, "category", "")
+                or ""
+            ),
+        )
     mark_gate_protocol_ready(state, gate, ready=False)
     await workflow._send_state_sync(
         state, "gate_preparing_committed", raise_on_save_error=True,

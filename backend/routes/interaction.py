@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException, Request
@@ -64,11 +64,14 @@ from backend.services.interaction_record_capture import (
     get_or_open_direction_record,
 )
 from backend.services.gate_decisions import (
+    CLOCK_SKEW_TOLERANCE_SECONDS,
     begin_gate_context,
     copy_restored_gate_snapshot,
     ensure_gate_context,
     gate_context,
     gate_decision_id,
+    gate_presentation_deadline,
+    gate_presentation_error,
     has_captured_gate_mandate,
 )
 
@@ -184,6 +187,51 @@ def _nonlegacy_open_row(state, gate: str):
     return escalation_for_gate(
         state, gate, context.get("instance_id"),
     )
+
+
+def _plan_presentation_error(state, gate: str, body) -> str:
+    """Why this answer cannot address the presentation on screen, if any."""
+    origin = getattr(body, "origin", None)
+    if origin not in ("user", "client_countdown"):
+        return "missing_presentation_origin"
+    context = gate_context(state, gate)
+    if not context:
+        return "missing_presentation"
+    if context.get("presentation_revision") is None:
+        # Live nonlegacy presentations are identified by the escalation row.
+        row = _nonlegacy_open_row(state, gate)
+        if row is None:
+            return "missing_presentation"
+        if (
+            not getattr(body, "gate_instance_id", None)
+            or row.gate_instance_id != body.gate_instance_id
+        ):
+            return "stale_gate_instance"
+    else:
+        error = gate_presentation_error(
+            state,
+            gate,
+            instance_id=getattr(body, "gate_instance_id", None),
+            presentation_revision=getattr(body, "presentation_revision", None),
+            plan_id=getattr(body, "plan_id", None),
+        )
+        if error:
+            return error
+    if origin == "client_countdown":
+        if context.get("hard_wait") or context.get("requires_explicit_user"):
+            return "countdown_not_allowed_for_hard_wait"
+        if getattr(body, "action", None) != "skip" or (
+            str(getattr(body, "user_input", "") or "").strip()
+        ):
+            return "countdown_only_allows_skip"
+        deadline = gate_presentation_deadline(state, gate)
+        if deadline is None:
+            return "countdown_not_in_progress"
+        if datetime.now(timezone.utc) < deadline - timedelta(
+            seconds=CLOCK_SKEW_TOLERANCE_SECONDS
+        ):
+            return "countdown_before_deadline"
+    return ""
 
 
 async def _send_gate_state_sync(session_id: str, state, change_type: str) -> None:
@@ -1979,6 +2027,12 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
             )
 
         plan_gate = _current_plan_gate(state)
+        presentation_error = _plan_presentation_error(state, plan_gate, body)
+        if presentation_error:
+            raise HTTPException(
+                status_code=409,
+                detail=presentation_error,
+            )
         if effective_gate_mode(state, plan_gate) != "legacy":
             row = _nonlegacy_open_row(state, plan_gate)
             if row is None:
