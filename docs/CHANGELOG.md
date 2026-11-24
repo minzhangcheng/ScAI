@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.11` — Requires origin, gate instance, and presentation revision when
+  the plan gate records a decision.
+
 - `0.65.10` — Freezes one server-owned deadline for the plan gate and honors
   a landing pause.
 

@@ -208,9 +208,18 @@ class LlmFailureActionRequest(BaseModel):
 
 
 class PlanReviewRequest(BaseModel):
-    """Request body for plan review actions."""
+    """Request body for plan review actions.
+
+    ``origin`` is required for every plan presentation; omitting it is a stale
+    client and the route answers 409 rather than guessing who answered.  The
+    instance id and revision identify the presentation the user actually saw.
+    """
     action: Literal["approve", "skip", "modify"] = "skip"
     user_input: str = Field(default="", max_length=5000)
+    origin: Optional[Literal["user", "client_countdown"]] = None
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
+    plan_id: Optional[str] = None
 
 
 class SpeciesInputRequest(BaseModel):
