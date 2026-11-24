@@ -352,6 +352,54 @@ def test_queued_midbatch_and_run_budget_rows_promote_by_owner():
     assert promoted is state.escalations[2]
 
 
+def test_queued_timer_starts_only_when_the_row_opens():
+    from datetime import timedelta
+
+    from backend.services.escalations import (
+        enqueue_escalation, utcnow,
+    )
+
+    state = _state()
+    state.escalations = []
+    open_row = EscalationRequest(
+        id="open-row", context="gate", gate="plan_review",
+        gate_instance_id="g1", question=_question("open"),
+        soft_timeout_seconds=300,
+    )
+    queued = EscalationRequest(
+        id="queued-row", context="gate", gate="plan_review",
+        gate_instance_id="g2", question=_question("queued"),
+        soft_timeout_seconds=30,
+    )
+    enqueue_escalation(state, open_row)
+    enqueue_escalation(state, queued)
+    assert open_row.status == "open" and open_row.deadline_at is not None
+    assert queued.status == "queued"
+    assert queued.deadline_at is None
+    first_deadline = open_row.deadline_at
+
+    # A duplicate enqueue cannot extend an already running timer.
+    enqueue_escalation(state, open_row)
+    assert open_row.deadline_at == first_deadline
+
+    state.pending_gate_context = {
+        "plan_review": {
+            "instance_id": "g2", "terminal_recorded": False,
+            "stop_recorded": False,
+        },
+    }
+    # Even an old queued row that still carried an absolute deadline gets the
+    # full captured answer window the first time it is promoted.
+    queued.deadline_at = utcnow() - timedelta(seconds=500)
+    open_row.status = "answered"
+    before = utcnow()
+    promoted = promote_next_queued_escalation(state)
+    assert promoted is queued
+    assert queued.status == "open"
+    remaining = (queued.deadline_at - before).total_seconds()
+    assert 28 <= remaining <= 31
+
+
 @pytest.mark.asyncio
 async def test_run_budget_answer_persists_structured_limitations(monkeypatch):
     from backend.routes import interaction

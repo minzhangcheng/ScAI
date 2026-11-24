@@ -22,6 +22,7 @@ from backend.services.gate_decisions import (
     suspend_gate_presentation,
 )
 from backend.services.round_snapshots.gates import round_boundary_gate
+from backend.services.state_transaction import StateTransaction
 from backend.services.escalations import (
     open_escalation,
     rearm_paused_timer,
@@ -1010,6 +1011,23 @@ async def stop_analysis(session_id: str, request: Request, req: StopAnalysisRequ
     async with sess_lock:
         return await _stop_analysis_locked(session_id, user_id, req)
 
+def _consume_round_stop_recommendation(state) -> None:
+    """Consume the durable round-stop advisory owned by this stop request."""
+    from backend.services.lineage_visibility import current_lineage_id
+
+    loop = getattr(state, "round_loop", None)
+    stop = getattr(loop, "round_stop_recommendation", None)
+    if stop is None or getattr(stop, "consumed", False):
+        return
+    if int(getattr(stop, "round_number", -1)) != int(
+        getattr(state, "current_round", 0) or 0
+    ):
+        return
+    if str(getattr(stop, "lineage_id", "") or "main") != current_lineage_id(state):
+        return
+    stop.consumed = True
+
+
 async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysisRequest):
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
 
@@ -1060,108 +1078,135 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
         return APIResponse(success=True, message="Analysis terminated")
 
     elif req.action == "summarize":
-        from backend.services.execution_cycles import record_user_summary_request
-
-        if not state.round_loop.user_summary_requested:
-            record_user_summary_request(
-                state, reason="User requested a stop and summary.",
-            )
-        if state.status == TaskStatus.WAITING_INPUT:
-            skip_target = resolve_hitl_skip_target(state)
-            if skip_target is not None:
-                node_name, generation = skip_target
-                if node_name == "species_input":
-                    # Species-input gate — released via signal_species_input
-                    if state.original_max_rounds is None:
-                        state.original_max_rounds = state.max_rounds
-                    state.max_rounds = state.current_round
-                    state.status = TaskStatus.RUNNING
-                    await _resume_workflow(session_id, state,
-                        signal_fn=lambda w: w.signal_species_input(""))
-                    return APIResponse(success=True, message="Skipping species input, generating report...")
-                # LLM-failure OR disabled-agent gate — both wait on
-                # _llm_failure_events[node] and are released by
-                # signal_llm_failure_action. Using signal_continue here would
-                # leave the gate blocked forever (deadlock).
-                if state.original_max_rounds is None:
-                    state.original_max_rounds = state.max_rounds
-                state.max_rounds = state.current_round
-                state.status = TaskStatus.RUNNING
-                await _resume_workflow(session_id, state,
-                    signal_fn=lambda w, nn=node_name, g=generation: w.signal_llm_failure_action(nn, "skip", g))
-                return APIResponse(success=True, message="Skipping blocked step, generating report...")
-            else:
-                # Round completion wait — existing behavior
-                if state.original_max_rounds is None:
-                    state.original_max_rounds = state.max_rounds
-                state.max_rounds = state.current_round
-                state.status = TaskStatus.RUNNING
-                stop_gate = gate_kind_for_wait_gate(
-                    round_boundary_gate(state)
+        transaction = StateTransaction(state)
+        try:
+            return await _summarize_stop(session_id, state, transaction)
+        except BaseException:
+            transaction.rollback()
+            await bindings._update_session_cache(session_id, state)
+            try:
+                await bindings.async_save_session(
+                    session_id, state, force=True,
                 )
-                if stop_gate is not None:
-                    _record_stop_decision(
-                        state, stop_gate, {"action": "stop"},
-                    )
+            except BaseException:
+                logger.warning(
+                    "[%s] Could not persist the rolled-back stop request",
+                    session_id, exc_info=True,
+                )
+            raise
+
+
+async def _summarize_stop(session_id, state, transaction):
+    """Apply Stop & Summarize as one owner transaction.
+
+    Every mutation below is committed by the forced save inside
+    ``_resume_workflow`` before its signal is sent (or by the explicit save in
+    the mid-agent branch).  The caller rolls the whole block back if any save
+    is refused or raises, so no unsaved cancellation can be signalled.
+    """
+    from backend.services.execution_cycles import record_user_summary_request
+
+    if not state.round_loop.user_summary_requested:
+        record_user_summary_request(
+            state, reason="User requested a stop and summary.",
+        )
+    _consume_round_stop_recommendation(state)
+    if state.status == TaskStatus.WAITING_INPUT:
+        skip_target = resolve_hitl_skip_target(state)
+        if skip_target is not None:
+            node_name, generation = skip_target
+            if node_name == "species_input":
+                # Species-input gate — released via signal_species_input
+                if state.original_max_rounds is None:
+                    state.original_max_rounds = state.max_rounds
+                state.max_rounds = state.current_round
+                state.status = TaskStatus.RUNNING
                 await _resume_workflow(session_id, state,
-                    signal_fn=lambda w: w.signal_continue())
-                return APIResponse(success=True, message="Generating report...")
-        elif state.status == TaskStatus.WAITING_ANNOTATION:
-            # Workflow is blocked at _annotation_event.wait() inside callback
-            # Unblock it and let the round finish, then route to report gen
+                    signal_fn=lambda w: w.signal_species_input(""))
+                return APIResponse(success=True, message="Skipping species input, generating report...")
+            # LLM-failure OR disabled-agent gate — both wait on
+            # _llm_failure_events[node] and are released by
+            # signal_llm_failure_action. Using signal_continue here would
+            # leave the gate blocked forever (deadlock).
             if state.original_max_rounds is None:
                 state.original_max_rounds = state.max_rounds
             state.max_rounds = state.current_round
             state.status = TaskStatus.RUNNING
-            annotation_state = getattr(state, "annotation_state", None)
-            if annotation_state is not None and not annotation_state.confirmed:
+            await _resume_workflow(session_id, state,
+                signal_fn=lambda w, nn=node_name, g=generation: w.signal_llm_failure_action(nn, "skip", g))
+            return APIResponse(success=True, message="Skipping blocked step, generating report...")
+        else:
+            # Round completion wait — existing behavior
+            if state.original_max_rounds is None:
+                state.original_max_rounds = state.max_rounds
+            state.max_rounds = state.current_round
+            state.status = TaskStatus.RUNNING
+            stop_gate = gate_kind_for_wait_gate(
+                round_boundary_gate(state)
+            )
+            if stop_gate is not None:
                 _record_stop_decision(
-                    state,
-                    "annotation",
-                    {"reason": "stop_and_summarize"},
+                    state, stop_gate, {"action": "stop"},
                 )
             await _resume_workflow(session_id, state,
-                signal_fn=lambda w: w.signal_annotation_confirmed())
+                signal_fn=lambda w: w.signal_continue())
             return APIResponse(success=True, message="Generating report...")
-        elif state.status == TaskStatus.WAITING_PLAN_REVIEW:
-            # Workflow is blocked at _plan_review_event.wait()
-            # Unblock it by skipping the review and finishing the round
-            if state.original_max_rounds is None:
-                state.original_max_rounds = state.max_rounds
-            state.max_rounds = state.current_round
-            state.status = TaskStatus.RUNNING
-            plan_gate = (
-                "plan_revision"
-                if gate_context(state, "plan_revision")
-                and not gate_context(state, "plan_revision").get("terminal_recorded")
-                else "plan_review"
-            )
+    elif state.status == TaskStatus.WAITING_ANNOTATION:
+        # Workflow is blocked at _annotation_event.wait() inside callback
+        # Unblock it and let the round finish, then route to report gen
+        if state.original_max_rounds is None:
+            state.original_max_rounds = state.max_rounds
+        state.max_rounds = state.current_round
+        state.status = TaskStatus.RUNNING
+        annotation_state = getattr(state, "annotation_state", None)
+        if annotation_state is not None and not annotation_state.confirmed:
             _record_stop_decision(
                 state,
-                plan_gate,
-                {"action": "stop", "reason": "stop_and_summarize"},
+                "annotation",
+                {"reason": "stop_and_summarize"},
             )
-            # Distinct from Skip: the plan stays unapproved, no approval is
-            # fabricated, and the gate routes directly to the report exit.
-            await _resume_workflow(session_id, state,
-                signal_fn=lambda w: w.signal_plan_review("summarize"))
-            return APIResponse(success=True, message="Generating report...")
-        elif state.status == TaskStatus.WAITING_SPECIES_INPUT:
-            # Workflow is blocked at _species_event.wait() inside planning or
-            # gene validation callback. Release via empty signal (auto-skip).
-            if state.original_max_rounds is None:
-                state.original_max_rounds = state.max_rounds
-            state.max_rounds = state.current_round
-            state.status = TaskStatus.RUNNING
-            await _resume_workflow(session_id, state,
-                signal_fn=lambda w: w.signal_species_input(""))
-            return APIResponse(success=True, message="Generating report...")
-        else:
-            # RUNNING - mid-agent execution: cancel task, start report generation
-            state.status = TaskStatus.GENERATING_REPORT
-            await bindings._update_session_cache(session_id, state)
-            await bindings.async_save_session(session_id, state)
-            task = _run_tasks.get(session_id)
-            if task and not task.done():
-                task.cancel()
-            return APIResponse(success=True, message="Generating report...")
+        await _resume_workflow(session_id, state,
+            signal_fn=lambda w: w.signal_annotation_confirmed())
+        return APIResponse(success=True, message="Generating report...")
+    elif state.status == TaskStatus.WAITING_PLAN_REVIEW:
+        # Workflow is blocked at _plan_review_event.wait()
+        # Unblock it by skipping the review and finishing the round
+        if state.original_max_rounds is None:
+            state.original_max_rounds = state.max_rounds
+        state.max_rounds = state.current_round
+        state.status = TaskStatus.RUNNING
+        plan_gate = (
+            "plan_revision"
+            if gate_context(state, "plan_revision")
+            and not gate_context(state, "plan_revision").get("terminal_recorded")
+            else "plan_review"
+        )
+        _record_stop_decision(
+            state,
+            plan_gate,
+            {"action": "stop", "reason": "stop_and_summarize"},
+        )
+        # Distinct from Skip: the plan stays unapproved, no approval is
+        # fabricated, and the gate routes directly to the report exit.
+        await _resume_workflow(session_id, state,
+            signal_fn=lambda w: w.signal_plan_review("summarize"))
+        return APIResponse(success=True, message="Generating report...")
+    elif state.status == TaskStatus.WAITING_SPECIES_INPUT:
+        # Workflow is blocked at _species_event.wait() inside planning or
+        # gene validation callback. Release via empty signal (auto-skip).
+        if state.original_max_rounds is None:
+            state.original_max_rounds = state.max_rounds
+        state.max_rounds = state.current_round
+        state.status = TaskStatus.RUNNING
+        await _resume_workflow(session_id, state,
+            signal_fn=lambda w: w.signal_species_input(""))
+        return APIResponse(success=True, message="Generating report...")
+    else:
+        # RUNNING - mid-agent execution: cancel task, start report generation
+        state.status = TaskStatus.GENERATING_REPORT
+        await bindings._update_session_cache(session_id, state)
+        await bindings.async_save_session(session_id, state)
+        task = _run_tasks.get(session_id)
+        if task and not task.done():
+            task.cancel()
+        return APIResponse(success=True, message="Generating report...")

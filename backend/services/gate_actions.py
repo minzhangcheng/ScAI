@@ -289,6 +289,27 @@ def validate_gate_action(
     return normalized
 
 
+def _consume_round_stop_recommendation(state: AnalysisState) -> None:
+    """Consume the advisory that applying this answer has superseded.
+
+    The gate answer owner commits the consumption with the decision record;
+    routing only reads the persisted facts.
+    """
+    loop = getattr(state, "round_loop", None)
+    stop = getattr(loop, "round_stop_recommendation", None)
+    if stop is None or getattr(stop, "consumed", False):
+        return
+    from backend.services.lineage_visibility import current_lineage_id
+
+    if int(getattr(stop, "round_number", -1)) != int(
+        getattr(state, "current_round", 0) or 0
+    ):
+        return
+    if str(getattr(stop, "lineage_id", "") or "main") != current_lineage_id(state):
+        return
+    stop.consumed = True
+
+
 def _record_exists(state: AnalysisState, decision_id: str) -> Optional[GateDecisionRecord]:
     for record in state.gate_decision_records:
         if record.id == decision_id:
@@ -802,6 +823,7 @@ def _apply_gate_action_unchecked(
     record_action = {"action": kind}
     if kind == "continue" and actor == "user":
         record_action["has_input"] = bool(normalized.get("has_input", False))
+        _consume_round_stop_recommendation(state)
     if kind == "stop":
         if getattr(state, "original_max_rounds", None) is None:
             state.original_max_rounds = state.max_rounds

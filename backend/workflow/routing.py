@@ -202,11 +202,6 @@ class RoutingMixin:
                 "before routing; no state was changed."
             )
 
-        if stop_matches_round and stop is not None:
-            # The user continued at the ordinary round gate.  Consume the
-            # advisory now; the next round must be a normal new round.
-            stop.consumed = True
-
         # A failed core Exploration result is a technical stop.  Keep this
         # decision tied to the objective result itself because later nodes may
         # clear ``failed_node`` while preserving the failed Bioinformatics

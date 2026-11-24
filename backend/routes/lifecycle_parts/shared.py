@@ -19,9 +19,17 @@ def bind_facade(facade) -> None:
 
 
 async def _resume_workflow(session_id, state, signal_fn=None):
-    """Transition state to RUNNING, persist, and optionally signal the workflow."""
+    """Transition state to RUNNING, persist, and optionally signal the workflow.
+
+    The signal is only sent after a forced save succeeds; the caller owns the
+    transaction and may roll back in-memory mutations when this raises.
+    """
     await bindings._update_session_cache(session_id, state)
-    await bindings.async_save_session(session_id, state)
+    saved = await bindings.async_save_session(session_id, state, force=True)
+    if saved is False:
+        raise RuntimeError(
+            "Could not persist the resumed workflow; it was not signalled"
+        )
     async with _state_lock:
         workflow = bindings.workflows.get(session_id)
     if workflow and signal_fn:

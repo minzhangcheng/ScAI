@@ -1018,10 +1018,11 @@ async def _answer_escalation_locked(
                 await state.increment_version()
             await _update_session_cache(session_id, state)
             try:
-                await async_save_session(session_id, state, force=True)
+                saved = await async_save_session(session_id, state, force=True)
+                if saved is False:
+                    raise RuntimeError("session save refused")
             except BaseException:
                 raise HTTPException(503, "Could not persist the gate answer")
-            saved = True
             await _send_gate_state_sync(session_id, state, "gate_answer_applied")
             if human_notification is not None:
                 await send_analysis_json(session_id, {
@@ -2454,13 +2455,24 @@ async def answer_escalation(
                 if has_option:
                     if 0 <= option_index < len(row.question.options):
                         action = dict(row.question.options[option_index].action)
+                    else:
+                        # An out-of-range index is not a usable answer; it must
+                        # not silently become a follow-up turn.
+                        malformed = True
                 elif has_action:
-                    action = dict(raw_action)
+                    if raw_action.get("action") in {
+                        "retry_integration_readiness",
+                        "integrate_available",
+                        "stop_integration",
+                    }:
+                        action = dict(raw_action)
+                    else:
+                        malformed = True
                 elif has_followup:
                     followup = raw_followup.strip()[:1000]
             else:
                 malformed = True
-            if action is not None:
+            if action is not None and not malformed:
                 return await _answer_integration_readiness_locked(
                     session_id, state, row,
                     action=action,
@@ -2472,6 +2484,7 @@ async def answer_escalation(
                 )
             transaction = StateTransaction(state)
             row.free_text_followup_count = 1
+            row.question_revision += 1
             row.followup_question = (
                 followup
                 or "Choose one of the integration-readiness options, or restate the answer."
@@ -2480,7 +2493,9 @@ async def answer_escalation(
             await state.increment_version()
             try:
                 await _update_session_cache(session_id, state)
-                await async_save_session(session_id, state, force=True)
+                saved = await async_save_session(session_id, state, force=True)
+                if saved is False:
+                    raise RuntimeError("session save refused")
             except BaseException:
                 transaction.rollback()
                 await _update_session_cache(session_id, state)
