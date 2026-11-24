@@ -703,6 +703,8 @@ class AnalysisState(BaseModel):
                     "presentation_revision": None, "plan_id": None,
                     "wait_seconds": None, "deadline_at": None,
                     "remaining_seconds": None, "hard_wait": False,
+                    "hard_wait_reason": "", "trigger_code": "",
+                    "trigger_detail": "", "trigger_input_digest": "",
                     "requires_explicit_user": False, "paused": False,
                     "origin_required": True}
         instance_id = context.get("instance_id")
@@ -753,6 +755,12 @@ class AnalysisState(BaseModel):
             "deadline_at": context.get("deadline_at"),
             "remaining_seconds": remaining,
             "hard_wait": bool(context.get("hard_wait")),
+            "hard_wait_reason": str(context.get("hard_wait_reason") or ""),
+            "trigger_code": str(context.get("trigger_code") or ""),
+            "trigger_detail": str(context.get("trigger_detail") or ""),
+            "trigger_input_digest": str(
+                context.get("trigger_input_digest") or ""
+            ),
             "requires_explicit_user": bool(
                 context.get("requires_explicit_user")
             ),

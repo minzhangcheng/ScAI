@@ -217,8 +217,11 @@ def _plan_presentation_error(state, gate: str, body) -> str:
         )
         if error:
             return error
+    hard_wait = bool(
+        context.get("hard_wait") or context.get("requires_explicit_user")
+    )
     if origin == "client_countdown":
-        if context.get("hard_wait") or context.get("requires_explicit_user"):
+        if hard_wait:
             return "countdown_not_allowed_for_hard_wait"
         if getattr(body, "action", None) != "skip" or (
             str(getattr(body, "user_input", "") or "").strip()
@@ -231,6 +234,11 @@ def _plan_presentation_error(state, gate: str, body) -> str:
             seconds=CLOCK_SKEW_TOLERANCE_SECONDS
         ):
             return "countdown_before_deadline"
+    if hard_wait:
+        if getattr(body, "action", None) == "skip":
+            return "hard_wait_skip_not_allowed"
+        if not getattr(body, "hard_wait_confirmed", False):
+            return "hard_wait_confirmation_required"
     return ""
 
 

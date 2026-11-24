@@ -5,6 +5,7 @@ import uuid
 from ...services.gate_decisions import (
     bind_gate_mandate,
     ensure_gate_context,
+    effective_gate_mandate,
     effective_gate_mode,
     gate_context,
     gate_decision_id,
@@ -100,6 +101,51 @@ async def _report_direction_coverage_gaps(self, analysis_state) -> None:
         f"resolve are not addressed by the plan ({len(gaps)} total):\n{preview}",
         AgentType.PI,
     )
+
+def _legacy_plan_hard_wait(analysis_state, gate: str, plan) -> dict:
+    """Cohort or reserved-decision reasons a plan gate needs an explicit answer.
+
+    Sample-count conflicts are advisory here: they do not stop the legacy
+    countdown.  Declaration exclusions/regrouping that the captured mandate
+    does not authorize do, because approving them would widen the bench.
+    """
+    from ...services.cohort_design import (
+        evaluate_plan_cohort_trigger,
+        validate_declaration,
+    )
+    from ...services.plan_versions import cohort_declaration_for_plan
+
+    mandate = effective_gate_mandate(analysis_state, gate)
+    reserved = {
+        str(kind)
+        for kind in (getattr(mandate, "reserved_decisions", None) or [])
+    }
+    if gate in reserved:
+        return {
+            "code": "reserved_decision",
+            "detail": (
+                f"The captured mandate reserves {gate} for an explicit "
+                "user decision."
+            ),
+        }
+    if plan is None or str(getattr(analysis_state, "plan_format", "")) != "text":
+        return {}
+    try:
+        declaration = cohort_declaration_for_plan(analysis_state, plan)
+        if declaration is None:
+            declaration = validate_declaration(
+                analysis_state,
+                plan,
+                getattr(plan, "cohort_declaration_draft", None),
+            )
+        return evaluate_plan_cohort_trigger(
+            analysis_state, plan, declaration, mandate=mandate,
+        ) or {}
+    except Exception:
+        # An invalid declaration is reported by the approval transaction,
+        # not disguised as a hard wait at presentation time.
+        return {}
+
 
 def _record_plan_gate_decision(analysis_state, *, applied: bool, gate=None):
     """Record the consumed terminal review action for this gate instance.
@@ -494,12 +540,19 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         # Start the server-owned clock before the user can see the gate.  The
         # deadline is persisted, so a reload or a pause/resume never restarts
         # it and the client never decides how long the user may take.
-        wait_seconds = resolve_plan_review_wait(analysis_state)
+        hard_trigger = _legacy_plan_hard_wait(analysis_state, gate, plan)
+        hard_wait = bool(hard_trigger)
+        wait_seconds = (
+            -1 if hard_wait else resolve_plan_review_wait(analysis_state)
+        )
         presentation = publish_gate_presentation(
             analysis_state,
             gate,
             wait_seconds=wait_seconds,
             plan_id=str(getattr(plan, "id", "") or ""),
+            hard_wait=hard_wait,
+            hard_wait_reason=str(hard_trigger.get("code") or ""),
+            trigger=hard_trigger or None,
         )
         await self._send_message("plan_review", {
             "plan": plan.model_dump(mode="json"),
@@ -508,6 +561,10 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             "round": analysis_state.current_round,
             "stage": state.get("planning_stage", "full"),
             "wait_seconds": wait_seconds,
+            "hard_wait": hard_wait,
+            "hard_wait_reason": str(hard_trigger.get("code") or ""),
+            "requires_explicit_user": hard_wait,
+            "trigger_detail": str(hard_trigger.get("detail") or ""),
             "gate_instance_id": presentation.get("instance_id"),
             "presentation_revision": presentation.get("presentation_revision"),
             "plan_id": presentation.get("plan_id"),
@@ -573,6 +630,14 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
 
         action_type = action.get("action", "skip")
         user_input = action.get("user_input", "")
+
+        if action_type == "skip" and hard_wait:
+            # A hard wait cannot be answered by a countdown or by skipping the
+            # decision; the only exits are approve/modify/Stop & Summarize.
+            logger.warning(
+                f"[{self.session_id}] Ignoring skip while {gate} is a hard wait"
+            )
+            continue
 
         if action_type == "summarize" or gate_context(
             analysis_state, gate,

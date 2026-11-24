@@ -4,6 +4,8 @@ No I/O, no locks, no events.  Callers persist the state as usual.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -476,6 +478,7 @@ def publish_gate_presentation(
     plan_id: Optional[str] = None,
     hard_wait: bool = False,
     hard_wait_reason: str = "",
+    trigger: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Start one server-timed presentation of a gate.
 
@@ -507,6 +510,16 @@ def publish_gate_presentation(
     context["hard_wait"] = bool(hard_wait)
     context["hard_wait_reason"] = str(hard_wait_reason or "")
     context["requires_explicit_user"] = bool(hard_wait)
+    trigger_data = trigger or {}
+    context["trigger_code"] = str(trigger_data.get("code") or "")
+    context["trigger_detail"] = str(trigger_data.get("detail") or "")
+    context["trigger_input_digest"] = (
+        hashlib.sha256(
+            json.dumps(trigger_data, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:16]
+        if trigger_data
+        else ""
+    )
     context["origin_required"] = True
     context["paused_remaining_seconds"] = None
     context["presentation_resolved"] = False

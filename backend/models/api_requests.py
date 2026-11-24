@@ -220,6 +220,8 @@ class PlanReviewRequest(BaseModel):
     gate_instance_id: Optional[str] = None
     presentation_revision: Optional[int] = None
     plan_id: Optional[str] = None
+    # A hard wait requires the user to acknowledge the displayed trigger.
+    hard_wait_confirmed: bool = False
 
 
 class SpeciesInputRequest(BaseModel):

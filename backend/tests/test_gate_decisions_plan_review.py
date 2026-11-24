@@ -310,7 +310,12 @@ async def test_no_workflow_plan_route_records_user(monkeypatch):
 
     state = _state()
     state.status = TaskStatus.WAITING_PLAN_REVIEW
+    from backend.services.gate_decisions import publish_gate_presentation
+
     begin_gate_context(state, "plan_review", round_number=1, stage="stage1")
+    presentation = publish_gate_presentation(
+        state, "plan_review", wait_seconds=30,
+    )
     request = SimpleNamespace(state=SimpleNamespace(user_id="owner"))
 
     async def owner(*args, **kwargs):
@@ -321,7 +326,12 @@ async def test_no_workflow_plan_route_records_user(monkeypatch):
     monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
     response = await interaction.submit_plan_review(
-        "s", request, interaction.PlanReviewRequest(action="approve"),
+        "s", request, interaction.PlanReviewRequest(
+            action="approve",
+            origin="user",
+            gate_instance_id=presentation["instance_id"],
+            presentation_revision=presentation["presentation_revision"],
+        ),
     )
     assert response.success is True
     assert state.gate_decision_records[0].actor == "user"
