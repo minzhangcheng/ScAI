@@ -1,6 +1,6 @@
 """Server-owned gate presentation timing: one frozen deadline, pause-aware."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +17,7 @@ from backend.services.gate_decisions import (
 )
 from backend.workflow.gate_protocol import (
     pause_in_progress,
+    wait_for_escalation_or_pause,
     wait_for_gate_presentation_or_pause,
 )
 
@@ -189,3 +190,37 @@ async def test_signal_wins_while_paused():
     workflow._pause_event.set()
     gate_event.set()
     assert await asyncio.wait_for(waiter, timeout=2) == "signaled"
+
+
+@pytest.mark.asyncio
+async def test_expiry_during_pause_landing_returns_paused(monkeypatch):
+    """A deadline expiring while a Pause lands must not consume the gate."""
+    import backend.workflow.gate_protocol as gp
+
+    state = AnalysisState(
+        user_id="owner", current_round=1, status=TaskStatus.RUNNING,
+    )
+    begin_gate_context(
+        state, "annotation", round_number=1, stage="stage1",
+    )
+    row = SimpleNamespace(
+        status="open",
+        gate="annotation",
+        deadline_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+        paused_remaining_seconds=None,
+    )
+    workflow = SimpleNamespace(
+        _pause_event=asyncio.Event(),
+        _pause_transition_event=asyncio.Event(),
+    )
+
+    async def fake_wait(tasks, timeout=None, return_when=None):
+        # The Pause lands in the same tick as the expiry check.
+        state.status = TaskStatus.PAUSED
+        return set(), set()
+
+    monkeypatch.setattr(gp.asyncio, "wait", fake_wait)
+    outcome = await wait_for_escalation_or_pause(
+        workflow, asyncio.Event(), state, row,
+    )
+    assert outcome == "paused"

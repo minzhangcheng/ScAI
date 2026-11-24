@@ -494,6 +494,11 @@ async def wait_for_escalation_or_pause(
         if workflow._pause_transition_event.is_set():
             return "paused"
         if not done:
+            # The deadline may have expired in the same tick as a Pause that is
+            # still landing.  Never let the expiry path consume the row while a
+            # session Pause is in progress; the caller waits and re-arms.
+            if pause_in_progress(workflow, state):
+                return "paused"
             return "timeout"
         await asyncio.sleep(0)
     return "timeout"
