@@ -44,6 +44,9 @@ class EscalationRequest(BaseModel):
     result_summary: Optional[Dict[str, Any]] = None
     question_revision: int = 1
     soft_timeout_seconds: Optional[int] = None
+    timeout_source: Optional[Literal["soft", "round_wait"]] = None
+    timeout_seconds: Optional[int] = None
+    captured_round_wait_seconds: Optional[int] = None
     deadline_at: Optional[datetime] = None
     paused_remaining_seconds: Optional[float] = None
     created_at: datetime = Field(

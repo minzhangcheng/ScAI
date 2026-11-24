@@ -495,7 +495,7 @@ def _mandate_policy_block(mandate: Any) -> str:
         payload = payload[:5_997] + "..."
     return (
         "\n## Captured mandate policy\n"
-        "This is the full policy frozen when the batch was admitted. Apply its "
+        "This is the full policy captured when this review began. Apply its "
         "objective, constraints, red lines, reserved decisions and cohort "
         "authorization; do not follow a later policy edit.\n"
         f"{payload}\n"

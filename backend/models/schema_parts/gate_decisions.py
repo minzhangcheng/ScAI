@@ -1,5 +1,5 @@
 """Durable audit records for human/co-PI gate decisions."""
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -33,7 +33,9 @@ class GateDecisionRecord(BaseModel):
     mandate_version: Optional[int] = None
     snapshot_id: Optional[str] = None
     reversed_by: Optional[str] = None
-    created_at: datetime = Field(default_factory=datetime.now)
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
 
 
 class EscalationOption(BaseModel):
