@@ -183,6 +183,56 @@ async def _commit_review_state(self, state, transaction, message):
         raise
 
 
+async def publish_promoted_question(
+    self: Any,
+    state: Any,
+    promoted: Any,
+    transaction: Optional[StateTransaction] = None,
+) -> None:
+    """Durably commit one promoted question and expose it to the UI.
+
+    ``promote_next_queued_escalation`` can select a queued row owned by a
+    different gate node, so a promotion is not only a local batch-review
+    event.  Persist the open row together with its ready projection before the
+    question is published; a refused save rolls the promotion back instead of
+    leaving an in-memory question that the database never received.
+    """
+    from backend.services.escalations import acknowledge_host_questions
+
+    if transaction is None:
+        transaction = StateTransaction(state)
+    context = str(getattr(promoted, "context", "") or "")
+    if context == "batch_review":
+        pending = (state.pending_gate_context or {}).get(
+            batch_review_context_key(
+                str(getattr(promoted, "dispatch_id", "") or ""),
+                str(getattr(promoted, "review_id", "") or ""),
+            )
+        )
+        if isinstance(pending, dict):
+            pending["ready"] = True
+    subcontext = str(
+        (getattr(promoted, "result_summary", None) or {}).get("subcontext") or ""
+    )
+    if context == "gate" and subcontext in {
+        "run_budget", "integration_conclusion_readiness",
+    }:
+        acknowledge_host_questions(state)
+    elif context == "mid_batch":
+        # Only the currently pending mid-batch park can be promoted by the
+        # shared queue; mark its durable row ready before the commit, exactly
+        # like the mid-batch owner itself would.
+        from .mid_batch import republish_mid_batch_readiness
+
+        republish_mid_batch_readiness(state)
+    await _commit_review_state(
+        self, state, transaction, "The promoted question could not be saved",
+    )
+    send_sync = getattr(self, "_send_state_sync", None)
+    if callable(send_sync):
+        await send_sync(state, "gate_protocol_ready", persist=False)
+
+
 def append_batch_review(
     state: Any,
     *,
@@ -451,6 +501,12 @@ async def _wait_for_batch_answer(
                     await send_sync(
                         state, "gate_protocol_ready", persist=False,
                     )
+            elif promoted is not None:
+                # The shared queue promoted a row owned by a different gate
+                # node.  Persist and publish that question before waiting on.
+                await publish_promoted_question(
+                    self, state, promoted, transaction,
+                )
             pause_event = getattr(self, "_pause_event", None)
             if pause_event is not None and not pause_event.is_set():
                 await pause_event.wait()

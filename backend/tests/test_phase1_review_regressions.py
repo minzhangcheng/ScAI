@@ -567,6 +567,131 @@ async def test_resume_helper_does_not_signal_when_save_refuses(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_stop_summarize_rolls_back_withdrawn_questions_when_save_fails(
+    monkeypatch,
+):
+    from backend.models.schemas import RoundStopRecommendation
+    from backend.routes import lifecycle
+    from backend.routes.lifecycle_parts import run_resume
+    from backend.services.escalations import build_safe_escalation
+
+    run_resume.bind_facade(lifecycle)
+    state = _direction_state()
+    state.status = TaskStatus.WAITING_INPUT
+    state.round_wait_seconds = -1
+    state.round_loop.round_stop_recommendation = RoundStopRecommendation(
+        round_number=state.current_round, lineage_id="main",
+    )
+    row = build_safe_escalation(
+        state, "direction", reason="open-before-stop",
+        mandate=state.research_mandate,
+        context=gate_context(state, "direction"),
+    )
+    enqueue_escalation(state, row)
+    assert row.status == "open"
+    state.sandbox_state = {
+        "supplementary_requests_v1": {
+            "supp-x": {
+                "request_id": "supp-x", "status": "queued",
+                "request_text": "pending",
+            },
+        },
+    }
+    saved_states = []
+
+    async def save(session_id, saved_state, force=False):
+        saved_states.append(saved_state.model_dump(mode="json"))
+        return False
+
+    signal = AsyncMock()
+    bindings = SimpleNamespace(
+        require_session_ownership=AsyncMock(return_value=state),
+        workflows={state.id: SimpleNamespace(signal_continue=signal)},
+        _update_session_cache=AsyncMock(),
+        async_save_session=save,
+    )
+    monkeypatch.setattr(run_resume, "bindings", bindings)
+
+    async def resume_workflow(session_id, saved_state, signal_fn=None):
+        # Mirror the real forced-save contract (see shared._resume_workflow):
+        # the caller must not signal until the save has been accepted.
+        await bindings._update_session_cache(session_id, saved_state)
+        saved = await bindings.async_save_session(
+            session_id, saved_state, force=True,
+        )
+        if saved is False:
+            raise RuntimeError(
+                "Could not persist the resumed workflow; it was not signalled"
+            )
+        return None
+
+    monkeypatch.setattr(run_resume, "_resume_workflow", resume_workflow)
+    before = state.model_dump(mode="json")
+    with pytest.raises(RuntimeError, match="not signalled"):
+        await run_resume._stop_analysis_locked(
+            state.id, "owner", SimpleNamespace(action="summarize"),
+        )
+    signal.assert_not_awaited()
+    # The withdrawal must roll back with the rest of the Stop transaction:
+    # an in-memory withdrawn question whose cancellation never reached disk
+    # is exactly the split this owner must not leave behind.
+    assert row.status == "open"
+    assert row.resolution_phase != "consumed"
+    assert state.sandbox_state[
+        "supplementary_requests_v1"
+    ]["supp-x"]["status"] == "queued"
+    assert state.model_dump(mode="json") == before
+    assert saved_states, "the rolled-back state was never re-saved"
+    attempted = saved_states[-1]
+    assert next(
+        item for item in attempted["escalations"] if item["id"] == row.id
+    )["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_stop_summarize_running_does_not_cancel_when_save_fails(
+    monkeypatch,
+):
+    from backend.models.schemas import RoundStopRecommendation
+    from backend.routes import lifecycle
+    from backend.routes.lifecycle_parts import run_resume
+
+    run_resume.bind_facade(lifecycle)
+    state = _direction_state()
+    state.status = TaskStatus.RUNNING
+    state.round_loop.round_stop_recommendation = RoundStopRecommendation(
+        round_number=state.current_round, lineage_id="main",
+    )
+    task = MagicMock()
+    task.done.return_value = False
+    monkeypatch.setattr(run_resume, "_run_tasks", {state.id: task})
+    saved_states = []
+
+    async def save(session_id, saved_state, force=False):
+        saved_states.append(saved_state.model_dump(mode="json"))
+        return False
+
+    bindings = SimpleNamespace(
+        require_session_ownership=AsyncMock(return_value=state),
+        workflows={},
+        _update_session_cache=AsyncMock(),
+        async_save_session=save,
+    )
+    monkeypatch.setattr(run_resume, "bindings", bindings)
+    with pytest.raises(
+        RuntimeError, match="Could not persist the stopped analysis",
+    ):
+        await run_resume._stop_analysis_locked(
+            state.id, "owner", SimpleNamespace(action="summarize"),
+        )
+    task.cancel.assert_not_called()
+    assert state.status == TaskStatus.RUNNING
+    assert state.round_loop.user_summary_requested is False
+    assert state.round_loop.round_stop_recommendation.consumed is False
+    assert saved_states[-1]["status"] == "running"
+
+
+@pytest.mark.asyncio
 async def test_plan_pause_during_model_await_does_not_apply():
     from backend.models.schemas import AnalysisPlan, PlanStep
     from backend.workflow import SingleCellAnalysisWorkflow
