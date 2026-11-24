@@ -78,6 +78,17 @@ class _PlanAgent(PlanningMixin):
         return None
 
 
+class _GuidanceEnabledPlanAgent(_PlanAgent):
+    """Exercise the real guidance path with a provider that opts in."""
+
+    _method_decision_guidance_block = PlanningMixin._method_decision_guidance_block
+
+    def __init__(self):
+        self._provider = SimpleNamespace(
+            get_method_decision_guidance_enabled=lambda: True,
+        )
+
+
 @pytest.mark.asyncio
 async def test_text_generation_is_body_canonical_and_requires_declaration():
     agent = _PlanAgent()
@@ -399,6 +410,18 @@ def _design_state() -> AnalysisState:
     return state
 
 
+def _design_map(*, object_name: str, labels: list[str], verified: bool) -> DesignMap:
+    return DesignMap(
+        data_type="bulk RNA-seq",
+        object_name=object_name,
+        sample_key={"sample_id": "obs_names"},
+        sample_to_group={label: "Control" for label in labels},
+        verified=verified,
+        source="profiling",
+        evidence="obs column sample_id",
+    )
+
+
 def test_shared_plan_context_carries_host_facts_without_file_names_as_labels():
     agent = _PlanAgent()
     state = _design_state()
@@ -500,6 +523,124 @@ def test_shared_plan_context_follows_the_observed_modality():
     assert "scRNA-seq:" in single_block
     assert "Control=2" in single_block and "Treated=2" in single_block
     assert "bulk RNA-seq: " not in single_block
+
+
+def test_method_guidance_body_survives_its_own_prompt_budget():
+    from backend.services.method_decision_cards import guidance_for_query
+
+    agent = _GuidanceEnabledPlanAgent()
+    state = _design_state()
+    state.initial_instruction = "bulk RNA-seq differential expression treated control"
+    block = agent._plan_shared_context(
+        state, phase="exploration", planning_stage="full", pi_tasks=[], overview="",
+    )
+    guidance = guidance_for_query(
+        "bulk RNA-seq differential expression treated control\nexploration"
+    )
+    assert guidance
+    assert guidance[:120] in block
+    assert "Non-binding Method Decision Guidance" in block
+    assert "method decision guidance truncated" not in block
+    assert "method and evidence boundary truncated" not in block
+    assert "Explain any unresolved material" in block
+    assert "key_decision_points" not in block
+
+
+@pytest.mark.asyncio
+async def test_initial_prompt_renders_guidance_without_structured_contract():
+    agent = _GuidanceEnabledPlanAgent()
+    agent._call_text_plan_json = AsyncMock(return_value={
+        "body": "# Plan\n\nUse the observed bulk design and state the inferential limits.",
+        "cohort_declaration": {"scope": "full"},
+    })
+    state = _design_state()
+    state.initial_instruction = "bulk RNA-seq differential expression treated control"
+    await BioinformaticsAgent._generate_text_analysis_plan(
+        agent, state, pi_tasks=[], overview="",
+        phase="exploration", planning_stage="full",
+        previous_results=None, existing_plan=None,
+    )
+    prompt = agent._call_text_plan_json.await_args.args[0]
+    assert "Non-binding Method Decision Guidance" in prompt
+    assert "[decision card:" in prompt
+    assert "key_decision_points" not in prompt
+    assert "do not emit a step schema" in prompt.lower()
+
+
+def test_shared_plan_context_keeps_verified_maps_beyond_the_old_union_cut():
+    agent = _PlanAgent()
+    state = _design_state()
+    state.design_maps = [
+        _design_map(object_name=f"stale{i}", labels=[f"OLD_{i}"], verified=False)
+        for i in range(9)
+    ] + [_design_map(object_name="current", labels=["CUR_1", "CUR_2"], verified=True)]
+    block = agent._plan_shared_context(
+        state, phase="exploration", planning_stage="full", pi_tasks=[], overview="",
+    )
+    assert "Verified sample-to-group maps (exact case preserved):" in block
+    assert "'CUR_1' -> 'Control'" in block
+    assert "No verified sample-to-group map is recorded" not in block
+    assert "1 further unverified sample-to-group maps omitted" in block
+    assert "OLD_8" not in block
+
+
+def test_shared_plan_context_discloses_verified_map_omissions():
+    agent = _PlanAgent()
+    state = _design_state()
+    state.design_maps = [
+        _design_map(object_name=f"cur{i}", labels=[f"CUR_{i}"], verified=True)
+        for i in range(10)
+    ]
+    block = agent._plan_shared_context(
+        state, phase="exploration", planning_stage="full", pi_tasks=[], overview="",
+    )
+    assert "'CUR_7'" in block
+    assert "'CUR_8'" not in block
+    assert "2 further verified sample-to-group maps omitted" in block
+    assert "No verified sample-to-group map is recorded" not in block
+
+
+def test_shared_plan_context_discloses_truncated_foundation_steps_and_overview():
+    agent = _PlanAgent()
+    state = _design_state()
+    state.accepted_foundation_inventories[0].steps = [
+        AcceptedFoundationStep(
+            plan_step_id=i, title=f"STEP-{i}", method="scanpy",
+            evidence_execution_ids=[],
+        )
+        for i in range(1, 36)
+    ]
+    overview = "PLAN-OVERVIEW " + "o" * 5_000
+    block = agent._plan_shared_context(
+        state, phase="exploration", planning_stage="full", pi_tasks=[], overview=overview,
+    )
+    assert "5 further accepted foundation steps omitted" in block
+    assert "STEP-31" not in block
+    assert "PI overview truncated at 4000 characters" in block
+    assert "PLAN-OVERVIEW" in block
+    assert "[... plan input context truncated" not in block
+
+
+def test_shared_plan_context_distinguishes_declared_and_detected_counts():
+    agent = _PlanAgent()
+    state = _design_state()
+    state.detected_sample_counts[0].detected_count = 4
+    block = agent._plan_shared_context(
+        state, phase="exploration", planning_stage="full", pi_tasks=[], overview="",
+    )
+    assert "declared 3 sample(s)" in block
+    assert "detected by modality [bulk RNA-seq: 4]" in block
+    assert "CONFLICT: user declared 3; the detected counts above are authoritative" in block
+    assert "file counts, not sample counts" not in block
+
+
+def test_shared_plan_context_does_not_claim_unrecorded_objects():
+    agent = _PlanAgent()
+    block = agent._plan_shared_context(
+        _state(), phase="exploration", planning_stage="full", pi_tasks=[], overview="",
+    )
+    assert "No accepted foundation inventory is recorded" in block
+    assert "Do not claim that prior results or objects are currently loaded" in block
 
 
 @pytest.mark.asyncio
