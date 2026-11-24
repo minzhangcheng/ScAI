@@ -368,6 +368,12 @@
     ]
   ],
   [
+    "/api/session/{session_id}/gate-presentation/prepare",
+    [
+      "POST"
+    ]
+  ],
+  [
     "/api/session/{session_id}/generate-detailed-report",
     [
       "POST"
@@ -1003,3 +1009,4 @@
     ]
   ]
 ]
+

@@ -310,12 +310,13 @@ async def test_no_workflow_plan_route_records_user(monkeypatch):
 
     state = _state()
     state.status = TaskStatus.WAITING_PLAN_REVIEW
-    from backend.services.gate_decisions import publish_gate_presentation
+    from backend.services.gate_decisions import prepare_gate_presentation
 
     begin_gate_context(state, "plan_review", round_number=1, stage="stage1")
-    presentation = publish_gate_presentation(
+    presentation, created = prepare_gate_presentation(
         state, "plan_review", wait_seconds=30,
     )
+    assert created is True
     request = SimpleNamespace(state=SimpleNamespace(user_id="owner"))
 
     async def owner(*args, **kwargs):

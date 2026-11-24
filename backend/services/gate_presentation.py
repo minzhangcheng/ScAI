@@ -1,0 +1,96 @@
+"""Cold-side preparation of a stopped native gate presentation.
+
+The workflow owns publication while it is running.  After a restart the same
+presentation must be republished with a new identity before it can be answered;
+this service is the single owner of that decision and stays free of HTTP and
+persistence concerns so every gate can reuse it.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
+from backend.services.escalations import escalation_for_gate
+from backend.services.gate_decisions import (
+    effective_gate_mode,
+    ensure_gate_context,
+    gate_context,
+    prepare_gate_presentation,
+)
+
+
+def _open_nonlegacy_row(state: Any, gate: str):
+    context = gate_context(state, gate)
+    if not context or effective_gate_mode(state, gate) == "legacy":
+        return None
+    return escalation_for_gate(state, gate, context.get("instance_id"))
+
+
+def plan_gate_presentation_spec(
+    state: Any, gate: str,
+) -> Tuple[int, bool, str, Optional[Dict[str, Any]], str, Optional[int]]:
+    """Rebuild the wait facts a reloaded plan gate must keep."""
+    plan = getattr(state, "current_plan", None)
+    plan_id = str(getattr(plan, "id", "") or "")
+    row = _open_nonlegacy_row(state, gate)
+    if row is not None:
+        hard = bool(
+            getattr(row, "category", "") in ("hard", "authority")
+            or getattr(row, "hard_trigger", None)
+        )
+        reason = str(
+            getattr(row, "hard_trigger", "")
+            or getattr(row, "category", "")
+            or ""
+        )
+        trigger = {"code": reason, "detail": ""} if hard else None
+        return (
+            -1,
+            hard,
+            reason,
+            trigger,
+            plan_id or str(getattr(row, "plan_id", "") or ""),
+            row.question_revision,
+        )
+
+    # Imported lazily: the workflow package depends on the services package.
+    from backend.workflow.planning_parts.review import _legacy_plan_hard_wait
+    from backend.workflow.planning_parts.shared import resolve_plan_review_wait
+
+    trigger = _legacy_plan_hard_wait(state, gate, plan)
+    wait_seconds = -1 if trigger else resolve_plan_review_wait(state)
+    return (
+        wait_seconds,
+        bool(trigger),
+        str(trigger.get("code") or ""),
+        trigger or None,
+        plan_id,
+        None,
+    )
+
+
+def prepare_stopped_plan_gate(
+    state: Any, gate: str,
+) -> Tuple[Dict[str, Any], bool]:
+    """Publish (or return) the identity of a cold plan-gate presentation."""
+    plan = getattr(state, "current_plan", None)
+    if not gate_context(state, gate):
+        ensure_gate_context(
+            state,
+            gate,
+            round_number=getattr(state, "current_round", 0),
+            stage="",
+            plan_id=str(getattr(plan, "id", "") or ""),
+        )
+    (
+        wait_seconds, hard, reason, trigger, plan_id, question_revision,
+    ) = plan_gate_presentation_spec(state, gate)
+    return prepare_gate_presentation(
+        state,
+        gate,
+        wait_seconds=wait_seconds,
+        plan_id=plan_id,
+        hard_wait=hard,
+        hard_wait_reason=reason,
+        trigger=trigger,
+        question_revision=question_revision,
+    )

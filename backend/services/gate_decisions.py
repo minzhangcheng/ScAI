@@ -9,7 +9,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.constants import (
     GATE_ANNOTATION_CONFIRMATION,
@@ -531,6 +531,86 @@ def publish_gate_presentation(
         ).isoformat()
     _set_active_gate(state, gate, context)
     return context
+
+
+def presentation_prepared_key(
+    *,
+    gate: str,
+    plan_id: str = "",
+    round_number: int = 0,
+    stage: str = "",
+    wait_seconds: int = -1,
+    hard_wait: bool = False,
+    hard_wait_reason: str = "",
+    trigger: Optional[Dict[str, Any]] = None,
+    question_revision: Optional[int] = None,
+) -> str:
+    """Idempotency key for a cold-side presentation republish."""
+    payload = {
+        "gate": str(gate),
+        "plan_id": str(plan_id or ""),
+        "round": int(round_number or 0),
+        "stage": str(stage or ""),
+        "wait": int(wait_seconds),
+        "hard": bool(hard_wait),
+        "reason": str(hard_wait_reason or ""),
+        "trigger": trigger or {},
+        "question_revision": question_revision,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+
+
+def prepare_gate_presentation(
+    state: AnalysisState,
+    gate: GateKind,
+    *,
+    wait_seconds: int,
+    plan_id: Optional[str] = None,
+    hard_wait: bool = False,
+    hard_wait_reason: str = "",
+    trigger: Optional[Dict[str, Any]] = None,
+    question_revision: Optional[int] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """Return (context, created) for an idempotent cold presentation.
+
+    A live workflow publishes its own presentation; this is only for a session
+    that was stopped at the gate and reloaded.  Repeating the call with the
+    same material returns the existing revision instead of restarting a clock.
+    """
+    context = gate_context(state, gate) or {}
+    key = presentation_prepared_key(
+        gate=gate,
+        plan_id=str(plan_id or context.get("plan_id") or ""),
+        round_number=int(context.get("round_number") or 0),
+        stage=str(context.get("stage") or ""),
+        wait_seconds=wait_seconds,
+        hard_wait=hard_wait,
+        hard_wait_reason=hard_wait_reason,
+        trigger=trigger,
+        question_revision=question_revision,
+    )
+    if (
+        context.get("presentation_prepared_key") == key
+        and context.get("presentation_revision")
+        and not context.get("presentation_resolved")
+    ):
+        remaining = gate_presentation_remaining(state, gate)
+        if remaining is None or remaining > 0:
+            return context, False
+    published = publish_gate_presentation(
+        state,
+        gate,
+        wait_seconds=wait_seconds,
+        plan_id=plan_id,
+        hard_wait=hard_wait,
+        hard_wait_reason=hard_wait_reason,
+        trigger=trigger,
+    )
+    published["presentation_prepared_key"] = key
+    published["presentation_prepared"] = True
+    return published, True
 
 
 def gate_presentation_error(

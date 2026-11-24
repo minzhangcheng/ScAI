@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.13` — Republishes cold gate presentations idempotently after a
+  reconnect.
+
 - `0.65.12` — Holds cohort and reserved decisions as hard waits at the plan
   gate.
 
