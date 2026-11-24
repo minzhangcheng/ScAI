@@ -155,6 +155,32 @@ async def test_batch_review_close_writes_auditable_action(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_new_review_captures_round_wait_at_review_start(monkeypatch):
+    state = _text_state()
+    state.round_wait_seconds = 45
+    record = _dispatch(state)
+    state.code_history = [CodeExecution(
+        id="e1", code="qc", execution_status="succeeded",
+        evidence_schema_version=2, plan_id="plan-1",
+        dispatch_id=record.dispatch_id, round_number=1,
+    )]
+    handler = SimpleNamespace(pi_agent=_PI("close_review"), session_id="s")
+
+    async def persist(owner, st):
+        return True
+
+    monkeypatch.setattr(text_plan_batch, "persist_review_state", persist)
+    await text_plan_batch._run_text_plan_batch_review(
+        handler, state,
+        {"findings": [], "finding_records": [], "figures": []},
+        "stage1", graph_state={},
+    )
+    pending = state.round_loop.pending_execution_review
+    assert pending is not None
+    assert pending.round_wait_seconds == 45
+
+
+@pytest.mark.asyncio
 async def test_batch_review_request_changes_routes_to_discussion(monkeypatch):
     state = _text_state()
     _dispatch(state)
@@ -381,6 +407,85 @@ async def test_soft_judgement_timer_applies_only_its_recommended_action(monkeypa
     row.category = "hard"
     row.deadline_at = utcnow() - timedelta(seconds=1)
     assert text_plan_batch._timer_batch_action(state, pending, row) is None
+
+
+@pytest.mark.asyncio
+async def test_batch_questions_freeze_round_wait_at_review_start(monkeypatch):
+    from backend.models.schema_parts.round_loop import PendingBatchReview
+    from backend.models.schemas import (
+        EscalationOption, EscalationQuestion, ResearchMandate,
+    )
+
+    state = _text_state()
+    state.round_wait_seconds = 45
+    pending = PendingBatchReview(
+        batch_id="batch-1", dispatch_id="dispatch-1",
+        round_number=1, budget_scope="r1:stage1", plan_id="plan-1",
+        review_id="review-1",
+        mandate_snapshot=ResearchMandate(
+            autonomy="legacy", soft_escalation_timeout_seconds=-1,
+        ),
+        mandate_captured=True,
+    )
+    state.round_loop.pending_execution_review = pending
+    published = []
+
+    async def persist(owner, st):
+        return True
+
+    async def owner_ok(owner, st, pend):
+        return None
+
+    async def answer_now(owner, st, row, pend=None):
+        published.append(row)
+        row.status = "answered"
+        row.answered_by = "user"
+        row.answer = {
+            "control_action": "close_review",
+            "continuation": "stage2_planning",
+            "reasoning": "ok",
+        }
+
+    monkeypatch.setattr(text_plan_batch, "persist_review_state", persist)
+    monkeypatch.setattr(text_plan_batch, "_check_review_owner", owner_ok)
+    monkeypatch.setattr(text_plan_batch, "_wait_for_batch_answer", answer_now)
+
+    def question():
+        return EscalationQuestion(
+            text="Review the batch",
+            options=[EscalationOption(
+                label="Close",
+                action={
+                    "control_action": "close_review",
+                    "continuation": "stage2_planning",
+                },
+            )],
+            recommended=0,
+            why_asking="legacy batch review",
+            impact_if_wrong="wrong wait",
+        )
+
+    async def publish():
+        return await text_plan_batch.ask_batch_review_question(
+            SimpleNamespace(), state, pending, question=question(),
+            mandate=pending.mandate_snapshot,
+            proposed_category="judgement",
+        )
+
+    # An older review row without the captured field migrates once.
+    await publish()
+    assert pending.round_wait_seconds == 45
+    assert published[0].timeout_source == "round_wait"
+    assert published[0].timeout_seconds == 45
+    assert published[0].soft_timeout_seconds == 45
+
+    # A mid-review round-wait edit must not move this review's inherited wait.
+    state.round_wait_seconds = 0
+    await publish()
+    assert published[1].timeout_source == "round_wait"
+    assert published[1].timeout_seconds == 45
+    assert published[1].captured_round_wait_seconds == 45
+    assert published[1].soft_timeout_seconds == 45
 
 
 def test_timer_never_grants_budget_extension():
