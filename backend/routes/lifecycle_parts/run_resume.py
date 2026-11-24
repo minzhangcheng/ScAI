@@ -1046,63 +1046,85 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
             return APIResponse(success=True, message="Analysis is already paused")
         return APIResponse(success=True, message=f"Analysis is {state.status.value}")
 
-    withdraw_escalations(state, reason="stop")
-
     # Handle GENERATING_REPORT state
     if state.status == TaskStatus.GENERATING_REPORT:
         if req.action == "immediate":
-            state.status = TaskStatus.PAUSED
-            await bindings._update_session_cache(session_id, state)
-            await bindings.async_save_session(session_id, state)
-            task = _run_tasks.get(session_id)
-            if task and not task.done():
-                task.cancel()
-            return APIResponse(success=True, message="Report generation cancelled")
-        else:  # summarize
-            return APIResponse(success=True, message="Report generation already in progress")
+            return await _terminate_analysis(
+                session_id, state,
+                message="Report generation cancelled", notify=False,
+            )
+        return APIResponse(success=True, message="Report generation already in progress")
 
     if req.action == "immediate":
-        state.status = TaskStatus.PAUSED
+        return await _terminate_analysis(
+            session_id, state,
+            message="Analysis terminated", notify=True,
+        )
+
+    transaction = StateTransaction(state)
+    withdraw_escalations(state, reason="stop")
+    try:
+        return await _summarize_stop(session_id, state)
+    except BaseException:
+        transaction.rollback()
         await bindings._update_session_cache(session_id, state)
-        await bindings.async_save_session(session_id, state)
-        task = _run_tasks.get(session_id)
-        if task and not task.done():
-            task.cancel()
-        # Notify via WebSocket
-        await send_analysis_json(session_id, {
-                    "type": "status",
-                    "agent": None,
-                    "content": "Analysis terminated. State saved.",
-                    "timestamp": datetime.now().isoformat()
-        })
-        return APIResponse(success=True, message="Analysis terminated")
-
-    elif req.action == "summarize":
-        transaction = StateTransaction(state)
         try:
-            return await _summarize_stop(session_id, state, transaction)
+            await bindings.async_save_session(
+                session_id, state, force=True,
+            )
         except BaseException:
-            transaction.rollback()
-            await bindings._update_session_cache(session_id, state)
-            try:
-                await bindings.async_save_session(
-                    session_id, state, force=True,
-                )
-            except BaseException:
-                logger.warning(
-                    "[%s] Could not persist the rolled-back stop request",
-                    session_id, exc_info=True,
-                )
-            raise
+            logger.warning(
+                "[%s] Could not persist the rolled-back stop request",
+                session_id, exc_info=True,
+            )
+        raise
 
 
-async def _summarize_stop(session_id, state, transaction):
+async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
+    """Pause and cancel one running analysis as a single durable owner action.
+
+    The withdrawal of open/queued questions is part of the same transaction:
+    a refused save rolls the state (and the questions) back instead of leaving
+    a cancellation that the database never received.
+    """
+    transaction = StateTransaction(state)
+    withdraw_escalations(state, reason="stop")
+    state.status = TaskStatus.PAUSED
+    try:
+        await bindings._update_session_cache(session_id, state)
+        saved = await bindings.async_save_session(
+            session_id, state, force=True,
+        )
+        if saved is False:
+            raise RuntimeError(
+                "Could not persist the stopped analysis; the task was not cancelled"
+            )
+    except BaseException:
+        transaction.rollback()
+        await bindings._update_session_cache(session_id, state)
+        raise
+    task = _run_tasks.get(session_id)
+    if task and not task.done():
+        task.cancel()
+    if notify:
+        await send_analysis_json(session_id, {
+            "type": "status",
+            "agent": None,
+            "content": "Analysis terminated. State saved.",
+            "timestamp": datetime.now().isoformat()
+        })
+    return APIResponse(success=True, message=message)
+
+
+async def _summarize_stop(session_id, state):
     """Apply Stop & Summarize as one owner transaction.
 
     Every mutation below is committed by the forced save inside
     ``_resume_workflow`` before its signal is sent (or by the explicit save in
     the mid-agent branch).  The caller rolls the whole block back if any save
-    is refused or raises, so no unsaved cancellation can be signalled.
+    is refused or raises, so no unsaved cancellation can be signalled.  The
+    caller owns the transaction and withdraws the open questions before
+    calling this helper.
     """
     from backend.services.execution_cycles import record_user_summary_request
 
@@ -1205,7 +1227,13 @@ async def _summarize_stop(session_id, state, transaction):
         # RUNNING - mid-agent execution: cancel task, start report generation
         state.status = TaskStatus.GENERATING_REPORT
         await bindings._update_session_cache(session_id, state)
-        await bindings.async_save_session(session_id, state)
+        saved = await bindings.async_save_session(
+            session_id, state, force=True,
+        )
+        if saved is False:
+            raise RuntimeError(
+                "Could not persist the stopped analysis; the task was not cancelled"
+            )
         task = _run_tasks.get(session_id)
         if task and not task.done():
             task.cancel()

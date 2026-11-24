@@ -401,6 +401,78 @@ def test_queued_timer_starts_only_when_the_row_opens():
 
 
 @pytest.mark.asyncio
+async def test_cross_owner_promotion_is_saved_and_published():
+    from datetime import timedelta
+
+    from backend.services.escalations import (
+        batch_review_context_key, utcnow,
+    )
+    from backend.workflow.agent_nodes.text_plan_batch import (
+        _wait_for_batch_answer,
+    )
+
+    state = _state(status=TaskStatus.WAITING_INPUT)
+    plan_row = EscalationRequest(
+        id="plan-row", context="gate", gate="plan_review",
+        gate_instance_id="g1", question=_question("plan"),
+        status="queued", soft_timeout_seconds=30,
+    )
+    plan_row.created_at = utcnow() - timedelta(seconds=60)
+    batch_row = EscalationRequest(
+        id="batch-row", context="batch_review", dispatch_id="d1",
+        review_id="r1", question=_question("batch"), status="queued",
+    )
+    state.escalations = [plan_row, batch_row]
+    key = batch_review_context_key("d1", "r1")
+    state.pending_gate_context = {
+        "plan_review": {
+            "instance_id": "g1", "terminal_recorded": False,
+            "stop_recorded": False,
+        },
+        key: {
+            "ready": False, "terminal_recorded": False,
+            "stop_recorded": False,
+        },
+    }
+    saved = []
+
+    async def state_callback(saved_state, force=False):
+        saved.append(saved_state.model_dump(mode="json"))
+        return None
+
+    class Harness:
+        _pause_event = asyncio.Event()
+        _send_state_sync = AsyncMock()
+
+    harness = Harness()
+    harness.state_callback = state_callback
+    harness._pause_event.set()
+    try:
+        await asyncio.wait_for(
+            _wait_for_batch_answer(harness, state, batch_row, None),
+            timeout=0.2,
+        )
+    except asyncio.TimeoutError:
+        pass
+    # The batch owner keeps waiting on its own queued row, but the shared queue
+    # promoted a different owner's question: that promotion must be durable and
+    # published before it is exposed, not left as in-memory-only state.
+    assert plan_row.status == "open"
+    assert plan_row.deadline_at is not None
+    assert batch_row.status == "queued"
+    assert saved, "the promoted question was never persisted"
+    persisted = next(
+        item for item in saved[-1]["escalations"] if item["id"] == "plan-row"
+    )
+    assert persisted["status"] == "open"
+    harness._send_state_sync.assert_awaited()
+    change_types = [
+        call.args[1] for call in harness._send_state_sync.await_args_list
+    ]
+    assert "gate_protocol_ready" in change_types
+
+
+@pytest.mark.asyncio
 async def test_run_budget_answer_persists_structured_limitations(monkeypatch):
     from backend.routes import interaction
     from backend.services.run_budget import budget_policy_digest

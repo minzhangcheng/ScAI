@@ -81,6 +81,16 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                         await _publish_ready_question()
                         published = True
                         continue
+                    if promoted is not None:
+                        # The shared queue promoted another owner's row; save
+                        # and publish it instead of leaving an unsaved open
+                        # question behind.
+                        from .text_plan_batch import publish_promoted_question
+
+                        await publish_promoted_question(
+                            self, analysis_state, promoted,
+                        )
+                        continue
                     await asyncio.sleep(0.05)
                     continue
                 if not published:
