@@ -145,7 +145,9 @@ async def test_countdown_at_deadline_reaches_the_workflow(monkeypatch):
     )
 
     assert response.success is True
-    workflow.signal_plan_review.assert_called_once_with("skip", "")
+    workflow.signal_plan_review.assert_called_once_with(
+        "skip", "", origin="client_countdown",
+    )
     received.assert_awaited_once_with("session-1", state, "plan_review_received")
 
 
@@ -378,3 +380,215 @@ async def test_cold_revision_gate_answers_the_revision_context(monkeypatch):
         record for record in state.gate_decision_records
         if record.gate == "plan_review"
     ]
+
+
+def _review_gate_stub(*, fail_forced_save: bool = False):
+    """Minimal legacy plan-review host that records save/message ordering."""
+    import asyncio
+
+    from backend.workflow.planning import PlanningMixin
+
+    class _Stub(PlanningMixin):
+        def __init__(self):
+            self.session_id = "session-1"
+            self._plan_review_event = asyncio.Event()
+            self._plan_review_action = None
+            self.events = []
+            self.fail_forced_save = fail_forced_save
+
+        async def _send_message(self, msg_type, content, agent=None):
+            self.events.append(("message", msg_type))
+
+        async def _send_state_sync(self, analysis_state, change_type, **kwargs):
+            self.events.append((
+                "save", change_type, bool(kwargs.get("raise_on_save_error")),
+            ))
+            if kwargs.get("raise_on_save_error") and self.fail_forced_save:
+                raise RuntimeError("disk full")
+
+        def _set_status(self, analysis_state, status):
+            analysis_state.status = status
+
+        def _build_plan_dialogue_html(self, history):
+            return "<html></html>"
+
+        async def _approve_plan(
+            self, state, plan, analysis_state, action, **kwargs,
+        ):
+            plan.status = "approved" if action == "approved" else "skipped"
+            state["plan_approved"] = action == "approved"
+
+        def signal_plan_review(self, action, user_input=None):
+            self._plan_review_action = {
+                "action": action, "user_input": user_input,
+            }
+            self._plan_review_event.set()
+
+    return _Stub()
+
+
+def _review_gate_state():
+    from backend.models.schemas import AnalysisPlan, ResearchMandate
+
+    plan = AnalysisPlan(
+        id="plan-1",
+        phase="exploration",
+        body="Do the thing.",
+        cohort_declaration_draft={"scope": "full"},
+    )
+    state = AnalysisState(
+        user_id="user-1",
+        status=TaskStatus.RUNNING,
+        plan_format="text",
+        current_round=1,
+        round_wait_seconds=30,
+        auto_approve_plans=False,
+        research_mandate=ResearchMandate(autonomy="legacy"),
+        current_plan=plan,
+    )
+    return {"analysis_state": state, "planning_stage": "stage1"}, state
+
+
+@pytest.mark.asyncio
+async def test_plan_review_is_persisted_before_the_message_is_sent():
+    import asyncio
+
+    stub = _review_gate_stub()
+    workflow_state, analysis_state = _review_gate_state()
+    task = asyncio.create_task(stub._user_review_gate(workflow_state))
+    await asyncio.sleep(0.05)
+
+    assert not task.done(), "the gate must wait for the user"
+    assert stub.events == [
+        ("save", "plan_review", True),
+        ("message", "plan_review"),
+    ]
+    assert analysis_state.status == TaskStatus.WAITING_PLAN_REVIEW
+
+    stub.signal_plan_review("skip")
+    await asyncio.wait_for(task, 1)
+
+
+@pytest.mark.asyncio
+async def test_failed_forced_save_never_announces_the_presentation():
+    import asyncio
+
+    from backend.services.gate_decisions import gate_context
+
+    stub = _review_gate_stub(fail_forced_save=True)
+    workflow_state, analysis_state = _review_gate_state()
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        await asyncio.wait_for(stub._user_review_gate(workflow_state), 1)
+
+    assert [event for event in stub.events if event[0] == "message"] == []
+    assert analysis_state.status == TaskStatus.RUNNING
+    context = gate_context(analysis_state, "plan_review")
+    assert "presentation_revision" not in context
+
+
+def _plan_state_with_plan() -> AnalysisState:
+    from backend.models.schemas import AnalysisPlan
+
+    state = AnalysisState(
+        user_id="user-1",
+        status=TaskStatus.WAITING_PLAN_REVIEW,
+        plan_format="text",
+        current_round=0,
+        current_plan=AnalysisPlan(
+            id="plan-1",
+            phase="exploration",
+            body="Do the thing.",
+            cohort_declaration_draft={"scope": "full"},
+            stage="stage1",
+        ),
+    )
+    begin_gate_context(
+        state, "plan_review", round_number=0, stage="stage1",
+        plan_id="plan-1",
+    )
+    return state
+
+
+def _patch_cold_submit(monkeypatch, state) -> None:
+    async def fake_owner(session_id, user_id):
+        return state
+
+    monkeypatch.setattr(interaction, "require_session_ownership", fake_owner)
+    monkeypatch.setattr(interaction, "workflows", {})
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_countdown_at_deadline_records_the_plan_skip_as_timer(monkeypatch):
+    """The frozen countdown is the server timer answering, not the user."""
+    from backend.services.gate_decisions import gate_context
+
+    state = _plan_state_with_plan()
+    context = publish_gate_presentation(state, "plan_review", wait_seconds=0)
+    _patch_cold_submit(monkeypatch, state)
+
+    response = await interaction.submit_plan_review(
+        "session-1",
+        _request(),
+        PlanReviewRequest(
+            action="skip", origin="client_countdown",
+            gate_instance_id=context["instance_id"],
+            presentation_revision=context["presentation_revision"],
+        ),
+    )
+
+    assert response.success is True
+    record = state.gate_decision_records[-1]
+    assert record.actor == "timer"
+    assert record.action == {"action": "skip"}
+    plan_context = gate_context(state, "plan_review")
+    assert record.id == plan_context["decision_ids"]["timer"]
+
+
+@pytest.mark.asyncio
+async def test_user_skip_records_the_plan_decision_as_user(monkeypatch):
+    from backend.services.gate_decisions import gate_context
+
+    state = _plan_state_with_plan()
+    context = publish_gate_presentation(state, "plan_review", wait_seconds=0)
+    _patch_cold_submit(monkeypatch, state)
+
+    response = await interaction.submit_plan_review(
+        "session-1",
+        _request(),
+        PlanReviewRequest(
+            action="skip", origin="user",
+            gate_instance_id=context["instance_id"],
+            presentation_revision=context["presentation_revision"],
+        ),
+    )
+
+    assert response.success is True
+    record = state.gate_decision_records[-1]
+    assert record.actor == "user"
+    plan_context = gate_context(state, "plan_review")
+    assert record.id == plan_context["decision_ids"]["terminal"]
+
+
+@pytest.mark.asyncio
+async def test_countdown_before_deadline_records_no_plan_decision(monkeypatch):
+    state = _plan_state_with_plan()
+    context = publish_gate_presentation(state, "plan_review", wait_seconds=60)
+    _patch_cold_submit(monkeypatch, state)
+
+    with pytest.raises(Exception) as caught:
+        await interaction.submit_plan_review(
+            "session-1",
+            _request(),
+            PlanReviewRequest(
+                action="skip", origin="client_countdown",
+                gate_instance_id=context["instance_id"],
+                presentation_revision=context["presentation_revision"],
+            ),
+        )
+
+    assert caught.value.status_code == 409
+    assert caught.value.detail == "countdown_before_deadline"
+    assert state.gate_decision_records == []

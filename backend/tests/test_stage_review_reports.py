@@ -139,7 +139,13 @@ async def test_annotation_gate_publishes_frozen_versions_before_both_decisions(t
             published.append(content["report_html_url"])
 
     wf._send_message = send
-    monkeypatch.setattr(annotation, "wait_with_skip_time", AsyncMock(side_effect=[True, False]))
+    # The legacy annotation wait now reads the published gate clock. First
+    # settle as a signalled user answer (which drains the supplementary queue
+    # and republishes the review), then time out so the timer auto-accepts.
+    monkeypatch.setattr(
+        callback, "wait_for_gate_presentation_or_pause",
+        AsyncMock(side_effect=["signaled", "timeout"]),
+    )
     callback.bind_facade(annotation)
     monkeypatch.setattr(callback, "_capture_annotation_snapshot", AsyncMock())
     await callback.review_and_confirm_annotations(wf, {

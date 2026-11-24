@@ -25,7 +25,10 @@ from backend.services.escalations import (
     escalation_for_gate,
     open_escalation,
     promote_next_queued_escalation,
+    recommended_timer_action,
     record_resolution,
+    timer_action_for_gate,
+    utcnow,
 )
 from backend.services.gate_actions import (
     GateActionError,
@@ -113,6 +116,10 @@ _WAIT_STATUS_BY_GATE = {
 
 def _user_decision_id(state, gate: str, context: dict, action: dict | None = None) -> str | None:
     if action is not None and action.get("action") == "supplementary":
+        # A supplementary request is nonterminal, so no decision id exists
+        # before apply_gate_action records the decision together with the
+        # request/charge.  Returning None avoids fabricating one; callers that
+        # already hold a durable id pass it separately.
         return None
     if gate in {"plan_review", "plan_revision"}:
         return gate_decision_id(state, gate, "terminal")
@@ -247,6 +254,155 @@ def _plan_presentation_error(state, gate: str, body, *, live: bool = True) -> st
         and not context.get("presentation_prepared")
     ):
         return "presentation_not_prepared"
+    return ""
+
+
+_NATIVE_GATE_KINDS = frozenset(
+    {"annotation", "direction", "integration", "round_acceptance"}
+)
+_PLAN_GATE_KINDS = frozenset({"plan_review", "plan_revision"})
+
+
+def _native_gate_answer_error(
+    state,
+    row,
+    *,
+    option_index=None,
+    action=None,
+    origin=None,
+    expected_gate_instance_id=None,
+    presentation_revision=None,
+    hard_wait_confirmed=False,
+) -> str:
+    """Why a native four-gate escalation answer cannot be applied, if any.
+
+    Nonlegacy four-gate questions are published through their escalation row
+    rather than a plan-style presentation, so the row carries the identity and
+    the server timer for this display.  Every answer must name who is
+    answering and which displayed instance it addresses.  A browser countdown
+    may only reproduce the gate's own default timeout action, only after the
+    frozen deadline, and it is recorded as the timer rather than a human
+    confirmation; a hard wait additionally requires an explicit user
+    acknowledgement.
+    """
+    gate = row.gate
+    if gate not in _NATIVE_GATE_KINDS:
+        return ""
+    if origin not in ("user", "client_countdown"):
+        return "missing_presentation_origin"
+    context = gate_context(state, gate) or {}
+    instance_id = str(row.gate_instance_id or context.get("instance_id") or "")
+    if (
+        not expected_gate_instance_id
+        or str(expected_gate_instance_id) != instance_id
+    ):
+        return "stale_gate_instance"
+    current_revision = context.get("presentation_revision")
+    if current_revision is not None and (
+        presentation_revision is None
+        or int(presentation_revision) != int(current_revision)
+    ):
+        # The row was answered against an outdated display of the gate.
+        return "stale_presentation"
+    if not isinstance(action, dict) and option_index is not None:
+        options = getattr(row.question, "options", None) or []
+        if 0 <= int(option_index) < len(options):
+            action = dict(options[int(option_index)].action or {})
+    hard = bool(
+        row.category in ("hard", "authority")
+        or row.hard_trigger
+        or context.get("hard_wait")
+        or context.get("requires_explicit_user")
+    )
+    if origin == "client_countdown":
+        if hard:
+            return "countdown_not_allowed_for_hard_wait"
+        if not isinstance(action, dict):
+            return "countdown_not_in_progress"
+        recommended = recommended_timer_action(row, gate)
+        if recommended is None:
+            return "countdown_not_in_progress"
+        normalized = timer_action_for_gate(gate, action)
+        if json.dumps(normalized, sort_keys=True, default=str) != json.dumps(
+            recommended, sort_keys=True, default=str
+        ):
+            return "countdown_only_allows_timeout_action"
+        deadline = row.deadline_at
+        if deadline is None:
+            return "countdown_not_in_progress"
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        if utcnow() < deadline - timedelta(
+            seconds=CLOCK_SKEW_TOLERANCE_SECONDS
+        ):
+            return "countdown_before_deadline"
+        return ""
+    if hard and not hard_wait_confirmed:
+        return "hard_wait_confirmation_required"
+    return ""
+
+
+def _native_gate_identity_error(
+    state, row, *, origin, expected_gate_instance_id,
+    presentation_revision=None,
+) -> str:
+    """Identity-only check for native-gate free-text and subcontext answers.
+
+    Free text and the special subcontext flows keep their own action
+    semantics, but a row that belongs to a native gate with a live
+    presentation still has to prove it answers the presentation the user saw.
+    Rows outside the native gates, or without a gate presentation, keep the
+    legacy behaviour.
+    """
+    gate = str(getattr(row, "gate", "") or "")
+    if gate not in _NATIVE_GATE_KINDS:
+        return ""
+    context = gate_context(state, gate)
+    if not context:
+        return ""
+    if origin not in ("user", "client_countdown"):
+        return "missing_presentation_origin"
+    expected = str(expected_gate_instance_id or "")
+    current = str(row.gate_instance_id or context.get("instance_id") or "")
+    if not expected or expected != current:
+        return "stale_gate_instance"
+    current_revision = context.get("presentation_revision")
+    if current_revision is not None and (
+        presentation_revision is None
+        or int(presentation_revision) != int(current_revision)
+    ):
+        return "stale_presentation"
+    if origin == "client_countdown":
+        # Free text and subcontext answers are never the gate's default
+        # timeout action, so a browser countdown must not submit them.
+        return "countdown_not_in_progress"
+    return ""
+
+
+def _native_gate_hard_wait_error(state, gate, *, hard_wait_confirmed) -> str:
+    """Why a native-gate answer must first acknowledge a hard wait.
+
+    The presented hard-wait protocol (``hard_wait`` /
+    ``requires_explicit_user``) and the durable row's own hard category are
+    both authoritative: a legacy four-gate presentation has no row, while a
+    nonlegacy row may carry the hard trigger even when the protocol map was
+    reset.  Skip-like timer actions never reach this check because they are
+    rejected earlier as countdowns.
+    """
+    if gate not in _NATIVE_GATE_KINDS:
+        return ""
+    row = escalation_for_gate(state, gate)
+    context = gate_context(state, gate) or {}
+    hard = bool(
+        context.get("hard_wait")
+        or context.get("requires_explicit_user")
+        or (
+            row is not None
+            and (row.category in ("hard", "authority") or row.hard_trigger)
+        )
+    )
+    if hard and hard_wait_confirmed is not True:
+        return "hard_wait_confirmation_required"
     return ""
 
 
@@ -888,6 +1044,7 @@ async def _answer_escalation_locked(
     clear_queue=False,
     human_history_entry: dict | None = None,
     human_notification: dict | None = None,
+    origin: str | None = None,
 ):
     _ensure_writable(state)
     if option_index is not None and (action is not None or text is not None):
@@ -902,6 +1059,10 @@ async def _answer_escalation_locked(
         raise HTTPException(422, "an answer is required")
     if action is not None:
         action = _sanitize_gate_action(state, row.gate, action)
+        if origin == "client_countdown" and row.gate in _NATIVE_GATE_KINDS:
+            # The countdown reproduces the gate's default timeout action even
+            # when the displayed options spell it differently (annotation).
+            action = timer_action_for_gate(row.gate, action)
         workflow = None
         async with _state_lock:
             workflow = workflows.get(session_id)
@@ -938,6 +1099,7 @@ async def _answer_escalation_locked(
                 session_id, state, row, action,
                 coordinator={"workflow": workflow},
                 digest_override=intent_digest,
+                origin=origin,
             )
             if not already_answered and retained_review_id:
                 from backend.services.independent_review import (
@@ -1209,6 +1371,7 @@ async def _apply_structured_answer(
     coordinator,
     text: str = "",
     digest_override: str | None = None,
+    origin: str | None = None,
 ) -> dict:
     gate = row.gate
     if gate not in _WAIT_STATUS_BY_GATE:
@@ -1261,8 +1424,16 @@ async def _apply_structured_answer(
     )
 
     workflow = coordinator.get("workflow")
+    # A browser countdown may only reproduce the gate's default timeout
+    # action; it is the server timer answering, never a human confirmation.
+    # Plan gates use the same timer-owned path when the countdown fires.
+    native_timer = (
+        origin == "client_countdown"
+        and (gate in _NATIVE_GATE_KINDS or gate in _PLAN_GATE_KINDS)
+    )
+    actor = "timer" if native_timer else "user"
     try:
-        validate_gate_action(state, gate, action, actor="user")
+        validate_gate_action(state, gate, action, actor=actor)
     except GateActionError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -1351,7 +1522,14 @@ async def _apply_structured_answer(
         except PlanPreparationError as exc:
             raise HTTPException(422, str(exc)) from exc
 
-    decision_id = _user_decision_id(state, gate, context, action)
+    decision_id = (
+        gate_decision_id(
+            state, gate,
+            "terminal" if gate == "round_acceptance" else "timer",
+        )
+        if native_timer
+        else _user_decision_id(state, gate, context, action)
+    )
     if (
         gate in {"plan_review", "plan_revision"}
         and action.get("action") != "modify"
@@ -1369,7 +1547,7 @@ async def _apply_structured_answer(
             complete_text_plan_approval(
                 state,
                 state.current_plan,
-                actor="user",
+                actor=actor,
                 decision_id=decision_id,
                 mandate=mandate,
                 planning_stage=str(
@@ -1387,14 +1565,30 @@ async def _apply_structured_answer(
         except PlanPreparationError as exc:
             raise HTTPException(422, str(exc)) from exc
 
-    result = apply_gate_action(
-        state, gate, action,
-        actor="user", decision_id=decision_id,
-        escalation=row,
-        effective_context=context,
-    )
+    from backend.services.supplementary_budget import SupplementaryBudgetError
+
+    try:
+        result = apply_gate_action(
+            state, gate, action,
+            actor=actor, decision_id=decision_id,
+            escalation=row,
+            effective_context=context,
+        )
+    except SupplementaryBudgetError as exc:
+        # A stale wall-clock/over-budget answer is rejected at the shared budget
+        # boundary; surface the original-gate code instead of a 500. The caller
+        # rolls the state transaction back, so the decision stays at the gate.
+        raise HTTPException(
+            409,
+            {
+                "code": exc.code,
+                "message": str(exc),
+                "gate": gate,
+                "return_to_gate": True,
+            },
+        ) from exc
     row.status = "answered"
-    row.answered_by = "user"
+    row.answered_by = actor
     row.answer = dict(action)
     row.answer_digest = digest
     row.answered_at = datetime.now(timezone.utc)
@@ -1405,6 +1599,7 @@ async def _apply_structured_answer(
         "status": "answered",
         "gate": gate,
         "decision_id": row.decision_id,
+        "answered_by": actor,
         "applied": result.applied,
         "nonterminal": result.nonterminal,
         "action": result.action,
@@ -1451,6 +1646,13 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
     async with sess_lock:
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         _ensure_writable(state)
+
+        hard_error = _native_gate_hard_wait_error(
+            state, "round_acceptance",
+            hard_wait_confirmed=getattr(body, "hard_wait_confirmed", None),
+        )
+        if hard_error:
+            raise HTTPException(409, hard_error)
 
         if effective_gate_mode(state, "round_acceptance") != "legacy":
             row = _nonlegacy_open_row(state, "round_acceptance")
@@ -1511,8 +1713,7 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
         if (
             state.status == TaskStatus.WAITING_INPUT
             and round_context
-            and round_context.get("presentation_revision") is not None
-            and not round_context.get("presentation_resolved")
+            and not round_context.get("terminal_recorded")
         ):
             from backend.services.gate_presentation import presentation_error
 
@@ -1526,6 +1727,17 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
             )
             if code:
                 raise HTTPException(409, code)
+            if getattr(body, "origin", None) == "client_countdown":
+                # The round timeout action is recorded by the workflow through
+                # ``_record_round_continue``; a browser countdown must not
+                # smuggle a human message into that decision.
+                raise HTTPException(409, "countdown_not_allowed")
+        # A terminal/absent round context is deliberately left alone: on the
+        # round gate the published presentation is cleared once the decision is
+        # recorded, and the same WAITING_INPUT status is used by the
+        # snapshot/runtime-persistence failure gate whose only recovery path is
+        # this endpoint's ``signal_continue``. Only an active presentation may
+        # demand identity; the bypass is kept so fail-closed recovery works.
 
         state.pending_human_input = body.message
         state.pending_uploaded_files = [f.model_dump() for f in body.uploaded_files]
@@ -1590,6 +1802,45 @@ async def get_human_input_status(session_id: str, request: Request):
     }
 
 
+async def _republish_stopped_presentation(
+    session_id: str, state, gate: str, code: str,
+) -> bool:
+    """Re-publish an old cold presentation once so the client can refresh.
+
+    Plan §4.4(5): a presentation that predates the identity protocol must be
+    re-published before it can be answered.  Only a missing idle presentation is
+    republished, and only when no running workflow owns the live presentation.
+    The answer itself is never consumed here — the request is still rejected as
+    a 409 so the client retries against the new identity — which keeps the
+    publish-then-consume rule of the submit path intact and avoids creating a
+    second owner for the gate.
+    """
+    if code != "missing_presentation":
+        return False
+    if not gate_context(state, gate):
+        return False
+    async with _state_lock:
+        if workflows.get(session_id) is not None:
+            return False
+    from backend.services.gate_presentation import prepare_stopped_gate
+
+    before = copy.deepcopy(state.pending_gate_context)
+    try:
+        _, created = prepare_stopped_gate(state, gate)
+    except Exception:
+        state.pending_gate_context = before
+        logger.exception(
+            "[%s] Could not republish the stopped %s presentation",
+            session_id, gate,
+        )
+        return False
+    if not created:
+        return False
+    await _update_session_cache(session_id, state)
+    await async_save_session(session_id, state, force=True)
+    return True
+
+
 @router.post("/{session_id}/confirm-annotations")
 async def confirm_annotations(session_id: str, request: Request, body: AnnotationConfirmation):
     """User confirms or modifies cell type annotations during exploration phase"""
@@ -1612,10 +1863,32 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
             gate_instance_id=body.gate_instance_id,
             presentation_revision=body.presentation_revision,
         )
-        if not code and body.origin == "client_countdown":
-            code = "countdown_not_allowed"
         if code:
+            republished = await _republish_stopped_presentation(
+                session_id, state, "annotation", code,
+            )
+            if republished:
+                raise HTTPException(409, "presentation_republished")
             raise HTTPException(409, code)
+
+        countdown = body.origin == "client_countdown"
+        if countdown and any(
+            str(ua.get("user_override") or "").strip()
+            for ua in body.annotations
+        ):
+            # A countdown may only reproduce the gate's default timeout action;
+            # it can never carry human overrides (plan §4.4.3).
+            raise HTTPException(409, "countdown_not_allowed")
+        if countdown and _nonlegacy_open_row(state, "annotation") is not None:
+            # A nonlegacy row is answered through its own escalation entry; the
+            # browser countdown is not an owner of that decision.
+            raise HTTPException(409, "countdown_not_allowed")
+        hard_error = _native_gate_hard_wait_error(
+            state, "annotation",
+            hard_wait_confirmed=body.hard_wait_confirmed,
+        )
+        if hard_error:
+            raise HTTPException(409, hard_error)
 
         nonlegacy_row = _nonlegacy_open_row(state, "annotation")
         if nonlegacy_row is not None:
@@ -1634,29 +1907,43 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
             raise HTTPException(409, "no open annotation escalation")
 
         if state.annotation_state:
-            prepared_overrides = []
-            for ua in body.annotations:
-                cluster_id = ua.get("cluster_id", "")
-                entry = {"cluster_id": cluster_id}
-                matched = any(
-                    ca.cluster_id == cluster_id
-                    for ca in state.annotation_state.cluster_annotations
-                )
-                # The old route only read/sanitized an override after matching
-                # the raw cluster id; unmatched entries were ignored untouched.
-                if matched and ua.get("user_override"):
-                    override = ua["user_override"].strip()
-                    entry["user_override"] = _UNSAFE_PATTERN.sub('', override)[:200]
-                prepared_overrides.append(entry)
             copy_restored_gate_snapshot(state, "annotation")
-            apply_gate_action(
-                state,
-                "annotation",
-                {"action": "confirm", "overrides": prepared_overrides},
-                actor="user",
-                decision_id=gate_decision_id(state, "annotation", "user"),
-                effective_context=gate_context(state, "annotation"),
-            )
+            if countdown:
+                # The default timeout behavior of the annotation gate accepts
+                # the PI labels; it is a timer decision, never a user confirm
+                # (plan §4.5.2, A09).
+                apply_gate_action(
+                    state,
+                    "annotation",
+                    {"action": "accept_pi_labels"},
+                    actor="timer",
+                    decision_id=gate_decision_id(state, "annotation", "timer"),
+                    effective_context=gate_context(state, "annotation"),
+                )
+            else:
+                prepared_overrides = []
+                for ua in body.annotations:
+                    cluster_id = ua.get("cluster_id", "")
+                    entry = {"cluster_id": cluster_id}
+                    matched = any(
+                        ca.cluster_id == cluster_id
+                        for ca in state.annotation_state.cluster_annotations
+                    )
+                    # The old route only read/sanitized an override after
+                    # matching the raw cluster id; unmatched entries were
+                    # ignored untouched.
+                    if matched and ua.get("user_override"):
+                        override = ua["user_override"].strip()
+                        entry["user_override"] = _UNSAFE_PATTERN.sub('', override)[:200]
+                    prepared_overrides.append(entry)
+                apply_gate_action(
+                    state,
+                    "annotation",
+                    {"action": "confirm", "overrides": prepared_overrides},
+                    actor="user",
+                    decision_id=gate_decision_id(state, "annotation", "user"),
+                    effective_context=gate_context(state, "annotation"),
+                )
 
         async with _state_lock:
             workflow = workflows.get(session_id)
@@ -1858,6 +2145,19 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
     )
     if code:
         raise HTTPException(409, code)
+    if getattr(body, "origin", None) == "client_countdown":
+        # The timer allowlist of the direction/integration gates only carries
+        # explicit selections, and the gate's default timeout behavior (let PI
+        # decide / continue) is produced by the workflow, not by this route.
+        # A browser countdown may not submit a selection on the user's behalf.
+        raise HTTPException(409, "countdown_not_allowed")
+    hard_error = _native_gate_hard_wait_error(
+        state,
+        "integration" if integration_gate else "direction",
+        hard_wait_confirmed=body.hard_wait_confirmed,
+    )
+    if hard_error:
+        raise HTTPException(409, hard_error)
     if integration_gate and (body.direction and not body.directions):
         # Single direction string not allowed at integration gate;
         # use directions list, let_pi_decide, or /finalize-from-integration.
@@ -2027,6 +2327,17 @@ async def finalize_from_integration(
         )
         if code:
             raise HTTPException(409, code)
+        if getattr(body, "origin", None) == "client_countdown":
+            # Finalize is an explicit user decision; the integration gate's
+            # default timeout behavior is produced by the workflow, never by a
+            # browser countdown.
+            raise HTTPException(409, "countdown_not_allowed")
+        hard_error = _native_gate_hard_wait_error(
+            state, "integration",
+            hard_wait_confirmed=body.hard_wait_confirmed,
+        )
+        if hard_error:
+            raise HTTPException(409, hard_error)
         if effective_gate_mode(state, "integration") != "legacy":
             row = _nonlegacy_open_row(state, "integration")
             if row is None:
@@ -2196,6 +2507,10 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
 
         action = body.action
         user_input = _UNSAFE_PATTERN.sub('', body.user_input) if body.user_input else ""
+        # A browser countdown only reproduces the frozen default action; the
+        # resulting decision belongs to the server timer, not to the user.
+        countdown = body.origin == "client_countdown"
+        actor = "timer" if countdown else "user"
 
         if state.status != TaskStatus.WAITING_PLAN_REVIEW:
             raise HTTPException(
@@ -2222,6 +2537,7 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                 action_payload["user_input"] = user_input
             return await _answer_escalation_locked(
                 session_id, state, row, action=action_payload,
+                origin=body.origin,
             )
 
         async with _state_lock:
@@ -2252,7 +2568,7 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         ),
                     )
                 decision_id = gate_decision_id(
-                    state, plan_gate, "terminal",
+                    state, plan_gate, "timer" if countdown else "terminal",
                 )
                 if (
                     action in ("approve", "skip")
@@ -2274,7 +2590,7 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         complete_text_plan_approval(
                             state,
                             state.current_plan,
-                            actor="user",
+                            actor=actor,
                             decision_id=decision_id,
                             mandate=mandate,
                             planning_stage=str(
@@ -2302,7 +2618,7 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                     state,
                     plan_gate,
                     {"action": action},
-                    actor="user",
+                    actor=actor,
                     decision_id=decision_id,
                     effective_context=gate_context(state, plan_gate),
                 )
@@ -2311,7 +2627,12 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                 return APIResponse(success=True, message="Plan review recorded, restarting")
             raise HTTPException(status_code=404, detail="Session not found")
 
-        accepted = workflow.signal_plan_review(action, user_input)
+        if countdown:
+            accepted = workflow.signal_plan_review(
+                action, user_input, origin="client_countdown",
+            )
+        else:
+            accepted = workflow.signal_plan_review(action, user_input)
         if accepted is False:
             raise HTTPException(
                 status_code=409,
@@ -2376,7 +2697,25 @@ async def answer_escalation(
                 != str(body.expected_gate_instance_id)
             ):
                 raise HTTPException(409, "the decision changed before answering")
-            if (row.result_summary or {}).get("subcontext") == "integration_readiness":
+            subcontext = (row.result_summary or {}).get("subcontext")
+            special_branch = (
+                subcontext in {
+                    "integration_readiness",
+                    "integration_conclusion_readiness",
+                    "run_budget",
+                }
+                or row.context in {"mid_batch", "batch_review"}
+            )
+            if special_branch:
+                identity_error = _native_gate_identity_error(
+                    state, row,
+                    origin=body.origin,
+                    expected_gate_instance_id=body.expected_gate_instance_id,
+                    presentation_revision=body.presentation_revision,
+                )
+                if identity_error:
+                    raise HTTPException(409, identity_error)
+            if subcontext == "integration_readiness":
                 return await _answer_integration_readiness_locked(
                     session_id, state, row,
                     option_index=body.option_index, action=body.action,
@@ -2404,11 +2743,23 @@ async def answer_escalation(
                     session_id, state, row,
                     option_index=body.option_index, action=body.action,
                 )
+            answer_error = _native_gate_answer_error(
+                state,
+                row,
+                option_index=body.option_index,
+                action=body.action,
+                origin=body.origin,
+                expected_gate_instance_id=body.expected_gate_instance_id,
+                presentation_revision=body.presentation_revision,
+                hard_wait_confirmed=body.hard_wait_confirmed,
+            )
+            if answer_error:
+                raise HTTPException(409, answer_error)
             return await _answer_escalation_locked(
                 session_id, state, row,
                 option_index=body.option_index, action=body.action,
+                origin=body.origin,
             )
-
     text = " ".join(str(body.text or "").split())
     if not text:
         raise HTTPException(422, "text answer is empty")
@@ -2429,6 +2780,15 @@ async def answer_escalation(
             != str(body.expected_gate_instance_id)
         ):
             raise HTTPException(409, "the decision changed before answering")
+        if row.status != "answered":
+            identity_error = _native_gate_identity_error(
+                state, row,
+                origin=body.origin,
+                expected_gate_instance_id=body.expected_gate_instance_id,
+                presentation_revision=body.presentation_revision,
+            )
+            if identity_error:
+                raise HTTPException(409, identity_error)
         if row.status == "answered":
             if row.last_free_text_digest == text_digest:
                 return APIResponse(
@@ -2987,6 +3347,7 @@ async def answer_escalation(
         return await _answer_escalation_locked(
             session_id, state, row,
             action=action,
+            origin=body.origin,
             answer_extra={
                 "text": text,
                 "interpreted_by": "co_pi",

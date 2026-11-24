@@ -179,6 +179,8 @@ class HumanInputRequest(BaseModel):
     origin: Optional[Literal["user", "client_countdown"]] = None
     gate_instance_id: Optional[str] = None
     presentation_revision: Optional[int] = None
+    # A hard wait requires the user to acknowledge the displayed trigger.
+    hard_wait_confirmed: Optional[bool] = None
 
 
 class AnnotationConfirmation(BaseModel):
@@ -188,6 +190,8 @@ class AnnotationConfirmation(BaseModel):
     origin: Optional[Literal["user", "client_countdown"]] = None
     gate_instance_id: Optional[str] = None
     presentation_revision: Optional[int] = None
+    # A hard wait requires the user to acknowledge the displayed trigger.
+    hard_wait_confirmed: Optional[bool] = None
 
 
 class SupplementaryAnalysisRequest(BaseModel):
@@ -207,6 +211,8 @@ class DirectionChoice(BaseModel):
     origin: Optional[Literal["user", "client_countdown"]] = None
     gate_instance_id: Optional[str] = None
     presentation_revision: Optional[int] = None
+    # A hard wait requires the user to acknowledge the displayed trigger.
+    hard_wait_confirmed: Optional[bool] = None
 
 
 class IntegrationFinalizeRequest(BaseModel):
@@ -214,6 +220,8 @@ class IntegrationFinalizeRequest(BaseModel):
     origin: Optional[Literal["user", "client_countdown"]] = None
     gate_instance_id: Optional[str] = None
     presentation_revision: Optional[int] = None
+    # A hard wait requires the user to acknowledge the displayed trigger.
+    hard_wait_confirmed: Optional[bool] = None
 
 
 class LlmFailureActionRequest(BaseModel):
@@ -282,3 +290,13 @@ class EscalationAnswerRequest(BaseModel):
     # answer route rejects a row that changed in between.
     expected_question_revision: Optional[int] = None
     expected_gate_instance_id: Optional[str] = None
+    # Revision of the gate presentation the answer was composed against; the
+    # answer route rejects an outdated one instead of guessing.
+    presentation_revision: Optional[int] = None
+    # Native four-gate answers must state who is answering: a browser
+    # countdown may only reproduce the gate's own default timeout action once
+    # the frozen deadline has passed, and it is recorded as the timer rather
+    # than a human confirmation.
+    origin: Optional[Literal["user", "client_countdown"]] = None
+    # A hard wait requires the user to acknowledge the displayed trigger.
+    hard_wait_confirmed: bool = False

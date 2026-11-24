@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.34` — Enforces presentation identity, hard-wait confirmation, and
+  plan-gate persistence.
+
 - `0.65.33` — Rechecks the wall clock at start and keeps recovery scope and
   charge identity.
 

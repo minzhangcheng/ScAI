@@ -414,16 +414,20 @@ def signal_annotation_confirmed(self):
     """Signal that user has confirmed cell type annotations"""
     self._annotation_event.set()
 
-def signal_plan_review(self, action: str, user_input: Optional[str] = None) -> bool:
+def signal_plan_review(self, action: str, user_input: Optional[str] = None, origin: Optional[str] = None) -> bool:
     """Signal that user has reviewed the plan.
 
     Args:
         action: "approve", "skip", or "modify"
         user_input: User's modification text (only for "modify")
+        origin: "client_countdown" when the frozen timer fired the default
+            action; the decision is then owned by the server timer.
     """
     if self._plan_review_event.is_set() or self._plan_review_action is not None:
         return False
-    self._plan_review_action = {"action": action, "user_input": user_input}
+    self._plan_review_action = {
+        "action": action, "user_input": user_input, "origin": origin,
+    }
     self._plan_review_event.set()
     return True
 

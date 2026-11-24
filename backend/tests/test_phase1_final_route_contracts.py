@@ -215,7 +215,11 @@ async def test_cold_interpret_route_cleans_provider_and_client(monkeypatch):
     response = await interaction.answer_escalation(
         "s", row.id,
         SimpleNamespace(state=SimpleNamespace(user_id="owner")),
-        EscalationAnswerRequest(text="continue"),
+        EscalationAnswerRequest(
+            text="continue",
+            origin="user",
+            expected_gate_instance_id=row.gate_instance_id,
+        ),
     )
     assert response.success is True
     provider.cleanup.assert_awaited_once()

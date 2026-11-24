@@ -7,10 +7,12 @@ persistence concerns so every gate can reuse it.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from backend.services.escalations import escalation_for_gate
 from backend.services.gate_decisions import (
+    CLOCK_SKEW_TOLERANCE_SECONDS,
     effective_gate_mode,
     gate_presentation_deadline,
     gate_presentation_remaining,
@@ -18,35 +20,6 @@ from backend.services.gate_decisions import (
     gate_context,
     prepare_gate_presentation,
 )
-
-
-def presentation_error(
-    state: Any,
-    gate: str,
-    *,
-    origin: Optional[str],
-    gate_instance_id: Optional[str],
-    presentation_revision: Optional[int],
-) -> str:
-    """Return a 409 code when an answer lacks the current presentation identity."""
-    if not origin:
-        return "missing_presentation_origin"
-    context = gate_context(state, gate)
-    if not context or context.get("presentation_revision") is None:
-        return "missing_presentation"
-    if gate_instance_id and str(context.get("instance_id") or "") != str(
-        gate_instance_id
-    ):
-        return "stale_gate_instance"
-    if presentation_revision is None:
-        return "missing_presentation_revision"
-    if int(context.get("presentation_revision") or 0) != int(
-        presentation_revision
-    ):
-        return "stale_presentation_revision"
-    if context.get("presentation_resolved"):
-        return "stale_presentation_revision"
-    return ""
 
 
 def _open_nonlegacy_row(state: Any, gate: str):
@@ -190,13 +163,21 @@ def presentation_error(
     gate_instance_id: Optional[str],
     presentation_revision: Optional[int],
 ) -> str:
-    """Why an answer does not match the current published presentation."""
+    """Why an answer does not match the current published presentation.
+
+    Every native presentation answer must carry the origin, the current gate
+    instance id and the presentation revision; a request without the instance
+    id is not "compatible with an old client" and must refresh (plan §4.4.6).
+    A ``client_countdown`` answer is only accepted once the frozen
+    ``deadline_at`` has been reached and never on a hard wait: exactly one
+    timer owns the timeout, and the browser only mirrors it.
+    """
     if origin not in ("user", "client_countdown"):
         return "missing_presentation_origin"
     context = gate_context(state, gate)
     if not context or context.get("presentation_revision") is None:
         return "missing_presentation"
-    if gate_instance_id and str(
+    if not gate_instance_id or str(
         context.get("instance_id") or ""
     ) != str(gate_instance_id):
         return "stale_gate_instance"
@@ -208,4 +189,14 @@ def presentation_error(
         return "stale_presentation_revision"
     if context.get("presentation_resolved"):
         return "stale_presentation_revision"
+    if origin == "client_countdown":
+        if context.get("hard_wait") or context.get("requires_explicit_user"):
+            return "countdown_not_allowed_for_hard_wait"
+        deadline = gate_presentation_deadline(state, gate)
+        if deadline is None:
+            return "countdown_not_in_progress"
+        if datetime.now(timezone.utc) < deadline - timedelta(
+            seconds=CLOCK_SKEW_TOLERANCE_SECONDS
+        ):
+            return "countdown_before_deadline"
     return ""

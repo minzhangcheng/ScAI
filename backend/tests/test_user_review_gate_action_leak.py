@@ -30,7 +30,7 @@ def _make_stub():
         async def _send_message(self, msg_type, content, agent=None):
             self._sent.append((msg_type, content))
 
-        async def _send_state_sync(self, state, change_type):
+        async def _send_state_sync(self, state, change_type, **kwargs):
             self._syncs.append((state.status, change_type))
 
         def _set_status(self, state, status):
