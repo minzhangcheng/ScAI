@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.20` — Gives the annotation gate server-owned identity and timing.
+
 - `0.65.19` — Keeps an expiring gate behind a landing pause until the pause
   settles.
 

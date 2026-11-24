@@ -19,6 +19,7 @@ from backend.services.gate_decisions import (
     begin_gate_context,
     gate_context,
     gate_decision_id,
+    publish_gate_presentation,
     record_gate_decision,
 )
 
@@ -41,6 +42,18 @@ def _state():
     )
     begin_gate_context(state, "annotation", round_number=1, stage="exploration")
     return state
+
+
+def _identity(state):
+    context = gate_context(state, "annotation")
+    if context.get("presentation_revision") is None:
+        publish_gate_presentation(state, "annotation", wait_seconds=-1)
+        context = gate_context(state, "annotation")
+    return {
+        "origin": "user",
+        "gate_instance_id": context.get("instance_id"),
+        "presentation_revision": context.get("presentation_revision"),
+    }
 
 
 @pytest.mark.asyncio
@@ -71,7 +84,7 @@ async def test_route_confirm_records_user_and_keeps_fields(monkeypatch):
             {"cluster_id": "0", "user_override": "T cell"},
             {"cluster_id": "1", "user_override": "$$$"},
             {"cluster_id": "2"},
-        ]),
+        ], **_identity(state)),
     )
     assert response.success is True
     record = state.gate_decision_records[0]
@@ -112,7 +125,7 @@ async def test_route_ignores_unmatched_nonstring_override(monkeypatch):
         AnnotationConfirmation(annotations=[
             {"cluster_id": "missing", "user_override": {"not": "a string"}},
             {"cluster_id": 0, "user_override": "numeric zero"},
-        ]),
+        ], **_identity(state)),
     )
     assert response.success is True
     assert state.gate_decision_records[0].action == {"overrides": []}
@@ -290,7 +303,8 @@ async def test_no_wait_timer_after_early_route_records_distinct_actions(
 
     async def capture(*args, **kwargs):
         await interaction.confirm_annotations(
-            "s", request, AnnotationConfirmation(annotations=[]),
+            "s", request,
+            AnnotationConfirmation(annotations=[], **_identity(state)),
         )
         return "snap-l2"
 
@@ -341,7 +355,8 @@ async def test_route_confirmation_during_capture_attaches_snapshot(monkeypatch):
 
     async def capture(*args, **kwargs):
         await interaction.confirm_annotations(
-            "s", request, AnnotationConfirmation(annotations=[]),
+            "s", request,
+            AnnotationConfirmation(annotations=[], **_identity(state)),
         )
         return "snap-during-capture"
 

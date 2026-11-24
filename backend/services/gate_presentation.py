@@ -12,10 +12,41 @@ from typing import Any, Dict, Optional, Tuple
 from backend.services.escalations import escalation_for_gate
 from backend.services.gate_decisions import (
     effective_gate_mode,
+    gate_presentation_deadline,
+    gate_presentation_remaining,
     ensure_gate_context,
     gate_context,
     prepare_gate_presentation,
 )
+
+
+def presentation_error(
+    state: Any,
+    gate: str,
+    *,
+    origin: Optional[str],
+    gate_instance_id: Optional[str],
+    presentation_revision: Optional[int],
+) -> str:
+    """Return a 409 code when an answer lacks the current presentation identity."""
+    if not origin:
+        return "missing_presentation_origin"
+    context = gate_context(state, gate)
+    if not context or context.get("presentation_revision") is None:
+        return "missing_presentation"
+    if gate_instance_id and str(context.get("instance_id") or "") != str(
+        gate_instance_id
+    ):
+        return "stale_gate_instance"
+    if presentation_revision is None:
+        return "missing_presentation_revision"
+    if int(context.get("presentation_revision") or 0) != int(
+        presentation_revision
+    ):
+        return "stale_presentation_revision"
+    if context.get("presentation_resolved"):
+        return "stale_presentation_revision"
+    return ""
 
 
 def _open_nonlegacy_row(state: Any, gate: str):

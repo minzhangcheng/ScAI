@@ -26,8 +26,9 @@ from ...services.escalations import (
 )
 from ..gate_protocol import (
     call_gate_model, decision_gate_context, escalation_for_decision,
-    predecision_trigger, publish_gate_question, republish_gate_question, send_decision_notice,
-    wait_for_escalation_or_pause,
+    predecision_trigger, publish_gate_identity, publish_gate_question,
+    republish_gate_question, send_decision_notice,
+    wait_for_escalation_or_pause, wait_for_gate_presentation_or_pause,
 )
 from ...models.schemas import GateDecision
 
@@ -1089,6 +1090,15 @@ async def review_and_confirm_annotations(
                         "annotation_confirmation", payload, AgentType.LITERATURE,
                     )
                 elif mode == "legacy":
+                    identity = publish_gate_identity(
+                        state, "annotation",
+                        wait_seconds=int(state.round_wait_seconds),
+                    )
+                    payload = {
+                        **payload,
+                        **identity,
+                        "gate_protocol": state.public_gate_protocol(),
+                    }
                     await self._send_message(
                         "annotation_confirmation", payload, AgentType.LITERATURE,
                     )
@@ -1113,17 +1123,18 @@ async def review_and_confirm_annotations(
                         f"annotation:{annotation_wait_owner}",
                     )
                     try:
-                        signaled = await wait_with_skip_time(
-                            self._annotation_event,
-                            state.round_wait_seconds,
-                            self.session_id,
-                            "annotation_confirmation",
+                        outcome = await wait_for_gate_presentation_or_pause(
+                            self, self._annotation_event, state, "annotation",
                         )
                     finally:
                         budget_resume(
                             state, "native_gate",
                             f"annotation:{annotation_wait_owner}",
                         )
+                    if outcome == "paused":
+                        await self._pause_event.wait()
+                        continue
+                    signaled = outcome == "signaled"
                 else:
                     from ...services.run_budget import (
                         park as budget_park, resume as budget_resume,

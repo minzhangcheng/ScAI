@@ -182,6 +182,9 @@ class AnnotationConfirmation(BaseModel):
     """Request body for confirming cluster annotations"""
     annotations: List[Dict[str, Any]] = Field(default_factory=list)
     # Each item: {"cluster_id": str, "user_override": Optional[str], "user_confirmed": bool}
+    origin: Optional[Literal["user", "client_countdown"]] = None
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
 
 
 class SupplementaryAnalysisRequest(BaseModel):
