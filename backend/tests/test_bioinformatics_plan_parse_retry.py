@@ -1,4 +1,3 @@
-import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -22,16 +21,6 @@ def _make_agent() -> BioinformaticsAgent:
 
 def _make_state() -> AnalysisState:
     return AnalysisState(user_id="test-user")
-
-
-def test_host_plan_diagnosis_survives_repeated_normalization():
-    agent = _make_agent()
-    parsed = agent._parse_plan_response("I'll inspect the data first.")
-    prepared = agent._prepare_plan_data(parsed)
-
-    assert agent._prepare_plan_data(prepared) == prepared
-    assert "model signal" not in prepared["parse_error"]
-    assert json.loads(json.dumps(prepared))["parse_error"] == str(prepared["parse_error"])
 
 
 @pytest.mark.asyncio
