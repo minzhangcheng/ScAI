@@ -143,6 +143,21 @@ async def test_user_skip_records_user_actor():
 
 
 @pytest.mark.asyncio
+async def test_countdown_origin_skip_records_timer_actor():
+    """A browser countdown that fires the frozen skip is the server timer."""
+    state = _state()
+    wf = _workflow()
+    state_dict = {"analysis_state": state, "planning_stage": "stage1"}
+    task = asyncio.create_task(wf._user_review_gate(state_dict))
+    await asyncio.sleep(0)
+    wf.signal_plan_review("skip", origin="client_countdown")
+    await asyncio.wait_for(task, 2)
+    record = state.gate_decision_records[0]
+    assert record.actor == "timer"
+    assert record.action == {"action": "skip"}
+
+
+@pytest.mark.asyncio
 async def test_stop_record_survives_approval_validation_failure(monkeypatch):
     from backend.services.plan_approval import PlanPreparationError
 

@@ -173,6 +173,11 @@ async def test_real_callback_timeout_records_timer(monkeypatch):
     from backend.agents.bioinformatics import annotation_preview
 
     state = _state()
+    # The legacy annotation wait now reads the published deadline
+    # (``wait_for_gate_presentation_or_pause``); an immediately expired
+    # presentation exercises the timeout path instead of parking for the
+    # default 300 s round wait.
+    state.round_wait_seconds = 0
     wf = annotation.AnnotationMixin()
     wf.session_id = state.id
     wf.pi_agent = SimpleNamespace(
@@ -197,9 +202,6 @@ async def test_real_callback_timeout_records_timer(monkeypatch):
     wf._send_message = AsyncMock()
     wf._send_state_sync = AsyncMock()
     wf._set_status = lambda st, status: setattr(st, "status", status)
-    monkeypatch.setattr(
-        annotation, "wait_with_skip_time", AsyncMock(return_value=False),
-    )
     monkeypatch.setattr(stage_reviews, "build_stage_review", AsyncMock(return_value=None))
     monkeypatch.setattr(
         annotation_preview, "render_candidate_annotation_preview",

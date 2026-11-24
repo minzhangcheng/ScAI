@@ -479,6 +479,7 @@ def publish_gate_presentation(
     hard_wait: bool = False,
     hard_wait_reason: str = "",
     trigger: Optional[Dict[str, Any]] = None,
+    question_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Start one server-timed presentation of a gate.
 
@@ -529,6 +530,21 @@ def publish_gate_presentation(
         context["deadline_at"] = (
             _utcnow() + timedelta(seconds=max(0, wait))
         ).isoformat()
+    # Record the material a cold-side republish would rebuild.  Without it a
+    # reload cannot tell "same presentation" from "new presentation" and a
+    # stopped session would restart the clock at full length after a crash.
+    context["presentation_prepared_key"] = presentation_prepared_key(
+        gate=gate,
+        plan_id=str(plan_id or context.get("plan_id") or ""),
+        round_number=int(context.get("round_number") or 0),
+        stage=str(context.get("stage") or ""),
+        wait_seconds=wait,
+        hard_wait=bool(hard_wait),
+        hard_wait_reason=str(hard_wait_reason or ""),
+        trigger=trigger or None,
+        question_revision=question_revision,
+    )
+    context["presentation_prepared"] = True
     _set_active_gate(state, gate, context)
     return context
 
@@ -607,6 +623,7 @@ def prepare_gate_presentation(
         hard_wait=hard_wait,
         hard_wait_reason=hard_wait_reason,
         trigger=trigger,
+        question_revision=question_revision,
     )
     published["presentation_prepared_key"] = key
     published["presentation_prepared"] = True

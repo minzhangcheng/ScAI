@@ -424,20 +424,31 @@ async def publish_gate_question(
         # Nonlegacy expiry is owned by the escalation row's timer; the
         # presentation itself never expires on the client, so no countdown
         # origin can answer it.  The identity below is what the user saw.
+        # The trigger material and question revision are passed here so a
+        # cold-side republish (``plan_gate_presentation_spec``) rebuilds the
+        # exact same ``presentation_prepared_key`` and keeps the frozen
+        # deadline instead of restarting the clock (A03/A13).
+        hard = bool(
+            getattr(row, "category", "") in ("hard", "authority")
+            or getattr(row, "hard_trigger", None)
+        )
+        reason = str(
+            getattr(row, "hard_trigger", "")
+            or getattr(row, "category", "")
+            or ""
+        )
         publish_gate_presentation(
             state,
             gate,
             wait_seconds=-1,
-            plan_id=str(context.get("plan_id") or ""),
-            hard_wait=bool(
-                getattr(row, "category", "") in ("hard", "authority")
-                or getattr(row, "hard_trigger", None)
+            plan_id=(
+                str(context.get("plan_id") or "")
+                or str(getattr(row, "plan_id", "") or "")
             ),
-            hard_wait_reason=str(
-                getattr(row, "hard_trigger", "")
-                or getattr(row, "category", "")
-                or ""
-            ),
+            hard_wait=hard,
+            hard_wait_reason=reason,
+            trigger={"code": reason, "detail": ""} if hard else None,
+            question_revision=row.question_revision,
         )
     mark_gate_protocol_ready(state, gate, ready=False)
     await workflow._send_state_sync(

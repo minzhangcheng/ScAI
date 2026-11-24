@@ -1,4 +1,5 @@
 """Phase 1 mandate and escalation HTTP boundaries."""
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,6 +22,7 @@ from backend.models.schemas import (
     EscalationRequest,
     GateDecisionRecord,
     ResearchMandate,
+    RunBudgetUsage,
     TaskStatus,
 )
 from backend.services.escalations import enqueue_escalation
@@ -106,6 +108,14 @@ def _patch_answer_route(monkeypatch, state, workflow, save=None):
     monkeypatch.setattr(interaction, "mark_gate_action_received", received)
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(interaction, "send_analysis_json", AsyncMock())
+
+
+def _identity(row):
+    """Native four-gate answers must name their origin and displayed instance."""
+    return {
+        "origin": "user",
+        "expected_gate_instance_id": row.gate_instance_id,
+    }
 
 
 @pytest.mark.asyncio
@@ -204,6 +214,7 @@ async def test_structured_answer_applies_once_and_rejects_conflict(monkeypatch):
 
     _patch_answer_route(monkeypatch, state, workflow, save)
     body = EscalationAnswerRequest(
+        **_identity(row),
         action={
             "action": "select",
             "selections": [{"direction": "A", "notes": ""}],
@@ -231,6 +242,7 @@ async def test_structured_answer_applies_once_and_rejects_conflict(monkeypatch):
         await interaction.answer_escalation(
             "s", row.id, _request(),
             EscalationAnswerRequest(
+                **_identity(row),
                 action={
                     "action": "select",
                     "selections": [{"direction": "B", "notes": ""}],
@@ -250,7 +262,10 @@ async def test_authority_question_rejects_delegation(monkeypatch):
     with pytest.raises(HTTPException) as error:
         await interaction.answer_escalation(
             "s", row.id, _request(),
-            EscalationAnswerRequest(action={"action": "let_pi_decide"}),
+            EscalationAnswerRequest(
+                **_identity(row),
+                action={"action": "let_pi_decide"},
+            ),
         )
     assert error.value.status_code == 409
     assert row.status == "open"
@@ -272,6 +287,7 @@ async def test_save_failure_rolls_back_every_answer_mutation(monkeypatch):
         await interaction.answer_escalation(
             "s", row.id, _request(),
             EscalationAnswerRequest(
+                **_identity(row),
                 action={
                     "action": "select",
                     "selections": [{"direction": "A", "notes": ""}],
@@ -309,6 +325,7 @@ async def test_post_save_failure_keeps_the_durable_answer(monkeypatch):
         await interaction.answer_escalation(
             "s", row.id, _request(),
             EscalationAnswerRequest(
+                **_identity(row),
                 action={
                     "action": "select",
                     "selections": [{"direction": "A", "notes": ""}],
@@ -333,7 +350,7 @@ async def test_free_text_answer_uses_model_then_applies_once(monkeypatch):
     _patch_answer_route(monkeypatch, state, workflow)
 
     response = await interaction.answer_escalation(
-        "s", row.id, _request(), EscalationAnswerRequest(text="choose A"),
+        "s", row.id, _request(), EscalationAnswerRequest(**_identity(row), text="choose A"),
     )
     assert response.success is True
     workflow.pi_agent.interpret_escalation_answer.assert_awaited_once()
@@ -356,7 +373,7 @@ async def test_free_text_followup_is_returned_without_applying(monkeypatch):
     _patch_answer_route(monkeypatch, state, workflow)
 
     response = await interaction.answer_escalation(
-        "s", row.id, _request(), EscalationAnswerRequest(text="that one"),
+        "s", row.id, _request(), EscalationAnswerRequest(**_identity(row), text="that one"),
     )
     assert response["data"]["status"] == "needs_followup"
     assert response["data"]["followup_question"] == "Which direction?"
@@ -368,7 +385,7 @@ async def test_free_text_followup_is_returned_without_applying(monkeypatch):
 
     workflow.pi_agent.interpret_escalation_answer.return_value = {"option_index": 1}
     applied = await interaction.answer_escalation(
-        "s", row.id, _request(), EscalationAnswerRequest(text="the recommended one"),
+        "s", row.id, _request(), EscalationAnswerRequest(**_identity(row), text="the recommended one"),
     )
     assert applied.success is True
     assert row.status == "answered"
@@ -391,7 +408,7 @@ async def test_free_text_followup_save_failure_restores_before_mutation(monkeypa
     with pytest.raises(HTTPException) as error:
         await interaction.answer_escalation(
             "s", row.id, _request(),
-            EscalationAnswerRequest(text="that one"),
+            EscalationAnswerRequest(**_identity(row), text="that one"),
         )
     assert error.value.status_code == 503
     assert row.free_text_followup_count == 0
@@ -420,7 +437,7 @@ async def test_late_free_text_interpretation_cannot_overwrite_followup(monkeypat
     with pytest.raises(HTTPException) as error:
         await interaction.answer_escalation(
             "s", row.id, _request(),
-            EscalationAnswerRequest(text="choose A"),
+            EscalationAnswerRequest(**_identity(row), text="choose A"),
         )
     assert error.value.status_code == 409
     assert row.status == "open"
@@ -525,13 +542,13 @@ async def test_invalid_or_conflicting_interpretation_gets_one_followup(monkeypat
     )
     _patch_answer_route(monkeypatch, state, workflow)
     first = await interaction.answer_escalation(
-        "s", row.id, _request(), EscalationAnswerRequest(text="bad"),
+        "s", row.id, _request(), EscalationAnswerRequest(**_identity(row), text="bad"),
     )
     assert first["data"]["status"] == "needs_followup"
     assert row.status == "open"
     with pytest.raises(HTTPException) as error:
         await interaction.answer_escalation(
-            "s", row.id, _request(), EscalationAnswerRequest(text="still bad"),
+            "s", row.id, _request(), EscalationAnswerRequest(**_identity(row), text="still bad"),
         )
     assert error.value.status_code == 422
     assert row.status == "open"
@@ -546,7 +563,7 @@ async def test_invalid_or_conflicting_interpretation_gets_one_followup(monkeypat
     )
     _patch_answer_route(monkeypatch, state, workflow)
     conflict = await interaction.answer_escalation(
-        "s", row.id, _request(), EscalationAnswerRequest(text="both"),
+        "s", row.id, _request(), EscalationAnswerRequest(**_identity(row), text="both"),
     )
     assert conflict["data"]["status"] == "needs_followup"
     assert row.status == "open"
@@ -574,7 +591,7 @@ async def test_cold_free_text_closes_owned_client(monkeypatch):
     monkeypatch.setattr(interaction, "send_analysis_json", AsyncMock())
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
     response = await interaction.answer_escalation(
-        "s", row.id, _request(), EscalationAnswerRequest(text="choose A"),
+        "s", row.id, _request(), EscalationAnswerRequest(**_identity(row), text="choose A"),
     )
     assert response.success is True
     client.close.assert_awaited_once()
@@ -648,3 +665,39 @@ async def test_human_input_nonlegacy_requires_matching_open_round_row(
         await interaction.send_human_input("s", _request(), body)
     assert error.value.status_code == 409
     assert state.gate_decision_records == []
+
+
+@pytest.mark.asyncio
+async def test_wall_clock_exhausted_supplementary_answer_returns_409(monkeypatch):
+    state, row = _state()
+    row.question.options.append(
+        EscalationOption(
+            label="More",
+            action={"action": "supplementary", "request_text": "profile X"},
+        )
+    )
+    workflow = MagicMock()
+    _patch_answer_route(monkeypatch, state, workflow)
+    state.research_mandate = ResearchMandate(
+        objective="find target",
+        autonomy="manual",
+        version=state.research_mandate.version,
+        budget={"max_wall_clock_minutes": 1},
+    )
+    state.budget_usage = RunBudgetUsage(
+        accumulated_active_seconds=120,
+        active_since=datetime.now(timezone.utc),
+    )
+    with pytest.raises(HTTPException) as error:
+        await interaction.answer_escalation(
+            "s", row.id, _request(),
+            EscalationAnswerRequest(
+                **_identity(row),
+                action={"action": "supplementary", "request_text": "profile X"},
+            ),
+        )
+    assert error.value.status_code == 409
+    assert error.value.detail["code"] == "wall_clock_budget_exhausted"
+    assert error.value.detail["return_to_gate"] is True
+    assert state.round_loop.supplementary_charges == []
+    assert row.status == "open"

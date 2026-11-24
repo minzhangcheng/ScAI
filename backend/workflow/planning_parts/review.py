@@ -1,6 +1,7 @@
 """Plan approval, review gate, and dialogue presentation helpers."""
 from __future__ import annotations
 
+import copy
 import uuid
 from ...services.gate_decisions import (
     bind_gate_mandate,
@@ -583,15 +584,38 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         wait_seconds = (
             -1 if hard_wait else resolve_plan_review_wait(analysis_state)
         )
-        presentation = publish_gate_presentation(
-            analysis_state,
-            gate,
-            wait_seconds=wait_seconds,
-            plan_id=str(getattr(plan, "id", "") or ""),
-            hard_wait=hard_wait,
-            hard_wait_reason=str(hard_trigger.get("code") or ""),
-            trigger=hard_trigger or None,
+        # Publish, then force-persist, then announce.  The client must never
+        # receive a plan_review message whose deadline could be lost by a
+        # crash before the throttled sync: a failed save rolls the published
+        # identity back and raises, so no message is sent.
+        previous_status = analysis_state.status
+        previous_waiting_started_at = getattr(
+            analysis_state, "waiting_input_started_at", None,
         )
+        previous_gate_context = copy.deepcopy(
+            analysis_state.pending_gate_context or {}
+        )
+        self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
+        try:
+            presentation = publish_gate_presentation(
+                analysis_state,
+                gate,
+                wait_seconds=wait_seconds,
+                plan_id=str(getattr(plan, "id", "") or ""),
+                hard_wait=hard_wait,
+                hard_wait_reason=str(hard_trigger.get("code") or ""),
+                trigger=hard_trigger or None,
+            )
+            await self._send_state_sync(
+                analysis_state, "plan_review", raise_on_save_error=True,
+            )
+        except BaseException:
+            analysis_state.pending_gate_context = previous_gate_context
+            analysis_state.status = previous_status
+            analysis_state.waiting_input_started_at = (
+                previous_waiting_started_at
+            )
+            raise
         await self._send_message("plan_review", {
             "plan": plan.model_dump(mode="json"),
             "dialogue_html": dialogue_html,
@@ -609,10 +633,6 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             "deadline_at": presentation.get("deadline_at"),
             "origin_required": True,
         }, AgentType.PI)
-
-        # Set waiting status and sync
-        self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
-        await self._send_state_sync(analysis_state, "plan_review")
 
         # Block and wait for user (with 1-hour timeout to prevent permanent hang)
         # Save and reset action before clearing event to close race window
@@ -668,6 +688,11 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
 
         action_type = action.get("action", "skip")
         user_input = action.get("user_input", "")
+        # A browser countdown that fired the frozen default action is the
+        # server timer deciding, not the user.
+        countdown_origin = (
+            str(action.get("origin") or "") == "client_countdown"
+        )
 
         if action_type == "skip" and hard_wait:
             # A hard wait cannot be answered by a countdown or by skipping the
@@ -697,7 +722,9 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             mark_gate_context(
                 analysis_state,
                 gate,
-                pending_actor="timer" if injected_by_timer else "user",
+                pending_actor=(
+                    "timer" if (injected_by_timer or countdown_origin) else "user"
+                ),
                 pending_action={"action": "skip"},
             )
             await approve_reviewed_plan("skipped")

@@ -257,6 +257,7 @@ async def _preflight_chat_escalation(
         request,
         EscalationAnswerRequest(
             text=text,
+            origin="user",
             expected_question_revision=expected_revision,
             expected_gate_instance_id=expected_gate or None,
         ),

@@ -179,9 +179,9 @@ class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, Cal
         core_interventions.bind_facade(sys.modules[__name__])
         return core_interventions.signal_annotation_confirmed(self)
 
-    def signal_plan_review(self, action: str, user_input: Optional[str]=None) -> bool:
+    def signal_plan_review(self, action: str, user_input: Optional[str]=None, origin: Optional[str]=None) -> bool:
         core_interventions.bind_facade(sys.modules[__name__])
-        return core_interventions.signal_plan_review(self, action, user_input)
+        return core_interventions.signal_plan_review(self, action, user_input, origin)
 
     def signal_batch_review_answer(self, escalation_id: str) -> bool:
         core_interventions.bind_facade(sys.modules[__name__])
