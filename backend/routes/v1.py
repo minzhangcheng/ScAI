@@ -13,7 +13,11 @@ from backend.models.config_schema import ConfigV1
 from backend.utils.auth import require_session_ownership, require_session_deletion_ownership
 from backend.utils.config_resolver import resolve_config_for_user
 from backend.utils.files import validate_path_within
-from backend.services.config_io import apply_config_to_session, export_session_to_config
+from backend.services.config_io import (
+    apply_config_to_session,
+    apply_resolved_mandate_defaults,
+    export_session_to_config,
+)
 from backend.services.upload import (
     cleanup_session_uploads,
     complete_upload,
@@ -85,6 +89,10 @@ async def _create_pending_session(request: Request):
         )
 
     state = apply_config_to_session(config, user_id=user_id)
+    from backend.config import SystemConfig
+
+    resolved_config = await resolve_config_for_user(user_id) or SystemConfig()
+    apply_resolved_mandate_defaults(state, resolved_config)
     session_id = state.id
     from backend.services.session_lifecycle import register_new_session_generation
     from backend.services.session_deletion import delete_session_generation

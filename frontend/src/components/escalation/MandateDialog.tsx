@@ -226,15 +226,20 @@ export function MandateDialog({
           onChange={event => setAllowedRegroupings(event.target.value)}
         />
         <label className="mb-1 block text-sm font-medium">
-          {zh ? '判断类升级超时（秒，-1 永久）' : 'Judgement escalation timeout (seconds, -1 indefinite)'}
+          {zh ? '判断类升级超时（秒）' : 'Judgement escalation timeout (seconds)'}
         </label>
         <input
           type="number"
-          className="mb-3 w-full rounded border p-2 text-sm dark:bg-surface-800"
+          className="mb-1 w-full rounded border p-2 text-sm dark:bg-surface-800"
           value={timeout}
           min={-1}
           onChange={event => setTimeoutSeconds(Number(event.target.value))}
         />
+        <p className="mb-3 text-xs text-slate-500">
+          {zh
+            ? 'legacy：-1 继承常规轮等待（0 立即，正数倒计时，-1 无限）；tiered：-1 无限等待；manual 不自动计时。'
+            : 'Legacy: -1 inherits the round wait (0 immediate, positive countdown, -1 indefinite); tiered: -1 waits indefinitely; manual never auto-times.'}
+        </p>
         <div className="grid grid-cols-3 gap-2">
           <label className="text-xs">
             {zh ? '额外周期' : 'Extra cycles'}

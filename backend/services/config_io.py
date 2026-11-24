@@ -38,6 +38,30 @@ def build_agent_server_configs(config: ConfigV1) -> Dict[str, Dict[str, Any]]:
     return result
 
 
+def apply_resolved_mandate_defaults(state: AnalysisState, config: Any) -> None:
+    """Apply the resolved user config's default mandate policy to a new session.
+
+    Pure config-to-state conversion must not read a global or another user's
+    settings; callers resolve the configuration first and pass it in.
+    """
+    from backend.models.schemas import ResearchMandate
+
+    current = getattr(state, "research_mandate", None) or ResearchMandate()
+    state.research_mandate = ResearchMandate(
+        version=current.version,
+        objective_id=current.objective_id,
+        objective=current.objective or str(state.initial_instruction or ""),
+        autonomy=getattr(config, "default_autonomy_mode", current.autonomy),
+        soft_escalation_timeout_seconds=int(
+            getattr(
+                config,
+                "default_soft_escalation_timeout_seconds",
+                current.soft_escalation_timeout_seconds,
+            )
+        ),
+    )
+
+
 def apply_config_to_session(config: ConfigV1, user_id: str = "") -> AnalysisState:
     """Create a new pending AnalysisState from a ConfigV1 configuration.
 

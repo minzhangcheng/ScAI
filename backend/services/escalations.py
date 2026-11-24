@@ -884,6 +884,68 @@ def build_safe_escalation(
     return row
 
 
+def _batch_recommended_action(question: EscalationQuestion) -> Optional[Dict[str, Any]]:
+    """Return the recommended batch action, or None when a timer cannot apply it.
+
+    A timer may only apply a legal judgement action: never cohort consent, a
+    budget extension, or an unspecified change request.
+    """
+    recommended = getattr(question, "recommended", None)
+    if not isinstance(recommended, int) or isinstance(recommended, bool):
+        return None
+    if not (0 <= recommended < len(question.options)):
+        return None
+    action = dict(question.options[recommended].action or {})
+    if not action or action.get("accept_design") or action.get("extension_cycles"):
+        return None
+    control = str(action.get("control_action") or action.get("action") or "")
+    if control in {
+        "continue", "close_with_limitations", "close_review", "stop",
+        "end_analysis",
+    }:
+        return action
+    if control == "request_changes":
+        if not str(
+            action.get("requested_change")
+            or action.get("requested_changes")
+            or ""
+        ).strip():
+            return None
+        return action
+    return None
+
+
+def _batch_review_timeout_policy(
+    state: AnalysisState,
+    mandate: ResearchMandate,
+    question: EscalationQuestion,
+    category: str,
+    unknown_authority: bool,
+) -> tuple[Optional[str], Optional[int], Optional[int]]:
+    """Resolve the batch-review timer from the policy captured at review start.
+
+    Returns ``(timeout_source, timeout_seconds, captured_round_wait_seconds)``.
+    ``timeout_seconds`` is ``-1`` for an explicitly indefinite timer and ``None``
+    when no timer may be armed.
+    """
+    if category != "judgement" or unknown_authority:
+        return None, None, None
+    if _batch_recommended_action(question) is None:
+        return None, None, None
+    if mandate.autonomy == "manual":
+        return None, None, None
+    if mandate.autonomy == "tiered":
+        if mandate.soft_escalation_timeout_seconds < 0:
+            return None, None, None
+        return "soft", int(mandate.soft_escalation_timeout_seconds), None
+    # legacy: an explicit non-negative soft timeout overrides the normal wait;
+    # the default -1 inherits the round wait captured when the review started.
+    if mandate.soft_escalation_timeout_seconds >= 0:
+        return "soft", int(mandate.soft_escalation_timeout_seconds), None
+    round_wait = int(state.round_wait_seconds)
+    return "round_wait", round_wait, round_wait
+
+
 def build_batch_review_escalation(
     state: AnalysisState,
     *,
@@ -930,18 +992,19 @@ def build_batch_review_escalation(
             **(context_extra or {}),
         },
     )
-    if (
-        mandate.autonomy == "tiered"
-        and category == "judgement"
-        and not citations["unknown_authority_reference"]
-        and question.recommended is not None
-        and 0 <= question.recommended < len(question.options)
-        and mandate.soft_escalation_timeout_seconds >= 0
-    ):
-        row.soft_timeout_seconds = int(mandate.soft_escalation_timeout_seconds)
-        row.deadline_at = utcnow() + timedelta(
-            seconds=mandate.soft_escalation_timeout_seconds
-        )
+    source, timeout_seconds, captured_wait = _batch_review_timeout_policy(
+        state, mandate, question, category,
+        citations["unknown_authority_reference"],
+    )
+    row.timeout_source = source
+    row.timeout_seconds = timeout_seconds
+    row.captured_round_wait_seconds = captured_wait
+    if timeout_seconds is not None and timeout_seconds >= 0:
+        row.soft_timeout_seconds = int(timeout_seconds)
+        row.deadline_at = utcnow() + timedelta(seconds=int(timeout_seconds))
+    else:
+        row.soft_timeout_seconds = None
+        row.deadline_at = None
     return row
 
 
