@@ -77,17 +77,23 @@ def test_T_SRC_P6_F3_prior_batch_figures_survive_retry_and_additional_batch():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dispatch_id", [None, "dispatch-table"])
+@pytest.mark.parametrize("dispatch_id,legacy_step_ids", [
+    (None, [1]), ("dispatch-table", [99]), (None, 1),
+    ("dispatch-table", "1"), (None, {"id": 1}), ("dispatch-table", None),
+])
 async def test_T_SRC_P6_F8_table_registration_does_not_require_dispatch(
-    tmp_path, dispatch_id,
+    tmp_path, dispatch_id, legacy_step_ids,
 ):
     from backend.agents.bioinformatics.executor_dispatch import ToolAction
     from backend.agents.bioinformatics.executor_registration import (
         handle_register_publication_table,
     )
 
+    from backend.models.schemas import PlanStep
+
     state = _state()
     state.plan_format = "text"
+    state.current_plan.steps = [PlanStep(id=1, title="Historical method", method="QC")]
     state.current_round = 1
     csv_path = tmp_path / "table.csv"
     csv_path.write_text("gene,logfc\nCD3D,1.2\n", encoding="utf-8")
@@ -105,6 +111,7 @@ async def test_T_SRC_P6_F8_table_registration_does_not_require_dispatch(
         arguments={
             "csv_path": "table.csv", "name": "Table",
             "description": "registered without a dispatch id",
+            "plan_step_ids": legacy_step_ids,
         },
     )
     result = await handle_register_publication_table(context, tool_call)
@@ -113,6 +120,8 @@ async def test_T_SRC_P6_F8_table_registration_does_not_require_dispatch(
     assert "rejected" not in context.messages[-1]["content"].lower()
     assert state.publication_tables
     table = state.publication_tables[-1]
+    assert table.plan_step_ids == []
+    assert table.total_rows == 1
     assert table.dispatch_id == dispatch_id
     assert table.plan_id == "plan-stage1"
     assert table.plan_step_ids == []
