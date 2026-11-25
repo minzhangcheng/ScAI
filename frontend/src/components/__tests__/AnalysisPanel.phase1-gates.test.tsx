@@ -119,6 +119,31 @@ describe('Phase 1 live gate consumers', () => {
 
   afterEach(() => vi.useRealTimers())
 
+  it('binds a user supplementary request to the displayed legacy round and one click', async () => {
+    const base = makeSession()
+    useAppStore.setState({
+      currentSession: makeSession({ planFormat: 'text', escalations: [], gateProtocol: {
+        ...base.gateProtocol!, mode: 'legacy', instanceId: 'round-2', presentationRevision: 4,
+        presentationReady: true, waitSeconds: -1,
+      } }),
+      messages: [waitingRound],
+    })
+    render(<AnalysisPanel />)
+    fireEvent.click(await screen.findByRole('button', { name: /request more analysis/i }))
+    const inputs = screen.getAllByRole('textbox')
+    fireEvent.change(inputs[inputs.length - 1], { target: { value: 'Compare the existing evidence' } })
+    fireEvent.click(screen.getByRole('button', { name: /^submit$/i }))
+    await waitFor(() => expect(sessionMocks.apiFetch.mock.calls.some(
+      ([path]) => path.endsWith('/supplementary-analysis'),
+    )).toBe(true))
+    const requests = sessionMocks.apiFetch.mock.calls.filter(([path]) => path.endsWith('/supplementary-analysis'))
+    expect(requests).toHaveLength(1)
+    expect(JSON.parse(requests[0][1].body)).toMatchObject({
+      request_text: 'Compare the existing evidence', target: 'round',
+      gate_instance_id: 'round-2', presentation_revision: 4, client_request_id: expect.any(String),
+    })
+  })
+
   it('routes a ready round Skip to the escalation answer endpoint', async () => {
     useAppStore.setState({
       currentSession: makeSession(),
