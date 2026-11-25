@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { PlanReviewDialog, type AnalysisPlan } from '../PlanReviewDialog'
@@ -43,6 +43,24 @@ afterEach(() => {
 })
 
 describe('PlanReviewDialog interactions', () => {
+
+  it('lets the user ask for a change without first consenting to the hard plan', async () => {
+    useAppStore.setState({ language: 'en' })
+    const onModify = vi.fn().mockResolvedValue(undefined)
+    const onApprove = vi.fn().mockResolvedValue(undefined)
+    render(<PlanReviewDialog {...baseProps} plan={plan()} countdownSeconds={-1}
+      hardWait onModify={onModify} onApprove={onApprove} />)
+    expect(screen.getByRole('checkbox')).not.toBeChecked()
+    expect(screen.getByRole('button', { name: /approve/i })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: /^modify$/i }))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Please retain all samples' } })
+    const send = screen.getByRole('button', { name: /submit feedback/i })
+    expect(send).toBeEnabled()
+    fireEvent.click(send)
+    await waitFor(() => expect(onModify).toHaveBeenCalledTimes(1))
+    expect(onModify.mock.calls[0][0]).toBe('Please retain all samples')
+    expect(onApprove).not.toHaveBeenCalled()
+  })
 
   it('resets the countdown when the plan fingerprint changes', async () => {
     vi.useFakeTimers()
