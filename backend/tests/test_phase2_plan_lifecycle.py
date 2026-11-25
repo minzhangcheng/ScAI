@@ -770,3 +770,41 @@ def test_cold_recovery_repopulates_the_execution_revision_request():
     assert context["dispatch_id"] == "dispatch-1"
     assert context["requested_change"] == "add the treated-versus-control contrast"
     assert context["reasoning"] == "the current plan omits the key contrast"
+
+
+def test_shared_plan_context_omits_whole_blocks_and_keeps_method_guidance():
+    agent = _GuidanceEnabledPlanAgent()
+    state = _design_state()
+    state.accepted_foundation_inventories[0].steps = [
+        AcceptedFoundationStep(
+            plan_step_id=i, title=f"STEP-{i} " + "s" * 180,
+            method="scanpy", evidence_execution_ids=[],
+        )
+        for i in range(1, 36)
+    ]
+    state.design_maps = [
+        _design_map(
+            object_name=f"cur{i}",
+            labels=[f"CUR_{i}_{j}" for j in range(40)],
+            verified=True,
+        )
+        for i in range(10)
+    ]
+    state.bulk_input_profiles = [
+        BulkInputProfile(
+            source_file_id=f"f{i}", shape=[120 + i, 4],
+            candidate_sample_columns=[f"S{j}" for j in range(80)],
+            declared_scale="counts", profile_status="complete",
+        )
+        for i in range(6)
+    ]
+    block = agent._plan_shared_context(
+        state, phase="exploration", planning_stage="full",
+        pi_tasks=[f"TASK-{i} " + "t" * 700 for i in range(20)],
+        overview="PLAN-OVERVIEW " + "o" * 4_000,
+    )
+
+    assert "plan input block(s) omitted from the middle" in block
+    # A character cut would lose these mid-context sections entirely.
+    assert "## Method and evidence boundary" in block
+    assert "Non-binding Method Decision Guidance" in block

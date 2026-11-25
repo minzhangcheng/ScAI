@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.37` — Cuts plan context by whole blocks and keeps the method
+  guidance.
+
 - `0.65.36` — Records the review-fix pass, its verification evidence, and
   the remaining deviations.
 
