@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.42` — Records the second review pass, its fixes, and the remaining
+  deviations.
+
 - `0.65.41` — Makes the browser confirm hard waits and surface gate 409
   responses.
 
