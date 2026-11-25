@@ -93,8 +93,8 @@ async def _commit_integration_question(
             analysis_state, "integration_gate_consumed",
             raise_on_save_error=True,
         )
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
 
 
@@ -232,8 +232,8 @@ async def _apply_integration_conclusion_action(
             analysis_state, "integration_conclusion_readiness_consumed",
             raise_on_save_error=True,
         )
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
 
 
@@ -1027,16 +1027,16 @@ class IntegrationMixin:
         )
         try:
             _capture_outcome = await _capture_coro
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         try:
             await self._send_state_sync(
                 analysis_state, "integration_round_complete",
                 raise_on_save_error=True,
             )
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         from .adata_checkpoint_hooks import finalize_boundary_after_state_commit
         await finalize_boundary_after_state_commit(self, analysis_state)

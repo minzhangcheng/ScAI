@@ -139,6 +139,22 @@ async def run_in_owned_bulk_thread(
     )
 
 
+def submit_owned_thread(
+    func: Callable[P, T],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> asyncio.Future[T]:
+    """Submit blocking work now and return the future the executor owns.
+
+    The submission is synchronous, so a cancellation delivered to the caller
+    afterwards belongs to work that is already queued or running.  Callers that
+    must distinguish "never submitted" from "submitted, still queued" check for
+    a pending request *before* calling this.
+    """
+    return _submit_in_executor(_get_owned_thread_executor(), func, *args, **kwargs)
+
+
 async def _run_in_owned_executor(
     executor: ThreadPoolExecutor,
     func: Callable[P, T],
@@ -146,8 +162,11 @@ async def _run_in_owned_executor(
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> T:
-    loop = asyncio.get_running_loop()
+    return await await_with_deferred_cancellation(_submit_in_executor(executor, func, *args, **kwargs))
+
+
+def _submit_in_executor(executor, func, /, *args, **kwargs):
     context = contextvars.copy_context()
-    call = functools.partial(context.run, func, *args, **kwargs)
-    future = loop.run_in_executor(executor, call)
-    return await await_with_deferred_cancellation(future)
+    return asyncio.get_running_loop().run_in_executor(
+        executor, functools.partial(context.run, func, *args, **kwargs)
+    )

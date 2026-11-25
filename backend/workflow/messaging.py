@@ -5,7 +5,10 @@ from typing import Any, List, Optional, TYPE_CHECKING
 
 from ..agents.supervisor_agent import SupervisorEvalResult
 from ..models.schemas import AgentType, AnalysisStep, AnalysisState, WebSocketMessage
-from ..services.state_transaction import mark_state_commit_confirmed
+from ..services.state_transaction import (
+    durable_state_commit_confirmed,
+    mark_state_commit_confirmed,
+)
 from ..utils.asyncio_tasks import await_with_deferred_cancellation
 
 if TYPE_CHECKING:
@@ -19,7 +22,15 @@ async def _force_state_write(callback, state):
     try:
         saved = await await_with_deferred_cancellation(task)
     except asyncio.CancelledError as exc:
-        if task.done() and not task.cancelled() and task.exception() is None and task.result() is True:
+        durable = False
+        if task.done() and not task.cancelled():
+            failure = task.exception()
+            if failure is None:
+                durable = task.result() is True
+            else:
+                # A callback that lost only its caller confirms its own write.
+                durable = durable_state_commit_confirmed(failure)
+        if durable:
             mark_state_commit_confirmed(exc)
         raise
     if saved is not True:
@@ -81,6 +92,7 @@ class MessagingMixin:
         )
         require_ack = raise_on_save_error or publishing_host_question
         committed = False
+        cancellation = None
         if persist and self.state_callback:
             try:
                 if require_ack:
@@ -88,6 +100,11 @@ class MessagingMixin:
                     committed = True
                 else:
                     await self.state_callback(analysis_state)
+            except asyncio.CancelledError as exc:
+                if not durable_state_commit_confirmed(exc):
+                    raise
+                committed = True
+                cancellation = exc
             except Exception:
                 logger.exception(f"[{self.session_id}] State callback failed")
                 if require_ack:
@@ -108,6 +125,9 @@ class MessagingMixin:
             if committed:
                 mark_state_commit_confirmed(exc)
             raise
+
+        if cancellation is not None:
+            raise cancellation
 
     async def _publish_state_sync(self, analysis_state, change_type):
         """Publish the projection after the durable owner has acknowledged the save."""

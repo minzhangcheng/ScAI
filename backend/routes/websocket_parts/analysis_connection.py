@@ -225,8 +225,19 @@ def make_workflow_state_callback(session_id, current_workflow, session_lock):
             if force:
                 try:
                     saved = await bindings._async_save_session(session_id, state, force=True)
-                except BaseException:
-                    state.status = prior_status
+                except BaseException as exc:
+                    from backend.services.state_transaction import (
+                        durable_state_commit_confirmed,
+                    )
+
+                    if not durable_state_commit_confirmed(exc):
+                        state.status = prior_status
+                        raise
+                    # The write reached disk before the cancellation. Never
+                    # restore a field the durable copy already contains:
+                    # publish the cache the success path would publish, then
+                    # let the marked cancellation propagate.
+                    await bindings._update_session_cache(session_id, state)
                     raise
                 if saved is not True:
                     state.status = prior_status

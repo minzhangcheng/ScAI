@@ -112,7 +112,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/session", tags=["interaction"])
 
-from backend.services.state_transaction import StateTransaction
+from backend.services.state_transaction import (
+    StateTransaction,
+    durable_state_commit_confirmed,
+)
 
 _UNSAFE_PATTERN = re.compile(r'[{}\[\]\\;`$]|__\w+__|import\s|exec\s*\(|eval\s*\(')
 
@@ -750,17 +753,21 @@ async def _answer_integration_readiness_locked(
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
             raise RuntimeError("session save refused")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         await _update_session_cache(session_id, state)
+        if durable_state_commit_confirmed(exc):
+            # The answer is durable; wake the owner that consumes it before the
+            # marked cancellation propagates.
+            _signal_batch_answer(workflow, row)
+            raise
+        if not isinstance(exc, Exception):
+            raise
         raise HTTPException(503, "Could not persist the integration-readiness answer")
     await _send_gate_state_sync(
         session_id, state, "integration_readiness_answer_received",
     )
-    if workflow is not None:
-        signal = getattr(workflow, "signal_batch_review_answer", None)
-        if callable(signal):
-            signal(str(row.id))
+    _signal_batch_answer(workflow, row)
     return APIResponse(
         success=True, message="Answer received; integration will consume it.",
         data=row.result_summary,
@@ -906,17 +913,21 @@ async def _answer_mid_batch_locked(
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
             raise RuntimeError("session save refused")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         await _update_session_cache(session_id, state)
+        if durable_state_commit_confirmed(exc):
+            # The answer is durable; wake the owner that consumes it before the
+            # marked cancellation propagates.
+            _signal_batch_answer(workflow, row)
+            raise
+        if not isinstance(exc, Exception):
+            raise
         raise HTTPException(503, "Could not persist the mid-batch answer")
     await _send_gate_state_sync(
         session_id, state, "mid_batch_answer_received",
     )
-    if workflow is not None:
-        signal = getattr(workflow, "signal_batch_review_answer", None)
-        if callable(signal):
-            signal(str(row.id))
+    _signal_batch_answer(workflow, row)
     return APIResponse(
         success=True, message="Answer received; the parked executor will apply it.",
         data=park.result_summary or row.result_summary,
@@ -996,17 +1007,21 @@ async def _answer_integration_conclusion_readiness_locked(
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
             raise RuntimeError("session save refused")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         await _update_session_cache(session_id, state)
+        if durable_state_commit_confirmed(exc):
+            # The answer is durable; wake the owner that consumes it before the
+            # marked cancellation propagates.
+            _signal_batch_answer(workflow, row)
+            raise
+        if not isinstance(exc, Exception):
+            raise
         raise HTTPException(503, "Could not persist the integration-readiness answer")
     await _send_gate_state_sync(
         session_id, state, "integration_conclusion_readiness_answer_received",
     )
-    if workflow is not None:
-        signal = getattr(workflow, "signal_batch_review_answer", None)
-        if callable(signal):
-            signal(str(row.id))
+    _signal_batch_answer(workflow, row)
     return APIResponse(
         success=True, message="Answer received; integration will consume it.",
         data=row.result_summary,
@@ -1075,21 +1090,31 @@ async def _answer_run_budget_locked(
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
             raise RuntimeError("session save refused")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         await _update_session_cache(session_id, state)
+        if durable_state_commit_confirmed(exc):
+            # The answer is durable; wake the owner that consumes it before the
+            # marked cancellation propagates.
+            _signal_batch_answer(workflow, row)
+            raise
+        if not isinstance(exc, Exception):
+            raise
         raise HTTPException(503, "Could not persist the run-budget answer")
     await _send_gate_state_sync(
         session_id, state, "run_budget_answer_received",
     )
-    if workflow is not None:
-        signal = getattr(workflow, "signal_batch_review_answer", None)
-        if callable(signal):
-            signal(str(row.id))
+    _signal_batch_answer(workflow, row)
     return APIResponse(
         success=True, message="Answer received; budget will consume it.",
         data=row.result_summary,
     )
+
+
+def _signal_batch_answer(workflow, row):
+    signal = getattr(workflow, "signal_batch_review_answer", None)
+    if callable(signal):
+        signal(str(row.id))
 
 
 async def _answer_batch_review_locked(
@@ -1234,15 +1259,19 @@ async def _answer_batch_review_locked(
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
             raise RuntimeError("session save refused")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         await _update_session_cache(session_id, state)
+        if durable_state_commit_confirmed(exc):
+            # The answer is durable; wake the owner that consumes it before the
+            # marked cancellation propagates.
+            _signal_batch_answer(workflow, row)
+            raise
+        if not isinstance(exc, Exception):
+            raise
         raise HTTPException(503, "Could not persist the batch-review answer")
     await _send_gate_state_sync(session_id, state, "batch_review_answer_received")
-    if workflow is not None:
-        signal = getattr(workflow, "signal_batch_review_answer", None)
-        if callable(signal):
-            signal(str(row.id))
+    _signal_batch_answer(workflow, row)
     return APIResponse(
         success=True, message="Answer received; PI review will consume it.",
         data=row.result_summary,
@@ -1444,7 +1473,19 @@ async def _answer_escalation_locked(
                 saved = await async_save_session(session_id, state, force=True)
                 if saved is not True:
                     raise RuntimeError("session save refused")
-            except BaseException:
+            except BaseException as exc:
+                if durable_state_commit_confirmed(exc):
+                    # The answer is durable.  Tell the outer boundary not to
+                    # roll the memory copy back and wake the consumer the
+                    # success path would wake, then propagate the cancellation.
+                    saved = True
+                    if workflow is not None:
+                        _signal_gate_answer(
+                            session_id, state, row.gate, action, workflow, row,
+                        )
+                    raise
+                if not isinstance(exc, Exception):
+                    raise
                 raise HTTPException(503, "Could not persist the gate answer")
             # The answer is now durable.  ``async_save_session`` acknowledges a
             # forced write by returning ``True``; clearing the pre-save
@@ -1493,9 +1534,9 @@ async def _answer_escalation_locked(
                     ),
                 )
             return APIResponse(success=True, message="Answer applied", data=summary)
-        except BaseException:
+        except BaseException as exc:
             if not saved:
-                transaction.rollback()
+                transaction.rollback(exc)
                 await _update_session_cache(session_id, state)
             raise
     raise HTTPException(422, "free-text answers are handled separately")
@@ -2246,9 +2287,22 @@ async def _send_human_input_locked(
                 if saved is not True:
                     raise OSError("session state save was refused")
             except BaseException as exc:
-                transaction.rollback()
+                committed = durable_state_commit_confirmed(exc)
+                transaction.rollback(exc)
                 await _update_session_cache(session_id, state)
+                if committed:
+                    # The receipt reached disk; the gate's own consumer must
+                    # still be woken exactly as the success path wakes it,
+                    # then the marked cancellation goes on to the caller.
+                    async with _state_lock:
+                        workflow = workflows.get(session_id)
+                    if workflow_consumer_is_active(workflow):
+                        workflow.signal_continue()
+                    raise
                 if isinstance(exc, HTTPException):
+                    raise
+                if not isinstance(exc, Exception):
+                    # Never re-class a cancellation as a save failure.
                     raise
                 logger.exception(
                     "[%s] Could not persist the received human input",
@@ -2533,9 +2587,21 @@ async def _withdraw_human_input_locked(
             if saved is not True:
                 raise OSError("session state save was refused")
         except BaseException as exc:
-            transaction.rollback()
+            committed = durable_state_commit_confirmed(exc)
+            transaction.rollback(exc)
             await _update_session_cache(session_id, state)
+            if committed and gate in _PLAN_GATE_KINDS:
+                # The withdrawal and the fresh presentation are durable; wake
+                # the plan gate so the new identity is read, then propagate the
+                # marked cancellation.
+                workflow = workflows.get(session_id)
+                event = getattr(workflow, "_plan_review_event", None)
+                if event is not None and workflow_consumer_is_active(workflow):
+                    event.set()
+                raise
             if isinstance(exc, HTTPException):
+                raise
+            if not isinstance(exc, Exception):
                 raise
             logger.exception(
                 "[%s] Could not persist the withdrawn human input",
@@ -2959,11 +3025,20 @@ async def request_supplementary_analysis(
             saved = await async_save_session(session_id, state, force=True)
             if saved is not True:
                 raise RuntimeError("session save refused")
-        except asyncio.CancelledError:
-            # The request is not durably admitted; undo the in-memory charge
-            # but let cancellation reach the caller instead of turning it into
-            # an HTTP error.
-            transaction.rollback()
+        except asyncio.CancelledError as exc:
+            transaction.rollback(exc)
+            if not durable_state_commit_confirmed(exc):
+                # The request is not durably admitted; undo the in-memory
+                # charge but let cancellation reach the caller instead of
+                # turning it into an HTTP error.
+                raise
+            # The request is on disk. Wake the parked gate and publish the
+            # cache exactly as the success path does, then propagate the
+            # marked cancellation.
+            workflow.signal_supplementary_analysis(
+                request_id, body.target, request_id=request_id,
+            )
+            await _update_session_cache(session_id, state)
             raise
         except SupplementaryBudgetError as exc:
             transaction.rollback()
@@ -3835,7 +3910,7 @@ def _plan_review_response_data(
 
 async def _fail_plan_review_transition(session_id, state, transaction, exc):
     """Roll back one plan transition and preserve its real error class."""
-    transaction.rollback()
+    transaction.rollback(exc)
     await _update_session_cache(session_id, state)
     if isinstance(exc, HTTPException):
         raise exc
@@ -3857,8 +3932,13 @@ async def _save_plan_review_transition(session_id, state, transaction):
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
             raise OSError("session state save was refused")
-    except asyncio.CancelledError:
-        transaction.rollback()
+    except asyncio.CancelledError as exc:
+        transaction.rollback(exc)
+        if not durable_state_commit_confirmed(exc):
+            raise
+        # The receipt is durable: publish the cache like the success path and
+        # keep the commit marker on the cancellation.
+        await _update_session_cache(session_id, state)
         raise
     except BaseException as exc:
         await _fail_plan_review_transition(
@@ -3884,8 +3964,9 @@ async def _commit_plan_review_receipt(
             actor=actor,
             decision_id=decision_id,
         )
-    except asyncio.CancelledError:
-        transaction.rollback()
+    except asyncio.CancelledError as exc:
+        # No save has happened yet, so the recorded click has to be undone.
+        transaction.rollback(exc)
         raise
     except BaseException as exc:
         await _fail_plan_review_transition(
@@ -4173,8 +4254,8 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                     # dies before the socket is restarted, the reconnect
                     # resumes the dispatched plan exactly once.
                     _arm_cold_plan_restart(state)
-                except asyncio.CancelledError:
-                    transaction.rollback()
+                except asyncio.CancelledError as exc:
+                    transaction.rollback(exc)
                     raise
                 except BaseException as exc:
                     await _fail_plan_review_transition(
@@ -4195,20 +4276,29 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
             # The live answer is first only a durable receipt: the session
             # stays waiting and the gate's own consumer applies it.  The
             # workflow is woken after, and only after, that save.
-            answer = await _commit_plan_review_receipt(
-                session_id, state, plan_gate, body,
-                digest=digest,
-                receipt_text=receipt_text,
-                action_payload=action_payload,
-                actor=actor,
-                decision_id_factory=(
-                    None if action == "modify"
-                    else lambda: gate_decision_id(
-                        state, plan_gate,
-                        "timer" if countdown else "terminal",
-                    )
-                ),
-            )
+            plan_commit_cancel: asyncio.CancelledError | None = None
+            try:
+                answer = await _commit_plan_review_receipt(
+                    session_id, state, plan_gate, body,
+                    digest=digest,
+                    receipt_text=receipt_text,
+                    action_payload=action_payload,
+                    actor=actor,
+                    decision_id_factory=(
+                        None if action == "modify"
+                        else lambda: gate_decision_id(
+                            state, plan_gate,
+                            "timer" if countdown else "terminal",
+                        )
+                    ),
+                )
+            except asyncio.CancelledError as exc:
+                if not durable_state_commit_confirmed(exc):
+                    raise
+                # The receipt is durable. Wake the gate's consumer exactly as
+                # the success path does before the marked cancellation leaves.
+                answer = pending_gate_answer(state, plan_gate)
+                plan_commit_cancel = exc
 
             plan_event = getattr(workflow, "_plan_review_event", None)
             if isinstance(plan_event, asyncio.Event):
@@ -4228,6 +4318,8 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                     "[%s] Plan receipt persisted while the workflow already "
                     "held a plan review action", session_id,
                 )
+            if plan_commit_cancel is not None:
+                raise plan_commit_cancel
             await send_gate_action_received(
                 session_id, state, "plan_review_received",
             )
@@ -4573,8 +4665,8 @@ async def answer_escalation(
                 saved = await async_save_session(session_id, state, force=True)
                 if saved is not True:
                     raise RuntimeError("session save refused")
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 await _update_session_cache(session_id, state)
                 raise HTTPException(503, "Could not persist the gate answer")
             await _send_gate_state_sync(
@@ -4645,8 +4737,8 @@ async def answer_escalation(
                 saved = await async_save_session(session_id, state, force=True)
                 if saved is not True:
                     raise RuntimeError("session save refused")
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 await _update_session_cache(session_id, state)
                 raise HTTPException(503, "Could not persist the gate answer")
             from backend.services.escalations import acknowledge_host_questions
@@ -4718,8 +4810,8 @@ async def answer_escalation(
                 saved = await async_save_session(session_id, state, force=True)
                 if saved is not True:
                     raise RuntimeError("session save refused")
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 await _update_session_cache(session_id, state)
                 raise HTTPException(503, "Could not persist the gate answer")
             from backend.services.escalations import acknowledge_host_questions
@@ -4802,8 +4894,8 @@ async def answer_escalation(
                 saved = await async_save_session(session_id, state, force=True)
                 if saved is not True:
                     raise RuntimeError("session save refused")
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 await _update_session_cache(session_id, state)
                 raise HTTPException(503, "Could not persist the gate answer")
             await _send_gate_state_sync(
@@ -4869,8 +4961,8 @@ async def answer_escalation(
                 try:
                     await _update_session_cache(session_id, state)
                     await require_session_write(async_save_session(session_id, state, force=True))
-                except BaseException:
-                    transaction.rollback()
+                except BaseException as exc:
+                    transaction.rollback(exc)
                     await _update_session_cache(session_id, state)
                     raise HTTPException(503, "Could not persist the gate answer")
                 await _send_gate_state_sync(
@@ -4967,8 +5059,8 @@ async def answer_escalation(
             try:
                 await _update_session_cache(session_id, state)
                 await require_session_write(async_save_session(session_id, state, force=True))
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 await _update_session_cache(session_id, state)
                 raise HTTPException(503, "Could not persist the gate answer")
             await _send_gate_state_sync(

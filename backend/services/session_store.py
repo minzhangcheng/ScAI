@@ -30,7 +30,15 @@ from backend.constants import WaitInputReason
 from backend.models.schemas import AnalysisState, TaskStatus, DEFAULT_ROUND_WAIT_SECONDS
 from backend.utils.blob_store import externalize_blobs, inline_blobs
 from backend.utils.files import validate_session_id
-from backend.utils.asyncio_tasks import run_in_owned_thread
+from backend.utils.asyncio_tasks import (
+    await_with_deferred_cancellation,
+    run_in_owned_thread,
+    submit_owned_thread,
+)
+from backend.services.state_transaction import (
+    durable_state_commit_confirmed,
+    mark_state_commit_confirmed,
+)
 from backend.utils.websocket_delivery import (
     json_safe_payload,
     strip_realtime_media_blob_references,
@@ -411,6 +419,27 @@ def _externalize_and_write(session_id: str, dumped: dict) -> None:
         _write_session_json(session_id, json.dumps(externalized, ensure_ascii=False))
 
 
+async def _drain_durable_write(session_id: str, dumped: dict) -> None:
+    """Drain one prepared dump, recording the durable outcome on cancellation.
+
+    The write is submitted synchronously, so a cancellation delivered after
+    that (queued or already running) is *not* "not started": wait for the
+    executor's final result.  A successful write marks the propagated
+    ``CancelledError`` as commit-confirmed so every caller's ``rollback(exc)``
+    leaves the memory copy exactly as it was written to disk; a failed write
+    leaves it unmarked and therefore rolled back.
+    """
+    # Deliver a pending cancellation before handing work to the disk writer.
+    await asyncio.sleep(0)
+    write = submit_owned_thread(_externalize_and_write, session_id, dumped)
+    try:
+        await await_with_deferred_cancellation(write)
+    except asyncio.CancelledError as exc:
+        if write.done() and not write.cancelled() and write.exception() is None:
+            mark_state_commit_confirmed(exc)
+        raise
+
+
 async def _persist_dump_under_lifecycle(
     session_id: str, state: AnalysisState
 ) -> None:
@@ -419,7 +448,7 @@ async def _persist_dump_under_lifecycle(
 
     dumped = _durable_state_dump(state, session_id=session_id)
     async with get_lifecycle_lock(session_id):
-        await run_in_owned_thread(_externalize_and_write, session_id, dumped)
+        await _drain_durable_write(session_id, dumped)
 
 
 def save_session_to_disk(session_id: str, state: AnalysisState) -> None:
@@ -440,7 +469,10 @@ async def _async_save_session_under_lifecycle(
     Returns True after the disk write completes and False when the save was
     throttled.  Disk failures still raise.  The throttle timestamp is recorded
     only after the write finishes, and a session with no recorded write is
-    never throttled.
+    never throttled.  A caller cancelled after the write reached the executor
+    still receives the write's own outcome: a successful write is recorded in
+    ``last_save_times`` and marks the propagated cancellation as
+    commit-confirmed, a failed one does not.
     """
     from backend.services.session_lifecycle import assert_generation_writable
 
@@ -456,7 +488,14 @@ async def _async_save_session_under_lifecycle(
     # model_dump on the event loop (snapshot the mutable model here to avoid
     # racing with in-place mutation); offload the blob writes + JSON write.
     dumped = _durable_state_dump(state, session_id=session_id)
-    await run_in_owned_thread(_externalize_and_write, session_id, dumped)
+    try:
+        await _drain_durable_write(session_id, dumped)
+    except asyncio.CancelledError as exc:
+        if durable_state_commit_confirmed(exc):
+            # The durable copy is in place; the next save must still be
+            # throttled from this completion, not from a lost intent.
+            last_save_times[session_id] = time.monotonic()
+        raise
     # Record completion, not intent: a failed write must not suppress the next
     # retry, and the interval must start when the durable copy is available.
     last_save_times[session_id] = time.monotonic()

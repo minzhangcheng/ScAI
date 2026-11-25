@@ -183,8 +183,8 @@ async def _commit_review_state(self, state, transaction, message):
     try:
         if not await persist_review_state(self, state):
             raise RuntimeError(message)
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
 
 
@@ -1579,8 +1579,8 @@ async def _commit_received_batch_answer(self, state, pending, row):
         state.status = TaskStatus.RUNNING
         if not await persist_review_state(self, state):
             raise RuntimeError("The batch answer and validation cursor could not be saved")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
 
 
@@ -1660,8 +1660,8 @@ async def _settle_exact_pending_consultation(
             )
             if await async_save_session(session_id, current, force=True) is not True:
                 raise RuntimeError("The consultation disposition could not be saved")
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
 
 
@@ -1712,8 +1712,8 @@ async def _review_after_consultation(
         _stored_review_proposal(state, pending, review)
         if not await persist_review_state(self, state):
             raise RuntimeError("The post-consultation proposal could not be saved")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
     return review
 
@@ -1770,8 +1770,8 @@ async def _execute_or_reuse_review_consultation(
                     raise RuntimeError(
                         "The consultation uncertainty could not be saved"
                     )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
         return consultation_projection(state, rows)
     if len(rows) >= 2:
@@ -1933,8 +1933,8 @@ async def _execute_or_reuse_review_consultation(
         )
         if not await persist_review_state(self, state):
             raise RuntimeError("The consultation result could not be saved")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         inflight.discard(inflight_key)
         raise
     inflight.discard(inflight_key)
@@ -2282,8 +2282,8 @@ async def _resume_saved_batch_question(
                         raise RuntimeError(
                             "The unavailable-consultation disposition could not be saved"
                         )
-                except BaseException:
-                    transaction.rollback()
+                except BaseException as exc:
+                    transaction.rollback(exc)
                     raise
                 raise UpstreamExhaustedError(
                     "PI execution review requested an unavailable literature consultation",
@@ -2479,8 +2479,8 @@ async def _resume_saved_batch_question(
         update_dispatch(state, dispatch.dispatch_id, review_status="reviewed", review_id=pending.review_id, escalation_id=pending.escalation_id)
         if not await persist_review_state(self, state):
             raise RuntimeError("The final batch review could not be force-saved")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
     return {"control_action": review["control_action"], "batch": dict(pending.batch), "review": review, "pending": pending}
 
@@ -2880,8 +2880,8 @@ async def apply_text_continuation(
                     "routing was not applied."
                 )
             return graph_state
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
     if action != "close_review":
         graph_state["plan_revision_needed"] = False
@@ -2944,8 +2944,8 @@ async def apply_text_continuation(
                 "The final continuation could not be force-saved; routing was not applied."
             )
         return graph_state
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
 
 

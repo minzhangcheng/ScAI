@@ -1308,8 +1308,8 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                     hard_wait=hard_wait, hard_wait_reason=hard_reason, trigger=hard_trigger or None,
                     change_type=gate,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
         await self._send_message("plan_review", {
             "plan": plan.model_dump(mode="json"),
@@ -1501,8 +1501,8 @@ async def _nonlegacy_plan_review_gate(
                     await self._send_state_sync(
                         analysis_state, "plan_feedback_processing", raise_on_save_error=durable,
                     )
-                except BaseException:
-                    processing.rollback()
+                except BaseException as exc:
+                    processing.rollback(exc)
                     raise
                 pi_judgment = await _interpret_plan_feedback(
                     self, analysis_state, plan, user_input,

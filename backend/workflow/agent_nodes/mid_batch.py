@@ -378,8 +378,8 @@ async def persist_mid_batch_park(
             republish_mid_batch_readiness(analysis_state)
             if not await persist_review_state(self, analysis_state):
                 raise RuntimeError("The mid-batch park could not be saved")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
     current_owner = sessions.get(str(analysis_state.id))
     if current_owner is not None and current_owner is not analysis_state:
@@ -508,6 +508,7 @@ async def _save_owner_state(state: Any, error_message: str) -> None:
     from backend.services.session_store import (
         async_save_session, update_session_cache,
     )
+    from backend.services.state_transaction import durable_state_commit_confirmed
 
     try:
         await state.increment_version()
@@ -515,9 +516,14 @@ async def _save_owner_state(state: Any, error_message: str) -> None:
         saved = await async_save_session(str(state.id), state, force=True)
         if saved is not True:
             raise RuntimeError("session save refused")
-    except BaseException:
+    except BaseException as exc:
         await update_session_cache(str(state.id), state)
-        raise RuntimeError(error_message)
+        if not isinstance(exc, Exception) or durable_state_commit_confirmed(exc):
+            # A write that only lost its caller keeps its own class and its
+            # commit marker: the durable copy and the cache already agree, so
+            # this is not a save failure and must not become a RuntimeError.
+            raise
+        raise RuntimeError(error_message) from exc
 
 
 def _exact_parked_row(state: Any, park: MidBatchPark):
@@ -587,8 +593,8 @@ async def persist_mid_batch_applied(
                 "The mid-batch answer-applied cursor could not be saved; no "
                 "next executor turn was started.",
             )
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
 
 
@@ -663,8 +669,8 @@ async def persist_mid_batch_consumed(
                 "The mid-batch consumed handoff could not be saved; no next "
                 "executor turn was started.",
             )
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
 
 
@@ -1048,8 +1054,8 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                 analysis_state, "mid_batch_plan_revision_requested",
                 raise_on_save_error=True,
             )
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         return {
             **state,

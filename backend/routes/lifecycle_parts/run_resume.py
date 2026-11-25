@@ -1,6 +1,7 @@
 """Lifecycle run resume action owners."""
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 
@@ -323,8 +324,10 @@ async def _run_analysis_locked(session_id: str, user_id: str):
 async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gate=None):
     """Save the destination and both clocks before a live waiter can start."""
     from backend.services.run_budget import resume as resume_budget
+    from backend.services.state_transaction import durable_state_commit_confirmed
 
     transaction = StateTransaction(state)
+    committed_after_cancel: BaseException | None = None
     try:
         if receipt_gate:
             from backend.services.gate_receipts import mark_pending_answer_resume
@@ -339,10 +342,18 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.status = target
         state.pre_pause_status = None
-        if await bindings.async_save_session(session_id, state, force=True) is not True:
-            raise OSError("Resume save refused")
+        try:
+            if await bindings.async_save_session(session_id, state, force=True) is not True:
+                raise OSError("Resume save refused")
+        except asyncio.CancelledError as exc:
+            if not durable_state_commit_confirmed(exc):
+                raise
+            # The resumed state and both clocks are already durable. Finish the
+            # success path (clear the pause markers, wake the live owner) and
+            # only then propagate the marked cancellation.
+            committed_after_cancel = exc
     except BaseException as exc:
-        transaction.rollback()
+        transaction.rollback(exc)
         if isinstance(exc, Exception):
             raise HTTPException(500, "Could not persist the resumed gate clock; the session remains paused.") from exc
         raise
@@ -351,6 +362,8 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
         result = workflow.signal_resume()
         if inspect.isawaitable(result):
             await result
+    if committed_after_cancel is not None:
+        raise committed_after_cancel
 
 
 async def pause_analysis(session_id: str, request: Request):
@@ -521,17 +534,27 @@ async def _persist_cold_rebuild_and_reconnect(
     browser reconnect onto a state whose receipt/rebuild marker had not been
     written (and a refused save must leave the existing connection alone).
     """
+    from backend.services.state_transaction import durable_state_commit_confirmed
+
     transaction = transaction or StateTransaction(state)
+    committed_after_cancel: BaseException | None = None
     try:
         state.status = TaskStatus.PAUSED
         await bindings._update_session_cache(session_id, state)
-        saved = await bindings.async_save_session(
-            session_id, state, force=True,
-        )
-        if saved is not True:
-            raise OSError("session state save was refused")
+        try:
+            saved = await bindings.async_save_session(
+                session_id, state, force=True,
+            )
+            if saved is not True:
+                raise OSError("session state save was refused")
+        except asyncio.CancelledError as exc:
+            if not durable_state_commit_confirmed(exc):
+                raise
+            # The rebuild marker is durable; the reconnect it authorizes is
+            # still this request's success follow-up.
+            committed_after_cancel = exc
     except BaseException as exc:
-        transaction.rollback()
+        transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
         if isinstance(exc, Exception):
             raise HTTPException(
@@ -542,6 +565,8 @@ async def _persist_cold_rebuild_and_reconnect(
     from backend.utils.websocket_delivery import close_analysis_websocket
 
     await close_analysis_websocket(session_id, code=4000)
+    if committed_after_cancel is not None:
+        raise committed_after_cancel
 
 
 async def _signal_pending_answer(workflow, gate: str, answer=None) -> None:
@@ -693,7 +718,9 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
             return await _already_paused(session_id, state)
         if state.status not in pausable:
             raise HTTPException(400, f"Cannot pause from status '{state.status}'")
-        generation = state.lifecycle_generation
+        from backend.services.session_lifecycle import read_lifecycle_record
+        initial_generation = state.lifecycle_generation
+        generation = initial_generation or (read_lifecycle_record(session_id) or {}).get("generation") or 1
         workflow = bindings.workflows.get(session_id)
         capture = _capture_pause_landing(state)
         events = _pause_gate_snapshot(workflow) if workflow is not None else {}
@@ -717,7 +744,7 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
 
         async with lock:
             current = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
-            if (current is not state or current.lifecycle_generation != generation
+            if (current is not state or current.lifecycle_generation not in (initial_generation, generation)
                     or bindings.workflows.get(session_id) is not workflow):
                 raise HTTPException(409, "Session owner changed during Pause")
             if state.status not in pausable:
@@ -1356,8 +1383,8 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
     withdraw_escalations(state, reason="stop")
     try:
         return await _summarize_stop(session_id, state)
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
         try:
             await require_session_write(bindings.async_save_session(
@@ -1390,8 +1417,8 @@ async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
             raise RuntimeError(
                 "Could not persist the stopped analysis; the task was not cancelled"
             )
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
         # Mirror the summarize owner: persist the rolled-back projection so a
         # restart cannot resurrect the uncommitted cancellation.

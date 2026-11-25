@@ -356,8 +356,8 @@ class InitializeMixin:
                     analysis_state, "round_stop_recovery_required",
                     raise_on_save_error=True,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             logger.warning(
                 "[%s] Round-stop recommendation for round %s is not uniquely "
@@ -409,8 +409,8 @@ class InitializeMixin:
                     analysis_state, "round_stop_recovered",
                     raise_on_save_error=True,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             return "stop", {}
 
@@ -428,8 +428,8 @@ class InitializeMixin:
                     analysis_state, "round_stop_recovered_stage2",
                     raise_on_save_error=True,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             return "stage2", updates
 
@@ -444,8 +444,8 @@ class InitializeMixin:
                 analysis_state, "round_stop_recovered",
                 raise_on_save_error=True,
             )
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         return "continue", {}
 
@@ -957,9 +957,9 @@ class InitializeMixin:
                 )
             else:
                 await self._send_state_sync(analysis_state, "round_start")
-        except BaseException:
+        except BaseException as exc:
             if direction_start_transaction is not None:
-                direction_start_transaction.rollback()
+                direction_start_transaction.rollback(exc)
             raise
         await self._send_message(
             "status",
