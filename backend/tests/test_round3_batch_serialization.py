@@ -582,7 +582,7 @@ async def test_batch_timer_and_escalation_answer_exactly_one_commit(
     mandate = ResearchMandate(
         autonomy="legacy", soft_escalation_timeout_seconds=-1,
     )
-    state = _batch_state("t1-race")
+    state = _batch_state(f"t1-race-{first}")
     pending = _batch_pending(state, mandate)
     row = _batch_open_row(state, pending, mandate, round_wait=0)
     workflow = _production_workflow(state)
