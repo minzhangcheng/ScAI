@@ -65,6 +65,7 @@ from .schema_parts.analysis import (  # noqa: F401
     TreatmentGroup,
     SampleCountRecord,
     DataFile,
+    GenericUploadReceipt,
     BiochemistryIndicator,
     LiteratureMechanismSignal,
     DataDrivenMechanismProgram,
@@ -655,6 +656,12 @@ class AnalysisState(BaseModel):
     # Human intervention support
     pending_human_input: Optional[str] = None  # Human message waiting to be processed
     pending_uploaded_files: List[Dict[str, Any]] = Field(default_factory=list)  # Files uploaded with human input
+    # Idempotency receipts for generic attachments.  Generic files are stored
+    # but are never analysis inputs, so they cannot be receipted on a DataFile
+    # (T4 §7.3 rule 1b).  Sessions written before the contract simply have none.
+    generic_upload_receipts: List[GenericUploadReceipt] = Field(
+        default_factory=list
+    )
     human_input_requested: bool = False  # Whether system is waiting for human input
     human_messages: List[Dict[str, Any]] = Field(default_factory=list)  # History of human interventions
 
@@ -1657,7 +1664,20 @@ class AnalysisState(BaseModel):
             f"/api/session/{self.id}/detailed-report/html"
             if getattr(self, 'detailed_report_html_path', None) else None
         )
-        result["gate_protocol"] = self.public_gate_protocol(live=live)
+        # A retired supplementary request is its own resume target (§7.2.4):
+        # the protocol must say why and what to start, not just "an answer is
+        # waiting", even when there is no answer receipt at all.
+        from backend.services.supplementary_authority import (
+            merge_resume_projection, supplementary_resume_projection,
+        )
+
+        gate_protocol = self.public_gate_protocol(live=live)
+        result["gate_protocol"] = merge_resume_projection(
+            gate_protocol,
+            supplementary_resume_projection(
+                self, live=(live is not False),
+            ),
+        )
         from backend.services.plan_format import is_structured_read_only
         result["plan_read_only"] = is_structured_read_only(self)
         result["round_loop_public"] = self.public_loop_projection()

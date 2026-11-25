@@ -113,7 +113,10 @@ describe('AnalysisPanel integration gate lifecycle', () => {
 
   it('restores the ordinary feedback dialog and Continue action after stale gate history replay', async () => {
     useAppStore.setState({
-      currentSession: makeSession('waiting_input', 'innovation'),
+      currentSession: { ...makeSession('waiting_input', 'innovation'), gateProtocol: {
+        gate: 'round_acceptance', instanceId: 'round-nine', mode: 'legacy', ready: true,
+        questionRevision: 1, presentationRevision: 2,
+      } },
       messages: [integrationGateMessage, innovationWaitingSummary],
       roundWaitSeconds: -1,
     })
@@ -126,7 +129,13 @@ describe('AnalysisPanel integration gate lifecycle', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Continue$/i }))
 
     await waitFor(() => {
-      expect(sessionMocks.continueRound).toHaveBeenCalledTimes(1)
+      const request = sessionMocks.apiFetch.mock.calls.find(([url]) => url.endsWith('/human-input'))
+      expect(request).toBeDefined()
+      expect(JSON.parse(request![1].body)).toMatchObject({
+        origin: 'user', message: '', client_request_id: 'test-id',
+        gate_instance_id: 'round-nine', presentation_revision: 2,
+      })
+      expect(sessionMocks.continueRound).not.toHaveBeenCalled()
     })
   })
 

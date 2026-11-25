@@ -634,6 +634,30 @@ async def publish_native_presentation(
         supplement_id = source.get("supplement_id")
 
     context_now = gate_context(state, gate)
+    # §7.2.2: a display retired by an admitted supplementary request is not
+    # re-presented while that request still owns the outcome.  Minting a new
+    # revision here would let the user answer next to work that is running and
+    # would strand the request; the gate keeps the retired identity and waits.
+    from backend.services.supplementary_authority import (
+        presentation_retired, request_is_terminal, retirement_of,
+        successor_published, supplementary_request,
+    )
+
+    if presentation_retired(context_now):
+        retired = retirement_of(context_now) or {}
+        retired_id = str(retired.get("request_id") or "")
+        successor_for_retired = bool(
+            retired_id and str(supplement_id or "") == retired_id
+        )
+        if (
+            retired_id
+            and not successor_for_retired
+            and not request_is_terminal(supplementary_request(state, retired_id))
+            and not successor_published(context_now, retired_id)
+        ):
+            return gate_presentation_identity(
+                state, gate, wait_seconds=context_now.get("wait_seconds"),
+            )
     if context_now.get("supplementary_budget_blocked"):
         wait_seconds = -1
         if context_now.get("wait_seconds") != -1 and not context_now.get("pending_answer"):

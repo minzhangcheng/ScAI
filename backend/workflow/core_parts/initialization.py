@@ -411,6 +411,22 @@ async def _rebuild_supplementary_queue(self) -> None:
         record = dict(raw)
         status = str(record.get("status") or "queued")
         if is_terminal_supplementary_status(status) or request_id in existing:
+            if is_terminal_supplementary_status(status) and gate:
+                # A retired request that is already terminal leaves only its
+                # successor publication (§7.2.3).  Nothing is enqueued, but the
+                # gate must wake once to publish it; a successor that is
+                # already out needs no wake at all.
+                from backend.services.supplementary_authority import (
+                    retirement_of, successor_published,
+                )
+
+                retirement = retirement_of(context)
+                if (
+                    retirement is not None
+                    and str(retirement.get("request_id") or "") == str(request_id)
+                    and not successor_published(context, request_id)
+                ):
+                    self._continue_event.set()
             continue
         target = str(record.get("target") or "")
         request_round = int(record.get("round_number") or 0)
@@ -458,6 +474,34 @@ async def _rebuild_supplementary_queue(self) -> None:
             )
         elif any(record.get(key) is not None for key in ("gate_instance_id", "presentation_revision")) or record.get("decision_id"):
             match = False
+        if gate:
+            # The queue rebuild, the cold projection and the gate's own wake
+            # arbitration must reach the same verdict (§7.2.5).  A request the
+            # shared authority accepts is runnable even when the semantic
+            # position alone cannot prove it; a pre-retirement legacy request
+            # is bound to this display exactly once, in this same save.
+            from backend.services.supplementary_authority import (
+                ACCEPTED_GATE_MATCH, ACCEPTED_INTENT, ACCEPTED_LEGACY_MATCH,
+                ACCEPTED_RETIREMENT, bind_legacy_retirement,
+                presentation_retired, supplementary_execution_authority,
+            )
+
+            authority = supplementary_execution_authority(
+                state, gate, context, request_id,
+            )
+            if authority.accepted and authority.reason in {
+                ACCEPTED_RETIREMENT, ACCEPTED_INTENT,
+                ACCEPTED_GATE_MATCH, ACCEPTED_LEGACY_MATCH,
+            }:
+                match = True
+                if (
+                    authority.reason == ACCEPTED_LEGACY_MATCH
+                    and not presentation_retired(context)
+                    and bind_legacy_retirement(
+                        state, gate, context=context, request_id=request_id,
+                    ) is not None
+                ):
+                    changed = True
         if not match:
             record["status"] = "failed"
             record["error_summary"] = (

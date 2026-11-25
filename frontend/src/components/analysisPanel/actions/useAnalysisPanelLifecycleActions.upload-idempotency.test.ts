@@ -180,8 +180,8 @@ describe('attachment upload identity', () => {
     })
 
     expect(recorded.uploads.map(u => u.url)).toEqual([
-      '/session/session-upload/upload/data',
-      '/session/session-upload/upload/file',
+      '/api/session/session-upload/upload/data',
+      '/api/session/session-upload/upload/file',
     ])
     expect(recorded.answers[0].uploaded_files).toEqual([
       { type: 'image', filename: 'slide.png', id: 'data-file-id' },

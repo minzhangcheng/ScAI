@@ -2481,6 +2481,9 @@ ROUND_WAKE_REWAIT = "re-wait"
 ROUND_WAKE_APPLIED = "applied"
 ROUND_WAKE_DECIDED = "decided"
 ROUND_WAKE_SUPPLEMENTARY = "supplementary"
+#: The retired supplemental request is already terminal: only its successor
+#: publication (and, for the direction gate, its report) is left (§7.2.3).
+ROUND_WAKE_FINISH = "finish_supplementary"
 
 
 def _round_wait_identity(analysis_state) -> tuple:
@@ -2507,6 +2510,199 @@ def _supplementary_wake_target(workflow, decision_gate) -> Optional[str]:
     except (IndexError, TypeError, ValueError):
         return None
     return str(request_id) if queued_target == target else None
+
+
+def _promote_supplementary_queue_head(workflow, request_id: str, target: str) -> None:
+    """Make the authorized request the head the existing execution block pops.
+
+    A missing queue entry is re-enqueued from its durable record; no charge,
+    request or budget record is created here (§7.2.5).
+    """
+    queue = getattr(workflow, "_supplementary_queue", None)
+    if queue is None:
+        return
+    target_name = "round" if str(target or "") in {"round", "round_acceptance"} else "direction"
+    items = [(str(key), value) for key, value in list(queue)]
+    queue.clear()
+    queue.append((str(request_id), target_name))
+    for key, value in items:
+        if key != str(request_id):
+            queue.append((key, value))
+
+
+def _drop_supplementary_queue_head(workflow, request_id: str) -> None:
+    queue = getattr(workflow, "_supplementary_queue", None)
+    if queue is None or not request_id:
+        return
+    items = [(str(key), value) for key, value in list(queue)]
+    queue.clear()
+    for key, value in items:
+        if key != str(request_id):
+            queue.append((key, value))
+
+
+async def _arbitrate_round_supplement(workflow, analysis_state, context) -> Optional[str]:
+    """Step 3/6 of §4.3: execute, finish or refuse the one supplementary owner.
+
+    The gate acts only on the request the shared authority accepts: the one its
+    display retired, a cold intent's request, or the exact round-2 match.  An
+    unapproved queue item is never executed.
+    """
+    from backend.services.supplementary_authority import (
+        bind_legacy_retirement, mark_executing_owner, presentation_retired,
+        request_is_terminal, retirement_of, successor_published,
+        supplementary_execution_authority, supplementary_request,
+    )
+
+    queued = _supplementary_wake_target(workflow, GATE_ROUND_WAIT)
+    retirement = retirement_of(context)
+    retired = (
+        str(retirement.get("request_id") or "")
+        if presentation_retired(context) and retirement is not None else ""
+    )
+    candidate = retired or str(queued or "")
+    if not candidate:
+        return None
+    if not retired and queued:
+        # An old pre-retirement legacy request is bound to this display once,
+        # in this save, by the same evidence the queue rebuild uses.
+        bound = bind_legacy_retirement(
+            analysis_state, "round_acceptance", context=context,
+            request_id=queued,
+        )
+        if bound is not None:
+            candidate = str(bound.get("request_id") or queued)
+    verdict = supplementary_execution_authority(
+        analysis_state, "round_acceptance", context, candidate,
+    )
+    if verdict.accepted and verdict.terminal:
+        if successor_published(context, candidate):
+            return ROUND_WAKE_REWAIT
+        workflow._round_wake_supplement = candidate
+        return ROUND_WAKE_FINISH
+    if not verdict.accepted:
+        # §4.3.6: not executed, diagnostic recorded, handed to recovery.
+        _drop_supplementary_queue_head(workflow, str(queued or candidate))
+        import logging as _logging
+
+        _logging.getLogger(__name__).warning(
+            "[%s] Supplementary request %s is not authorized at the round gate "
+            "(%s); it was not executed",
+            getattr(workflow, "session_id", ""), candidate, verdict.reason,
+        )
+        return ROUND_WAKE_REWAIT
+    request = supplementary_request(analysis_state, candidate) or {}
+    if request_is_terminal(request):
+        return ROUND_WAKE_REWAIT
+    if not mark_executing_owner(
+        analysis_state, "round_acceptance", context, candidate,
+    ):
+        # Already claimed by this display: its owner is running the request.
+        return ROUND_WAKE_REWAIT
+    # §6.5.2: taking execution authority is the consumer's first commit, so the
+    # cold intent that named this request is consumed in the same save.
+    from backend.services.restart_intent import (
+        active_restart_intent, consume_restart_intent,
+    )
+
+    intent = active_restart_intent(analysis_state)
+    if (
+        intent is not None
+        and intent.kind == "cold_gate_consumer"
+        and str(intent.supplementary_request_id or "") == str(candidate)
+    ):
+        consume_restart_intent(
+            analysis_state,
+            consumed_by=f"supplementary:{candidate}",
+            kinds="cold_gate_consumer",
+        )
+    # The claim is durable before any work starts, and it names this exact
+    # display so no second gate can run the same request.
+    sync = getattr(workflow, "_send_state_sync", None)
+    if sync is not None:
+        await sync(
+            analysis_state, "supplementary_authorized",
+            raise_on_save_error=True,
+        )
+    _promote_supplementary_queue_head(
+        workflow, candidate, str(request.get("target") or "round"),
+    )
+    workflow._round_wake_supplement = candidate
+    return ROUND_WAKE_SUPPLEMENTARY
+
+
+async def _regenerate_supplement_report(
+    workflow, analysis_state, request_id: str, wait_seconds: int,
+) -> None:
+    """§7.2.3: regenerate the direction report at most once for ``R``.
+
+    A failure is recorded and the previous evidence is kept; it never blocks
+    the successor publication, which is the request's actual outcome.
+    """
+    last_round = (
+        analysis_state.round_results[-1]
+        if analysis_state.round_results else None
+    )
+    if not (last_round and analysis_state.exploration_report):
+        return
+    try:
+        from backend.models.schemas import AgentType
+
+        graph_state = getattr(workflow, "_current_graph_state", None) or {
+            "analysis_state": analysis_state,
+        }
+        exploration_report = await workflow._generate_evidence_gated_exploration_report(
+            graph_state, analysis_state, last_round,
+        )
+        analysis_state.exploration_report = exploration_report
+        from backend.services.report.stage_reviews import build_stage_review
+
+        html_url = await build_stage_review(
+            analysis_state, workflow.pi_agent, "stage2",
+            graph_state=workflow._current_graph_state or {"analysis_state": analysis_state},
+            round_result=last_round,
+        )
+        detailed_report_url = (
+            f"/api/session/{workflow.session_id}/detailed-report/html"
+            if analysis_state.detailed_report_html_path else None
+        )
+        await workflow._send_message("exploration_report", {
+            "report_a": exploration_report.model_dump(mode="json"),
+            "round": last_round.round_number,
+            "summary": last_round.pi_summary,
+            "html_url": html_url,
+            "detailed_report_url": detailed_report_url,
+        }, AgentType.PI)
+    except Exception as exc:  # noqa: BLE001 - the successor still publishes
+        from backend.services.report.stage_reviews import (
+            record_stage_review_failure,
+        )
+
+        record_stage_review_failure(analysis_state, "stage2")
+        import logging as _logging
+
+        _logging.getLogger(__name__).error(
+            "[%s] Supplementary %s report regeneration failed: %s",
+            getattr(workflow, "session_id", ""), request_id, exc,
+        )
+
+
+async def _finish_round_supplement(
+    workflow, analysis_state, request_id: str, wait_seconds: int,
+    gate_kind: str = "round_acceptance",
+) -> bool:
+    """Publish the successor of a terminal retired request exactly once."""
+    from backend.services.supplementary_authority import (
+        finish_supplement_presentation,
+    )
+
+    async def regenerate(state, rid):
+        await _regenerate_supplement_report(workflow, state, rid, wait_seconds)
+
+    return await finish_supplement_presentation(
+        workflow, analysis_state, gate_kind, request_id,
+        wait_seconds=int(wait_seconds), regenerate_report=regenerate,
+    )
 
 
 async def _decide_round_wake(
@@ -2565,11 +2761,33 @@ async def _decide_round_wake(
         ):
             return ROUND_WAKE_RECORDED
         answer = pending_answer(analysis_state, "round_acceptance")
-        # 2. Pause: only this consumer's own resume grant, or a valid intent
-        #    naming this instance, authorizes it to continue.
+        # 2. Pause: only this consumer's own resume grant, a valid intent
+        #    naming this instance, or the exact cold intent that starts the
+        #    retired supplementary request authorizes it to continue (§3.5).
+        supplement_authorized = False
+        if pause_in_progress(workflow, analysis_state):
+            from backend.services.restart_intent import (
+                AUTH_GRANTED, restart_authorization,
+            )
+            from backend.services.supplementary_authority import (
+                presentation_retired, retirement_of,
+            )
+
+            supplement_authorized = bool(
+                presentation_retired(context)
+                and retirement_of(context) is not None
+                and restart_authorization(
+                    analysis_state,
+                    gate="round_acceptance",
+                    instance_id=context.get("instance_id"),
+                ) == AUTH_GRANTED
+            )
         if pause_in_progress(workflow, analysis_state) and not (
-            answer_scope_matches(answer, analysis_state, "round_acceptance", context)
-            and pending_answer_may_apply(workflow, analysis_state, answer)
+            supplement_authorized
+            or (
+                answer_scope_matches(answer, analysis_state, "round_acceptance", context)
+                and pending_answer_may_apply(workflow, analysis_state, answer)
+            )
         ):
             return ROUND_WAKE_WAIT
         # 4. The presentation this wake was timed against has been retired.
@@ -2594,11 +2812,14 @@ async def _decide_round_wake(
             ):
                 return ROUND_WAKE_APPLIED
             return ROUND_WAKE_REWAIT
-        # 3/6. Supplementary requests keep their existing queue handling.
-        if outcome == "signaled" and _supplementary_wake_target(
-            workflow, GATE_ROUND_WAIT,
-        ):
-            return ROUND_WAKE_SUPPLEMENTARY
+        # 3/6. Supplementary work is executed, finished or refused by the one
+        #      shared authority (§7.2.5); an unapproved queue item is not run.
+        if outcome == "signaled":
+            supplement_decision = await _arbitrate_round_supplement(
+                workflow, analysis_state, context,
+            )
+            if supplement_decision is not None:
+                return supplement_decision
         # 7. The timer (or zero-wait) decides only the instance it was timed
         #    against, and only once its clock is truly due.
         if outcome in ("timeout", "no_wait"):
@@ -3031,12 +3252,29 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     if outcome == "signaled":
                         _consume_signal_then_clear(self._continue_event)
                     continue
+                if decision == ROUND_WAKE_FINISH:
+                    # The request is terminal; only its successor (and, for the
+                    # direction gate, its report) is left.  Both are exactly
+                    # once (§7.2.3).
+                    request_id = str(
+                        getattr(self, "_round_wake_supplement", "") or ""
+                    )
+                    self._round_wake_supplement = None
+                    if request_id:
+                        await _finish_round_supplement(
+                            self, analysis_state, request_id,
+                            int(wait_seconds), gate_kind,
+                        )
+                    _consume_signal_then_clear(self._continue_event)
+                    active_resolved = _boundary_resolved(analysis_state, state)
+                    continue
                 if decision != ROUND_WAKE_SUPPLEMENTARY:
                     if decision in (ROUND_WAKE_APPLIED, ROUND_WAKE_RECORDED):
                         active_resolved = True
                     break
-                # Steps 3/6: the existing supplementary queue handling below
-                # owns this wake; the signal was only its wake-up.
+                # Steps 3/6: the shared authority already claimed this request
+                # for this display and made it the queue head; the execution
+                # block below owns the work itself.
                 _consume_signal_then_clear(self._continue_event)
                 active_resolved = _boundary_resolved(analysis_state, state)
             else:
@@ -3078,6 +3316,37 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 _consume_signal_then_clear(self._continue_event)
                 active_resolved = _boundary_resolved(analysis_state, state)
 
+            if gate_kind != "round_acceptance":
+                # A terminal retired request at a direction/integration gate
+                # has only its successor publication (and its report) left.
+                # The round gate does the same through ROUND_WAKE_FINISH.
+                from backend.services.supplementary_authority import (
+                    presentation_retired, request_is_terminal, retirement_of,
+                    successor_published, supplementary_request,
+                )
+
+                retired_context = gate_context(analysis_state, gate_kind)
+                if presentation_retired(retired_context):
+                    retired_id = str(
+                        (retirement_of(retired_context) or {}).get(
+                            "request_id",
+                        ) or ""
+                    )
+                    if (
+                        retired_id
+                        and request_is_terminal(
+                            supplementary_request(analysis_state, retired_id)
+                        )
+                        and not successor_published(
+                            retired_context, retired_id,
+                        )
+                    ):
+                        await _finish_round_supplement(
+                            self, analysis_state, retired_id,
+                            int(wait_seconds), gate_kind,
+                        )
+                        continue
+
             if self._supplementary_queue and self._supplementary_queue[0][1] == "direction":
                 req, _target = self._supplementary_queue.popleft()
                 _phase = "integration" if analysis_state.analysis_phase == AnalysisPhase.INTEGRATION else "exploration"
@@ -3099,13 +3368,28 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     _supp_context = gate_context(analysis_state, _supp_gate)
                 # The user answered the presentation that was on screen; its
                 # identity and expired clock must not decide anything while
-                # the supplementary analysis runs.
+                # the supplementary analysis runs.  The retirement record
+                # replaces the generic "resolved" marker, so this display is
+                # not mistaken for an answered one (§7.2.1).
                 _shown_context = gate_context(analysis_state, gate_kind)
                 if _shown_context:
-                    mark_gate_context(
-                        analysis_state, gate_kind, presentation_resolved=True,
+                    from backend.services.lineage_visibility import (
+                        current_lineage_id,
                     )
-                    _shown_context["deadline_at"] = None
+                    from backend.services.supplementary_authority import (
+                        retire_for_supplement,
+                    )
+
+                    retire_for_supplement(
+                        _shown_context,
+                        request_id=req,
+                        gate=gate_kind,
+                        instance_id=_shown_context.get("instance_id"),
+                        presentation_revision=_shown_context.get(
+                            "presentation_revision",
+                        ),
+                        lineage_id=current_lineage_id(analysis_state),
+                    )
                 record_gate_decision(
                     analysis_state,
                     gate=_supp_gate,
@@ -3169,17 +3453,38 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
 
                 # Return to a fresh presentation with a complete window; the
                 # supplement request id keeps this successor stable across a
-                # restart instead of opening yet another window.
-                self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
-                await publish_native_presentation(
-                    self,
-                    analysis_state,
-                    gate_kind,
-                    wait_seconds=int(wait_seconds),
-                    reuse=False,
-                    supplement_id=req,
-                    change_type="waiting_input",
+                # restart instead of opening yet another window.  The successor
+                # is published exactly once (§7.2.3).
+                from backend.services.supplementary_authority import (
+                    REPORT_REGENERATED_FOR, successor_published,
                 )
+
+                # Only a report that had evidence to regenerate is marked done;
+                # a second attempt would be a second model call for the same
+                # request, which §7.2.3 forbids.
+                _report_expected = bool(
+                    analysis_state.round_results
+                    and analysis_state.exploration_report
+                )
+                if _report_expected and not blocked and not gate_context(
+                    analysis_state, gate_kind,
+                ).get("supplementary_budget_blocked"):
+                    gate_context(analysis_state, gate_kind)[
+                        REPORT_REGENERATED_FOR
+                    ] = req
+                self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+                if not successor_published(
+                    gate_context(analysis_state, gate_kind), req,
+                ):
+                    await publish_native_presentation(
+                        self,
+                        analysis_state,
+                        gate_kind,
+                        wait_seconds=int(wait_seconds),
+                        reuse=False,
+                        supplement_id=req,
+                        change_type="waiting_input",
+                    )
                 continue
             elif self._supplementary_queue and self._supplementary_queue[0][1] == "round":
                 req, _target = self._supplementary_queue.popleft()
@@ -3194,10 +3499,23 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     _supp_context = active_context
                 _shown_context = gate_context(analysis_state, gate_kind)
                 if _shown_context:
-                    mark_gate_context(
-                        analysis_state, gate_kind, presentation_resolved=True,
+                    from backend.services.lineage_visibility import (
+                        current_lineage_id,
                     )
-                    _shown_context["deadline_at"] = None
+                    from backend.services.supplementary_authority import (
+                        retire_for_supplement,
+                    )
+
+                    retire_for_supplement(
+                        _shown_context,
+                        request_id=req,
+                        gate=gate_kind,
+                        instance_id=_shown_context.get("instance_id"),
+                        presentation_revision=_shown_context.get(
+                            "presentation_revision",
+                        ),
+                        lineage_id=current_lineage_id(analysis_state),
+                    )
                 record_gate_decision(
                     analysis_state,
                     gate=_supp_gate,
@@ -3222,15 +3540,22 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 await self._run_supplementary_analysis(analysis_state, req, "round")
 
                 self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
-                await publish_native_presentation(
-                    self,
-                    analysis_state,
-                    gate_kind,
-                    wait_seconds=int(wait_seconds),
-                    reuse=False,
-                    supplement_id=req,
-                    change_type="waiting_input",
+                from backend.services.supplementary_authority import (
+                    successor_published,
                 )
+
+                if not successor_published(
+                    gate_context(analysis_state, gate_kind), req,
+                ):
+                    await publish_native_presentation(
+                        self,
+                        analysis_state,
+                        gate_kind,
+                        wait_seconds=int(wait_seconds),
+                        reuse=False,
+                        supplement_id=req,
+                        change_type="waiting_input",
+                    )
                 continue
             else:
                 from backend.state import get_receipt_lock

@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.79` — Retires admitted supplementary displays and preserves
+  idempotent round attachments.
+
 - `0.65.78` — Retains interrupted species prompts and drives restored budget
   decisions through the graph.
 
