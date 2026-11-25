@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.65.41 · **Last updated**: 2026-11-25
+**Version**: 0.65.42 · **Last updated**: 2026-11-25
 
 ## Architecture and source map
 
@@ -102,7 +102,14 @@ four escalation-backed gates, which send `origin`, `gate_instance_id`,
 question/presentation revisions, and `hard_wait_confirmed`; countdown answers
 are recorded with `actor="timer"`, and a cold annotation answer may receive one
 409 `presentation_republished` after the server republishes its identity, which
-the client resolves by refreshing the presentation.
+the client resolves by refreshing the presentation. Plan gates answered through
+the generic escalation route carry the identical contract: their decision is
+recorded under the actual plan slot (`plan_review` or `plan_revision`) with the
+acting actor. Answering a gate retires its presentation and hard-wait flags, so
+recovery calls are not refused as fresh hard-wait answers; a cold prepare
+restores the durable protocol-ready bit, and Resume pushes the re-armed gate
+clock. Cross-owner queue promotions share the promoting transaction and publish
+readiness only after the save.
 
 Supplementary analysis is recorded as immutable `SupplementaryCharge` rows on
 `RoundLoopState` (`backend/services/supplementary_budget.py`). Automatic co-PI
@@ -113,7 +120,10 @@ determined is refused rather than executed without a charge, and an
 already-admitted charge rechecks the wall clock when it starts. Recovery keeps
 the recorded budget scope and charge identity when they are present. Legacy
 `-1` batch-review timers inherit the round wait captured when the review
-started; tiered `-1` stays indefinite.
+started; tiered `-1` stays indefinite. When the shared budget refuses an
+automatic (co-PI or annotation-triggered) supplement, the decision is rolled
+back and a hard question is published on the original gate instead of failing
+the session.
 
 ## Scientific decisions and evidence
 
