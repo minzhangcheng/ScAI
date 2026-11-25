@@ -63,7 +63,7 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
   const {
     agents, answerReceived, answerResumeFailed,
     answerResumePending, currentSession, expandedRound, getAgentStatus, language,
-    retryAnswerResume, roundSummaries, setExpandedRound, t, unresolvedErrors,
+    retryAnswerResume, withdrawPlanAnswer, roundSummaries, setExpandedRound, t, unresolvedErrors,
   } = controller
   const [historyRound, setHistoryRound] = useState<number | null>(null)
   const [historyRoundInput, setHistoryRoundInput] = useState(1)
@@ -258,7 +258,10 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
                 {t('gateAnswerResumeFailed')}
               </span>
             )}
-            {answerResumeFailed && !answerResumePending && (
+            {currentSession.status === 'waiting_plan_review' && (
+              <button type="button" onClick={withdrawPlanAnswer}>{t('planReviewWithdrawAnswer')}</button>
+            )}
+            {(answerResumeFailed || currentSession.status === 'waiting_plan_review') && !answerResumePending && (
               <button
                 type="button"
                 onClick={retryAnswerResume}

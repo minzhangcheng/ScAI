@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../../hooks/useApi', () => ({
   apiFetch: mocks.apiFetch,
+  generateId: () => crypto.randomUUID(),
 }))
 
 function session(
@@ -118,7 +119,7 @@ describe('Gate continuation transitions', () => {
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1)
   })
 
-  it('closes annotation and plan dialogs as soon as their requests start', async () => {
+  it('closes the annotation and plan dialogs after successful requests', async () => {
     mocks.apiFetch.mockResolvedValue({})
     const props = options({
       currentSession: session('session-a', 'waiting_annotation'),

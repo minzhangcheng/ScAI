@@ -133,6 +133,8 @@ async def test_countdown_at_deadline_reaches_the_workflow(monkeypatch):
     monkeypatch.setattr(interaction, "require_session_ownership", fake_owner)
     monkeypatch.setattr(interaction, "workflows", {"session-1": workflow})
     monkeypatch.setattr(interaction, "send_gate_action_received", received)
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
+    monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
 
     response = await interaction.submit_plan_review(
         "session-1",
@@ -231,6 +233,8 @@ async def test_confirmed_hard_wait_approval_reaches_the_workflow(monkeypatch):
     monkeypatch.setattr(interaction, "require_session_ownership", fake_owner)
     monkeypatch.setattr(interaction, "workflows", {"session-1": workflow})
     monkeypatch.setattr(interaction, "send_gate_action_received", received)
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
+    monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
 
     response = await interaction.submit_plan_review(
         "session-1",

@@ -136,6 +136,29 @@ def pending_answer(state: Any, gate: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def pending_answer_for_escalation(
+    state: Any, gate: str, escalation_id: Any,
+) -> Optional[Dict[str, Any]]:
+    """The pending receipt this escalation row requested, if any.
+
+    An escalation-backed answer is stored both on its row and as the generic
+    gate receipt.  The row id in ``extra`` links the two views so a consumer
+    holding the row applies exactly that receipt, while a receipt written by
+    another surface (or an older persisted ``received`` row without one) is
+    never mistaken for this row's answer.
+    """
+    if not str(escalation_id or ""):
+        return None
+    answer = pending_answer(state, gate)
+    if not isinstance(answer, dict):
+        return None
+    extra = answer.get("extra")
+    extra = extra if isinstance(extra, dict) else {}
+    if str(extra.get("escalation_id") or "") != str(escalation_id):
+        return None
+    return answer
+
+
 def pending_gate(state: Any) -> Optional[str]:
     """The gate that owns a pending answer, if any."""
     for gate, context in _contexts(state).items():

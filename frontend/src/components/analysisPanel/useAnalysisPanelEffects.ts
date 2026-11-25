@@ -162,15 +162,6 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
   ])
 
   useEffect(() => {
-    for (let index = options.messages.length - 1; index >= 0; index -= 1) {
-      if (options.messages[index].type === 'plan_approved') {
-        if (options.showPlanReviewDialog) options.setShowPlanReviewDialog(false)
-        return
-      }
-    }
-  }, [options.messages])
-
-  useEffect(() => {
     if (options.currentSession?.status !== 'waiting_plan_review'
       && options.currentSession?.status !== 'running') {
       return

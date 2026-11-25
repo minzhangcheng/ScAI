@@ -95,7 +95,7 @@ export function useCountdownTimer({
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
-  }, [hasCountdown])
+  }, [hasCountdown, countdownSeconds, resetKey])
 
   // Auto-proceed when timer reaches 0. A server-side pause freezes the
   // remaining value and must never let the client decide the gate expired.

@@ -289,6 +289,9 @@ class PlanReviewRequest(BaseModel):
     plan_id: Optional[str] = None
     # A hard wait requires the user to acknowledge the displayed trigger.
     hard_wait_confirmed: bool = False
+    # Stable id for this click; a retry replays the durable receipt instead of
+    # recording a second answer for the same presentation.
+    client_request_id: Optional[str] = None
 
 
 class SpeciesInputRequest(BaseModel):
@@ -326,6 +329,7 @@ class MandateUpdateRequest(BaseModel):
 
 
 class EscalationAnswerRequest(BaseModel):
+    client_request_id: Optional[str] = None
     option_index: Optional[int] = None
     action: Optional[Dict[str, Any]] = None
     text: Optional[str] = None

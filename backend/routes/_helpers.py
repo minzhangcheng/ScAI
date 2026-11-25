@@ -28,6 +28,8 @@ async def send_gate_action_received(
         "agent": None,
         "content": {
             "change_type": change_type,
+            **({"gate_protocol": state.public_gate_protocol(live=True)}
+               if change_type == "plan_review_received" else {}),
             "version": state.state_version,
             "status": state.status.value,
             "current_round": state.current_round,

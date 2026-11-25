@@ -17,6 +17,8 @@ import { useAppStore, type Message, type Session } from '../../../stores/appStor
 const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn(),
   resumeAnalysis: vi.fn().mockResolvedValue(undefined),
+  stopAnalysis: vi.fn().mockResolvedValue(undefined),
+  pauseAnalysis: vi.fn().mockResolvedValue(undefined),
   generateCounter: 0,
 }))
 
@@ -31,8 +33,8 @@ vi.mock('../../../hooks/useApi', () => ({
     startAnalysis: vi.fn(),
     resumeAnalysis: mocks.resumeAnalysis,
     continueRound: vi.fn().mockResolvedValue(undefined),
-    pauseAnalysis: vi.fn(),
-    stopAnalysis: vi.fn(),
+    pauseAnalysis: mocks.pauseAnalysis,
+    stopAnalysis: mocks.stopAnalysis,
     loadSession: vi.fn(),
   }),
   useUserConfig: () => ({
@@ -146,6 +148,8 @@ describe('R3 current plan presentation', () => {
   beforeEach(() => {
     mocks.apiFetch.mockReset()
     mocks.resumeAnalysis.mockClear()
+    mocks.stopAnalysis.mockClear()
+    mocks.pauseAnalysis.mockClear()
     mocks.generateCounter = 0
   })
 
@@ -252,6 +256,89 @@ describe('R3 current plan presentation', () => {
     })
   })
 
+  it('submits a cold plan edit and starts one consumer for the saved answer', async () => {
+    baseStore(makeSession())
+    mocks.apiFetch.mockImplementation((path: string, init) => {
+      if (path.endsWith('/gate-presentation/prepare')) {
+        return Promise.resolve(preparedResponse('Cold plan to edit'))
+      }
+      if (path.endsWith('/plan-review')) {
+        const body = JSON.parse(init.body)
+        return Promise.resolve({ success: true, data: {
+          gate: 'plan_review', gate_instance_id: 'gate-b', plan_id: 'plan-b', presentation_revision: 1,
+          answer_state: 'answer_received', client_request_id: body.client_request_id, lineage_id: 'main',
+          resume_required: true, state_version: 7,
+        } })
+      }
+      return Promise.resolve({ success: true, data: {} })
+    })
+    render(<AnalysisPanel />)
+    await screen.findByText('Cold plan to edit')
+    const dialog = screen.getByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Modify$/i }))
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'Use paired samples' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: /submit feedback/i }))
+    await waitFor(() => expect(mocks.resumeAnalysis).toHaveBeenCalledTimes(1))
+    const submits = mocks.apiFetch.mock.calls.filter(([path]) => path.endsWith('/plan-review'))
+    expect(submits).toHaveLength(1)
+    const body = JSON.parse(submits[0][1].body)
+    expect(body).toMatchObject({ action: 'modify', user_input: 'Use paired samples',
+      plan_id: 'plan-b', gate_instance_id: 'gate-b', presentation_revision: 1 })
+    expect(body.client_request_id).toEqual(expect.any(String))
+    expect(mocks.resumeAnalysis).toHaveBeenCalledWith(expect.objectContaining({
+      gate: 'plan_review', gate_instance_id: 'gate-b', presentation_revision: 1,
+      client_request_id: body.client_request_id, lineage_id: 'main',
+    }))
+  })
+
+  it('finishes a saved cold edit when the browser reloads before sending Resume', async () => {
+    const initial = makeSession()
+    baseStore(makeSession({ gateProtocol: { ...initial.gateProtocol!, answerState: 'answer_received',
+      ready: false, resumeRequired: true, lineageId: 'main', clientRequestId: 'edit-before-refresh',
+    } }))
+    render(<AnalysisPanel />)
+    expect((await screen.findAllByText(/Answer received; continuing/i))[0]).toBeVisible()
+    await waitFor(() => expect(mocks.resumeAnalysis).toHaveBeenCalledTimes(1))
+    expect(mocks.resumeAnalysis).toHaveBeenCalledWith(expect.objectContaining({
+      client_request_id: 'edit-before-refresh', gate: 'plan_review', gate_instance_id: 'gate-b',
+      presentation_revision: 1,
+    }))
+    expect(mocks.apiFetch.mock.calls.some(([path]) => path.endsWith('/plan-review'))).toBe(false)
+  })
+
+  it('displays the saved hard trigger and advisory counts, and sends Stop from the dialog', async () => {
+    baseStore(makeSession())
+    const prepared = preparedResponse('Plan with declared exclusions')
+    const hard = { hard_wait: true, trigger_code: 'cohort_exclusion', trigger_detail: 'The plan excludes A-7',
+      sample_conflicts: [{ group: 'Control', modality: 'bulk', detected_count: 5, declared_count: 7 }] }
+    mocks.apiFetch.mockResolvedValue({ ...prepared,
+      data: { ...prepared.data, ...hard, material: { ...prepared.data.material, ...hard } },
+    })
+    render(<AnalysisPanel />)
+    const dialog = within(await screen.findByRole('dialog', { name: /plan review/i }))
+    expect(await dialog.findByText('The plan excludes A-7')).toBeVisible()
+    expect(dialog.getByText(/Control.*bulk.*5.*7/)).toBeVisible()
+    expect(dialog.getByText(/can still approve/i)).toBeVisible()
+    fireEvent.click(dialog.getByRole('button', { name: /stop.*summarize/i }))
+    await waitFor(() => expect(mocks.stopAnalysis).toHaveBeenCalledWith('summarize'))
+    expect(mocks.apiFetch.mock.calls.some(([url]) => url.endsWith('/plan-review'))).toBe(false)
+  })
+
+  it('routes the open plan dialog Pause and Resume controls to the session lifecycle', async () => {
+    baseStore(makeSession())
+    const prepared = preparedResponse('Finite plan timer')
+    mocks.apiFetch.mockResolvedValue({ ...prepared, data: { ...prepared.data, wait_seconds: 30,
+      material: { ...prepared.data.material, wait_seconds: 30 } } })
+    render(<AnalysisPanel />)
+    const dialog = within(await screen.findByRole('dialog', { name: /plan review/i }))
+    await dialog.findByText('Finite plan timer')
+    fireEvent.click(dialog.getByRole('button', { name: /^pause$/i }))
+    await waitFor(() => expect(mocks.pauseAnalysis).toHaveBeenCalledTimes(1))
+    act(() => useAppStore.getState().updateSession({ status: 'paused' }))
+    fireEvent.click(await dialog.findByRole('button', { name: /^resume$/i }))
+    await waitFor(() => expect(mocks.resumeAnalysis).toHaveBeenCalledTimes(1))
+  })
+
   it('waits for the displayed revision when the session summary only has the reusable plan ID', async () => {
     baseStore(makeSession({
       currentPlan: { id: 'plan-b', stage: 'full', status: 'user_reviewing', body: 'Earlier text under the same ID' },
@@ -300,6 +387,30 @@ describe('R3 hard-wait confirmation binding', () => {
       />,
     )
     expect(screen.getByRole('checkbox')).not.toBeChecked()
+  })
+
+  it('freezes a finite clock on server Pause and resumes from its three saved seconds', async () => {
+    vi.useFakeTimers()
+    try {
+      const props = { open: true, plan: plan('Timed', 'plan-b'), dialogueHtml: '', phase: 'innovation',
+        round: 2, stage: 'full', countdownSeconds: 5, onApprove: vi.fn(), onModify: vi.fn(),
+        onSkip: vi.fn().mockResolvedValue(undefined), presentationIdentityKey: 'gate-b:1' }
+      const { rerender } = render(<PlanReviewDialog {...props} />)
+      act(() => vi.advanceTimersByTime(2000))
+      expect(screen.getByText('0:03')).toBeVisible()
+      rerender(<PlanReviewDialog {...props} countdownSeconds={3} paused />)
+      act(() => vi.advanceTimersByTime(6000))
+      expect(screen.getByText('0:03')).toBeVisible()
+      expect(props.onSkip).not.toHaveBeenCalled()
+      rerender(<PlanReviewDialog {...props} countdownSeconds={3} />)
+      act(() => vi.advanceTimersByTime(2000))
+      expect(screen.getByText('0:01')).toBeVisible()
+      act(() => vi.advanceTimersByTime(1000))
+      expect(props.onSkip).toHaveBeenCalledTimes(1)
+      expect(props.onSkip).toHaveBeenCalledWith('client_countdown')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('resets the round checkbox when the presentation identity changes', async () => {

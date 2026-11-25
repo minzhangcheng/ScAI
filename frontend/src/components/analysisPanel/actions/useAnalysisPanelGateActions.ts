@@ -8,10 +8,10 @@ import {
   planPresentationIdentity, type PlanPresentationOrigin,
 } from '../../../utils/escalations'
 import {
-  presentationIdentityFromProtocol, samePresentationIdentity,
+  answerReceiptFromResponse, presentationIdentityFromProtocol, samePresentationIdentity,
   type GatePresentationIdentity,
 } from '../../../utils/gatePresentation'
-import { transformGateDecisionRecord } from '../../../utils/transformLoadResponse'
+import { transformGateDecisionRecord, transformGateProtocol } from '../../../utils/transformLoadResponse'
 import { useGateActionSubmission } from './useGateActionSubmission'
 
 export type { GateContinuationPending } from './useGateActionSubmission'
@@ -43,6 +43,21 @@ function renderedPresentationIsCurrent(
   return samePresentationIdentity(
     identity, presentationIdentityFromProtocol(protocol),
   )
+}
+
+function projectPlanReceipt(data: Record<string, unknown> | undefined, session: Session) {
+  const store = useAppStore.getState()
+  const latest = store.currentSession
+  if (!latest || chatOwnerKey(latest.id, latest.restoreBranchId) !== chatOwnerKey(session.id, session.restoreBranchId)) return
+  const protocol = latest.gateProtocol
+  if (!protocol || latest.status !== 'waiting_plan_review') return
+  const receipt = answerReceiptFromResponse(data, presentationIdentityFromProtocol(session.gateProtocol), session)
+  if (!receipt || !samePresentationIdentity(receipt, presentationIdentityFromProtocol(protocol))) return
+  if (receipt.stateVersion != null && receipt.stateVersion < store.stateVersion) return
+  store.updateSession({ gateProtocol: {
+    ...protocol, ready: false, answerState: 'answer_received', resumeRequired: receipt.resumeRequired,
+    clientRequestId: receipt.clientRequestId, lineageId: receipt.lineageId, stateVersion: receipt.stateVersion,
+  } })
 }
 
 function buildDirectionsPayload(
@@ -80,6 +95,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
   const submitEscalationAnswer = useCallback(async (
     payload: { action?: Record<string, unknown>; text?: string },
     hardWaitConfirmed = false,
+    clientRequestId?: string,
   ) => {
     const session = options.currentSession
     const current = useAppStore.getState().currentSession
@@ -123,6 +139,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
           // Manual answers are always user decisions; the gate instance and
           // revisions prove the user is answering the presentation they saw.
           origin: 'user',
+          ...(clientRequestId ? { client_request_id: clientRequestId } : {}),
           expected_question_revision: row.questionRevision,
           expected_gate_instance_id: row.gateInstanceId ?? protocol?.instanceId,
           ...(protocol?.presentationRevision != null
@@ -164,6 +181,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         updates.gateProtocol = { ...latest.gateProtocol, ready: false }
       }
       useAppStore.getState().updateSession(updates)
+      if (row.gate === 'plan_review' || row.gate === 'plan_revision') projectPlanReceipt(data, session)
       reconnectIfNeeded(ownerKey)
     })
     if (!accepted) throw new Error('Another decision is pending or this session changed.')
@@ -232,111 +250,77 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     return false
   }
 
-  const handlePlanApprove = useCallback(async (
-    hardWaitConfirmed = false,
-    identity?: GatePresentationIdentity | null,
+  const lastPlanClick = useRef<{ key: string; id: string } | null>(null)
+  const submitPlanAnswer = async (
+    action: 'approve' | 'skip' | 'modify', input: string, confirmed: boolean,
+    origin: PlanPresentationOrigin, identity?: GatePresentationIdentity | null,
   ) => {
-    if (!options.currentSession) return
-    const gate = identity?.gate ?? planGateName(options.currentSession)
+    const session = options.currentSession
+    if (!session) return
+    const gate = identity?.gate ?? planGateName(session)
     if (!ensureRenderedPresentation(identity, gate)) return
-    const escalated = answerEscalation(
-      gate, { action: 'approve' },
-      () => options.setShowPlanReviewDialog(false),
-      hardWaitConfirmed,
-    )
-    if (escalated) {
-      await escalated.run.catch(() => options.setShowPlanReviewDialog(true))
+    const presentation = planPresentationBody(identity, origin) ?? planPresentationIdentity(session, origin)
+    const payload = action === 'modify' ? { action, user_input: input } : { action }
+    const key = JSON.stringify([session.id, session.restoreBranchId, gate, presentation, payload, confirmed])
+    if (lastPlanClick.current?.key !== key) lastPlanClick.current = { key, id: generateId() }
+    const clientRequestId = lastPlanClick.current.id
+    if (escalationForGate(session, gate)) {
+      await submitEscalationAnswer({ action: payload }, confirmed, clientRequestId)
+      const latest = useAppStore.getState().currentSession
+      if (chatOwnerKey(latest?.id, latest?.restoreBranchId) === chatOwnerKey(session.id, session.restoreBranchId)) {
+        options.setShowPlanReviewDialog(false)
+      }
       return
     }
-    await submitGateAction(
-      gate,
-      token => {
-        options.setShowPlanReviewDialog(false)
-        return apiFetch(`/session/${token.sessionId}/plan-review`, {
-          method: 'POST',
-          body: JSON.stringify({
-            action: 'approve',
-            ...(planPresentationBody(identity, 'user')
-              ?? planPresentationIdentity(options.currentSession)),
-            ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
+    let data: Record<string, unknown> | undefined
+    await submitGateAction(gate, async token => {
+      const response = await apiFetch<{ success?: boolean; message?: string; data?: Record<string, unknown> }>(
+        `/session/${token.sessionId}/plan-review`, {
+          method: 'POST', body: JSON.stringify({
+            ...payload, ...presentation, client_request_id: clientRequestId,
+            ...(confirmed ? { hard_wait_confirmed: true } : {}),
           }),
-        })
-      },
-      (ownerKey) => {
-        reconnectIfNeeded(ownerKey)
-      },
-    ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.onPresentationStale, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+        },
+      )
+      if (response?.success === false) throw new Error(response.message || 'Plan review failed')
+      data = response?.data
+    }, ownerKey => {
+      projectPlanReceipt(data, session)
+      options.setShowPlanReviewDialog(false)
+      reconnectIfNeeded(ownerKey)
+    })
+  }
 
-  const handlePlanSkip = useCallback(async (
-    origin: PlanPresentationOrigin = 'user',
-    identity?: GatePresentationIdentity | null,
-  ) => {
-    if (!options.currentSession) return
-    const gate = identity?.gate ?? planGateName(options.currentSession)
-    if (!ensureRenderedPresentation(identity, gate)) return
-    const escalated = answerEscalation(
-      gate, { action: 'skip' },
-      () => options.setShowPlanReviewDialog(false),
-    )
-    if (escalated) {
-      await escalated.run.catch(() => options.setShowPlanReviewDialog(true))
-      return
-    }
-    await submitGateAction(
-      gate,
-      token => {
-        options.setShowPlanReviewDialog(false)
-        return apiFetch(`/session/${token.sessionId}/plan-review`, {
-          method: 'POST',
-          body: JSON.stringify({
-            action: 'skip',
-            ...(planPresentationBody(identity, origin)
-              ?? planPresentationIdentity(options.currentSession, origin)),
-          }),
-        })
-      },
-      (ownerKey) => {
-        reconnectIfNeeded(ownerKey)
-      },
-    ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.onPresentationStale, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+  const handlePlanApprove = (confirmed = false, identity?: GatePresentationIdentity | null) =>
+    submitPlanAnswer('approve', '', confirmed, 'user', identity)
+  const handlePlanModify = (input: string, confirmed = false, identity?: GatePresentationIdentity | null) =>
+    submitPlanAnswer('modify', input, confirmed, 'user', identity)
+  const handlePlanSkip = (origin: PlanPresentationOrigin = 'user', identity?: GatePresentationIdentity | null) =>
+    submitPlanAnswer('skip', '', false, origin, identity)
 
-  const handlePlanModify = useCallback(async (
-    userInput: string,
-    hardWaitConfirmed = false,
-    identity?: GatePresentationIdentity | null,
-  ) => {
-    if (!options.currentSession) return
-    const gate = identity?.gate ?? planGateName(options.currentSession)
-    if (!ensureRenderedPresentation(identity, gate)) return
-    const escalated = answerEscalation(
-      gate, { action: 'modify', user_input: userInput },
-      () => options.setShowPlanReviewDialog(false),
-      hardWaitConfirmed,
-    )
-    if (escalated) {
-      await escalated.run.catch(() => options.setShowPlanReviewDialog(true))
-      return
-    }
-    await submitGateAction(
-      gate,
-      token => {
-        options.setShowPlanReviewDialog(false)
-        return apiFetch(`/session/${token.sessionId}/plan-review`, {
-          method: 'POST',
-          body: JSON.stringify({
-            action: 'modify',
-            user_input: userInput,
-            ...(planPresentationBody(identity, 'user')
-              ?? planPresentationIdentity(options.currentSession)),
-            ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
+  const withdrawPlanAnswer = async () => {
+    const session = options.currentSession
+    const protocol = session?.gateProtocol
+    if (!session || !protocol || protocol.answerState !== 'answer_received' || !protocol.instanceId) return
+    type WithdrawData = { gate_protocol?: Parameters<typeof transformGateProtocol>[0]; state_version?: number }
+    let data: WithdrawData | undefined
+    await submitGateAction('withdraw_plan_answer', async token => {
+      const result = await apiFetch<{ data: WithdrawData }>(
+        `/session/${token.sessionId}/human-input/withdraw`, {
+          method: 'POST', body: JSON.stringify({
+            gate: protocol.gate, gate_instance_id: protocol.instanceId,
+            presentation_revision: protocol.presentationRevision, client_request_id: protocol.clientRequestId,
           }),
-        })
-      },
-      (ownerKey) => reconnectIfNeeded(ownerKey),
-    ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.onPresentationStale, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+        },
+      )
+      data = result.data
+    }, () => {
+      const store = useAppStore.getState()
+      const next = transformGateProtocol(data?.gate_protocol)
+      if (next && Number(data?.state_version) >= store.stateVersion) store.updateSession({ gateProtocol: next })
+      options.setShowPlanReviewDialog(true)
+    }).catch(() => undefined) // The submission owner surfaces the error and refreshes stale revisions.
+  }
 
   const handleChooseDirections = useCallback(async (
     directions: Array<{ direction: string; notes: string; isCustom: boolean }>,
@@ -616,6 +600,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
   ])
 
   return {
+    withdrawPlanAnswer,
     submitEscalationAnswer,
     gateContinuationPending,
     handleConfirmAnnotations,

@@ -257,6 +257,16 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
             and context["snapshot_id"] == state.last_restored_snapshot_id
         ):
             return True
+    if gate in {"plan_review", "plan_revision"}:
+        from backend.services.gate_receipts import answer_scope_matches, pending_answer
+
+        answer = pending_answer(state, gate)
+        if answer is not None:
+            return (
+                answer_scope_matches(answer, state, gate, context)
+                and state.current_plan is not None
+                and str(state.current_plan.id) == context.get("plan_id")
+            )
     if effective_gate_mode(state, gate) == "legacy":
         # A persisted native presentation of a legacy round/annotation gate is
         # still a real parked decision.  The cold owner reattaches the exact
@@ -421,23 +431,6 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
         if state.current_plan is None or str(state.current_plan.id) != context.get("plan_id"):
             raise ValueError("A cold plan decision does not match the saved plan")
         seed["planning_stage"] = context.get("stage") or "full"
-        target = "user_review_gate"
-    else:
-        # Round acceptance must enter the gate's own wait node so a durable
-        # receipt is applied there and an unanswered gate is re-presented with
-        # its existing identity.  Bound owner: no copy overwrites the answer.
-        return await _resume_bound_graph_owner(
-            workflow, state, seed, config, "wait_for_user_input",
-        )
-    seed["_restore_entry_plan"] = {"intent": "graph_node", "target_node": target}
-    transaction = StateTransaction(state)
-    try:
-        workflow._consume_restore_routing_metadata(state)
-        # Schedule the exact owner in the existing durable graph. No fresh
-        # initialize_round entry or implicit answer is manufactured.
-        await workflow.compiled_graph.aupdate_state(config, seed, as_node="restore_entry")
-    except BaseException:
-        transaction.rollback()
-        raise
-    final = await _ainvoke_durably(workflow.compiled_graph, None, config)
-    return final["analysis_state"]
+        return await _resume_bound_graph_owner(workflow, state, seed, config, "user_review_gate")
+    # Round acceptance, direction and integration use the same waiting node.
+    return await _resume_bound_graph_owner(workflow, state, seed, config, "wait_for_user_input")

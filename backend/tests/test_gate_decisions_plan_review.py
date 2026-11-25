@@ -339,10 +339,11 @@ async def test_no_workflow_plan_route_records_user(monkeypatch):
 
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {})
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
     response = await interaction.submit_plan_review(
-        "s", request, interaction.PlanReviewRequest(
+        state.id, request, interaction.PlanReviewRequest(
             action="approve",
             origin="user",
             gate_instance_id=presentation["instance_id"],

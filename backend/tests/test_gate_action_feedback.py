@@ -1,6 +1,6 @@
 """Accepted HITL actions publish a post-wait state without workflow delay."""
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -71,7 +71,7 @@ async def test_active_review_gates_publish_running(
 
 
 @pytest.mark.asyncio
-async def test_plan_review_gate_publishes_running(monkeypatch):
+async def test_plan_review_gate_publishes_the_received_answer_before_application(monkeypatch):
     from backend.services.gate_decisions import (
         begin_gate_context,
         gate_context,
@@ -104,6 +104,9 @@ async def test_plan_review_gate_publishes_running(monkeypatch):
     monkeypatch.setattr(interaction, "workflows", {"session-1": workflow})
     monkeypatch.setattr(route_helpers, "send_analysis_json", fake_send)
 
+    save = AsyncMock(return_value=True)
+    monkeypatch.setattr(interaction, "async_save_session", save)
+    monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     response = await interaction.submit_plan_review(
         "session-1",
         _request(),
@@ -116,8 +119,10 @@ async def test_plan_review_gate_publishes_running(monkeypatch):
     )
 
     assert response.success is True
-    assert state.status == TaskStatus.RUNNING
+    save.assert_awaited_once_with("session-1", state, force=True)
+    assert state.status == TaskStatus.WAITING_PLAN_REVIEW
     assert sent[-1]["content"]["change_type"] == "plan_review_received"
+    assert sent[-1]["content"]["gate_protocol"]["answer_state"] == "answer_received"
     workflow.signal_plan_review.assert_called_once_with("approve", "")
     assert gate_context(state, "plan_review")
 

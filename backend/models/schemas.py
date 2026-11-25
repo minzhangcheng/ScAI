@@ -765,6 +765,7 @@ class AnalysisState(BaseModel):
         answer_state = str(
             answer_projection_data.get("answer_state") or ""
         )
+        from backend.services.gate_presentation import sample_conflict_hints
         return {
             "gate": gate,
             "instance_id": instance_id,
@@ -787,7 +788,8 @@ class AnalysisState(BaseModel):
             "hard_wait": bool(context.get("hard_wait")),
             "hard_wait_reason": str(context.get("hard_wait_reason") or ""),
             "trigger_code": str(context.get("trigger_code") or ""),
-            "trigger_detail": str(context.get("trigger_detail") or ""),
+            "trigger_detail": str(context.get("trigger_detail") or "")[:1800],
+            "sample_conflicts": sample_conflict_hints(self, gate),
             "trigger_input_digest": str(
                 context.get("trigger_input_digest") or ""
             ),

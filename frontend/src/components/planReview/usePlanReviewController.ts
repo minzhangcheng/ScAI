@@ -59,6 +59,14 @@ export interface PlanReviewDialogProps {
   hardWait?: boolean
   actionReadiness?: GateActionReadiness
   paused?: boolean
+  triggerCode?: string | null
+  triggerDetail?: string | null
+  sampleConflicts?: Array<Record<string, unknown>> | null
+  onRetryAnswer?: () => void
+  onWithdrawAnswer?: () => Promise<void>
+  onPause?: () => Promise<void>
+  onResume?: () => Promise<void>
+  onStopSummarize?: () => Promise<void>
   /** Identity of the presentation this dialog is rendering. Changing it
    *  invalidates a hard-wait confirmation the user already gave. */
   presentationIdentityKey?: string | null
@@ -93,12 +101,12 @@ export function usePlanReviewController({
   autoSkipEnabled = true,
   hardWait = false,
   actionReadiness = 'ready',
-  paused = false,
+  paused = false, triggerCode, triggerDetail, sampleConflicts, onRetryAnswer, onWithdrawAnswer, onPause, onResume, onStopSummarize,
   presentationIdentityKey = null,
   contentLoading = false,
   timingSource = null,
 }: PlanReviewDialogProps) {
-  const actionsReady = actionReadiness === 'ready'
+  const actionsReady = actionReadiness === 'ready' && !paused
   const [userInput, setUserInput] = useState('')
   const language = useAppStore(s => s.language)
   const { t } = useTranslation(language)
@@ -122,7 +130,7 @@ export function usePlanReviewController({
       // The browser only ever fires its own timer, so the origin is explicit:
       // the server verifies the presentation deadline and Pause state and
       // attributes the decision to a timer, never to the user.
-      onSkip('client_countdown')
+      void onSkip('client_countdown').catch(() => { expiredRef.current = false })
     }
   }, [actionReadiness, actionsReady, autoSkipEnabled, hardWait, onSkip, paused, submitting, timingSource])
   const planFingerprint = plan
@@ -189,15 +197,17 @@ export function usePlanReviewController({
   }
   const handleSubmitModify = async () => {
     if (!userInput.trim() || !actionsReady) return
-    // A hard wait requires the same explicit confirmation for "modify" as for
-    // "approve"; without it the server rejects the answer with 409.
-    if (hardWait && !hardWaitConfirmed) return
+    // Asking for a change is not an approval: it stays available while the
+    // hard-wait consent box is unchecked. The server interprets the text and
+    // refuses to turn an inferred approval into a decision without consent.
     setSubmitting(true)
     try {
       await onModify(userInput.trim(), hardWait ? hardWaitConfirmed : false)
+      setShowModifyInput(false)
+    } catch {
+      // The submission hook reports the failure. Keep the user's feedback ready to retry.
     } finally {
       setSubmitting(false)
-      setShowModifyInput(false)
     }
   }
   return {
@@ -205,7 +215,7 @@ export function usePlanReviewController({
     handleSubmitModify, hasCountdown, phaseLabel, plan, round, hardWait, hardWaitConfirmed,
     setHardWaitConfirmed, setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
     timerDisplay, timerUrgent, toggleStep, userInput, escalation, actionReadiness,
-    contentLoading, timingSource,
+    contentLoading, timingSource, paused, triggerCode, triggerDetail, sampleConflicts, onRetryAnswer, onWithdrawAnswer, onPause, onResume, onStopSummarize,
   }
 }
 
