@@ -1,6 +1,8 @@
 """SingleCellAnalysisWorkflow initialization method owners."""
 from __future__ import annotations
 
+from datetime import datetime
+
 from backend.services.session_save_receipt import require_session_write
 from backend.utils.lock_order import workflow_lock
 
@@ -410,6 +412,7 @@ async def _rebuild_supplementary_queue(self) -> None:
             continue
         record = dict(raw)
         status = str(record.get("status") or "queued")
+        refusal = ""
         if is_terminal_supplementary_status(status) or request_id in existing:
             if is_terminal_supplementary_status(status) and gate:
                 # A retired request that is already terminal leaves only its
@@ -482,8 +485,9 @@ async def _rebuild_supplementary_queue(self) -> None:
             # is bound to this display exactly once, in this same save.
             from backend.services.supplementary_authority import (
                 ACCEPTED_GATE_MATCH, ACCEPTED_INTENT, ACCEPTED_LEGACY_MATCH,
-                ACCEPTED_RETIREMENT, bind_legacy_retirement,
-                presentation_retired, supplementary_execution_authority,
+                ACCEPTED_RETIREMENT, REASON_AMBIGUOUS_MATCH,
+                bind_legacy_retirement, presentation_retired,
+                supplementary_execution_authority,
             )
 
             authority = supplementary_execution_authority(
@@ -502,11 +506,21 @@ async def _rebuild_supplementary_queue(self) -> None:
                     ) is not None
                 ):
                     changed = True
+            elif not authority.accepted:
+                refusal = str(authority.reason or "")
         if not match:
             record["status"] = "failed"
             record["error_summary"] = (
-                "Restored graph is no longer at the request's semantic gate; "
-                "the request was not routed backward."
+                (
+                    "More than one archived supplementary request matches this "
+                    "display, so none of them was bound or executed; decide at "
+                    "the original gate."
+                )
+                if refusal == REASON_AMBIGUOUS_MATCH
+                else (
+                    "Restored graph is no longer at the request's semantic "
+                    "gate; the request was not routed backward."
+                )
             )[:500]
             record["updated_at"] = datetime.now().isoformat()
             requests[request_id] = record

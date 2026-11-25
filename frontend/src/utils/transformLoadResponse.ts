@@ -567,6 +567,11 @@ export function transformGateProtocol(raw?: RawGateProtocol | null) {
   const pending = raw.pending_answer && typeof raw.pending_answer === 'object'
     ? raw.pending_answer
     : null
+  // §7.2.4: a retired supplementary request is a resume target of its own.
+  // The load projection carries it beside the answer receipt, and dropping it
+  // here is what made the page unable to start the one consumer that exists.
+  const extended = raw as unknown as Record<string, unknown>
+  const rawTarget = extended.resume_target as Record<string, unknown> | null | undefined
   return {
     gate: raw.gate ?? pending?.gate ?? null,
     instanceId: raw.instance_id ?? pending?.instance_id ?? null,
@@ -601,6 +606,20 @@ export function transformGateProtocol(raw?: RawGateProtocol | null) {
       raw.client_request_id ?? pending?.client_request_id ?? null,
     lineageId: raw.lineage_id ?? pending?.lineage_id ?? null,
     stateVersion: typeof raw.state_version === 'number' ? raw.state_version : null,
+    resumeReason: typeof extended.resume_reason === 'string'
+      ? extended.resume_reason
+      : null,
+    resumeTarget: rawTarget
+      && typeof rawTarget.kind === 'string'
+      && typeof rawTarget.request_id === 'string'
+      ? { kind: rawTarget.kind, request_id: rawTarget.request_id }
+      : null,
+    supplementaryRequestId: typeof extended.supplementary_request_id === 'string'
+      ? extended.supplementary_request_id
+      : null,
+    supplementaryPhase: typeof extended.supplementary_phase === 'string'
+      ? extended.supplementary_phase
+      : null,
   }
 }
 

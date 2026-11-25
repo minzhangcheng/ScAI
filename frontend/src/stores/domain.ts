@@ -373,6 +373,16 @@ export interface GateProtocol {
   answerState?: string | null
   /** True when the saved answer has no live workflow to apply it. */
   resumeRequired?: boolean
+  /**
+   * Why a cold page must resume work (§7.2.4): ``supplementary_pending`` when
+   * the retired request still has to run, ``supplementary_finishing`` when
+   * only its successor publication (and, for the direction gate, its report)
+   * is left.  ``resumeTarget`` names that request; it is not an answer.
+   */
+  resumeReason?: string | null
+  resumeTarget?: { kind: string; request_id: string } | null
+  supplementaryRequestId?: string | null
+  supplementaryPhase?: 'execute' | 'report' | 'publish' | string | null
   clientRequestId?: string | null
   lineageId?: string | null
   stateVersion?: number | null

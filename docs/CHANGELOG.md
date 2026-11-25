@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.83` — Finishes the retired supplementary request and exposes its
+  exact consumer.
+
 - `0.65.82` — Adds regression coverage for native receipt failures and cold
   report takeover.
 

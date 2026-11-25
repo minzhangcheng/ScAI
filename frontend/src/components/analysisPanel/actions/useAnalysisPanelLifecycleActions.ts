@@ -1,3 +1,4 @@
+import type { ResumeOutcome } from '../../../hooks/api/session/useSessionAnalysis'
 import { useCallback, useRef } from 'react'
 
 import { apiFetch, generateId } from '../../../hooks/useApi'
@@ -140,8 +141,8 @@ interface LifecycleActionOptions {
   language: string
   isForwardResumeBlocked: () => boolean
   addMessage: ReturnType<typeof useAppStore.getState>['addMessage']
-  resumeAnalysis: (expected?: ResumeExpectation) => Promise<void>
-  continueRound: () => Promise<void>
+  resumeAnalysis: (expected?: ResumeExpectation) => Promise<void | ResumeOutcome>
+  continueRound: () => Promise<void | ResumeOutcome>
   pauseAnalysis: () => Promise<PauseOutcome | void>
   stopAnalysis: (action: 'immediate' | 'summarize') => Promise<void>
   wsConnected: boolean
@@ -319,7 +320,7 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
     // Only the attachments still in this draft own a reference. Dropping a
     // file from the draft drops its cached upload, so its reference can never
     // ride along on a later answer.
-    const uploadScope = JSON.stringify([ownerKey, protocolNow?.instanceId, protocolNow?.presentationRevision])
+    const uploadScope = JSON.stringify([ownerKey, session.currentRound, protocolNow?.instanceId])
     if (attachmentUploadsRef.current.scope !== uploadScope) {
       attachmentUploadsRef.current = { scope: uploadScope, files: new Map() }
     }
@@ -397,7 +398,10 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
             ? { plan_id: presentationIdentity.planId } : {}),
         }
       : gatePresentationIdentity(session, 'round_acceptance')
-    const digest = roundAnswerDigest(message, files, false)
+    const digest = JSON.stringify([
+      ownerKey, identity.instanceId, identity.presentationRevision,
+      roundAnswerDigest(message, files, false),
+    ])
     if (!roundSubmissionRef.current
       || roundSubmissionRef.current.digest !== digest) {
       roundSubmissionRef.current = { digest, id: generateId() }
@@ -433,9 +437,7 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       if (activeOwner() !== ownerKey) return
       options.setShowFeedbackDialog(false)
       roundSubmissionRef.current = null
-      // The draft was consumed: a later draft that re-adds the same file is a
-      // new attachment, not a replay of this one.
-      draftUploads.clear()
+      // The same round instance may reopen after withdrawal and reuse these file references.
       const responseData = response?.data
       const escalationAnswer = typeof responseData?.escalation_id === 'string'
       const receipt = answerReceiptFromResponse(
@@ -560,10 +562,9 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       // and that is the receipt's `resume_required`, handled by the page's
       // resume hook.
       const protocolNow = useAppStore.getState().currentSession?.gateProtocol
-      const identity = presentationIdentityFromProtocol(protocolNow)
-        ?? gatePresentationIdentity(session, 'round_acceptance')
+      const identity = presentationIdentityFromProtocol(session.gateProtocol ?? protocolNow)
       const clickKey = JSON.stringify([
-        identity?.gate ?? 'round_acceptance',
+        ownerKey, identity?.gate ?? 'round_acceptance',
         identity?.instanceId ?? null,
         identity?.presentationRevision ?? null,
         Boolean(hardWaitConfirmed),
@@ -629,11 +630,12 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
             },
           })
         }
-      } else if (!responseData?.continuation_started) {
-        // A cold session without a receipt (the identity-less compatibility
-        // branch) is the only case that still needs a Resume to start work.
-        await options.resumeAnalysis()
       }
+      // §7.1.1: a skip is an answer, and `/resume` never answers a gate.  The
+      // POST above already released a live round gate (`continuation_started`)
+      // or committed a receipt whose `resume_required` the resume hook starts
+      // exactly once.  Nothing is left for this click to resume; calling it
+      // here would start a second consumer for an answer already owned.
       if (activeOwner() === ownerKey && !options.wsConnected) {
         setTimeout(() => {
           if (activeOwner() === ownerKey) options.wsConnect?.()

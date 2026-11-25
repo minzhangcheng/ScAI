@@ -49,6 +49,14 @@ ACCEPTED_INTENT = "restart_intent"
 ACCEPTED_GATE_MATCH = "gate_match"
 ACCEPTED_LEGACY_MATCH = "legacy_match"
 
+#: Refused because more than one archived request could own the same display.
+#: One spelling, shared by the authority, the queue rebuild's diagnostic and the
+#: routes: two different literals for this case left the rebuild reporting the
+#: generic "no longer at the semantic gate" reason for an ambiguous archive.
+REASON_AMBIGUOUS_MATCH = "ambiguous_match"
+#: Refused because every accepted evidence path failed (§3.7/§7.2.5).
+REASON_NO_MATCHING_EVIDENCE = "no_matching_evidence"
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -208,8 +216,14 @@ def mark_executing_owner(
 ) -> bool:
     """Claim the request for this exact gate instance, in the caller's save.
 
-    Returns True when the claim was newly written.  A claim held by another
-    display is kept: one request never runs twice.
+    Returns True when the claim now belongs to this display.  A claim held by
+    *another* display is kept: one request never runs twice.  A claim already
+    held by this same display is re-affirmed rather than refused: it is the
+    durable marker the request was authorized before any work started, so a
+    process that died between the claim and the execution (status still
+    ``queued``/``planning``/``running``/``interrupted``) must be able to take
+    its own request back and resume it from its checkpoint.  Refusing here
+    stranded exactly that request on a cold restart.
     """
     request_map = (getattr(state, "sandbox_state", None) or {}).get(
         "supplementary_requests_v1"
@@ -224,7 +238,7 @@ def mark_executing_owner(
     if current and current != marker:
         return False
     if current == marker:
-        return False
+        return True
     record["executing_owner"] = marker
     record["executing_owner_since"] = _utcnow().isoformat()
     record["updated_at"] = record["executing_owner_since"]
@@ -254,6 +268,22 @@ def report_regenerated(context: Dict[str, Any], request_id: Any) -> bool:
     return str(context.get(REPORT_REGENERATED_FOR) or "") == str(
         request_id or ""
     )
+
+
+def _gate_reports_budget_block(
+    context: Dict[str, Any], request: Dict[str, Any],
+) -> bool:
+    """Whether this request already ran out of its wall-clock allowance.
+
+    The request's own terminal status is the primary evidence; the gate-level
+    marker ``_restrict_supplementary_gate`` writes is the projection of the same
+    fact, and both must suppress a report regeneration (§7.2.3).
+    """
+    if str((request or {}).get("status") or "") == "budget_blocked":
+        return True
+    return bool(isinstance(context, dict) and context.get(
+        "supplementary_budget_blocked"
+    ))
 
 
 def _record_visible(request: Dict[str, Any], state: Any) -> bool:
@@ -392,23 +422,31 @@ def supplementary_execution_authority(
     if _existing_path_accepts(state, gate, context, request_id, request):
         from backend.services.gate_decisions import effective_gate_mode
 
-        reason = (
-            ACCEPTED_LEGACY_MATCH
-            if effective_gate_mode(state, gate) == "legacy"
-            else ACCEPTED_GATE_MATCH
-        )
+        reason = ACCEPTED_GATE_MATCH
+        if effective_gate_mode(state, gate) == "legacy":
+            if legacy_candidates(state, gate, context) != [request_id]:
+                return SupplementaryAuthority(
+                    False, request_id, gate, REASON_AMBIGUOUS_MATCH, request,
+                )
+            reason = ACCEPTED_LEGACY_MATCH
         return SupplementaryAuthority(
             True, request_id, gate, reason, request, False,
         )
-    return SupplementaryAuthority(False, request_id, gate, "no_matching_evidence", request)
+    return SupplementaryAuthority(
+        False, request_id, gate, REASON_NO_MATCHING_EVIDENCE, request,
+    )
 
 
-def legacy_candidates(state: Any, gate: str, context: Dict[str, Any]) -> List[str]:
-    """Old requests this legacy gate may uniquely claim (§7.2.5 migration)."""
-    from backend.services.gate_decisions import effective_gate_mode
+def _existing_match_candidates(
+    state: Any, gate: str, context: Dict[str, Any],
+) -> List[str]:
+    """Every request the round-2 exact path accepts for this one display.
 
-    if effective_gate_mode(state, gate) != "legacy":
-        return []
+    Gate mode is deliberately not consulted: the legacy queue rebuild binds
+    these, and a nonlegacy display has the same evidence shape (gate instance,
+    round, lineage, decision and charge).  Callers that need the legacy-only
+    set use :func:`legacy_candidates`.
+    """
     if not isinstance(context, dict) or not context.get("instance_id"):
         return []
     if context.get("terminal_recorded") or context.get("stop_recorded"):
@@ -431,6 +469,15 @@ def legacy_candidates(state: Any, gate: str, context: Dict[str, Any]) -> List[st
             continue
         found.append(str(request_id))
     return found
+
+
+def legacy_candidates(state: Any, gate: str, context: Dict[str, Any]) -> List[str]:
+    """Old requests this legacy gate may uniquely claim (§7.2.5 migration)."""
+    from backend.services.gate_decisions import effective_gate_mode
+
+    if effective_gate_mode(state, gate) != "legacy":
+        return []
+    return _existing_match_candidates(state, gate, context)
 
 
 def bind_legacy_retirement(
@@ -489,7 +536,9 @@ def _resume_candidate(
         lineage_id=current_lineage_id(state),
     ):
         return str(record.get("request_id") or "")
-    candidates = legacy_candidates(state, gate, context)
+    # A pre-retirement request (94a101f9 shape, legacy or nonlegacy) is the
+    # display's owner only when the shared evidence path matches exactly one.
+    candidates = _existing_match_candidates(state, gate, context)
     return candidates[0] if len(candidates) == 1 else ""
 
 
@@ -532,6 +581,8 @@ def supplementary_resume_projection(
                 ):
                     gate, context = candidate, candidate_context
                     break
+    if gate and context is None:
+        context = gate_context(state, gate)
     if not gate or not isinstance(context, dict) or not context:
         return None
     if context.get("terminal_recorded") or context.get("stop_recorded"):
@@ -543,7 +594,7 @@ def supplementary_resume_projection(
     if request_is_terminal(request):
         if successor_published(context, request_id):
             return None
-        blocked = str(request.get("status") or "") == "budget_blocked"
+        blocked = _gate_reports_budget_block(context, request)
         phase = (
             PHASE_REPORT
             if gate == "direction"
@@ -579,7 +630,14 @@ def merge_resume_projection(
         return data
     merged = dict(data)
     merged.update({
-        "resume_required": True,
+        "gate": projection["gate"],
+        "instance_id": projection["instance_id"],
+        "presentation_revision": projection["presentation_revision"],
+        "lineage_id": projection["lineage_id"],
+        "answer_state": "supplementary_pending",
+        "presentation_ready": False,
+        "ready": False,
+        "resume_required": bool(projection["resume_required"]),
         "resume_reason": projection["resume_reason"],
         "resume_target": dict(projection["resume_target"]),
         "supplementary_request_id": projection["supplementary_request_id"],
@@ -605,51 +663,70 @@ async def finish_supplement_presentation(
     direction gate regenerates the report for this request at most once; the
     marker and the successor publication then share the publish's own save.
     """
-    context = gate_context(state, gate)
-    if not context or not context.get("instance_id"):
-        return False
-    if context.get("terminal_recorded") or context.get("stop_recorded"):
-        return False
-    if successor_published(context, request_id):
-        return False
-    request = supplementary_request(state, request_id) or {}
-    blocked = str(request.get("status") or "") == "budget_blocked"
-    if (
-        gate == "direction"
-        and not blocked
-        and not report_regenerated(context, request_id)
-    ):
-        if regenerate_report is not None:
-            await regenerate_report(state, request_id)
-        context[REPORT_REGENERATED_FOR] = str(request_id)
-    if publish is None:
-        from backend.workflow.gate_protocol import publish_native_presentation
+    from backend.models.schemas import TaskStatus
+    from backend.services.restart_intent import active_restart_intent, consume_restart_intent, owner_is_current
+    from backend.services.state_transaction import StateTransaction
+    from backend.state import get_receipt_lock
+    from backend.workflow.gate_protocol import pause_in_progress, publish_native_presentation
 
-        publish = publish_native_presentation
-    # The finish is the consumer's commit when the request was authorized by a
-    # cold intent; consume exactly the intent that named it (§6.5.2).
-    from backend.services.restart_intent import (
-        active_restart_intent, consume_restart_intent,
-    )
+    lock = get_receipt_lock(str(state.id))
+    publish = publish or publish_native_presentation
 
-    intent = active_restart_intent(state)
-    if (
-        intent is not None
-        and intent.kind == "cold_gate_consumer"
-        and str(intent.supplementary_request_id or "") == str(request_id)
-    ):
-        consume_restart_intent(
-            state,
-            consumed_by=f"supplementary_finish:{request_id}",
-            kinds="cold_gate_consumer",
+    def current_context():
+        if not owner_is_current(state) or state.status in {TaskStatus.STOPPED, TaskStatus.COMPLETED}:
+            return None
+        context = gate_context(state, gate)
+        if not context or context.get("stop_recorded") or context.get("terminal_recorded"):
+            return None
+        retirement = retirement_of(context)
+        if not retirement or str(retirement.get("request_id") or "") != str(request_id):
+            return None
+        if not request_is_terminal(supplementary_request(state, request_id)) or successor_published(context, request_id):
+            return None
+        if pause_in_progress(workflow, state):
+            intent = active_restart_intent(state)
+            if not intent or intent.kind != "cold_gate_consumer" or intent.supplementary_request_id != request_id:
+                return None
+        return context
+
+    async with lock:
+        context = current_context()
+        if context is None:
+            return False
+        needs_report = gate == "direction" and not (
+            _gate_reports_budget_block(context, supplementary_request(state, request_id) or {})
+            or report_regenerated(context, request_id)
         )
-    await publish(
-        workflow,
-        state,
-        gate,
-        wait_seconds=int(wait_seconds),
-        reuse=False,
-        supplement_id=str(request_id),
-        change_type="waiting_input",
-    )
-    return successor_published(context, request_id)
+        revision = context.get("presentation_revision")
+
+    # Model and file work can be slow. Keep it outside the receipt lock and
+    # outside the canonical session until the owner is checked again.
+    report_state = None
+    if needs_report and regenerate_report is not None:
+        report_state = state.model_copy(deep=True)
+        await regenerate_report(report_state, request_id)
+
+    async with lock:
+        context = current_context()
+        if context is None or context.get("presentation_revision") != revision:
+            return False
+        transaction = StateTransaction(state)
+        try:
+            if needs_report and not report_regenerated(context, request_id):
+                if report_state is not None:
+                    state.exploration_report = report_state.exploration_report
+                    existing = {review.id for review in state.stage_review_reports}
+                    state.stage_review_reports.extend(
+                        review for review in report_state.stage_review_reports if review.id not in existing
+                    )
+                context[REPORT_REGENERATED_FOR] = str(request_id)
+            intent = active_restart_intent(state)
+            if intent and intent.kind == "cold_gate_consumer" and intent.supplementary_request_id == request_id:
+                consume_restart_intent(state, consumed_by=f"supplementary_finish:{request_id}", kinds={"cold_gate_consumer"})
+            state.status = TaskStatus.WAITING_INPUT
+            await publish(workflow, state, gate, wait_seconds=int(wait_seconds), reuse=False,
+                          supplement_id=str(request_id), change_type="waiting_input")
+        except BaseException as exc:
+            transaction.rollback(exc)
+            raise
+        return successor_published(context, request_id)
