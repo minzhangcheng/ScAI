@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.67` — Adds regression coverage for stale round wakes and competing
+  batch answers.
+
 - `0.65.66` — Serializes native gate submissions with Pause landing.
 
 - `0.65.65` — Adds regression coverage for session writer reentry and
