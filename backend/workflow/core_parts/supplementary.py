@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from backend.services.session_save_receipt import require_session_write
 from backend.constants import LlmFailureAction
 from backend.models.schemas import AgentType
 from backend.agents.literature.research import (
@@ -98,7 +99,7 @@ async def _persist_request_map(state, request_map) -> None:
     await state.increment_version()
     from backend.services.session_store import async_save_session
 
-    await async_save_session(str(state.id), state, force=True)
+    await require_session_write(async_save_session(str(state.id), state, force=True))
 
 
 async def _mark_request_interrupted(

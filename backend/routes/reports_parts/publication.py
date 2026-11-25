@@ -18,6 +18,7 @@ from datetime import datetime
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import Response
 
+from backend.services.session_save_receipt import require_session_write
 from backend.config import WORKSPACE_DIR, UPLOAD_DIR, get_session_workspace
 from backend.models.schemas import (
     AnalysisState,
@@ -856,9 +857,9 @@ async def approve_partial_report(
 
                 # Publish durable state before exposing the candidate in cache.
                 # A failed save leaves the original object completely untouched.
-                await _async_save_session_under_lifecycle(
+                await require_session_write(_async_save_session_under_lifecycle(
                     session_id, candidate, force=True,
-                )
+                ))
                 async with state_lock:
                     if sessions.get(session_id) is not state:
                         raise SessionGenerationError(

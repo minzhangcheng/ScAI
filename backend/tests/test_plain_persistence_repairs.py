@@ -152,7 +152,7 @@ async def test_rerun_quiesces_existing_workflow_before_retiring_checkpoint(monke
     owner = SimpleNamespace(close=AsyncMock(side_effect=close))
     monkeypatch.setitem(workflows, sid, owner)
     monkeypatch.setattr(lifecycle, "require_session_ownership", AsyncMock(return_value=state))
-    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock())
+    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(lifecycle, "assert_recovery_clear", lambda *a, **k: None)
     action = lifecycle.resume_analysis if completed else lifecycle.run_analysis
     await action(sid, SimpleNamespace(state=SimpleNamespace(user_id="u1")))
@@ -201,7 +201,7 @@ async def test_http_resume_uses_intact_live_kernel_after_failed_save(monkeypatch
     state, owner = _live_paused_owner(monkeypatch, status)
     monkeypatch.setattr(lifecycle, "require_session_ownership", AsyncMock(return_value=state))
     monkeypatch.setattr(lifecycle, "_update_session_cache", AsyncMock())
-    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock())
+    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock(return_value=True))
     response = await lifecycle.resume_analysis(
         state.id, SimpleNamespace(state=SimpleNamespace(user_id="u1")),
     )

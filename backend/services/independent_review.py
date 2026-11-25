@@ -509,7 +509,7 @@ async def _persist(workflow: Any, state: Any) -> Any:
                 "was not saved."
             )
         saved = await async_save_session(session_id, current, force=True)
-        if saved is False:
+        if saved is not True:
             raise RuntimeError("The independent review audit could not be saved")
         return current
 

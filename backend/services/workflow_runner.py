@@ -138,7 +138,13 @@ async def _build_workflow_for_session(
         return True
 
     async def state_callback(updated_state, *, force: bool = False):
-        """Atomically carry history, publish the graph state, and persist it."""
+        """Atomically carry history, publish the graph state, and persist it.
+
+        Returns False when this workflow has been superseded.  A forced write
+        returns True only when the disk write is acknowledged; an ordinary
+        write is best-effort and reports True once the cache is current even
+        when the throttled disk write was skipped.
+        """
         from backend.routes.websockets import _preserve_realtime_stream
 
         # update_session_cache() and async_save_session() each acquire this
@@ -146,37 +152,31 @@ async def _build_workflow_for_session(
         # the same boundary, update the cache directly under state_lock, and
         # use the under-lifecycle persistence primitive to avoid re-entry.
         async with get_lifecycle_lock(session_id):
+            owner = published.get("workflow")
             async with _state_lock:
                 current = sessions.get(session_id)
-                owner = published.get("workflow")
                 if not _owner_is_current(owner_registry, owner, current):
                     return False
                 _preserve_realtime_stream(current, updated_state)
-                # History carry is synchronous, but a restore/replacement
-                # may have published while the incoming graph object was being
-                # prepared. Recheck before changing the canonical cache so a
-                # stale owner cannot overwrite that replacement.
-                if not _owner_is_current(
-                    owner_registry, owner, sessions.get(session_id)
-                ):
+                if not _owner_is_current(owner_registry, owner, sessions.get(session_id)):
                     return False
                 adopt_persisted_generation(updated_state)
-                sessions[session_id] = updated_state
-                session_access_times[session_id] = time.time()
+                if not force:
+                    sessions[session_id] = updated_state
+                    session_access_times[session_id] = time.time()
 
-                # Reconfirm at the canonical commit point while the state lock
-                # still excludes ordinary restore/cache replacement writers.
-                if not _owner_is_current(
-                    owner_registry, owner, sessions.get(session_id)
-                ) or sessions.get(session_id) is not updated_state:
+            saved = await _async_save_session_under_lifecycle(session_id, updated_state, force=force)
+            if force:
+                if saved is not True:
                     return False
-
-            # The lifecycle lock excludes deletion/restore generation changes;
-            # no state_lock is held while persistence snapshots the model.
-            await _async_save_session_under_lifecycle(
-                session_id, updated_state, force=force,
-            )
-        return True
+                async with _state_lock:
+                    current = sessions.get(session_id)
+                    if not _owner_is_current(owner_registry, owner, current):
+                        return False
+                    _preserve_realtime_stream(current, updated_state)
+                    sessions[session_id] = updated_state
+                    session_access_times[session_id] = time.time()
+            return True
 
     workflow = SingleCellAnalysisWorkflow(
         config=cfg,

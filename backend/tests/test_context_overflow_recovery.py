@@ -44,7 +44,7 @@ async def test_pi_history_rebuilds_adapter_request_after_overflow(
     )
     monkeypatch.setattr(
         "backend.services.session_store._async_save_session_under_lifecycle",
-        AsyncMock(),
+        AsyncMock(return_value=True),
     )
     monkeypatch.setattr(
         "backend.utils.websocket_delivery.send_analysis_json", AsyncMock()

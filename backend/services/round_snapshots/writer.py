@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from backend.services.session_save_receipt import require_session_write
 from .gates import retention_rank
 from .layout import (
     BLOBS_DIRNAME,
@@ -904,7 +905,7 @@ async def _capture(
             logger.exception(
                 "decision snapshot catalog reconciliation failed"
             )
-        await async_save_session(session_id, analysis_state, force=True)
+        await require_session_write(async_save_session(session_id, analysis_state, force=True))
 
         pinned = _pin_generation(sandbox, session_id, revision, pin_dir)
         runtime_manifest = _verify_pinned_generation(session_id, pinned, revision)

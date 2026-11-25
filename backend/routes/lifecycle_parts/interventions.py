@@ -1,6 +1,7 @@
 """Lifecycle interventions action owners."""
 from __future__ import annotations
 
+from backend.services.session_save_receipt import require_session_write
 from backend.routes._helpers import (
     mark_gate_action_received,
     send_gate_action_received,
@@ -137,7 +138,7 @@ async def _retry_node_locked(session_id: str, request: Request, body: RetryNodeR
         state.status = TaskStatus.PAUSED  # Allow resumption
         message = f"Session ready to retry from node {node_name}"
 
-    await bindings.async_save_session(session_id, state, force=True)
+    await require_session_write(bindings.async_save_session(session_id, state, force=True))
 
     return APIResponse(
         success=True,

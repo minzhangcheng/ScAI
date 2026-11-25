@@ -519,6 +519,11 @@ export function transformEscalation(raw: RawEscalationRequest) {
     mandateVersion: raw.mandate_version || 1,
     questionRevision: raw.question_revision || 1,
     softTimeoutSeconds: raw.soft_timeout_seconds ?? null,
+    timeoutSource: raw.timeout_source === 'soft' || raw.timeout_source === 'round_wait'
+      ? raw.timeout_source
+      : null,
+    timeoutSeconds: raw.timeout_seconds ?? null,
+    capturedRoundWaitSeconds: raw.captured_round_wait_seconds ?? null,
     deadlineAt: raw.deadline_at ?? null,
     createdAt: raw.created_at || '',
   }

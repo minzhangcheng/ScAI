@@ -38,7 +38,7 @@ async def test_literature_config_route_preserves_masked_key_updates_cache_and_in
     workflows[session_id] = workflow
 
     monkeypatch.setattr(session_config, "require_session_ownership", AsyncMock(return_value=state))
-    save_mock = AsyncMock()
+    save_mock = AsyncMock(return_value=True)
     cache_mock = AsyncMock()
     monkeypatch.setattr(session_config, "async_save_session", save_mock)
     monkeypatch.setattr(session_config, "update_session_cache", cache_mock)

@@ -8,6 +8,7 @@ from typing import Dict
 
 from fastapi import File, Form, HTTPException
 
+from backend.services.session_save_receipt import require_session_write
 from backend.constants import NO_OUTPUT_TOKEN_CAP
 from .attachments import resolve_figure_references
 from .source_selection import ChatSourceSelectionError
@@ -234,7 +235,7 @@ async def _preflight_chat_escalation(
                         row.gate_instance_id or ""
                     )
             saved = await async_save_session(session_id, state, force=True)
-            if saved is False:
+            if saved is not True:
                 raise HTTPException(503, "Could not persist the chat answer")
         except BaseException:
             transaction.rollback()
@@ -289,7 +290,7 @@ async def _preflight_chat_escalation(
             answer_status=answer_status,
         )
         try:
-            await async_save_session(session_id, state, force=True)
+            await require_session_write(async_save_session(session_id, state, force=True))
         except Exception:
             logger.warning("Chat escalation echo save failed", exc_info=True)
         return dict(assistant)
@@ -529,7 +530,7 @@ async def chat_with_pi(
                 saved = await async_save_session(
                     session_id, current_state, force=True,
                 )
-                if saved is False:
+                if saved is not True:
                     raise HTTPException(503, "Could not persist the chat message")
             except BaseException:
                 transaction.rollback()

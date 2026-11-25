@@ -8,6 +8,7 @@ from typing import Any, Dict
 
 from pathlib import Path
 
+from backend.services.session_save_receipt import require_session_write
 from backend.config import (
     CLEANUP_INTERVAL, EXPORT_TEMP_PREFIXES, IMPORT_JOB_TTL, MAX_CACHED_SESSIONS,
     PREPARED_EXPORT_TTL, SESSION_CACHE_TTL, UPLOAD_TEMP_DIR,
@@ -117,9 +118,9 @@ async def _evict_single_session(
 
             if state_to_save:
                 try:
-                    await _async_save_session_under_lifecycle(
+                    await require_session_write(_async_save_session_under_lifecycle(
                         session_id, state_to_save, force=True
-                    )
+                    ))
                     logger.info(f"Saved state for evicted session {session_id}")
                 except Exception:
                     logger.exception(f"Failed to save state for evicted session {session_id}")

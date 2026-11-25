@@ -14,6 +14,7 @@ import zipfile
 from typing import Any, Dict, Optional
 import aiofiles
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from backend.services.session_save_receipt import require_session_write
 from backend.config import (
     DATA_BASE_DIR, REPORTS_DIR, SESSION_DIR, STATE_DIR, UPLOAD_DIR, WORKSPACE_DIR,
     UPLOAD_CHUNK_SIZE, UPLOAD_TEMP_DIR,
@@ -344,7 +345,7 @@ async def import_state(
     if producer_task is not None:
         import_generation_tasks[state.id] = producer_task
     try:
-        await async_save_session(state.id, state, force=True)
+        await require_session_write(async_save_session(state.id, state, force=True))
         await _update_session_cache(state.id, state)
         from backend.services.session_lifecycle import commit_import_generation
 

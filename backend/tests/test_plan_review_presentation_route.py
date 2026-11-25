@@ -361,7 +361,7 @@ async def test_cold_revision_gate_answers_the_revision_context(monkeypatch):
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {})
     monkeypatch.setattr(
-        interaction, "async_save_session", AsyncMock(return_value=None),
+        interaction, "async_save_session", AsyncMock(return_value=True),
     )
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
 
@@ -520,7 +520,7 @@ def _patch_cold_submit(monkeypatch, state) -> None:
 
     monkeypatch.setattr(interaction, "require_session_ownership", fake_owner)
     monkeypatch.setattr(interaction, "workflows", {})
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
 
 

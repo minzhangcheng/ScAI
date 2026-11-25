@@ -5,6 +5,7 @@ import logging
 
 from openai import BadRequestError
 
+from backend.services.session_save_receipt import require_session_write
 from backend.utils.context_budget import apply_budget, estimate_tokens, resolve_ceiling
 
 logger = logging.getLogger(__name__)
@@ -83,7 +84,7 @@ async def recover_context_overflow(
             if expected_context is not None:
                 expected_context.update(context_settings(entry))
             try:
-                await _async_save_session_under_lifecycle(session_id, state, force=True)
+                await require_session_write(_async_save_session_under_lifecycle(session_id, state, force=True))
             except Exception:
                 logger.warning("[%s] Failed to persist reduced context budget; live state retains it",
                                session_id, exc_info=True)

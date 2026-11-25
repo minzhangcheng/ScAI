@@ -434,8 +434,14 @@ async def _async_save_session_under_lifecycle(
     session_id: str,
     state: AnalysisState,
     force: bool = False,
-) -> None:
-    """Persist while the caller owns ``get_lifecycle_lock(session_id)``."""
+) -> bool:
+    """Persist while the caller owns ``get_lifecycle_lock(session_id)``.
+
+    Returns True after the disk write completes and False when the save was
+    throttled.  Disk failures still raise.  The throttle timestamp is recorded
+    only after the write finishes, and a session with no recorded write is
+    never throttled.
+    """
     from backend.services.session_lifecycle import assert_generation_writable
 
     assert_generation_writable(session_id, state)
@@ -443,22 +449,27 @@ async def _async_save_session_under_lifecycle(
         force = True
     now = time.monotonic()
     if not force:
-        last = last_save_times.get(session_id, 0)
-        if now - last < _MIN_SAVE_INTERVAL:
+        last = last_save_times.get(session_id)
+        if last is not None and now - last < _MIN_SAVE_INTERVAL:
             logger.debug("Throttled save for %s", session_id)
-            return
-    last_save_times[session_id] = now
+            return False
     # model_dump on the event loop (snapshot the mutable model here to avoid
     # racing with in-place mutation); offload the blob writes + JSON write.
     dumped = _durable_state_dump(state, session_id=session_id)
     await run_in_owned_thread(_externalize_and_write, session_id, dumped)
+    # Record completion, not intent: a failed write must not suppress the next
+    # retry, and the interval must start when the durable copy is available.
+    last_save_times[session_id] = time.monotonic()
+    return True
 
 
-async def async_save_session(session_id: str, state: AnalysisState, force: bool = False) -> None:
+async def async_save_session(session_id: str, state: AnalysisState, force: bool = False) -> bool:
     from backend.services.session_lifecycle import get_lifecycle_lock
 
     async with get_lifecycle_lock(session_id):
-        await _async_save_session_under_lifecycle(session_id, state, force=force)
+        return await _async_save_session_under_lifecycle(
+            session_id, state, force=force,
+        )
 
 
 def load_session_from_disk(session_id: str) -> Optional[AnalysisState]:

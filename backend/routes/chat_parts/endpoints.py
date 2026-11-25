@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Form, HTTPException, Request, UploadFile, File
 from fastapi.responses import JSONResponse
 
+from backend.services.session_save_receipt import require_session_write
 from backend.config import get_session_workspace, get_session_reports, get_session_uploads, get_session_states, PI_AGENT_NAME
 from backend.models.schemas import WebSocketMessage, AgentType, DataFile, AnalysisState
 from backend.services.session_lifecycle import (
@@ -386,9 +387,9 @@ async def _commit_chat_uploads(
             state.chat_messages.append(user_message_record)
 
             save_task = asyncio.create_task(
-                _async_save_session_under_lifecycle(
+                require_session_write(_async_save_session_under_lifecycle(
                     session_id, state, force=True,
-                ),
+                )),
                 name=f"chat-upload-state-save:{session_id}",
             )
             try:
@@ -536,9 +537,9 @@ async def _publish_chat_delegation(
                 state.chat_messages.append(placeholder)
 
                 save_task = asyncio.create_task(
-                    _async_save_session_under_lifecycle(
+                    require_session_write(_async_save_session_under_lifecycle(
                         session_id, state, force=True,
-                    ),
+                    )),
                     name=f"chat-delegation-state-save:{session_id}",
                 )
                 try:

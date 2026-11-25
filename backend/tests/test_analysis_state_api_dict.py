@@ -41,7 +41,7 @@ async def test_manual_indicator_origin_survives_save_and_reload_without_relabeli
         BiochemistryIndicator(id="legacy", indicator="Legacy", value=1, unit="g"),
     ])
     monkeypatch.setattr(indicators, "require_session_ownership", AsyncMock(return_value=state))
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
     monkeypatch.setattr(indicators, "async_save_session", save)
     response = await indicators.add_indicator(
         state.id, SimpleNamespace(state=SimpleNamespace(user_id="test")),

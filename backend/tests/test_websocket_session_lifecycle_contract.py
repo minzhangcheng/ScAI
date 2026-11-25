@@ -221,7 +221,7 @@ async def test_force_delete_cancellation_never_restarts_report_producer(
 
     workflow = Workflow()
     connection_ref = object()
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
     update = AsyncMock()
     unregister = AsyncMock()
     monkeypatch.setattr(

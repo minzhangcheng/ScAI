@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Optional
 
+from backend.services.session_save_receipt import require_session_write
 from backend.services.adata_checkpoints import CaptureOutcome, capture_boundary_locked
 
 logger = logging.getLogger(__name__)
@@ -175,11 +176,11 @@ async def capture_and_persist_boundary(
             await analysis_state.increment_version()
             from backend.services.session_store import async_save_session
 
-            await async_save_session(
+            await require_session_write(async_save_session(
                 str(getattr(analysis_state, "id", "")),
                 analysis_state,
                 force=True,
-            )
+            ))
             state_saved = True
         except Exception:
             logger.exception(

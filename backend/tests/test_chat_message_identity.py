@@ -59,8 +59,8 @@ async def _run_simple_chat(
             "source_context": {"direction": "trusted direction"},
         },
     )
-    monkeypatch.setattr(chat_endpoints, "async_save_session", AsyncMock())
-    monkeypatch.setattr(chat_delegation, "_async_save_session_under_lifecycle", AsyncMock())
+    monkeypatch.setattr(chat_endpoints, "async_save_session", AsyncMock(return_value=True))
+    monkeypatch.setattr(chat_delegation, "_async_save_session_under_lifecycle", AsyncMock(return_value=True))
     if with_image:
         async def commit_uploads(_session_id, current, _files, **kwargs):
             current.chat_messages.append({

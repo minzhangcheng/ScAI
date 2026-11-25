@@ -74,6 +74,7 @@ def _patch_route(monkeypatch, interaction, state, on_save=None):
     async def save(session_id, saved_state):
         if on_save is not None:
             on_save(saved_state)
+        return True
 
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {"s": MagicMock()})

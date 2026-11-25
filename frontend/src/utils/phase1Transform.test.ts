@@ -51,6 +51,9 @@ describe('Phase 1 REST hydration', () => {
         mode: 'manual',
         mandate_version: 4,
         question_revision: 1,
+        timeout_source: 'round_wait',
+        timeout_seconds: 45,
+        captured_round_wait_seconds: 45,
         deadline_at: '2026-11-12T00:05:00Z',
         created_at: '2026-11-12T00:00:00Z',
       }],
@@ -86,6 +89,9 @@ describe('Phase 1 REST hydration', () => {
     expect(sessionUpdates.escalations?.[0]).toMatchObject({
       id: 'row-1',
       gateInstanceId: 'gate-1',
+      timeoutSource: 'round_wait',
+      timeoutSeconds: 45,
+      capturedRoundWaitSeconds: 45,
       deadlineAt: '2026-11-12T00:05:00Z',
     })
     expect(sessionUpdates.gateDecisionRecords?.[0]).toMatchObject({

@@ -500,7 +500,7 @@ async def test_stop_cancels_queued_and_answered_continuations(monkeypatch):
         require_session_ownership=AsyncMock(return_value=state),
         workflows={},
         _update_session_cache=AsyncMock(),
-        async_save_session=AsyncMock(),
+        async_save_session=AsyncMock(return_value=True),
     )
     monkeypatch.setattr(run_resume, "bindings", bindings)
     response = await run_resume._stop_analysis_locked(
@@ -948,7 +948,7 @@ async def test_annotation_supplementary_runs_and_repark_keeps_identity(monkeypat
     )
     monkeypatch.setattr(interaction, "workflows", {"s": wf})
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "send_analysis_json", AsyncMock())
     monkeypatch.setattr(
         interaction, "mark_gate_action_received", AsyncMock(),

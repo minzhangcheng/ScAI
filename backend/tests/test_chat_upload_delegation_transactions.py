@@ -80,6 +80,7 @@ async def test_chat_upload_uses_exclusive_publication_and_commits_state(
 
     async def save(session_id, current, *, force=False):
         saved.append((session_id, current, force))
+        return True
 
     monkeypatch.setattr(
         chat_endpoints,
@@ -151,7 +152,7 @@ async def test_chat_upload_publication_race_preserves_competing_symlink(
         "_publish_upload_staging",
         race_publish,
     )
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
     monkeypatch.setattr(
         chat_endpoints,
         "_async_save_session_under_lifecycle",
@@ -210,6 +211,7 @@ async def test_chat_delegation_concurrent_publication_has_one_owner(
     async def save(*_args, **_kwargs):
         save_started.set()
         await release_save.wait()
+        return True
 
     async def run(*_args, **_kwargs):
         nonlocal runner_calls
@@ -293,7 +295,7 @@ async def test_completed_old_delegation_cannot_retire_replacement_owner(
     release_replacement = asyncio.Event()
 
     async def save(*_args, **_kwargs):
-        return None
+        return True
 
     async def run(*_args, **_kwargs):
         runner_started.set()

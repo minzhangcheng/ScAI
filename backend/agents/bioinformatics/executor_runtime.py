@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 
+from backend.services.session_save_receipt import require_session_write
 async def start_sandbox(agent) -> dict:
     if agent.sandbox.km is not None:
         return {}
@@ -114,7 +115,7 @@ async def prepare_sandbox(agent, state, *, bindings) -> None:
             await state.increment_version()
             from backend.services.session_store import async_save_session
 
-            await async_save_session(str(state.id), state, force=True)
+            await require_session_write(async_save_session(str(state.id), state, force=True))
         except Exception:
             logger.warning(
                 "Could not persist live AnnData source reconciliation",

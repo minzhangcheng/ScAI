@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 import aiofiles
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from backend.services.session_save_receipt import require_session_write
 from backend.config import (
     DATA_BASE_DIR, REPORTS_DIR, SESSION_DIR, STATE_DIR, UPLOAD_DIR, WORKSPACE_DIR,
     UPLOAD_CHUNK_SIZE, UPLOAD_TEMP_DIR,
@@ -309,7 +310,7 @@ async def _pack_frozen_session_archive(
     # value, then verify the live pairing, instead of re-reading mutable JSON.
     state_payload = state.model_dump(mode="json") if include_runtime else None
     save_task = asyncio.create_task(
-        async_save_session(session_id, state, force=True),
+        require_session_write(async_save_session(session_id, state, force=True)),
         name=f"export-state-save:{session_id}:{export_info['token']}",
     )
     await await_with_deferred_cancellation(save_task)

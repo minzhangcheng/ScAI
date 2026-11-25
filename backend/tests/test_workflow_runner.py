@@ -48,7 +48,7 @@ def _clear_workflow_globals(monkeypatch):
     from backend.services.workflow_runner import _report_tasks
 
     async def _noop_persist(*_args, **_kwargs):
-        return None
+        return True
 
     monkeypatch.setattr(
         workflow_runner, "assert_generation_writable", lambda *_args: None,
@@ -111,6 +111,7 @@ async def test_headless_state_callback_rejects_superseded_workflow(monkeypatch):
 
     async def _save(_session_id, current, force=False):
         saved.append(current)
+        return True
 
     async def _update(session, current):
         sessions[session] = current
@@ -149,6 +150,7 @@ async def test_headless_message_callback_delivers_live_and_persists_sanitized(mo
 
     async def save(_session_id, current, force=False):
         saved.append(current)
+        return True
 
     monkeypatch.setattr(workflow_module, "SingleCellAnalysisWorkflow", Workflow)
     monkeypatch.setattr(workflow_runner, "resolve_config_for_user", resolve)

@@ -73,6 +73,7 @@ async def test_route_confirm_records_user_and_keeps_fields(monkeypatch):
 
     async def save(session_id, saved_state):
         assert saved_state.gate_decision_records
+        return True
 
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {"s": workflow})
@@ -117,7 +118,7 @@ async def test_route_ignores_unmatched_nonstring_override(monkeypatch):
 
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {"s": workflow})
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(_helpers, "send_analysis_json", AsyncMock())
 
@@ -266,6 +267,7 @@ async def test_no_wait_timer_after_early_route_records_distinct_actions(
 
     async def save(session_id, saved_state):
         assert saved_state.gate_decision_records
+        return True
 
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {"s": workflow})
@@ -354,7 +356,7 @@ async def test_route_confirmation_during_capture_attaches_snapshot(monkeypatch):
 
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {"s": workflow})
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(_helpers, "send_analysis_json", AsyncMock())
 

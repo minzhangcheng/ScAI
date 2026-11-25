@@ -4,6 +4,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
 
 from backend.models.schemas import AnalysisState, TaskStatus
@@ -40,7 +42,7 @@ async def test_resume_from_paused_restores_waiting_species_input(monkeypatch):
     monkeypatch.setattr("backend.routes.lifecycle._update_session_cache",
                         lambda *_a, **_k: asyncio.sleep(0))
     monkeypatch.setattr("backend.routes.lifecycle.async_save_session",
-                        lambda *_a, **_k: asyncio.sleep(0))
+                        AsyncMock(return_value=True))
 
     try:
         resp = await _resume_analysis_locked(sid, "u1")

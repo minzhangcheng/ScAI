@@ -37,7 +37,7 @@ async def test_resume_from_pause_preserves_gate_without_auto_signals(monkeypatch
 
     monkeypatch.setattr(lifecycle, "require_session_ownership", _fake_require_session_ownership)
     monkeypatch.setattr(lifecycle, "_update_session_cache", AsyncMock())
-    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock())
+    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(lifecycle, "_pause_and_restart_ws", AsyncMock())
     monkeypatch.setattr(lifecycle, "workflows", {"s1": workflow})
 
@@ -67,7 +67,7 @@ async def test_generic_resume_preserves_active_error_gate(monkeypatch, reason):
     workflow = MagicMock()
     monkeypatch.setattr(lifecycle, "require_session_ownership", AsyncMock(return_value=state))
     monkeypatch.setattr(lifecycle, "workflows", {"s1": workflow})
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
     monkeypatch.setattr(lifecycle, "async_save_session", save)
     response = await lifecycle.resume_analysis(
         "s1", SimpleNamespace(state=SimpleNamespace(user_id="u")))

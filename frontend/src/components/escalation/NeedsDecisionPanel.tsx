@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
+import { useTranslation } from '../../i18n/translations'
 import type { Session } from '../../stores/domain'
 import { escalationRequiresExplicitUser, openEscalation } from '../../utils/escalations'
 import { GateTimingNotice } from '../GateTimingNotice'
@@ -17,6 +18,7 @@ interface Props {
 export function NeedsDecisionPanel({
   session, language = 'en', onAnswer, onTextAnswer, onReview,
 }: Props) {
+  const { t } = useTranslation(language)
   const escalation = openEscalation(session)
   const protocol = session?.gateProtocol
   const owner = `${session?.id}:${session?.restoreBranchId}:${escalation?.id}:${escalation?.questionRevision}`
@@ -91,13 +93,31 @@ export function NeedsDecisionPanel({
   if (!ready) return null
   const zh = language === 'zh'
   const paused = session?.status === 'paused'
-  const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
   const deadline = escalation.deadlineAt
     ? new Date(escalation.deadlineAt).getTime()
     : null
   const countdown = deadline == null || Number.isNaN(deadline)
     ? -1
     : Math.max(0, Math.ceil((deadline - now) / 1000))
+  const source = escalation.timeoutSource
+  const sourceLabel = source === 'round_wait' ? t('batchReviewTimerSourceRoundWait')
+    : source === 'soft' ? t('batchReviewTimerSourceSoft') : t('batchReviewTimerSourceUnknown')
+  const capturedSeconds = escalation.timeoutSeconds
+    ?? (source === 'round_wait' ? escalation.capturedRoundWaitSeconds : escalation.softTimeoutSeconds)
+  let batchTimerNotice: string | null = null
+  if (isBatchReview) {
+    if (capturedSeconds != null && capturedSeconds >= 0) {
+      batchTimerNotice = t('batchReviewTimerSource', { source: sourceLabel, seconds: capturedSeconds })
+    } else if (capturedSeconds === -1) {
+      batchTimerNotice = t('batchReviewTimerNever', { source: sourceLabel })
+    } else if (countdown >= 0 || source) {
+      batchTimerNotice = t('batchReviewTimerUnknownWindow', { source: sourceLabel })
+    } else {
+      batchTimerNotice = t('batchReviewTimerNone')
+    }
+  }
+  const batchTimerPaused = paused && capturedSeconds != null && capturedSeconds >= 0
+  const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
   // A hard wait must not offer the timer-only "skip" shortcut: the server
   // rejects it (hard_wait_skip_not_allowed), so hide it rather than let the
   // user discover the rejection.
@@ -143,6 +163,18 @@ export function NeedsDecisionPanel({
         language={language}
         countdown={timingSource ? -1 : countdown}
       />
+      {batchTimerNotice && (
+        <p
+          role="status"
+          data-testid="batch-review-timer"
+          className="text-xs text-amber-800 dark:text-amber-200"
+        >
+          {batchTimerNotice}
+          {batchTimerPaused && (
+            <span className="ml-1">{t('batchReviewTimerPaused')}</span>
+          )}
+        </p>
+      )}
       <GateTimingNotice timingSource={timingSource} language={language} />
       {hardWaitRequired && (
         <HardWaitConfirm

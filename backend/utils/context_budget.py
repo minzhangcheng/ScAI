@@ -13,6 +13,7 @@ import json
 import logging
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from backend.services.session_save_receipt import require_session_write
 from backend.models.schemas import AnalysisState, ContextBudgetObservation
 from backend.utils.formatting import truncate_for_llm
 
@@ -541,11 +542,11 @@ async def record_observation(
             if not is_canonical:
                 return stored
             try:
-                await _async_save_session_under_lifecycle(
+                await require_session_write(_async_save_session_under_lifecycle(
                     session_id,
                     target,
                     force=True,
-                )
+                ))
             except Exception:
                 logger.warning(
                     "[%s] Failed to persist context-budget observation; "
@@ -583,11 +584,11 @@ async def mark_observations_delivered(
             if not is_canonical:
                 return
             try:
-                await _async_save_session_under_lifecycle(
+                await require_session_write(_async_save_session_under_lifecycle(
                     session_id,
                     target,
                     force=True,
-                )
+                ))
             except Exception:
                 logger.warning(
                     "[%s] Failed to persist PI delivery acknowledgement; "

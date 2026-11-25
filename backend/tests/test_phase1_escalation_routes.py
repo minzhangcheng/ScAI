@@ -100,7 +100,7 @@ def _patch_answer_route(monkeypatch, state, workflow, save=None):
     async def fake_save(session_id, saved_state, **kwargs):
         if save is not None:
             return await save(session_id, saved_state, **kwargs)
-        return None
+        return True
 
     async def received(saved_state):
         saved_state.status = TaskStatus.RUNNING
@@ -139,6 +139,7 @@ async def test_mandate_route_versions_and_preserves_objective_id(monkeypatch):
 
     async def save(session_id, saved_state, **kwargs):
         saves.append(saved_state.research_mandate.version)
+        return True
 
     monkeypatch.setattr(session_config, "require_session_read_ownership", reader)
     monkeypatch.setattr(session_config, "require_session_ownership", owner)
@@ -187,7 +188,7 @@ async def test_mandate_route_rejects_unimplemented_reserved_gate(monkeypatch):
         return state
 
     monkeypatch.setattr(session_config, "require_session_ownership", owner)
-    monkeypatch.setattr(session_config, "async_save_session", AsyncMock())
+    monkeypatch.setattr(session_config, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(session_config, "update_session_cache", AsyncMock())
     # The guard still rejects a gate outside the implemented set.  Phase 2
     # implements plan_revision, so remove it from this test's allowlist.
@@ -215,6 +216,7 @@ async def test_structured_answer_applies_once_and_rejects_conflict(monkeypatch):
 
     async def save(session_id, saved_state, **kwargs):
         saves.append(saved_state.gate_decision_records[-1].id)
+        return True
 
     _patch_answer_route(monkeypatch, state, workflow, save)
     body = EscalationAnswerRequest(
@@ -318,7 +320,7 @@ async def test_post_save_failure_keeps_the_durable_answer(monkeypatch):
 
     async def save(session_id, saved_state, **kwargs):
         saves.append(saved_state.state_version)
-        return None
+        return True
 
     def fail_after_save(*args, **kwargs):
         raise RuntimeError("post-save signal failed")
@@ -456,6 +458,7 @@ async def test_human_input_digest_covers_text_and_survives_gate_advance(monkeypa
 
     async def save(session_id, saved_state, **kwargs):
         saves.append(saved_state.state_version)
+        return True
 
     _patch_answer_route(monkeypatch, state, workflow, save)
     fields = {
@@ -591,7 +594,7 @@ async def test_cold_free_text_closes_owned_client(monkeypatch):
     monkeypatch.setattr(interaction, "workflows", {})
     monkeypatch.setattr(interaction, "_cold_pi_agent", cold)
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "send_analysis_json", AsyncMock())
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
     response = await interaction.answer_escalation(

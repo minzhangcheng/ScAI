@@ -46,7 +46,7 @@ def _patch_route(monkeypatch, state, workflow=None):
         interaction, "workflows",
         {"s": workflow if workflow is not None else MagicMock()},
     )
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(interaction, "send_analysis_json", AsyncMock())
     monkeypatch.setattr(_helpers, "send_analysis_json", AsyncMock())

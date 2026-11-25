@@ -12,6 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
+from backend.services.session_save_receipt import require_session_write
 from backend.config import (
     UPLOAD_CHUNK_SIZE, MAX_UPLOAD_SIZE, get_session_uploads,
 )
@@ -419,11 +420,11 @@ async def upload_data(
                 pending_record_appended = True
 
             save_task = asyncio.create_task(
-                _async_save_session_under_lifecycle(
+                require_session_write(_async_save_session_under_lifecycle(
                     session_id,
                     state,
                     force=True,
-                ),
+                )),
                 name=f"upload-state-save:{session_id}:{data_file.id}",
             )
             try:
@@ -773,11 +774,11 @@ async def complete_chunked_upload(
                 nonlocal save_completed
                 # This is a transaction commit, not a best-effort checkpoint;
                 # bypass the normal five-second save throttle.
-                await _async_save_session_under_lifecycle(
+                await require_session_write(_async_save_session_under_lifecycle(
                     session_id,
                     state,
                     force=True,
-                )
+                ))
                 save_completed = True
 
             save_task = asyncio.create_task(
