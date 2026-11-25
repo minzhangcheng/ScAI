@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.56` — Adds regression coverage for uncommitted approval and hard-
+  plan text acceptance.
+
 - `0.65.55` — Binds supplementary work to its gate and retains interrupted
   evidence.
 
