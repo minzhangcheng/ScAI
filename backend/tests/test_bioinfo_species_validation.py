@@ -47,8 +47,8 @@ async def test_gene_validation_cleanup_on_cancel(monkeypatch, round_wait):
     with pytest.raises(asyncio.CancelledError):
         await inst._species_validation_callback(["TP53"], "Homo sapiens",
                                                 {"reasoning": "n/a", "likely_species": ""})
-    assert state.species_input_info is None
-    assert state.wait_input_reason is None
+    assert state.species_input_info["source"] == "gene_validation"
+    assert state.wait_input_reason and state.status == TaskStatus.WAITING_SPECIES_INPUT
 
 
 @pytest.mark.asyncio

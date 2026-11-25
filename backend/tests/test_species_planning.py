@@ -36,8 +36,7 @@ def _build_mixin(inference_result):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("round_wait", [0, 30, -1])
 async def test_species_state_restored_on_cancellation(monkeypatch, round_wait):
-    """If wait_with_skip_time raises CancelledError, species_input_info / wait_input_reason
-    must still be reset (try/finally guarantee)."""
+    """If wait_with_skip_time raises CancelledError, the saved species question must remain available after restart."""
     inst = _build_mixin({"confidence": "low", "suggestions": ["Mus musculus"]})
     state = AnalysisState(user_id="u", current_round=1)
     state.status = TaskStatus.RUNNING
@@ -54,8 +53,8 @@ async def test_species_state_restored_on_cancellation(monkeypatch, round_wait):
     with patch_facade("backend.workflow.planning", "wait_with_skip_time", _raise):
         with pytest.raises(asyncio.CancelledError):
             await PlanningMixin._pi_planning.__wrapped__(inst, wstate)
-    assert state.species_input_info is None
-    assert state.wait_input_reason is None
+    assert state.species_input_info["source"] == "pi_inference"
+    assert state.wait_input_reason and state.status == TaskStatus.WAITING_SPECIES_INPUT
 
 
 @pytest.mark.asyncio

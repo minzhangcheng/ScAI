@@ -1,6 +1,7 @@
 """PI planning phases."""
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 from ...services.gate_decisions import (
@@ -17,7 +18,7 @@ def bind_facade(facade) -> None:
     )
 
 
-async def persist_species_prompt(session_id, analysis_state) -> None:
+async def persist_species_prompt(workflow, analysis_state) -> None:
     """Write the frozen species prompt before it is published.
 
     A prompt that only exists in memory cannot be re-asked after a restart;
@@ -25,10 +26,9 @@ async def persist_species_prompt(session_id, analysis_state) -> None:
     makes cold recovery re-present the user's original question instead of
     running inference again.
     """
-    from ...services.session_store import async_save_session
+    from ..agent_nodes.text_plan_batch import persist_review_state
 
-    saved = await async_save_session(str(session_id), analysis_state, force=True)
-    if saved is False:
+    if not await persist_review_state(workflow, analysis_state):
         raise RuntimeError("Species prompt could not be persisted before publishing.")
 
 
@@ -227,7 +227,7 @@ async def start_pi_planning(self, state):
                         analysis_state.wait_input_reason = WaitInputReason.SPECIES_INPUT.value
                         self._set_status(analysis_state, TaskStatus.WAITING_SPECIES_INPUT)
                         await persist_species_prompt(
-                            self.session_id, analysis_state,
+                            self, analysis_state,
                         )
                         await self._send_state_sync(
                             analysis_state, StateSyncChangeType.SPECIES_INPUT.value,
@@ -365,10 +365,15 @@ async def start_pi_planning(self, state):
                         f"[{self.session_id}] Species not resolved after HITL — "
                         f"will rely on gene validation"
                     )
-            finally:
+            except asyncio.CancelledError:
+                # The saved question remains the recovery cursor if this worker exits.
+                raise
+            except Exception:
                 analysis_state.species_input_info = None
                 analysis_state.wait_input_reason = None
-                self._set_status(analysis_state, original_status)
+                if analysis_state.status != TaskStatus.PAUSED:
+                    self._set_status(analysis_state, original_status)
+                raise
 
     return {
         "_continue": True,

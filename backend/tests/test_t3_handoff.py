@@ -28,7 +28,7 @@ from backend.services.restart_intent import (
     reconcile_restart_intent_handoff, restart_intent_of,
 )
 from backend.services.run_budget_gate import (
-    apply_run_budget_grant, run_budget_row,
+    run_budget_row,
 )
 from backend.state import sessions, workflows
 from backend.tests.test_phase1_cold_gate_recovery import _plan_state, _workflow
@@ -121,7 +121,7 @@ def _bind_lifecycle(monkeypatch, state):
     monkeypatch.setattr(run_resume, "notify_reconnect", AsyncMock())
 
 
-def _compiled(workflow, dispatch_node, saver=None, gate_probe=None, gate_node=None):
+def _compiled(workflow, dispatch_node, saver=None, gate_probe=None, gate_node=None, budget_node=None):
     graph = StateGraph(WorkflowState)
 
     async def gate(gs):
@@ -132,11 +132,15 @@ def _compiled(workflow, dispatch_node, saver=None, gate_probe=None, gate_node=No
     graph.add_node("restore_entry", workflow._restore_entry)
     graph.add_node("user_review_gate", gate_node or gate)
     graph.add_node("bioinformatics_analysis", dispatch_node)
+    if budget_node:
+        graph.add_node("run_budget_gate", budget_node)
+        graph.add_edge("run_budget_gate", "bioinformatics_analysis")
     graph.set_entry_point("restore_entry")
     graph.add_conditional_edges(
         "restore_entry", workflow._route_from_restore_entry,
         {"hold": END, "route_user_review_gate": "user_review_gate",
-         "route_bioinformatics_analysis": "bioinformatics_analysis"},
+         "route_bioinformatics_analysis": "bioinformatics_analysis",
+         **({"route_run_budget_gate": "run_budget_gate"} if budget_node else {})},
     )
     graph.add_edge("user_review_gate", "bioinformatics_analysis")
     graph.add_edge("bioinformatics_analysis", END)
@@ -518,74 +522,64 @@ async def test_t3_11_budget_question_is_exact_and_dispatch_resumes_after_grant(
         "used_seconds": 60, "limit_seconds": 1, "base_limit_minutes": 1,
         "policy_digest": "digest",
     }
-    seen = {"issues": [issue]}
+    from backend.services.escalations import host_question_ready
+    from backend.workflow.agent_nodes.run_budget_gate import run_budget_gate_node
+    from backend.workflow.gate_recovery import bind_cold_gate_state
 
-    def _budget(*args, **kwargs):
-        return list(seen["issues"])
-
-    monkeypatch.setattr("backend.services.run_budget.check_run_budget", _budget)
+    # The executor service is the sole costly dependency here. Use the real
+    # budget row, extension, graph checkpoint, save callback and answer route.
+    monkeypatch.setattr("backend.services.run_budget.check_run_budget",
+                        lambda st, *a, **k: [] if st.round_loop.budget_extensions else [issue])
     approved = await _submit_cold_plan(monkeypatch, disk)
     sessions[approved.id] = approved
-    workflow = SimpleNamespace(
-        session_id=approved.id, _pause_event=asyncio.Event(),
-    )
-
-    async def save():
-        return await session_store.async_save_session(
-            approved.id, approved, force=True,
-        )
-
-    blocked = await _bind_bioinformatics_dispatch_boundary(
-        workflow, {"analysis_state": approved}, approved,
-        approved.current_plan.stage, save,
-    )
-    assert blocked is not None and blocked.get("run_budget_gate") is True
+    saver = MemorySaver()
+    first = await _real_workflow(monkeypatch, approved)
+    first.compiled_graph = _compiled(first, _dispatch_node(first, [], crash_after=True), saver=saver)
+    with pytest.raises(RuntimeError, match="process exited"):
+        await asyncio.wait_for(first.resume(approved.id, approved), 3)
     archived = _reload(disk)
-    sessions[archived.id] = archived
-    row = run_budget_row(archived)
-    assert row is not None
-    assert row.result_summary["intent_dispatch_id"] == (
-        restart_intent_of(archived).dispatch_intent_id
-    )
-    assert archived.round_loop.additional_execution_dispatches == []
-    assert restart_intent_of(archived).consumed_at is not None
-    assert archived.status == TaskStatus.RUNNING
-
-    assert reconcile_restart_intent_handoff(archived) is True
-    from backend.workflow.gate_recovery import needs_cold_gate_owner
-
-    assert needs_cold_gate_owner(archived, None) is True
-
-    action = {
-        "action": "extend_run_budget", "limit_kind": "wall_clock",
-        "extra_wall_clock_minutes": 30,
-    }
-    first = apply_run_budget_grant(archived, row, action)
-    second = apply_run_budget_grant(archived, row, action)
-    assert first is not None and second is not None
-    assert first.id == second.id
-    assert len(archived.round_loop.budget_extensions) == 1
-
-    seen["issues"] = []
-    row.status = "answered"
-    row.resolution_phase = "consumed"
     pending = archived.round_loop.pending_text_revision_dispatch
-    assert pending is not None
+    row = run_budget_row(archived)
+    assert row is not None and row.result_summary["intent_dispatch_id"] == pending.dispatch_id
+    assert archived.restart_intent.consumed_at and not archived.round_loop.additional_execution_dispatches
     sessions[archived.id] = archived
+    workflow = await _real_workflow(monkeypatch, archived)
+    workflow._batch_review_event = asyncio.Event()
+    calls = []
 
-    async def save_reloaded():
-        return await session_store.async_save_session(archived.id, archived, force=True)
+    async def budget(gs):
+        gs = bind_cold_gate_state(workflow, gs, "run_budget_gate")
+        return await run_budget_gate_node(workflow, gs)
 
-    result = await _bind_bioinformatics_dispatch_boundary(
-        workflow, {"analysis_state": archived}, archived,
-        archived.current_plan.stage, save_reloaded,
-    )
-    assert result is None
-    final = _reload(disk)
-    records = final.round_loop.additional_execution_dispatches
-    assert len(records) == 1
-    assert records[0].dispatch_id == pending.dispatch_id
-    assert find_dispatch(final, pending.dispatch_id) is not None
+    workflow.compiled_graph = _compiled(workflow, _dispatch_node(workflow, calls), saver=saver, budget_node=budget)
+    monkeypatch.setattr(interaction, "async_save_session", session_store.async_save_session)
+    monkeypatch.setattr(interaction, "_send_gate_state_sync", AsyncMock())
+    task = asyncio.create_task(workflow.resume(archived.id, archived))
+    try:
+        for _ in range(500):
+            saved = _reload(disk)
+            reopened = run_budget_row(saved)
+            if reopened and saved.status == TaskStatus.WAITING_INPUT and host_question_ready(row):
+                break
+            if task.done():
+                await task
+                pytest.fail("budget owner returned before the saved question was answered")
+            await asyncio.sleep(0.005)
+        assert reopened.id == row.id and host_question_ready(row)
+        assert not saved.round_loop.additional_execution_dispatches
+        assert (await workflow.compiled_graph.aget_state({"configurable": {"thread_id": archived.id}})).next == ("run_budget_gate",)
+        response = await interaction._answer_run_budget_locked(archived.id, archived, row,
+            action={"action": "extend_run_budget", "limit_kind": "wall_clock", "extra_wall_clock_minutes": 30})
+        assert response.success
+        await asyncio.wait_for(task, 3)
+        final = _reload(disk)
+        assert len(final.round_loop.budget_extensions) == 1
+        assert len(final.round_loop.additional_execution_dispatches) == 1
+        assert find_dispatch(final, pending.dispatch_id) is not None
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
