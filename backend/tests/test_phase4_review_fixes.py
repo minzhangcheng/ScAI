@@ -460,12 +460,208 @@ async def test_cross_owner_promotion_is_saved_and_published():
     assert plan_row.status == "open"
     assert plan_row.deadline_at is not None
     assert batch_row.status == "queued"
+    # A generic gate row must also point its gate protocol at the now-open
+    # question; otherwise the UI can see an escalation nobody is allowed to
+    # answer.
+    plan_context = state.pending_gate_context["plan_review"]
+    assert plan_context["protocol_ready"] is True
+    assert plan_context["escalation_id"] == "plan-row"
+    assert int(plan_context["question_revision"]) == plan_row.question_revision
     assert saved, "the promoted question was never persisted"
     persisted = next(
         item for item in saved[-1]["escalations"] if item["id"] == "plan-row"
     )
     assert persisted["status"] == "open"
+    persisted_context = saved[-1]["pending_gate_context"]["plan_review"]
+    assert persisted_context["protocol_ready"] is True
+    assert persisted_context["escalation_id"] == "plan-row"
     harness._send_state_sync.assert_awaited()
+    change_types = [
+        call.args[1] for call in harness._send_state_sync.await_args_list
+    ]
+    assert "gate_protocol_ready" in change_types
+
+    # Publishing the same promotion again is idempotent: it neither duplicates
+    # the escalation row nor loses the ready projection.
+    from backend.workflow.agent_nodes.text_plan_batch import (
+        publish_promoted_question,
+    )
+
+    saved.clear()
+    await publish_promoted_question(harness, state, plan_row)
+    assert sum(
+        1 for item in state.escalations if item.id == "plan-row"
+    ) == 1
+    assert state.pending_gate_context["plan_review"][
+        "protocol_ready"
+    ] is True
+    assert saved and saved[-1]["pending_gate_context"]["plan_review"][
+        "escalation_id"
+    ] == "plan-row"
+
+
+@pytest.mark.asyncio
+async def test_run_budget_cross_owner_promotion_rolls_back_when_save_refuses():
+    """A refused save must undo the promotion, not leak an unsaved open row."""
+    from datetime import timedelta
+
+    from backend.services.escalations import utcnow
+    from backend.workflow.agent_nodes.run_budget_gate import (
+        run_budget_gate_node,
+    )
+
+    state = _state(status=TaskStatus.WAITING_INPUT)
+    plan_row = EscalationRequest(
+        id="plan-row", context="gate", gate="plan_review",
+        gate_instance_id="g1", question=_question("plan"),
+        status="queued", soft_timeout_seconds=30,
+    )
+    plan_row.created_at = utcnow() - timedelta(seconds=60)
+    budget_row = EscalationRequest(
+        id="budget-queued", context="gate", gate="round_acceptance",
+        question=_question("budget"), status="queued",
+        result_summary={
+            "subcontext": "run_budget",
+            "admission_identity": {
+                "origin_lineage_id": "main", "round_number": 3,
+            },
+            "resume_target": "initialize_round",
+            "fingerprint": "fp",
+        },
+    )
+    state.escalations = [plan_row, budget_row]
+    state.pending_gate_context = {
+        "plan_review": {
+            "instance_id": "g1", "terminal_recorded": False,
+            "stop_recorded": False,
+        },
+    }
+
+    async def refusing_state_callback(saved_state, force=False):
+        return False
+
+    class Harness:
+        _send_state_sync = AsyncMock()
+        state_callback = refusing_state_callback
+
+        def _set_status(self, analysis_state, status):
+            analysis_state.status = status
+
+    with pytest.raises(RuntimeError, match="could not be saved"):
+        await run_budget_gate_node(Harness(), {"analysis_state": state})
+    # The promotion and its ready projection belong to the same transaction:
+    # both must be rolled back when the forced save refuses.
+    assert plan_row.status == "queued"
+    assert plan_row.deadline_at is None
+    assert state.pending_gate_context["plan_review"].get(
+        "protocol_ready",
+    ) is not True
+    assert state.pending_gate_context["plan_review"].get(
+        "escalation_id",
+    ) in (None, "")
+
+
+@pytest.mark.asyncio
+async def test_promoted_question_without_gate_context_is_rejected():
+    """No publishable gate projection means fail closed, never a silent open row."""
+    from backend.services.state_transaction import StateTransaction
+    from backend.workflow.agent_nodes.text_plan_batch import (
+        publish_promoted_question,
+    )
+
+    state = _state()
+    plan_row = EscalationRequest(
+        id="plan-row", context="gate", gate="plan_review",
+        gate_instance_id="g1", question=_question("plan"), status="queued",
+    )
+    state.escalations = [plan_row]
+    transaction = StateTransaction(state)
+    # Simulate the promotion performed by promote_next_queued_escalation.
+    plan_row.status = "open"
+
+    class Harness:
+        _send_state_sync = AsyncMock()
+
+        async def state_callback(self, saved_state, force=False):
+            return True
+
+    with pytest.raises(RuntimeError, match="no usable gate context"):
+        await publish_promoted_question(
+            Harness(), state, plan_row, transaction,
+        )
+    assert plan_row.status == "queued"
+    Harness._send_state_sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_integration_cross_owner_promotion_publishes_readiness():
+    """Integration as waiter must publish another owner's promoted question."""
+    from datetime import timedelta
+
+    from backend.services.escalations import utcnow
+    from backend.workflow.integration import _wait_for_integration_answer
+
+    state = _state(status=TaskStatus.WAITING_INPUT)
+    plan_row = EscalationRequest(
+        id="plan-row", context="gate", gate="plan_review",
+        gate_instance_id="g1", question=_question("plan"),
+        status="queued", soft_timeout_seconds=30,
+    )
+    plan_row.created_at = utcnow() - timedelta(seconds=60)
+    integration_row = EscalationRequest(
+        id="integ-row", context="gate", gate="integration",
+        gate_instance_id="g-int", question=_question("integration"),
+        status="queued",
+    )
+    state.escalations = [plan_row, integration_row]
+    state.pending_gate_context = {
+        "plan_review": {
+            "instance_id": "g1", "terminal_recorded": False,
+            "stop_recorded": False,
+        },
+        "integration": {
+            "instance_id": "g-int", "integration_readiness": True,
+            "protocol_ready": False, "terminal_recorded": False,
+            "stop_recorded": False,
+        },
+    }
+    saved = []
+
+    async def state_callback(saved_state, force=False):
+        saved.append(saved_state.model_dump(mode="json"))
+        return None
+
+    class Harness:
+        _pause_event = asyncio.Event()
+        _send_state_sync = AsyncMock()
+        _restore_superseded = False
+
+    harness = Harness()
+    harness.state_callback = state_callback
+    harness._pause_event.set()
+    try:
+        await asyncio.wait_for(
+            _wait_for_integration_answer(
+                harness, state, integration_row,
+                what="integration readiness",
+            ),
+            timeout=0.2,
+        )
+    except asyncio.TimeoutError:
+        pass
+    assert plan_row.status == "open"
+    assert plan_row.deadline_at is not None
+    assert integration_row.status == "queued"
+    plan_context = state.pending_gate_context["plan_review"]
+    assert plan_context["protocol_ready"] is True
+    assert plan_context["escalation_id"] == "plan-row"
+    # The integration gate's own projection is untouched by another gate's
+    # promotion.
+    assert state.pending_gate_context["integration"]["protocol_ready"] is False
+    assert saved
+    assert saved[-1]["pending_gate_context"]["plan_review"][
+        "protocol_ready"
+    ] is True
     change_types = [
         call.args[1] for call in harness._send_state_sync.await_args_list
     ]

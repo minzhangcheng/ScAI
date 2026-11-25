@@ -649,6 +649,57 @@ async def test_stop_summarize_rolls_back_withdrawn_questions_when_save_fails(
 
 
 @pytest.mark.asyncio
+async def test_stop_immediate_persists_the_rolled_back_projection(
+    monkeypatch,
+):
+    """A refused immediate Stop must roll back and re-save the prior state."""
+    from backend.routes import lifecycle
+    from backend.routes.lifecycle_parts import run_resume
+    from backend.services.escalations import build_safe_escalation
+
+    run_resume.bind_facade(lifecycle)
+    state = _direction_state()
+    state.status = TaskStatus.WAITING_INPUT
+    row = build_safe_escalation(
+        state, "direction", reason="open-before-stop",
+        mandate=state.research_mandate,
+        context=gate_context(state, "direction"),
+    )
+    enqueue_escalation(state, row)
+    assert row.status == "open"
+    saved_states = []
+
+    async def save(session_id, saved_state, force=False):
+        saved_states.append(saved_state.model_dump(mode="json"))
+        return False
+
+    bindings = SimpleNamespace(
+        require_session_ownership=AsyncMock(return_value=state),
+        workflows={},
+        _update_session_cache=AsyncMock(),
+        async_save_session=save,
+    )
+    monkeypatch.setattr(run_resume, "bindings", bindings)
+    before = state.model_dump(mode="json")
+    with pytest.raises(RuntimeError, match="Could not persist the stopped analysis"):
+        await run_resume._stop_analysis_locked(
+            state.id, "owner", SimpleNamespace(action="immediate"),
+        )
+    # The withdrawal, pause and cache update belong to the same transaction;
+    # the caller must persist the rolled-back projection so a restart cannot
+    # resurrect the uncommitted cancellation.
+    assert state.model_dump(mode="json") == before
+    assert row.status == "open"
+    assert row.resolution_phase != "consumed"
+    assert saved_states, "the rolled-back state was never re-saved"
+    attempted = saved_states[-1]
+    assert attempted["status"] == "waiting_input"
+    assert next(
+        item for item in attempted["escalations"] if item["id"] == row.id
+    )["status"] == "open"
+
+
+@pytest.mark.asyncio
 async def test_stop_summarize_running_does_not_cancel_when_save_fails(
     monkeypatch,
 ):
