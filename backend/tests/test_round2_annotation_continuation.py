@@ -9,14 +9,19 @@ from backend.agents import bioinformatics_agent as facade
 from backend.agents.bioinformatics import executor_collaboration, executor_loop
 from backend.agents.bioinformatics_agent import BioinformaticsAgent
 from backend.constants import LlmFailureAction
-from backend.models.schemas import AnalysisState, AnnotationConfirmationState, ClusterAnnotation
+from backend.models.schemas import AnalysisState, AnnotationConfirmationState, ClusterAnnotation, TaskStatus
+from backend.services.gate_decisions import apply_annotation_confirmation, gate_context, publish_gate_presentation
 from backend.tests.test_bioinfo_context_scopes import _bare_agent
 from backend.tests.test_r1_pause_wait_loop import _run_with_watchdog
 from backend.utils.llm_client import LLMToolResponse, ToolCall
+from backend.workflow.annotation import AnnotationMixin
 from backend.workflow.annotation_parts import callback
 
 
-@pytest.mark.parametrize("boundary", ["pause", "restart", "write_failure", "cancel"])
+@pytest.mark.parametrize("boundary", [
+    "pause", "restart", "write_failure", "skip_failed_write", "cancel",
+    "restart_different_partition", "restart_unanswered", "stage1",
+])
 def test_confirmed_annotation_precedes_its_sibling_tool(tmp_path, boundary):
     _run_with_watchdog(_run_reply, tmp_path, boundary)
 
@@ -35,6 +40,7 @@ async def _exercise_reply(monkeypatch, tmp_path, boundary):
     source = {"var": "adata", "cluster_key": "leiden", "partition_digest": "partition-one"}
     confirmed = asyncio.Event()
     release_answer = asyncio.Event()
+    reopened = asyncio.Event()
     consumed = []
     writes = []
     decisions = []
@@ -55,7 +61,7 @@ async def _exercise_reply(monkeypatch, tmp_path, boundary):
         else:
             assert "curated" in code and "cell_type" in code
             writes.append(code)
-            if boundary == "write_failure" and len(writes) == 1:
+            if boundary in {"write_failure", "skip_failed_write"} and len(writes) == 1:
                 return SimpleNamespace(success=False, error="kernel write refused")
             labels["0"] = "curated"
         return SimpleNamespace(success=True, result="ok")
@@ -77,10 +83,12 @@ async def _exercise_reply(monkeypatch, tmp_path, boundary):
     monkeypatch.setattr(executor_loop, "handle_execute_code", inspect)
     monkeypatch.setattr(executor_loop, "start_turn", start)
     monkeypatch.setattr(executor_loop, "finish_turn", finish)
-    monkeypatch.setattr(executor_loop, "finalize_run", AsyncMock(return_value={}))
+    finalize = AsyncMock(return_value={})
+    monkeypatch.setattr(executor_loop, "finalize_run", finalize)
 
     async def create_executor(state, restoring):
         agent = _bare_agent(monkeypatch, tmp_path)
+        agent.session_id = state.id
         agent.sandbox.runtime_revision = 1
         agent.sandbox.execute = execute
         agent._pause_event = asyncio.Event()
@@ -93,27 +101,51 @@ async def _exercise_reply(monkeypatch, tmp_path, boundary):
             assert state.annotation_state.confirmed
             assert not consumed and not labels
             retries.append(str(error))
+            if boundary in {"skip_failed_write", "restart_different_partition"}:
+                return LlmFailureAction.SKIP
             return LlmFailureAction.RETRY
 
         async def review(*args, **kwargs):
             if not state.annotation_state or not state.annotation_state.confirmed:
-                decisions.append("confirmed")
+                if boundary != "restart_unanswered":
+                    decisions.append("confirmed")
                 state.annotation_state = AnnotationConfirmationState(
                     confirmed=True, annotation_source=dict(source),
                     cluster_annotations=[ClusterAnnotation(
                         cluster_id="0", cell_type="predicted", user_override="curated", user_confirmed=True,
                     )],
                 )
-                if boundary == "restart":
+                if boundary == "restart_unanswered":
+                    state.annotation_state.confirmed = False
+                    state.annotation_state.cluster_annotations[0].user_override = None
+                    state.annotation_state.cluster_annotations[0].user_confirmed = False
+                    state.status = TaskStatus.WAITING_ANNOTATION
+                    publish_gate_presentation(state, "annotation", wait_seconds=-1)
+                if boundary.startswith("restart"):
                     await agent.pending_tool_checkpoint.checkpoint_now(
                         "pre_annotation_confirmation", result_text=callback._ANNOTATION_RESUME_NOTE,
                     )
                     disk.write_text(state.model_dump_json())
                 confirmed.set()
                 await release_answer.wait()
-            return await callback.begin_annotation(
+            return await AnnotationMixin._annotate_clusters_callback(
                 SimpleNamespace(_current_analysis_state=state, session_id=state.id), *args, **kwargs,
             )
+
+        if restoring:
+            owner = AnnotationMixin()
+            agent.resume_annotation_confirmation = owner._resume_annotation_confirmation
+
+            async def wait_for_answer(workflow, ctx, markers, tissue, organism, **kwargs):
+                assert workflow is owner and ctx["state"] is state
+                assert kwargs["resume_parked"] and kwargs["annotation_source"] == source
+                assert set(markers) == {"0"} and not agent._pause_turn_lock.locked()
+                assert not reopened.is_set()
+                reopened.set()
+                await release_answer.wait()
+                return ctx["result"]
+
+            monkeypatch.setattr(callback, "review_and_confirm_annotations", wait_for_answer)
 
         agent.annotate_clusters_callback = review
         agent.execution_intervention_callback = retry
@@ -122,8 +154,10 @@ async def _exercise_reply(monkeypatch, tmp_path, boundary):
         )
         return agent, context
 
-    state = AnalysisState(id="test-session", user_id="owner")
+    state = AnalysisState(user_id="owner")
     agent, context = await create_executor(state, False)
+    if boundary == "stage1":
+        context.planning_stage = "stage1"
     task = asyncio.create_task(executor_loop.run_turn_loop(context))
     try:
         await asyncio.wait_for(confirmed.wait(), 2)
@@ -153,22 +187,50 @@ async def _exercise_reply(monkeypatch, tmp_path, boundary):
                 await asyncio.sleep(0.005)
                 assert not task.done() and not writes and not consumed
             agent._pause_event.set()
-        elif boundary == "restart":
+        elif boundary.startswith("restart"):
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            agent, context = await create_executor(AnalysisState.model_validate_json(disk.read_bytes()), True)
+            reloaded = AnalysisState.model_validate_json(disk.read_bytes())
+            if boundary == "restart_different_partition":
+                reloaded.annotation_state.annotation_source["partition_digest"] = "other-partition"
+            agent, context = await create_executor(reloaded, True)
             assert not writes and not consumed
             task = asyncio.create_task(executor_loop.run_turn_loop(context))
+            if boundary == "restart_unanswered":
+                await asyncio.wait_for(reopened.wait(), 2)
+                finalize.assert_not_awaited()
+                assert not decisions and not writes and not consumed
+                assert reloaded.status == TaskStatus.WAITING_ANNOTATION
+                instance = gate_context(state, "annotation")["instance_id"]
+                assert gate_context(reloaded, "annotation")["instance_id"] == instance
+                record = apply_annotation_confirmation(
+                    reloaded, [{"cluster_id": "0", "user_override": "curated"}],
+                    actor="user", decision_id="restored-confirmation", gate_instance_id=instance,
+                )
+                assert record.gate_instance_id == instance and record.actor == "user"
+                decisions.append("confirmed")
         release_answer.set()
         await asyncio.wait_for(task, 3)
         assert decisions == ["confirmed"]
+        if boundary in {"skip_failed_write", "restart_different_partition"}:
+            assert not consumed and not labels and not context.annotation_completed
+            if boundary == "restart_different_partition":
+                assert not writes
+            results = [m for m in context.messages if m.get("role") == "tool"]
+            assert [item["tool_call_id"] for item in results] == ["annotation", "inspect"]
+            assert not results[0]["content"].startswith("[ANNOTATION AWAITING USER REVIEW]")
+            assert "not executed" in results[-1]["content"].lower()
+            return
         assert consumed == ["curated"] and context.annotation_completed
         assert len(writes) == (2 if boundary == "write_failure" else 1)
         assert len(retries) == (1 if boundary == "write_failure" else 0)
         tools = [m for m in context.messages if m.get("role") == "tool"]
         assert [m["tool_call_id"] for m in tools] == ["annotation", "inspect"]
         assert "curated" in tools[0]["content"] and "inspected" in tools[1]["content"]
+        if boundary == "stage1":
+            start = next(i for i, message in enumerate(context.messages) if message.get("tool_calls"))
+            assert [m["role"] for m in context.messages[start + 1:start + 3]] == ["tool", "tool"]
     finally:
         if not task.done():
             task.cancel()

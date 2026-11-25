@@ -1,9 +1,77 @@
 """Stable cross-cutting contract for autonomous tool dispatch."""
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping
+
+
+class TurnLockOwner:
+    """Per-task ownership of the workflow's executor turn lock.
+
+    ``run_turn_loop`` cannot wrap a turn in ``async with lock``: an annotation
+    callback may hand the lock to a nested supplementary executor or to
+    ``pause()``, and the unconditional ``release()`` of a context manager would
+    then release *that* task's lock.  The owner records whether this task holds
+    the lock right now.  ``released()`` is the only place a turn yields it, and
+    it takes it back only when the same task still owns the right to.
+    """
+
+    def __init__(self, lock, agent: Any = None):
+        self._lock = lock
+        self._agent = agent
+        self._held = False
+
+    @property
+    def held(self) -> bool:
+        return self._held
+
+    async def acquire(self) -> None:
+        if self._held:
+            return
+        await self._lock.acquire()
+        self._held = True
+        if self._agent is not None:
+            self._agent._pause_turn_active = True
+
+    def release(self) -> None:
+        if not self._held:
+            return
+        self._held = False
+        if self._agent is not None:
+            self._agent._pause_turn_active = False
+        self._lock.release()
+
+    @asynccontextmanager
+    async def released(self):
+        """Temporarily yield the lock, then take it back only if still ours."""
+        was_held = self._held
+        self.release()
+        try:
+            yield
+        except asyncio.CancelledError:
+            # The task is unwinding; never take the lock back from the nested
+            # executor or pause() that may hold it now.
+            raise
+        except BaseException:
+            if was_held and not self._held:
+                await self.acquire()
+            raise
+        else:
+            if was_held and not self._held:
+                await self.acquire()
+
+
+def tool_call_descriptor(tool_call: Any, index: int) -> dict:
+    """The bounded, replayable identity of one call in an assistant reply."""
+    return {
+        "id": str(getattr(tool_call, "id", "") or ""),
+        "name": str(getattr(tool_call, "name", "") or ""),
+        "arguments": dict(getattr(tool_call, "arguments", None) or {}),
+        "index": int(index),
+    }
 
 
 class DispatchStatus(Enum):
@@ -68,6 +136,21 @@ class ToolRuntime:
     pending_mid_batch_escalation: dict | None = None
     park_tool_call_id: str = ""
     park_tool_index: int = -1
+    # The turn lock owner and its pause-gate awaitable are installed by
+    # ``run_turn_loop``; handlers that cross a human boundary use them to yield
+    # the lock without releasing a nested executor's lock.
+    turn_lock_owner: Any = None
+    pause_gate: Any = None
+    # The complete assistant reply and this handler's position in it, so the
+    # annotation checkpoint can record the unexecuted suffix exactly.
+    response_tool_calls: list = field(default_factory=list)
+    tool_index: int = -1
+    # Set by ``handle_annotate_clusters`` only when the confirmed labels were
+    # written into the kernel in this dispatch.
+    annotation_written: bool = False
+    # Deferred Stage 1 instruction: appended once the reply's tool results are
+    # complete so the transcript stays a valid paired tool exchange.
+    stage1_annotation_complete_pending: bool = False
 
 
 @dataclass(frozen=True)

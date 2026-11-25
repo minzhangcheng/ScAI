@@ -90,6 +90,17 @@ export const en = {
     analyzingDesc: 'Agents are collaborating on analysis...',
     analysisComplete: 'Analysis Complete',
     analysisFailed: 'Analysis Failed',
+    pauseNotAcquired:
+      'Pause did not take effect because the analysis is still at a step that '
+      + 'cannot be interrupted. It is still running; try again shortly.',
+    pauseSaveFailed:
+      'Pause could not be saved, so the session was left unchanged and the '
+      + 'analysis keeps running.',
+    pauseFailed: 'Failed to pause analysis',
+    pausedRuntimeNotSavedTitle: 'Paused — runtime not saved',
+    pausedRuntimeNotSavedBody:
+      'The analysis is paused, but its live kernel state could not be saved. '
+      + 'Resuming may not continue exactly where it stopped.',
     checkConfigAndRetry: 'Please check configuration and data, then retry',
     agentStatus: 'Agent Status',
     analysisRounds: 'Analysis Rounds',

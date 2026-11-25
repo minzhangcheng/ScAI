@@ -33,6 +33,9 @@ from ..gate_protocol import (
     wait_for_escalation_or_pause, wait_for_gate_presentation_or_pause,
 )
 from ...models.schemas import GateDecision
+from ...agents.bioinformatics.executor_checkpoint import (
+    ANNOTATION_RESUME_NOTE as _ANNOTATION_RESUME_NOTE,
+)
 
 #: What the model reads when a restored session resumes into this tool call.
 #: The call it made has no result yet -- the user is looking at the dialog --
@@ -40,13 +43,6 @@ from ...models.schemas import GateDecision
 #: instruction rather than a truncated transcript. Calling annotate_clusters
 #: again is cheap and deterministic: begin_annotation returns the confirmed
 #: annotations straight from the state once the user has answered.
-_ANNOTATION_RESUME_NOTE = (
-    "[ANNOTATION AWAITING USER REVIEW] The cluster annotations were produced "
-    "and handed to the user for confirmation. If you are reading this after a "
-    "session was restored from this point, call annotate_clusters again with "
-    "the same arguments: it returns the confirmed annotations directly. Do not "
-    "re-run clustering or differential expression."
-)
 
 
 async def _capture_annotation_snapshot(self, state):
@@ -1447,6 +1443,39 @@ async def review_and_confirm_annotations(
             )
 
     return result
+
+
+async def resume_parked_annotation_confirmation(workflow, state):
+    """Reattach to an already-published annotation decision and wait.
+
+    Cold restore must not repeat annotation inference, validation or the
+    literature review: the user is being asked about evidence that was already
+    published.  This mirrors the cold gate owner's resume path exactly, so both
+    entries share one confirmation loop.
+    """
+    from ...workflow import annotation as annotation_facade
+
+    bind_facade(annotation_facade)
+    annotation = getattr(state, "annotation_state", None)
+    if annotation is None:
+        raise ValueError("A cold annotation decision has no saved annotation payload")
+    annotations = workflow._annotations_from_cluster_annotations(
+        annotation.cluster_annotations,
+    )
+    markers = {
+        item.cluster_id: list(item.key_markers)
+        for item in annotation.cluster_annotations
+    }
+    result = {
+        "annotations": annotations,
+        "tissue_summary": annotation.tissue_summary,
+    }
+    return await review_and_confirm_annotations(
+        workflow,
+        {"state": state, "result": result, "annotations": annotations},
+        markers, annotation.tissue, annotation.organism,
+        annotation_source=annotation.annotation_source, resume_parked=True,
+    )
 
 
 async def annotate_clusters_callback(

@@ -51,6 +51,9 @@ class AnnotationMixin:
             self, cluster_markers, organism, tissue, state
         )
 
+    async def _resume_annotation_confirmation(self, state):
+        return await annotation_callback.resume_parked_annotation_confirmation(self, state)
+
     async def _annotate_clusters_callback(
         self, cluster_markers: Dict, tissue: str, organism: str,
         analysis_log: Optional[List] = None, database_priors: Optional[Dict] = None,

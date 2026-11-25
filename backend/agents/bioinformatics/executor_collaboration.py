@@ -1,15 +1,19 @@
 """Shared response helpers for collaboration and lookup tools."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+import asyncio
 import hashlib
 import json
 import logging
 from uuid import uuid4
 
+from .executor_checkpoint import ANNOTATION_RESUME_NOTE, PendingToolCheckpoint
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
-from ...models.schemas import AnalysisStep
+from ...models.schemas import AnalysisStep, TaskStatus
 from ...utils.llm_client import UpstreamExhaustedError
+from ...utils.tool_messages import append_missing_tool_results
 
 logger = logging.getLogger(__name__)
 from ...services.figure_contract import (
@@ -342,6 +346,678 @@ async def handle_consult_pi(context, tool_call) -> ToolAction:
     return ToolAction.CONTINUE
 
 
+_ANNOTATION_WRITE_SKIPPED_NOTE = (
+    "[Not executed: the confirmed annotation labels could not be written to "
+    "the analysis kernel and the retry was skipped.]"
+)
+
+
+@dataclass
+class AnnotationWriteOutcome:
+    """Result of applying confirmed labels to the live analysis kernel."""
+
+    ok: bool
+    text: str = ""
+    detail: str = ""
+
+
+def _same_annotation_partition(first, second) -> bool:
+    """True only when both sides name the same, non-empty cluster partition.
+
+    Two absent digests are not evidence that a partition is unchanged: they
+    only prove neither side recorded one, so the confirmed labels cannot be
+    attributed to the source the checkpoint reviewed.
+    """
+    first_digest = str((first or {}).get("partition_digest") or "")
+    second_digest = str((second or {}).get("partition_digest") or "")
+    return bool(first_digest) and first_digest == second_digest
+
+
+#: The named identity of the annotated object.  ``partition_digest`` alone is
+#: not enough when both sides carry a name: two different objects can expose a
+#: partition with the same digest, and two different cluster keys can index the
+#: same object.
+_OBJECT_NAME_KEYS = ("var", "adata_var", "object_name", "binding_name")
+_CLUSTER_KEY_KEYS = ("cluster_key",)
+
+
+def _first_named_source_value(source, keys) -> str:
+    for key in keys:
+        value = str((source or {}).get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _annotation_source_mismatch(recorded, confirmed) -> str:
+    """Why confirmed labels do not belong to the recorded source, or ``""``.
+
+    The partition digest is always required (two absent digests are not
+    evidence of an unchanged partition).  Object and cluster-key names are
+    compared when both sides name them, so a confirmation for another object
+    or clustering column is never applied to this one.
+    """
+    recorded = dict(recorded or {})
+    confirmed = dict(confirmed or {})
+    if not _same_annotation_partition(recorded, confirmed):
+        return "the confirmed labels belong to a different cluster partition"
+    recorded_object = _first_named_source_value(recorded, _OBJECT_NAME_KEYS)
+    confirmed_object = _first_named_source_value(confirmed, _OBJECT_NAME_KEYS)
+    if recorded_object and confirmed_object and recorded_object != confirmed_object:
+        return "the confirmed labels belong to a different AnnData object"
+    recorded_key = _first_named_source_value(recorded, _CLUSTER_KEY_KEYS)
+    confirmed_key = _first_named_source_value(confirmed, _CLUSTER_KEY_KEYS)
+    if recorded_key and confirmed_key and recorded_key != confirmed_key:
+        return "the confirmed labels belong to a different cluster key"
+    return ""
+
+
+def _annotation_cell_type_map(annotations) -> dict:
+    return {
+        str(cid): (
+            info.get("cell_type", "Unknown")
+            if isinstance(info, dict) else "Unknown"
+        )
+        for cid, info in (annotations or {}).items()
+    }
+
+
+def _annotation_result_text(
+    annotations,
+    *,
+    tissue_summary: str = "",
+    adata_var: str = "adata",
+    cluster_key: str = "leiden",
+    already_confirmed: bool = False,
+    planning_stage: str = "",
+) -> str:
+    """The tool result the model reads after a confirmed annotation pass."""
+    result_lines = []
+    if already_confirmed:
+        if planning_stage == "stage1":
+            result_lines.append(
+                "[NOTE: These annotations were already confirmed by the user. "
+                "No re-annotation needed. The platform will render the Stage 1 "
+                "baseline figures after this pass; call report_findings now.]\n"
+            )
+        else:
+            result_lines.append(
+                "[NOTE: These annotations were already confirmed by the user. "
+                "No re-annotation needed. Proceed to downstream analysis.]\n"
+            )
+    if tissue_summary:
+        result_lines.append(f"Tissue context: {tissue_summary}\n")
+    result_lines.append("Cluster annotations:")
+    for cid, info in (annotations or {}).items():
+        if isinstance(info, dict):
+            cell_type = info.get("cell_type", "Unknown")
+            confidence = info.get("confidence", "low")
+            key_markers = info.get("key_markers", [])
+            evidence = info.get("evidence", "")
+            result_lines.append(
+                f"  Cluster {cid}: {cell_type} (confidence: {confidence})"
+            )
+            if key_markers:
+                result_lines.append(
+                    f"    Key markers: {', '.join(key_markers[:5])}"
+                )
+            if evidence:
+                result_lines.append(f"    Evidence: {evidence[:200]}")
+    result_lines.append(f"\nTotal clusters annotated: {len(annotations or {})}")
+    cell_type_dict = _annotation_cell_type_map(annotations)
+    dict_str = json.dumps(cell_type_dict, ensure_ascii=False)
+    result_lines.append(
+        f"\nYou can now assign these annotations to {adata_var}.obs['cell_type'] using:\n"
+        f"cluster_to_celltype = {dict_str}\n"
+        f"{adata_var}.obs['cell_type'] = {adata_var}.obs['{cluster_key}'].astype(str).map(cluster_to_celltype).fillna('Unknown')"
+    )
+    return "\n".join(result_lines)
+
+
+def _markers_summary(cluster_markers) -> str:
+    summary = ", ".join(
+        f"Cluster {k}: {', '.join(str(x) for x in v[:3]) if isinstance(v, list) else str(v)[:50]}"
+        for k, v in list((cluster_markers or {}).items())[:5]
+    )
+    if len(cluster_markers or {}) > 5:
+        summary += f" ... ({len(cluster_markers)} clusters total)"
+    return summary
+
+
+def _upsert_tool_result(messages, tool_call_id: str, content: str) -> None:
+    """Replace the result for one call in place, or append it once."""
+    for message in messages:
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "tool"
+            and str(message.get("tool_call_id") or "") == str(tool_call_id)
+        ):
+            message["content"] = content
+            return
+    messages.append({
+        "role": "tool", "tool_call_id": tool_call_id, "content": content,
+    })
+
+
+def _confirmed_annotation_labels(state) -> dict:
+    """User overrides captured for confirmed clusters, by cluster id."""
+    annotation_state = getattr(state, "annotation_state", None)
+    if not annotation_state or not getattr(annotation_state, "confirmed", False):
+        return {}
+    labels = {}
+    for item in getattr(annotation_state, "cluster_annotations", None) or []:
+        cluster_id = str(getattr(item, "cluster_id", "") or "")
+        if cluster_id:
+            labels[cluster_id] = str(
+                getattr(item, "user_override", None)
+                or getattr(item, "cell_type", "")
+                or "Unknown"
+            )
+    return labels
+
+
+def _reply_position(context, tool_call):
+    """This call and its siblings, plus the already-applied prefix.
+
+    Position zero is a real position: ``0 or -1`` would silently drop the
+    first call's siblings, so the index is parsed without truthiness.
+    """
+    calls = list(getattr(context, "response_tool_calls", None) or [])
+    raw_index = getattr(context, "tool_index", -1)
+    try:
+        index = int(raw_index)
+    except (TypeError, ValueError):
+        index = -1
+    if (
+        calls
+        and 0 <= index < len(calls)
+        and str(calls[index].get("id") or "") == str(tool_call.id)
+    ):
+        return (
+            [dict(item) for item in calls[index:]],
+            [dict(item) for item in calls[:index]],
+            index,
+        )
+    return (
+        [{
+            "id": str(tool_call.id),
+            "name": str(tool_call.name),
+            "arguments": dict(tool_call.arguments or {}),
+            "index": 0,
+        }],
+        [],
+        0,
+    )
+
+
+def _annotation_checkpoint_record(
+    context,
+    tool_call,
+    *,
+    annotation_source,
+    adata_var,
+    cluster_key,
+    tissue,
+    organism,
+    cluster_markers,
+    tool_index,
+) -> dict:
+    state = getattr(context, "state", None) or getattr(
+        context, "analysis_state", None,
+    )
+    return {
+        "tool_call_id": str(tool_call.id),
+        "tool_index": int(tool_index),
+        "annotation_source": dict(annotation_source or {}),
+        "adata_var": adata_var,
+        "cluster_key": cluster_key,
+        "tissue": tissue,
+        "organism": organism,
+        "cluster_markers_summary": _markers_summary(cluster_markers),
+        "confirmed_overrides": _confirmed_annotation_labels(state),
+    }
+
+
+async def _apply_confirmed_annotations(
+    context,
+    *,
+    annotations,
+    annotation_source,
+    adata_var,
+    cluster_key,
+    tissue_summary,
+    already_confirmed,
+    planning_stage,
+) -> AnnotationWriteOutcome:
+    """Validate the partition and write the confirmed labels into the kernel.
+
+    This is the single post-confirmation implementation: the live annotation
+    tool and the post-restart completion path both call it.
+    """
+    if not annotations:
+        return AnnotationWriteOutcome(
+            False, detail="there are no confirmed annotations to apply",
+        )
+    sandbox = getattr(context.agent, "sandbox", None)
+    if sandbox is None:
+        return AnnotationWriteOutcome(
+            False, detail="the analysis sandbox is unavailable",
+        )
+    source = dict(annotation_source or {})
+    try:
+        current_source = dict(
+            await context.agent.resolve_analysis_source_metadata(source) or {}
+        )
+    except Exception as exc:
+        return AnnotationWriteOutcome(
+            False,
+            detail=f"the annotation source could not be re-resolved: {exc}",
+        )
+    source_mismatch = _annotation_source_mismatch(current_source, source)
+    if not current_source.get("var") or source_mismatch:
+        return AnnotationWriteOutcome(
+            False,
+            detail=(
+                "the annotation source or cluster partition changed during "
+                "review; the annotations were not applied"
+                + (f" ({source_mismatch})" if source_mismatch else "")
+            ),
+        )
+    resolved_var = adata_var or source.get("var") or current_source.get("var")
+    resolved_key = (
+        cluster_key or source.get("cluster_key")
+        or current_source.get("cluster_key")
+    )
+    if not resolved_var or not resolved_key:
+        return AnnotationWriteOutcome(
+            False,
+            detail=(
+                "the annotation source has no AnnData variable or cluster key"
+            ),
+        )
+    text = _annotation_result_text(
+        annotations,
+        tissue_summary=tissue_summary,
+        adata_var=resolved_var,
+        cluster_key=resolved_key,
+        already_confirmed=already_confirmed,
+        planning_stage=planning_stage,
+    )
+    cell_type_dict = _annotation_cell_type_map(annotations)
+    inject_code = (
+        "import json as _json\n"
+        f"_ct_map = _json.loads({json.dumps(json.dumps(cell_type_dict, ensure_ascii=False))})\n"
+        f"{resolved_var}.obs['cell_type'] = {resolved_var}.obs['{resolved_key}'].astype(str).map(_ct_map).fillna('Unknown')\n"
+        f"print(f'cell_type applied: {{{resolved_var}.obs[\"cell_type\"].value_counts().to_dict()}}')\n"
+    )
+    try:
+        inject_result = await sandbox.execute(inject_code)
+    except Exception as exc:
+        return AnnotationWriteOutcome(
+            False, text, f"the annotation kernel write raised: {exc}",
+        )
+    if not getattr(inject_result, "success", False):
+        error = (
+            getattr(inject_result, "error", None)
+            or getattr(inject_result, "result", None)
+            or "the kernel refused the write"
+        )
+        return AnnotationWriteOutcome(
+            False, text, f"the annotation kernel write failed: {error}",
+        )
+    logger.info(
+        "[Bioinformatics] Applied confirmed cell_type labels to the kernel"
+    )
+    return AnnotationWriteOutcome(True, text, "")
+
+
+async def apply_confirmed_annotations_with_intervention(
+    context,
+    *,
+    annotations,
+    annotation_source,
+    adata_var,
+    cluster_key,
+    tissue_summary="",
+    tool_call_id="",
+    remaining_calls=None,
+    already_confirmed=False,
+    planning_stage="",
+) -> tuple[bool, str]:
+    """Write confirmed labels, retrying through the technical intervention.
+
+    Only a successful kernel write lets the reply continue.  A failure keeps
+    the user's confirmation and overrides, records the real failure as the
+    tool result, and either retries the write or, when the user skips, pairs
+    every remaining sibling with a "not executed" result so the transcript
+    stays well formed.
+    """
+    remaining_calls = list(remaining_calls or [])
+    failure_text = ""
+    callback = getattr(context.agent, "execution_intervention_callback", None)
+    while True:
+        pause_gate = getattr(context, "pause_gate", None)
+        if pause_gate is not None:
+            await pause_gate()
+        outcome = await _apply_confirmed_annotations(
+            context,
+            annotations=annotations,
+            annotation_source=annotation_source,
+            adata_var=adata_var,
+            cluster_key=cluster_key,
+            tissue_summary=tissue_summary,
+            already_confirmed=already_confirmed,
+            planning_stage=planning_stage,
+        )
+        if outcome.ok:
+            _upsert_tool_result(context.messages, tool_call_id, outcome.text)
+            return True, outcome.text
+        failure_text = (
+            "[ANNOTATION WRITE FAILED] The user's confirmed cell-type labels "
+            "could not be written into the analysis kernel, so no later tool "
+            f"in this reply was executed. {outcome.detail}. The user "
+            "confirmation and any manual overrides are preserved; the labels "
+            "must be written before this reply can continue."
+        )
+        _upsert_tool_result(context.messages, tool_call_id, failure_text)
+        from ...constants import LlmFailureAction
+        from ...workflow.helpers import WorkflowTerminatedError
+
+        error = UpstreamExhaustedError(
+            "annotate_clusters could not write the confirmed cluster labels "
+            f"into the analysis kernel. {outcome.detail}",
+            agent_name="bioinformatics",
+            model=getattr(context.agent, "model", ""),
+            failure_kind="annotation_write_failure",
+        )
+        if callback is None:
+            raise error
+        action = await callback(error)
+        if action == LlmFailureAction.TERMINATE:
+            raise WorkflowTerminatedError(
+                "Analysis terminated by user after an annotation kernel "
+                "write failure"
+            ) from error
+        if action == LlmFailureAction.RETRY:
+            continue
+        append_missing_tool_results(
+            context.messages,
+            [str(item.get("id") or "") for item in remaining_calls],
+            note=_ANNOTATION_WRITE_SKIPPED_NOTE,
+        )
+        context.annotation_retry_required = True
+        context.annotation_retry_attempts = (
+            int(getattr(context, "annotation_retry_attempts", 0) or 0) + 1
+        )
+        context.annotation_failure_reason = outcome.detail
+        return False, failure_text
+
+
+def _record_annotation_step(
+    context,
+    *,
+    tool_result,
+    cluster_markers_summary,
+    tissue,
+    organism,
+    step_count,
+    agent_reasoning,
+    database_priors_summary,
+) -> None:
+    context.analysis_log.append(AnalysisStep(
+        step_number=step_count, step_type="annotate_clusters",
+        agent_reasoning=agent_reasoning,
+        cluster_markers_summary=cluster_markers_summary,
+        annotation_tissue=tissue, annotation_organism=organism,
+        annotation_result_summary=(tool_result or ""),
+        annotation_database_priors_summary=database_priors_summary,
+    ))
+
+
+def _mark_annotation_completed(context) -> None:
+    context.annotation_completed = True
+    context.annotation_retry_required = False
+    context.annotation_retry_attempts = 0
+    context.annotation_failure_reason = ""
+    context.annotation_written = True
+    # The Stage 1 instruction is a user turn.  It may only be appended after
+    # every tool result of the reply that completed the annotation, otherwise
+    # it splits the assistant's tool_calls from their results.
+    if str(getattr(context, "planning_stage", "") or "") == "stage1":
+        context.stage1_annotation_complete_pending = True
+
+
+def _stage1_annotation_complete_message() -> dict:
+    return {
+        "role": "user",
+        "content": (
+            "STAGE 1 ANNOTATION COMPLETE. Cell annotation is done and confirmed by the user. "
+            "The platform will now render and verify the cell-type, cluster, batch/sample, "
+            "and marker baseline figures supported by the annotated object. "
+            "Call report_findings now. "
+            "Do NOT run differential expression, pathway enrichment, "
+            "cell communication, trajectory analysis, or any other downstream analysis. "
+            "These will be done in Stage 2 after PI reviews your Stage 1 results "
+            "and creates a new analysis plan."
+        ),
+    }
+
+
+#: ``complete_restored_annotation`` outcomes.  A waiting gate is neither a
+#: success nor a failure: the reply and its checkpoint must stay pending.
+RESTORED_ANNOTATION_COMPLETED = "completed"
+RESTORED_ANNOTATION_BLOCKED = "blocked"
+RESTORED_ANNOTATION_WAITING = "waiting"
+
+
+def _restored_annotation_blocked(context, tool_call_id: str, detail: str) -> str:
+    """Replace the waiting note with the real reason the labels were not used.
+
+    The confirmation is not discarded: it belongs to another source (or has no
+    usable labels), so a later matching annotation pass may still consume it.
+    Only this call's placeholder is replaced; the caller pairs the reply's
+    remaining calls with "not executed" results.
+    """
+    text = (
+        "[ANNOTATION NOT APPLIED] The restored annotate_clusters call could "
+        f"not be completed: {detail}. The user's confirmation was preserved, "
+        "but no cell-type labels were written to the analysis kernel and no "
+        "later tool in this reply was executed."
+    )
+    if tool_call_id:
+        _upsert_tool_result(context.messages, tool_call_id, text)
+    context.analysis_log.append(AnalysisStep(
+        step_number=int(getattr(context, "step_count", 0) or 0),
+        step_type="tool_error",
+        text_content=text[:2000],
+    ))
+    return RESTORED_ANNOTATION_BLOCKED
+
+
+async def complete_restored_annotation(context) -> str:
+    """Finish a restored annotation call without re-asking or re-inferring.
+
+    The checkpoint only paired the call with a waiting note.  The cold restore
+    entry has already applied the user's decision to ``annotation_state``, so
+    this reads the confirmed labels and overrides, validates the partition,
+    writes the kernel, and replaces the placeholder with the real result.
+
+    Returns ``completed``, ``blocked`` (the gate is answered but the labels
+    cannot be proven to belong to the checkpoint's partition), or ``waiting``
+    (the gate has not been answered; nothing may be finalized yet).
+    """
+    pending = dict(getattr(context, "pending_reply", None) or {})
+    annotation = pending.get("annotation")
+    if not annotation:
+        return RESTORED_ANNOTATION_COMPLETED
+    state = getattr(context, "analysis_state", None) or getattr(
+        context, "state", None,
+    )
+    annotation_state = getattr(state, "annotation_state", None)
+    confirmed = bool(
+        annotation_state and getattr(annotation_state, "confirmed", False)
+    )
+    if not confirmed:
+        logger.warning(
+            "[Bioinformatics] Restored annotation is not confirmed yet; the "
+            "reply stays pending and its remaining tools stay unexecuted"
+        )
+        return RESTORED_ANNOTATION_WAITING
+    # The checkpoint recorded the source whose partition was reviewed.  The
+    # confirmed labels are only valid for that same partition and object;
+    # falling back to either side when a digest is absent would let an
+    # unrelated confirmation write labels into the live kernel.
+    tool_call_id = str(annotation.get("tool_call_id") or "")
+    recorded_source = dict(annotation.get("annotation_source") or {})
+    # The checkpoint record names the object and clustering column it resolved
+    # even when the source payload predates those fields; use them whenever the
+    # source itself does not.
+    for named_key in ("adata_var", "cluster_key"):
+        named_value = str(annotation.get(named_key) or "").strip()
+        if named_value and not recorded_source.get(named_key):
+            recorded_source[named_key] = named_value
+    confirmed_source = dict(
+        getattr(annotation_state, "annotation_source", None) or {}
+    )
+    source_mismatch = _annotation_source_mismatch(
+        confirmed_source, recorded_source,
+    )
+    if source_mismatch:
+        logger.warning(
+            "[Bioinformatics] Restored annotation confirmation does not "
+            "belong to the checkpoint's source; not applying it: %s",
+            source_mismatch,
+        )
+        return _restored_annotation_blocked(
+            context, tool_call_id, source_mismatch,
+        )
+    labels = _confirmed_annotation_labels(state)
+    if not labels:
+        logger.warning(
+            "[Bioinformatics] Restored annotation is confirmed but has no "
+            "confirmed cluster labels; not applying it"
+        )
+        return _restored_annotation_blocked(
+            context, tool_call_id,
+            "the persisted confirmation has no confirmed cluster labels",
+        )
+    annotations = {
+        cid: {"cell_type": cell_type} for cid, cell_type in labels.items()
+    }
+    source = recorded_source
+    if not tool_call_id:
+        return _restored_annotation_blocked(
+            context, "",
+            "the saved reply does not name the annotation tool call",
+        )
+    remaining = [
+        item for item in (pending.get("calls") or [])
+        if str(item.get("id") or "") != tool_call_id
+    ]
+    ok, tool_result = await apply_confirmed_annotations_with_intervention(
+        context,
+        annotations=annotations,
+        annotation_source=source,
+        adata_var=annotation.get("adata_var") or source.get("var"),
+        cluster_key=(
+            annotation.get("cluster_key") or source.get("cluster_key")
+        ),
+        tissue_summary=str(
+            getattr(annotation_state, "tissue_summary", "") or ""
+        ),
+        tool_call_id=tool_call_id,
+        remaining_calls=remaining,
+        already_confirmed=True,
+        planning_stage=str(getattr(context, "planning_stage", "") or ""),
+    )
+    if not ok:
+        context.analysis_log.append(AnalysisStep(
+            step_number=int(getattr(context, "step_count", 0) or 0),
+            step_type="tool_error",
+            text_content=tool_result[:2000],
+        ))
+        return RESTORED_ANNOTATION_BLOCKED
+    if not any(
+        step.step_type == "annotate_clusters"
+        and step.step_number == int(getattr(context, "step_count", 0) or 0)
+        for step in (getattr(context, "analysis_log", None) or [])
+    ):
+        _record_annotation_step(
+            context,
+            tool_result=tool_result,
+            cluster_markers_summary=annotation.get(
+                "cluster_markers_summary", "",
+            ),
+            tissue=annotation.get("tissue", ""),
+            organism=annotation.get("organism", ""),
+            step_count=int(getattr(context, "step_count", 0) or 0),
+            agent_reasoning=None,
+            database_priors_summary=None,
+        )
+    _mark_annotation_completed(context)
+    return RESTORED_ANNOTATION_COMPLETED
+
+
+async def wait_for_restored_annotation(context) -> None:
+    """Block a restored reply on the persisted annotation confirmation.
+
+    A checkpoint taken inside the annotation callback holds a partially
+    executed reply, but its decision may still be open when the process is
+    reopened (for example a direct executor resume that did not pass through
+    the cold gate owner).  That wait is not an exhausted step budget: this
+    reattaches to the *same* persisted gate through the cold
+    ``resume_parked`` confirmation loop -- no annotation inference, validation
+    or literature review is repeated -- and holds no turn lock, so Pause and
+    nested work can proceed while the user decides.
+    """
+    state = getattr(context, "analysis_state", None) or getattr(
+        context, "state", None,
+    )
+    if getattr(state, "annotation_state", None) is None:
+        # Without the persisted payload there is no existing confirmation to
+        # reconnect to.  Stop the run explicitly; never finalize it as an
+        # exhausted budget and never settle the scientific batch.
+        raise RuntimeError(
+            "The restored annotate_clusters reply has no persisted annotation "
+            "payload to reconnect its confirmation to. The executor stopped "
+            "for recovery instead of finalizing an exhausted budget."
+        )
+    resume_confirmation = getattr(context.agent, "resume_annotation_confirmation", None)
+    if resume_confirmation is None:
+        raise RuntimeError(
+            "The saved annotation needs its original workflow to resume confirmation."
+        )
+    from ...workflow.helpers import WorkflowTerminatedError
+
+    while True:
+        if getattr(state, "annotation_state", None) is None:
+            raise RuntimeError(
+                "The restored annotate_clusters reply lost its persisted "
+                "annotation payload while waiting for confirmation. The "
+                "executor stopped for recovery instead of finalizing."
+            )
+        await resume_confirmation(state)
+        annotation_state = getattr(state, "annotation_state", None)
+        if annotation_state is not None and getattr(
+            annotation_state, "confirmed", False,
+        ):
+            return
+        if getattr(state, "status", None) == TaskStatus.PAUSED:
+            pause_gate = getattr(context, "pause_gate", None)
+            if pause_gate is not None:
+                await pause_gate()
+            else:
+                event = getattr(context.agent, "_pause_event", None)
+                if event is not None:
+                    await event.wait()
+            continue
+        raise WorkflowTerminatedError(
+            "The restored annotation gate ended without a confirmation; the "
+            "reply was not finalized and its checkpoint remains available for "
+            "recovery."
+        )
+
+
 async def handle_annotate_clusters(context, tool_call) -> ToolAction:
     self = context.agent
     state = context.state
@@ -497,176 +1173,170 @@ async def handle_annotate_clusters(context, tool_call) -> ToolAction:
     await self._notify(
         "status", database_prior_result.realtime_message(n_clusters))
     annotation_result: Dict[str, Any] = {}
+    pending_calls, executed_calls, tool_index = _reply_position(
+        context, tool_call,
+    )
+    previous_handle = getattr(self, "pending_tool_checkpoint", None)
+    handle = None
     if self.annotate_clusters_callback:
         # The user's annotation decision is taken inside this call, and the
         # executor's position is only reachable from here. Part B spec 4.5
         # hook B: the snapshot writer checkpoints through this handle so the
         # generation it commits is paired with the step the dump belongs to.
-        from .executor_checkpoint import PendingToolCheckpoint
-
-        self.pending_tool_checkpoint = PendingToolCheckpoint(
+        handle = PendingToolCheckpoint(
             tool_call_id=tool_call.id,
             tool_name="annotate_clusters",
             save=context.save_checkpoint,
-        )
-        try:
-            annotation_result = await self.annotate_clusters_callback(
-                cluster_markers, tissue, organism,
-                analysis_log=analysis_log,
-                database_priors=database_priors,
+            pending_tool_calls=pending_calls,
+            executed_tool_calls=executed_calls,
+            annotation=_annotation_checkpoint_record(
+                context, tool_call,
                 annotation_source=annotation_source,
-            )
-        finally:
-            self.pending_tool_checkpoint = None
-    else:
-        annotation_result = {
-            "status": "unavailable",
-            "annotations": {},
-            "error": "Cluster annotation service not available. Use consult_pi instead."
-        }
-    # If annotation service returned an error, inform the agent
-    # and do NOT set context.annotation_completed (so report_findings gate blocks)
-    if annotation_result.get("status") == "error":
-        error_detail = annotation_result.get("error", "Unknown annotation error")
-        # Check if there's raw_response for debugging
-        raw_response = annotation_result.get("raw_response", "")
-        tool_result = (
-            f"[ANNOTATION FAILED] {error_detail}\n"
-            f"Raw response preview: {raw_response[:500] if raw_response else 'N/A'}\n"
-            "Do NOT manually assign cell types via execute_code. "
-            "Cell type annotation MUST go through annotate_clusters for user review. "
-            "You may retry annotate_clusters or consult_pi for guidance."
+                adata_var=adata_var, cluster_key=cluster_key,
+                tissue=tissue, organism=organism,
+                cluster_markers=cluster_markers,
+                tool_index=tool_index,
+            ),
         )
-        messages.append({
-            "role": "tool",
-            "tool_call_id": tool_call.id,
-            "content": tool_result
-        })
-        analysis_log.append(AnalysisStep(
-            step_number=step_count, step_type="annotate_clusters",
-            agent_reasoning=agent_reasoning,
-            annotation_result_summary=tool_result,
-            annotation_database_priors_summary=(
-                database_prior_result.summary(len(cluster_markers))),
-        ))
-        return ToolAction.CONTINUE
-    # Format result for the agent to use in code
-    annotations = annotation_result.get("annotations", {})
-    tissue_summary = annotation_result.get("tissue_summary", "")
-    # Build a code-friendly response
-    result_lines = []
-    if annotation_result.get("already_confirmed"):
-        if context.planning_stage == "stage1":
-            result_lines.append(
-                "[NOTE: These annotations were already confirmed by the user. "
-                "No re-annotation needed. The platform will render the Stage 1 "
-                "baseline figures after this pass; call report_findings now.]\n"
-            )
-        else:
-            result_lines.append(
-                "[NOTE: These annotations were already confirmed by the user. "
-                "No re-annotation needed. Proceed to downstream analysis.]\n"
-            )
-    if tissue_summary:
-        result_lines.append(f"Tissue context: {tissue_summary}\n")
-    result_lines.append("Cluster annotations:")
-    for cid, info in annotations.items():
-        if isinstance(info, dict):
-            cell_type = info.get("cell_type", "Unknown")
-            confidence = info.get("confidence", "low")
-            key_markers = info.get("key_markers", [])
-            evidence = info.get("evidence", "")
-            result_lines.append(
-                f"  Cluster {cid}: {cell_type} (confidence: {confidence})"
-            )
-            if key_markers:
-                result_lines.append(f"    Key markers: {', '.join(key_markers[:5])}")
-            if evidence:
-                result_lines.append(f"    Evidence: {evidence[:200]}")
-    result_lines.append(f"\nTotal clusters annotated: {len(annotations)}")
-    # Provide ready-to-use Python code snippet
-    # Use json.dumps for safe serialization (prevents code injection via cell type names)
-    cell_type_dict = {
-        str(cid): (info.get("cell_type", "Unknown") if isinstance(info, dict) else "Unknown")
-        for cid, info in annotations.items()
-    }
-    dict_str = json.dumps(cell_type_dict, ensure_ascii=False)
-    result_lines.append(
-        f"\nYou can now assign these annotations to {adata_var}.obs['cell_type'] using:\n"
-        f"cluster_to_celltype = {dict_str}\n"
-        f"{adata_var}.obs['cell_type'] = {adata_var}.obs['{cluster_key}'].astype(str).map(cluster_to_celltype).fillna('Unknown')"
-    )
-    tool_result = "\n".join(result_lines)
-    # Auto-apply annotations to adata.obs['cell_type'] in sandbox
-    # so the agent doesn't need to manually execute the mapping code
-    if annotations and self.sandbox:
-        current_source = await self.resolve_analysis_source_metadata(annotation_source)
-        if (not current_source.get("var") or current_source.get("partition_digest") != annotation_source.get("partition_digest")):
-            messages.append({"role": "tool", "tool_call_id": tool_call.id,
-                             "content": "Error: annotation source or cluster partition changed during review; annotations were not applied. Re-resolve the source before retrying."})
-            return ToolAction.CONTINUE
-        cell_type_dict = {
-            str(cid): (info.get("cell_type", "Unknown") if isinstance(info, dict) else "Unknown")
-            for cid, info in annotations.items()
-        }
-        inject_code = (
-            "import json as _json\n"
-            f"_ct_map = _json.loads({json.dumps(json.dumps(cell_type_dict, ensure_ascii=False))})\n"
-            f"{adata_var}.obs['cell_type'] = {adata_var}.obs['{cluster_key}'].astype(str).map(_ct_map).fillna('Unknown')\n"
-            f"print(f'cell_type applied: {{{adata_var}.obs[\"cell_type\"].value_counts().to_dict()}}')\n"
-        )
-        try:
-            inject_result = await self.sandbox.execute(inject_code)
-            if inject_result.success:
-                logger.info(f"[Bioinformatics] Auto-applied cell_type annotations to adata.obs")
+        self.pending_tool_checkpoint = handle
+    try:
+        if handle is not None:
+            # Persist the partially executed reply before the callback is
+            # allowed to yield the turn lock. Pause and the snapshot writer can
+            # then checkpoint this exact annotation position even if they win
+            # the lock race, and a restart can finish the reply in order.
+            try:
+                await handle.checkpoint_now(
+                    f"step_{step_count}_pre_annotation_confirmation",
+                    result_text=ANNOTATION_RESUME_NOTE,
+                )
+            except Exception:
+                logger.warning(
+                    "[Bioinformatics] Pre-annotation checkpoint save failed",
+                    exc_info=True,
+                )
+            owner = getattr(context, "turn_lock_owner", None)
+            if owner is not None:
+                # The review is a human boundary: yield the turn lock so a
+                # nested supplementary executor or pause() can take it. The
+                # lock is reacquired before anything below writes the kernel.
+                async with owner.released():
+                    annotation_result = await self.annotate_clusters_callback(
+                        cluster_markers, tissue, organism,
+                        analysis_log=analysis_log,
+                        database_priors=database_priors,
+                        annotation_source=annotation_source,
+                    )
             else:
-                logger.warning(f"[Bioinformatics] Failed to auto-apply annotations: {inject_result.error}")
-        except Exception as e:
-            logger.warning(f"[Bioinformatics] Exception auto-applying annotations: {e}")
-    await self._notify("annotation_result", json.dumps(
-        annotation_result, ensure_ascii=False, default=str
-    )[:2000])
-    messages.append({
-        "role": "tool",
-        "tool_call_id": tool_call.id,
-        "content": tool_result
-    })
-    # Record annotate_clusters step in analysis log
-    markers_summary = ", ".join(
-        f"Cluster {k}: {', '.join(str(x) for x in v[:3]) if isinstance(v, list) else str(v)[:50]}"
-        for k, v in list(cluster_markers.items())[:5]
-    )
-    if len(cluster_markers) > 5:
-        markers_summary += f" ... ({len(cluster_markers)} clusters total)"
-    analysis_log.append(AnalysisStep(
-        step_number=step_count, step_type="annotate_clusters",
-        agent_reasoning=agent_reasoning,
-        cluster_markers_summary=markers_summary, annotation_tissue=tissue,
-        annotation_organism=organism, annotation_result_summary=(tool_result or ""),
-        annotation_database_priors_summary=database_prior_result.summary(
-            len(cluster_markers)),
-    ))
-    context.annotation_completed = True
-    context.annotation_retry_required = False
-    context.annotation_retry_attempts = 0
-    context.annotation_failure_reason = ""
-    # The workflow renders and verifies baseline figures
-    # immediately after this autonomous pass.
-    if context.planning_stage == "stage1":
-        messages.append({
-            "role": "user",
-            "content": (
-                "STAGE 1 ANNOTATION COMPLETE. Cell annotation is done and confirmed by the user. "
-                "The platform will now render and verify the cell-type, cluster, batch/sample, "
-                "and marker baseline figures supported by the annotated object. "
-                "Call report_findings now. "
-                "Do NOT run differential expression, pathway enrichment, "
-                "cell communication, trajectory analysis, or any other downstream analysis. "
-                "These will be done in Stage 2 after PI reviews your Stage 1 results "
-                "and creates a new analysis plan."
+                annotation_result = await self.annotate_clusters_callback(
+                    cluster_markers, tissue, organism,
+                    analysis_log=analysis_log,
+                    database_priors=database_priors,
+                    annotation_source=annotation_source,
+                )
+        else:
+            annotation_result = {
+                "status": "unavailable",
+                "annotations": {},
+                "error": "Cluster annotation service not available. Use consult_pi instead."
+            }
+        # If annotation service returned an error, inform the agent
+        # and do NOT set context.annotation_completed (so report_findings gate blocks)
+        if annotation_result.get("status") == "error":
+            error_detail = annotation_result.get("error", "Unknown annotation error")
+            # Check if there's raw_response for debugging
+            raw_response = annotation_result.get("raw_response", "")
+            tool_result = (
+                f"[ANNOTATION FAILED] {error_detail}\n"
+                f"Raw response preview: {raw_response[:500] if raw_response else 'N/A'}\n"
+                "Do NOT manually assign cell types via execute_code. "
+                "Cell type annotation MUST go through annotate_clusters for user review. "
+                "You may retry annotate_clusters or consult_pi for guidance."
             )
-        })
-    return ToolAction.CONTINUE
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": tool_result
+            })
+            analysis_log.append(AnalysisStep(
+                step_number=step_count, step_type="annotate_clusters",
+                agent_reasoning=agent_reasoning,
+                annotation_result_summary=tool_result,
+                annotation_database_priors_summary=(
+                    database_prior_result.summary(len(cluster_markers))),
+            ))
+            # The annotation did not complete, so no later tool in this reply
+            # may run against unannotated data. Pair the siblings so the
+            # transcript stays resumable.
+            append_missing_tool_results(
+                messages,
+                [
+                    str(item.get("id") or "") for item in pending_calls
+                    if str(item.get("id") or "") != str(tool_call.id)
+                ],
+                note=(
+                    "[Not executed: annotation did not complete, so this "
+                    "sibling tool call was not dispatched.]"
+                ),
+            )
+            return ToolAction.BREAK
+        annotations = annotation_result.get("annotations", {})
+        tissue_summary = annotation_result.get("tissue_summary", "")
+        pause_gate = getattr(context, "pause_gate", None)
+        if pause_gate is not None:
+            # A Pause requested while the review held the turn lock open must
+            # be honored before this reply touches the kernel again.
+            await pause_gate()
+        completed, tool_result = await apply_confirmed_annotations_with_intervention(
+            context,
+            annotations=annotations,
+            annotation_source=annotation_source,
+            adata_var=adata_var,
+            cluster_key=cluster_key,
+            tissue_summary=tissue_summary,
+            tool_call_id=tool_call.id,
+            remaining_calls=[
+                item for item in pending_calls
+                if str(item.get("id") or "") != str(tool_call.id)
+            ],
+            already_confirmed=bool(annotation_result.get("already_confirmed")),
+            planning_stage=context.planning_stage,
+        )
+        if not completed:
+            # The confirmed labels never reached the kernel. Keep the user's
+            # decision, record the real failure, and stop this reply before
+            # any sibling tool can act on unannotated data.
+            analysis_log.append(AnalysisStep(
+                step_number=step_count, step_type="tool_error",
+                agent_reasoning=agent_reasoning,
+                text_content=tool_result[:2000],
+            ))
+            return ToolAction.BREAK
+        await self._notify("annotation_result", json.dumps(
+            annotation_result, ensure_ascii=False, default=str
+        )[:2000])
+        _record_annotation_step(
+            context,
+            tool_result=tool_result,
+            cluster_markers_summary=_markers_summary(cluster_markers),
+            tissue=tissue, organism=organism, step_count=step_count,
+            agent_reasoning=agent_reasoning,
+            database_priors_summary=database_prior_result.summary(
+                len(cluster_markers)),
+        )
+        _mark_annotation_completed(context)
+        # The Stage 1 user instruction is appended by the dispatcher after the
+        # whole reply's tool results, so it cannot split a tool_calls message
+        # from its sibling results.
+        return ToolAction.CONTINUE
+    finally:
+        # Restore the previous handle rather than clearing unconditionally: a
+        # nested executor installs and restores its own handle while the parent
+        # callback is running.  If this task is cancelled while that child is
+        # still running, the installed handle belongs to the child and must not
+        # be cleared by the parent's unwinding.
+        if getattr(self, "pending_tool_checkpoint", None) is handle:
+            self.pending_tool_checkpoint = previous_handle
 
 
 async def handle_search_literature(context, tool_call) -> ToolAction:

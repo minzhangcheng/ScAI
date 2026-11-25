@@ -4,7 +4,14 @@ from __future__ import annotations
 import inspect
 import logging
 
-from backend.constants import CONTINUE_SIGNAL, PI_DECIDE_SIGNAL
+from backend.constants import (
+    CONTINUE_SIGNAL,
+    PAUSE_REASON_NOT_ACQUIRED,
+    PAUSE_REASON_PAUSED,
+    PAUSE_REASON_RUNTIME_NOT_PERSISTED,
+    PAUSE_REASON_STATE_SAVE_FAILED,
+    PI_DECIDE_SIGNAL,
+)
 from backend.models.schemas import TaskStatus
 from backend.services.gate_decisions import (
     active_gate_context,
@@ -398,25 +405,65 @@ def _rollback_pause_freeze(
     suspended_timer,
     previous_status,
     previous_pre_pause,
+    previous_waiting_input_started_at=None,
+    budget_park_generation=None,
+    remove_budget_park=True,
 ) -> None:
-    """Put the clock fields and status back after a failed forced save."""
+    """Put the clock fields, run clock and status back after a failed attempt."""
     if gate and presentation_snapshot:
         restore_gate_presentation(state, gate, presentation_snapshot)
     if suspended_timer is not None:
         row, deadline_at, paused_remaining = suspended_timer
         row.deadline_at = deadline_at
         row.paused_remaining_seconds = paused_remaining
+    # workflow.pause() parks the run clock under the lifecycle generation that
+    # was current when it parked. Release exactly that park; another owner's
+    # park (or work that drained while the locks were being acquired) must
+    # survive the rollback.
+    from backend.services.run_budget import resume as resume_budget
+
+    if remove_budget_park:
+        resume_budget(state, "pause", str(budget_park_generation))
+
     state.status = previous_status
     state.pre_pause_status = previous_pre_pause
+    # workflow.pause() sets PAUSED through _set_status(), which clears the
+    # wait clock. Putting the status back without its timestamp would restart
+    # the user's wait from now. A timestamp a genuinely new wait wrote during
+    # the attempt is newer evidence, so it is kept rather than overwritten.
+    if state.waiting_input_started_at is None:
+        state.waiting_input_started_at = previous_waiting_input_started_at
 
 
-async def _signal_runtime_resume(workflow, session_id: str) -> None:
-    try:
-        workflow.signal_resume()
-    except Exception:
-        logger.exception(
-            "Failed to roll back runtime pause for %s", session_id
-        )
+def _restore_pause_gate(workflow, snapshot) -> None:
+    """Undo pause()'s cooperative-gate clear after a refused attempt.
+
+    pause() clears the pause event and every HITL event before it waits for
+    the locks. A rollback must put back the exact pre-attempt state: an answer
+    that was already pending in one of those events is still the user's answer
+    and must not be silently discarded.
+    """
+    if workflow is None or not snapshot:
+        return
+    from backend.workflow.core_parts.execution import (
+        _restore_pause_gate_after_failed_attempt,
+    )
+
+    _restore_pause_gate_after_failed_attempt(workflow, snapshot)
+
+
+def _paused_response(state):
+    degraded = state.pause_warning == "runtime_not_persisted"
+    data = {
+        "status": state.status.value,
+        "state_version": state.state_version,
+        "still_blocked": False,
+        "reason": PAUSE_REASON_RUNTIME_NOT_PERSISTED if degraded else PAUSE_REASON_PAUSED,
+    }
+    if degraded:
+        data["warning"] = "Analysis paused, but its runtime could not be saved for recovery."
+        data["runtime_persistence"] = dict(state.runtime_persistence or {})
+    return APIResponse(success=True, message=data.get("warning", "Analysis paused"), data=data)
 
 
 async def _pause_analysis_locked(session_id: str, user_id: str):
@@ -424,7 +471,7 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
 
     # Idempotent: already paused → no-op success (rapid double-click safe).
     if state.status == TaskStatus.PAUSED:
-        return APIResponse(success=True, message="Analysis already paused")
+        return _paused_response(state)
 
     # Accept RUNNING and any WAITING_* state. Pausing while waiting for HITL
     # input still snapshots sandbox and clears the cooperative gate so when
@@ -438,6 +485,10 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
 
     previous_status = state.status
     previous_pre_pause = state.pre_pause_status
+    # pause() records PAUSED through the workflow's _set_status(), which clears
+    # this clock. Capture it before the attempt so a refused save can put the
+    # user's original wait back instead of silently restarting it.
+    previous_waiting_input_started_at = state.waiting_input_started_at
     if state.status in WAITING_HITL_STATUSES:
         state.pre_pause_status = state.status
     else:
@@ -448,6 +499,16 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     # save, not only once workflow.pause() gets to set its transition event.
     async with _state_lock:
         workflow = bindings.workflows.get(session_id)
+    # Capture the cooperative gate before pause() clears it. A refused pause
+    # must restore the exact pre-attempt signals (including an answer already
+    # set on a HITL event) instead of leaving the workflow blocked on a
+    # cleared event while the session still says RUNNING.
+    from backend.workflow.core_parts.execution import _pause_gate_snapshot
+
+    pause_gate_snapshot = _pause_gate_snapshot(workflow) if workflow else {}
+    pre_pause_generation = str(
+        getattr(state, "lifecycle_generation", 0) or 0
+    )
     begin_landing = getattr(workflow, "begin_pause_landing", None)
     if callable(begin_landing):
         begin_landing()
@@ -467,89 +528,73 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     suspend_open_timer(state)
     if gate:
         suspend_gate_presentation(state, gate)
-    if workflow:
+    result = {}
+    previous_warning = state.pause_warning
+    old_parks = set(getattr(state.budget_usage, "parked_reasons", {}))
+
+    async def rollback():
+        generation = result.get("budget_park_generation") or pre_pause_generation
+        _rollback_pause_freeze(
+            state, gate=gate, presentation_snapshot=presentation_snapshot,
+            suspended_timer=suspended_timer, previous_status=previous_status,
+            previous_pre_pause=previous_pre_pause,
+            previous_waiting_input_started_at=previous_waiting_input_started_at,
+            budget_park_generation=generation,
+            remove_budget_park=f"pause:{generation}" not in old_parks,
+        )
+        state.pause_warning = previous_warning
+        _restore_pause_gate(workflow, pause_gate_snapshot)
+        _clear_pause_markers(state, workflow, clear_pre_pause_status=False)
+        await bindings._update_session_cache(session_id, state)
+
+    if workflow is not None:
         try:
             result = await workflow.pause(session_id, analysis_state=state)
         except BaseException:
-            _rollback_pause_freeze(
-                state,
-                gate=gate,
-                presentation_snapshot=presentation_snapshot,
-                suspended_timer=suspended_timer,
-                previous_status=previous_status,
-                previous_pre_pause=previous_pre_pause,
-            )
-            _clear_pause_markers(state, workflow)
-            await bindings._update_session_cache(session_id, state)
-            await _signal_runtime_resume(workflow, session_id)
+            await rollback()
             raise
-        await bindings._update_session_cache(session_id, state)
-        try:
-            # Same forced save freezes the gate clock; a partial save must not
-            # leave PAUSED on disk with a running deadline (or vice versa).
-            await bindings.async_save_session(session_id, state, force=True)
-        except BaseException:
-            _rollback_pause_freeze(
-                state,
-                gate=gate,
-                presentation_snapshot=presentation_snapshot,
-                suspended_timer=suspended_timer,
-                previous_status=previous_status,
-                previous_pre_pause=previous_pre_pause,
-            )
-            _clear_pause_markers(state, workflow)
-            await bindings._update_session_cache(session_id, state)
-            await _signal_runtime_resume(workflow, session_id)
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Pause could not persist the frozen gate clock; the "
-                    "session was left unchanged."
-                ),
-            )
-        # The PAUSED status is durable now and owns the pause; the persisted
-        # pre_pause_status remains the resume target.
-        _clear_pause_markers(
-            state, workflow, clear_pre_pause_status=False,
-        )
         if not result.get("success", True):
+            await rollback()
             return APIResponse(
                 success=False,
-                message=(
-                    "Analysis execution is held, but its live runtime could not "
-                    "be persisted. Choose Retry persistence, Recompute or reduce, "
-                    "or Terminate."
-                ),
-                data=result,
-            )
-    else:
-        state.status = TaskStatus.PAUSED
-        await bindings._update_session_cache(session_id, state)
-        try:
-            await bindings.async_save_session(session_id, state, force=True)
-        except BaseException:
-            _rollback_pause_freeze(
-                state,
-                gate=gate,
-                presentation_snapshot=presentation_snapshot,
-                suspended_timer=suspended_timer,
-                previous_status=previous_status,
-                previous_pre_pause=previous_pre_pause,
-            )
-            await bindings._update_session_cache(session_id, state)
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Pause could not persist the frozen gate clock; the "
-                    "session was left unchanged."
-                ),
+                message="Pause did not take effect. The analysis is still running. Try again shortly.",
+                data={
+                    "reason": result.get("reason") or PAUSE_REASON_NOT_ACQUIRED,
+                    "status": state.status.value, "state_version": state.state_version,
+                    "still_blocked": False,
+                },
             )
 
-    return APIResponse(
-        success=True,
-        message="Analysis paused",
-        data={"status": state.status.value, "still_blocked": False},
+    state.status = TaskStatus.PAUSED
+    state.pause_warning = (
+        "runtime_not_persisted" if result.get("reason") == PAUSE_REASON_RUNTIME_NOT_PERSISTED else None
     )
+    # Give the browser the version of this transition. Other messages can
+    # arrive between its Pause request and the committed response.
+    previous_version = (state.state_version, state.last_sync_timestamp, state.updated_at)
+    await state.increment_version()
+    pause_version = state.state_version
+    try:
+        saved = await bindings.async_save_session(session_id, state, force=True)
+        if saved is False:
+            raise OSError("session state save was refused")
+    except BaseException as exc:
+        if state.state_version == pause_version:
+            state.state_version, state.last_sync_timestamp, state.updated_at = previous_version
+        await rollback()
+        if not isinstance(exc, Exception):
+            raise
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": PAUSE_REASON_STATE_SAVE_FAILED, "reason": PAUSE_REASON_STATE_SAVE_FAILED,
+                "message": "Pause could not persist the frozen session state. The analysis can continue.",
+            },
+        ) from exc
+    _clear_pause_markers(state, workflow, clear_pre_pause_status=False)
+    await bindings._update_session_cache(session_id, state)
+    return _paused_response(state)
+
 
 async def resume_analysis(session_id: str, request: Request):
     """Resume paused or completed analysis (for re-analysis)"""

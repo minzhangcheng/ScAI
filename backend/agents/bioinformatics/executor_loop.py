@@ -19,6 +19,7 @@ from .executor_auxiliary import (
     LoopExit, TurnEffects, TurnStart, budget_exhausted_result, finalize_run,
     mid_batch_park_result,
 )
+from .executor_dispatch import TurnLockOwner, tool_call_descriptor
 from . import executor_recall
 
 
@@ -105,6 +106,31 @@ async def _wait_for_pause_gate(context) -> None:
             await context.agent._notify("status", "Analysis resumed")
         except Exception:
             pass
+
+
+def _pause_gate_requested(context) -> bool:
+    """True when Pause is in force and this task is allowed to wait for it.
+
+    A deferred run is nested inside workflow-owned post-execution work whose
+    tail lock is the pause boundary.  It must drain rather than wait, and it
+    must not busy-loop on the cleared event either.
+    """
+    if getattr(context.agent, "_pause_gate_deferred", False):
+        return False
+    event = getattr(context.agent, "_pause_event", None)
+    return event is not None and not event.is_set()
+
+
+async def _wait_for_pause_outside_lock(context) -> None:
+    """Honor a Pause without holding the turn lock that pause() needs."""
+    if not _pause_gate_requested(context):
+        return
+    owner = getattr(context, "turn_lock_owner", None)
+    if owner is None:
+        await _wait_for_pause_gate(context)
+        return
+    async with owner.released():
+        await _wait_for_pause_gate(context)
 
 
 async def start_turn(context) -> TurnStart:
@@ -533,7 +559,9 @@ async def _resolve_annotation_failure(context) -> None:
     await save_decision_checkpoint("annotation_skipped")
 
 
-async def process_response(context, response, agent_reasoning) -> TurnEffects:
+async def process_response(
+    context, response, agent_reasoning, *, message_preapplied: bool = False,
+) -> TurnEffects:
     self = context.agent
     state = context.analysis_state
     messages = context.messages
@@ -572,7 +600,11 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
     # Add assistant message ONCE before processing tool calls.
     # Using raw_assistant_message preserves provider-specific fields such as
     # Gemini's thought_signature, which must be echoed back in subsequent requests.
-    if response.raw_assistant_message:
+    if message_preapplied:
+        # A restored, partially executed reply is already the last assistant
+        # message in the transcript; only its outstanding calls are dispatched.
+        pass
+    elif response.raw_assistant_message:
         messages.append(response.raw_assistant_message)
     else:
         messages.append({
@@ -587,6 +619,10 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
                 for tc in response.tool_calls
             ]
         })
+    response_tool_calls = [
+        tool_call_descriptor(tool_call, index)
+        for index, tool_call in enumerate(response.tool_calls)
+    ]
     _step_figures: List[str] = []  # Figures generated in this iteration (for supervisor)
     tool_runtime = ToolRuntime(
         agent=self,
@@ -632,6 +668,9 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
         pending_dispatch=getattr(context, "pending_dispatch", None),
         resolved_adata_source_context=context.resolved_adata_source_context,
         figure_followup_scope=getattr(context, "figure_followup_scope", None),
+        turn_lock_owner=getattr(context, "turn_lock_owner", None),
+        pause_gate=getattr(context, "pause_gate", None),
+        response_tool_calls=response_tool_calls,
     )
     dispatch_context = ToolDispatchContext(
         messages=messages,
@@ -700,6 +739,7 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
     for tool_index, tool_call in enumerate(response.tool_calls):
         tool_name = tool_call.name
         args = tool_call.arguments
+        tool_runtime.tool_index = tool_index
         dispatch_result = await dispatch_tool(dispatch_context, tool_call)
         if dispatch_result.status is not DispatchStatus.LEGACY_HANDLER:
             if tool_name not in KNOWN_TOOL_NAMES:
@@ -745,7 +785,45 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
                 break
             if dispatch_result.value is ToolAction.BREAK:
                 break
+            if (
+                tool_name == "annotate_clusters"
+                and not getattr(tool_runtime, "annotation_written", False)
+            ):
+                # An annotation that failed or raised never authorizes the
+                # rest of the reply: every sibling would run against the old,
+                # unreviewed labels. Pair the unexecuted calls so the
+                # transcript stays resumable, then stop this reply.
+                append_missing_tool_results(
+                    messages,
+                    [
+                        tc.id
+                        for tc in response.tool_calls[tool_index + 1:]
+                    ],
+                    note=(
+                        "[Not executed: annotate_clusters did not write the "
+                        "reviewed labels into the kernel, so this sibling tool "
+                        "was not dispatched.]"
+                    ),
+                )
+                break
+            if tool_runtime.annotation_written:
+                # The annotation write is the kernel boundary between the
+                # human review and the rest of the reply. A Pause that landed
+                # after the write must be honored before a sibling tool can
+                # change the kernel past the snapshot pause() will take.
+                tool_runtime.annotation_written = False
+                await _wait_for_pause_outside_lock(context)
             continue
+    # The Stage 1 instruction is a user turn; append it only after every tool
+    # result of this reply so tool_calls and their results stay adjacent.
+    if (
+        getattr(tool_runtime, "stage1_annotation_complete_pending", False)
+        or getattr(context, "stage1_annotation_complete_pending", False)
+    ):
+        context.stage1_annotation_complete_pending = False
+        from .executor_collaboration import _stage1_annotation_complete_message
+
+        messages.append(_stage1_annotation_complete_message())
     _plan_revision_needed = tool_runtime.plan_revision_needed
     _plan_revision_context = tool_runtime.plan_revision_context
     has_substantive_work = (
@@ -1701,6 +1779,9 @@ async def prepare_loop_context(
         completed: bool = False,
         mid_batch_binding: dict | None = None,
         mandatory_runtime_pair: bool = False,
+        pending_tool_calls: list | None = None,
+        executed_tool_calls: list | None = None,
+        pending_annotation: dict | None = None,
     ) -> None:
         """Persist the executor transcript independently of planning history.
 
@@ -1715,6 +1796,19 @@ async def prepare_loop_context(
                 getattr(self, "sandbox", None), state, mid_batch_binding,
             )
             save_sandbox = False
+        # A checkpoint written while a restored annotation reply is still
+        # pending must not drop the unexecuted suffix: the next restore would
+        # rebuild the transcript and lose the reply entirely.
+        if pending_tool_calls is None and loop_context.pending_reply:
+            pending_tool_calls = list(
+                loop_context.pending_reply.get("calls") or []
+            ) or None
+            executed_tool_calls = list(
+                loop_context.pending_reply.get("executed_calls") or []
+            ) or None
+            pending_annotation = dict(
+                loop_context.pending_reply.get("annotation") or {}
+            ) or None
         checkpoint_data = executor_checkpoint.build_checkpoint_payload(
             step_name=step_name,
             state=state,
@@ -1763,6 +1857,9 @@ async def prepare_loop_context(
             annotation_retry_attempts=loop_context.annotation_retry_attempts,
             annotation_failure_reason=loop_context.annotation_failure_reason,
             mid_batch_binding=mid_batch_binding,
+            pending_tool_calls=pending_tool_calls,
+            executed_tool_calls=executed_tool_calls,
+            pending_annotation=pending_annotation,
         )
         checkpoint_data["completed"] = bool(completed)
         await checkpoint_mgr.save(checkpoint_data)
@@ -1856,6 +1953,7 @@ async def prepare_loop_context(
         dispatch_id=str(dispatch_id or "") or None,
         defer_handoff_to_dispatch=bool(dispatch_id),
         mandate_snapshot=captured_mandate,
+        pending_reply=restored.pending_reply,
     )
 
     if loop_context.pending_dispatch.get("status") == "pending_dispatch":
@@ -2082,28 +2180,149 @@ async def save_mandatory_runtime_pair(
         binding["runtime_identity"] = runtime_identity
 
 
+def _restored_reply_response(calls):
+    from ...utils.llm_client import LLMToolResponse, ToolCall
+
+    return LLMToolResponse(
+        content=None,
+        tool_calls=[
+            ToolCall(
+                id=str(item.get("id") or ""),
+                name=str(item.get("name") or ""),
+                arguments=dict(item.get("arguments") or {}),
+            )
+            for item in calls
+        ],
+        model="",
+        usage={},
+        raw_response=None,
+        raw_assistant_message=None,
+    )
+
+
+async def _resume_pending_reply(context) -> LoopExit:
+    """Finish a reply restored from an annotation-wait checkpoint, in order.
+
+    The annotation call is completed first -- without re-asking the user or
+    re-running inference -- because every later tool in the reply must observe
+    the confirmed labels.  Only then are the remaining calls dispatched, each
+    exactly once and in its original position.
+    """
+    from . import executor_collaboration
+
+    pending = dict(getattr(context, "pending_reply", None) or {})
+    calls = list(pending.get("calls") or [])
+    annotation = pending.get("annotation")
+    if annotation:
+        # ``complete_restored_annotation`` reads the pending reply from the
+        # context, so it must still be installed while the annotation is
+        # completed.  Clearing it first silently skipped the kernel write.
+        outcome = await executor_collaboration.complete_restored_annotation(
+            context,
+        )
+        if outcome == executor_collaboration.RESTORED_ANNOTATION_WAITING:
+            # The user has not answered this gate.  Keep the reply and its
+            # checkpoint pending; do not pair the siblings with "not executed"
+            # and do not replace the annotation's waiting note, because a
+            # later resume must still be able to finish this exact reply.
+            return LoopExit.CONTINUE
+        # From here the annotation gate is settled one way or the other, so
+        # the reply is no longer resumable as a pending annotation.
+        context.pending_reply = None
+        if outcome != executor_collaboration.RESTORED_ANNOTATION_COMPLETED:
+            remaining_ids = [
+                str(item.get("id") or "") for item in calls
+                if str(item.get("id") or "")
+                != str(annotation.get("tool_call_id") or "")
+            ]
+            append_missing_tool_results(
+                context.messages,
+                remaining_ids,
+                note=(
+                    "[Not executed: the restored annotation could not be "
+                    "applied to the reviewed cluster partition, so this "
+                    "sibling tool was not dispatched.]"
+                ),
+            )
+            return LoopExit.CONTINUE
+        # The restored annotation write is a kernel boundary just like its
+        # live counterpart: a Pause in force here must land before siblings.
+        await _wait_for_pause_outside_lock(context)
+    else:
+        context.pending_reply = None
+    remaining_calls = [
+        item for item in calls
+        if str(item.get("id") or "")
+        != str((annotation or {}).get("tool_call_id") or "")
+    ]
+    effects = await process_response(
+        context,
+        _restored_reply_response(remaining_calls),
+        None,
+        message_preapplied=True,
+    )
+    return await finish_turn(context, effects)
+
+
 async def run_turn_loop(context) -> Dict[str, Any]:
     turn_lock = getattr(context.agent, "_pause_turn_lock", None)
     if turn_lock is None:
         turn_lock = asyncio.Lock()
         context.agent._pause_turn_lock = turn_lock
-    while (
-        context.step_count < context.max_steps
-        and not context.completed
-    ):
-        if getattr(context, "plan_revision_needed", False):
-            # An answered mid-batch request for a material plan revision is a
-            # semantic boundary; no model turn or additional budget is spent.
-            return await finalize_run(context)
-        # Wait outside the turn lock so pause() can acquire it and persist the
-        # quiescent runtime. Recheck after acquisition to close the race where
-        # pause is requested between this wait and the lock hand-off.
-        await _wait_for_pause_gate(context)
-        async with turn_lock:
-            pause_event = context.agent._pause_event
-            if pause_event is not None and not pause_event.is_set():
+    owner = TurnLockOwner(turn_lock, context.agent)
+    context.turn_lock_owner = owner
+
+    async def pause_gate() -> None:
+        await _wait_for_pause_outside_lock(context)
+
+    context.pause_gate = pause_gate
+    try:
+        if getattr(context, "pending_reply", None):
+            # A checkpoint taken inside the annotation callback is a partially
+            # executed reply. Finish its annotation and its remaining calls
+            # before any new model turn is requested.
+            from . import executor_collaboration
+
+            while True:
+                await owner.acquire()
+                try:
+                    await _wait_for_pause_outside_lock(context)
+                    loop_exit = await _resume_pending_reply(context)
+                finally:
+                    owner.release()
+                if loop_exit is LoopExit.MID_BATCH_PARK:
+                    return await mid_batch_park_result(context)
+                if loop_exit is not LoopExit.CONTINUE:
+                    return await finalize_run(context)
+                if not getattr(context, "pending_reply", None):
+                    break
+                # The restored annotation gate has not been answered. No new
+                # model turn may run while its reply is unresolved, and an
+                # unanswered human gate is not an exhausted step budget: block
+                # at the existing persisted confirmation *without* the turn
+                # lock (Pause and nested work must be able to take it), then
+                # finish this same reply once the user's answer arrives.
+                await executor_collaboration.wait_for_restored_annotation(
+                    context,
+                )
+            if context.completed or context.step_count >= context.max_steps:
+                return await finalize_run(context)
+        while (
+            context.step_count < context.max_steps
+            and not context.completed
+        ):
+            if getattr(context, "plan_revision_needed", False):
+                # An answered mid-batch request for a material plan revision is
+                # a semantic boundary; no model turn or additional budget is spent.
+                return await finalize_run(context)
+            # Wait outside the turn lock so pause() can acquire it and persist
+            # the quiescent runtime. Recheck after acquisition to close the
+            # race where pause is requested between this wait and the hand-off.
+            await _wait_for_pause_gate(context)
+            await owner.acquire()
+            if _pause_gate_requested(context):
+                owner.release()
                 continue
-            context.agent._pause_turn_active = True
             try:
                 from ...services.run_budget import check_run_budget
                 from ...services.lineage_visibility import current_lineage_id
@@ -2143,5 +2362,10 @@ async def run_turn_loop(context) -> Dict[str, Any]:
                 if context.completed or context.step_count >= context.max_steps:
                     return await finalize_run(context)
             finally:
-                context.agent._pause_turn_active = False
-    return await finalize_run(context)
+                owner.release()
+        return await finalize_run(context)
+    finally:
+        # Release only the lock this task actually owns. A cancelled parent
+        # that was waiting to reacquire, or an annotation callback that yielded
+        # to a nested executor, must never release someone else's lock.
+        owner.release()

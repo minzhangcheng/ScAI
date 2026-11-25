@@ -2,13 +2,123 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+import logging
+import math
+import os
+
+# Both pause locks are acquired under one shared deadline. The kernel dump is
+# deliberately outside this bound: once both locks are owned, a slow but
+# progressing save must finish rather than be abandoned half way.
+PAUSE_LOCK_TIMEOUT_SECONDS = 30.0
+_PAUSE_LOCK_TIMEOUT_ENV = "SCAI_PAUSE_LOCK_TIMEOUT_SECONDS"
+
+
+def _pause_lock_timeout_seconds() -> float:
+    """Read the shared pause-lock deadline, defaulting to 30 seconds."""
+    raw = os.environ.get(_PAUSE_LOCK_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return float(PAUSE_LOCK_TIMEOUT_SECONDS)
+    try:
+        value = float(raw)
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "%s=%r is not a number of seconds; using %.1fs",
+            _PAUSE_LOCK_TIMEOUT_ENV, raw, PAUSE_LOCK_TIMEOUT_SECONDS,
+        )
+        return float(PAUSE_LOCK_TIMEOUT_SECONDS)
+    if not math.isfinite(value) or value <= 0:
+        logging.getLogger(__name__).warning(
+            "%s=%s is not a finite positive number of seconds; using %.1fs. "
+            "An unbounded or zero deadline would never time out (or would "
+            "abandon every pause before it started).",
+            _PAUSE_LOCK_TIMEOUT_ENV, raw, PAUSE_LOCK_TIMEOUT_SECONDS,
+        )
+        return float(PAUSE_LOCK_TIMEOUT_SECONDS)
+    return value
+
+
+async def _acquire_pause_lock(lock, deadline: float) -> None:
+    """Acquire one pause lock against the shared monotonic deadline.
+
+    ``asyncio.wait_for`` bounds the acquisition only; the caller's kernel save
+    is intentionally outside this helper.
+    """
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    await asyncio.wait_for(lock.acquire(), timeout=remaining)
 
 
 def bind_facade(facade) -> None:
     globals().update(
         {name: value for name, value in vars(facade).items() if not name.startswith("__")}
     )
+
+
+def _pause_gate_snapshot(self) -> dict:
+    """Record the cooperative gate before pause() starts closing it.
+
+    A pause that never acquires its locks must put the workflow back exactly
+    where it was; otherwise the cleared events leave a durable RUNNING session
+    that never advances.
+    """
+    snapshot = {
+        "_pause_event": (
+            getattr(getattr(self, "_pause_event", None), "is_set", lambda: True)()
+        ),
+        "_species_user_response": getattr(self, "_species_user_response", None),
+    }
+    for name in (
+        "_continue_event",
+        "_annotation_event",
+        "_plan_review_event",
+        "_species_event",
+    ):
+        event = getattr(self, name, None)
+        snapshot[name] = event.is_set() if event is not None else None
+    return snapshot
+
+
+def _restore_pause_gate_after_failed_attempt(self, snapshot: dict) -> None:
+    """Roll back a pause attempt that never owned both locks.
+
+    The transition event is cleared because it is pause authority: the call
+    that set it (the route landing marker or this attempt) failed. The
+    cooperative pause event is restored to its pre-attempt state so a running
+    analysis continues.
+    """
+    transition = getattr(self, "_pause_transition_event", None)
+    if transition is not None:
+        transition.clear()
+    if hasattr(self, "_pause_landing"):
+        self._pause_landing = False
+
+    pause_event = getattr(self, "_pause_event", None)
+    if pause_event is not None:
+        if snapshot.get("_pause_event", True):
+            pause_event.set()
+        else:
+            pause_event.clear()
+
+    for name in (
+        "_continue_event",
+        "_annotation_event",
+        "_plan_review_event",
+        "_species_event",
+    ):
+        was_set = snapshot.get(name)
+        event = getattr(self, name, None)
+        if event is None or was_set is None:
+            continue
+        if was_set:
+            event.set()
+        # An event that was clear before the attempt is left alone: a signal
+        # that arrived during the failed wait is a real answer, not pause
+        # bookkeeping, and must not be discarded by the rollback.
+
+    if "_species_user_response" in snapshot:
+        if getattr(self, "_species_user_response", None) is None:
+            self._species_user_response = snapshot["_species_user_response"]
 
 
 async def _ainvoke_durably(graph, value, config):
@@ -857,8 +967,23 @@ async def pause(
     autonomous loop and the @with_retry wrapper block at their next check,
     then waits for any in-flight sandbox.execute to drain via the shared
     _exec_lock (see LocalJupyterSandbox._init_exec_lock) before persisting state.
+
+    ``tail_lock`` and ``turn_lock`` share one monotonic deadline (30 seconds by
+    default, ``SCAI_PAUSE_LOCK_TIMEOUT_SECONDS``). The kernel dump runs after
+    both are owned and is deliberately not bounded by that deadline: a save
+    that is still making progress is allowed to finish.
     """
+    from backend.constants import (
+        PAUSE_REASON_NOT_ACQUIRED,
+        PAUSE_REASON_PAUSED,
+        PAUSE_REASON_RUNTIME_NOT_PERSISTED,
+    )
+
     logger.info(f"[{self.session_id}] Pausing workflow for thread {thread_id}")
+    # Snapshot the cooperative gate before clearing it. A pause that never
+    # acquires both locks must restore this exact state; otherwise a failed
+    # request leaves RUNNING execution blocked on a cleared pause event.
+    gate_snapshot = _pause_gate_snapshot(self)
     # Block waiters before doing anything else — once cleared, the next time
     # the agent loop or a node entry checks the event it will await here.
     self._pause_event.clear()
@@ -889,10 +1014,17 @@ async def pause(
             "success": True,
             "status": TaskStatus.PAUSED.value,
             "still_blocked": False,
+            "reason": PAUSE_REASON_PAUSED,
         }
 
-    from backend.services.escalations import suspend_open_timer
+    from backend.services.escalations import open_escalation, suspend_open_timer
 
+    timer_row = open_escalation(analysis_state)
+    timer_snapshot = (
+        (timer_row, timer_row.deadline_at, timer_row.paused_remaining_seconds)
+        if timer_row is not None
+        else None
+    )
     suspend_open_timer(analysis_state)
 
     # The tail lock covers workflow-owned review/follow-up work after the
@@ -905,11 +1037,50 @@ async def pause(
     turn_lock = getattr(
         getattr(self, "bioinformatics_agent", None), "_pause_turn_lock", None,
     )
-    async with AsyncExitStack() as pause_boundary:
-        if tail_lock is not None:
-            await pause_boundary.enter_async_context(tail_lock)
-        if turn_lock is not None:
-            await pause_boundary.enter_async_context(turn_lock)
+    timeout = _pause_lock_timeout_seconds()
+    deadline = asyncio.get_running_loop().time() + timeout
+    acquired = []
+    try:
+        for lock in (tail_lock, turn_lock):
+            if lock is None:
+                continue
+            await _acquire_pause_lock(lock, deadline)
+            acquired.append(lock)
+    except asyncio.TimeoutError:
+        for lock in reversed(acquired):
+            lock.release()
+        if timer_snapshot is not None:
+            row, deadline_at, paused_remaining = timer_snapshot
+            row.deadline_at = deadline_at
+            row.paused_remaining_seconds = paused_remaining
+        _restore_pause_gate_after_failed_attempt(self, gate_snapshot)
+        logger.warning(
+            "[%s] Pause could not acquire the workflow locks within %.1fs; "
+            "the analysis keeps running",
+            self.session_id, timeout,
+        )
+        return {
+            "success": False,
+            "status": analysis_state.status.value,
+            "still_blocked": False,
+            "reason": PAUSE_REASON_NOT_ACQUIRED,
+        }
+    except BaseException:
+        for lock in reversed(acquired):
+            lock.release()
+        if timer_snapshot is not None:
+            row, deadline_at, paused_remaining = timer_snapshot
+            row.deadline_at = deadline_at
+            row.paused_remaining_seconds = paused_remaining
+        _restore_pause_gate_after_failed_attempt(self, gate_snapshot)
+        raise
+
+    try:
+        # A supplementary turn can set RUNNING while the parent annotation
+        # still owns an outstanding tool and its reply.
+        annotation_checkpoint = getattr(
+            getattr(self, "bioinformatics_agent", None), "pending_tool_checkpoint", None,
+        )
 
         # The first graph checkpoint may not exist yet.  The lifecycle state is
         # nevertheless authoritative and must record the pause before success
@@ -918,44 +1089,110 @@ async def pause(
         self._set_status(analysis_state, TaskStatus.PAUSED)
         from backend.services.run_budget import park as budget_park
 
-        budget_park(
-            analysis_state, "pause",
-            str(getattr(analysis_state, "lifecycle_generation", 0) or 0),
+        park_generation = str(
+            getattr(analysis_state, "lifecycle_generation", 0) or 0
         )
+        budget_park(analysis_state, "pause", park_generation)
 
-        # Save sandbox state including Python session using dill. The Jupyter
-        # kernel is single-threaded, so this queues behind any in-flight
-        # execute() and captures a clean post-step snapshot.
-        if self.sandbox:
+        runtime_persisted = True
+        annotation_pair_persisted = True
+        if self.sandbox and getattr(annotation_checkpoint, "tool_name", None) == "annotate_clusters":
+            from backend.agents.bioinformatics.executor_checkpoint import (
+                ANNOTATION_RESUME_NOTE,
+            )
+
             try:
-                saved = await self.sandbox.save_session()
-                persistence = self.sandbox.sync_runtime_persistence_state(
-                    analysis_state
+                # Prepared before the dump, exactly as the decision-snapshot
+                # writer does: the pair captured with this generation is the
+                # executor position that generation belongs to. A failure is
+                # reported as a degraded runtime instead of committing a dump
+                # whose transcript points at an older position.
+                await annotation_checkpoint.checkpoint_now(
+                    "step_pause_annotation",
+                    result_text=ANNOTATION_RESUME_NOTE,
                 )
-                if not saved or persistence.get("status") == "failed":
-                    raise RuntimeError(
-                        "runtime persistence did not commit a current generation"
-                    )
             except Exception:
+                annotation_pair_persisted = False
+                runtime_persisted = False
                 logger.warning(
-                    "[%s] Pause could not persist the runtime; keeping the "
-                    "previous committed generation",
+                    "[%s] Pause could not pair the annotation transcript with "
+                    "the runtime generation; keeping the previous committed "
+                    "generation",
                     self.session_id,
                     exc_info=True,
                 )
-                # The pause could not persist the runtime. The previous committed
-                # generation stands, coherence reports the state as stale, and the
-                # UI carries a persistent non-blocking warning (spec 5.1). Arming a
-                # dialog and holding the pause is the gate this replaced.
                 try:
                     self.sandbox.sync_runtime_persistence_state(analysis_state)
                 except Exception:
                     logger.warning(
                         "[%s] Could not synchronise runtime persistence after a "
-                        "failed pause save",
+                        "failed annotation pair save",
                         self.session_id,
                         exc_info=True,
                     )
+
+        # Save sandbox state including Python session using dill. The Jupyter
+        # kernel is single-threaded, so this queues behind any in-flight
+        # execute() and captures a clean post-step snapshot. The lock deadline
+        # above does not cover this save.
+        if self.sandbox:
+            if annotation_pair_persisted:
+                try:
+                    # The pair is only captured by a commit, and a save at an
+                    # unchanged revision would otherwise reuse the previous
+                    # generation and leave the refreshed transcript behind.
+                    # This is the same refresh the decision-snapshot writer
+                    # asks for before it commits a capture.
+                    force_pair_refresh = annotation_checkpoint is not None
+                    had_force = hasattr(
+                        self.sandbox, "_force_generation_pair_refresh",
+                    )
+                    previous_force = getattr(
+                        self.sandbox, "_force_generation_pair_refresh", False,
+                    )
+                    if force_pair_refresh:
+                        self.sandbox._force_generation_pair_refresh = True
+                    try:
+                        saved = await self.sandbox.save_session()
+                    finally:
+                        if force_pair_refresh:
+                            if not had_force:
+                                delattr(
+                                    self.sandbox,
+                                    "_force_generation_pair_refresh",
+                                )
+                            else:
+                                self.sandbox._force_generation_pair_refresh = (
+                                    previous_force
+                                )
+                    persistence = self.sandbox.sync_runtime_persistence_state(
+                        analysis_state
+                    )
+                    if not saved or persistence.get("status") == "failed":
+                        raise RuntimeError(
+                            "runtime persistence did not commit a current generation"
+                        )
+                except Exception:
+                    runtime_persisted = False
+                    logger.warning(
+                        "[%s] Pause could not persist the runtime; keeping the "
+                        "previous committed generation",
+                        self.session_id,
+                        exc_info=True,
+                    )
+                    # The pause could not persist the runtime. The previous committed
+                    # generation stands, coherence reports the state as stale, and the
+                    # UI carries a persistent non-blocking warning (spec 5.1). Arming a
+                    # dialog and holding the pause is the gate this replaced.
+                    try:
+                        self.sandbox.sync_runtime_persistence_state(analysis_state)
+                    except Exception:
+                        logger.warning(
+                            "[%s] Could not synchronise runtime persistence after a "
+                            "failed pause save",
+                            self.session_id,
+                            exc_info=True,
+                        )
             # Independent of the dump (spec 5.1): a failed runtime save must not
             # take the notebook with it.
             try:
@@ -967,10 +1204,23 @@ async def pause(
                     exc_info=True,
                 )
             logger.info(f"[{self.session_id}] Sandbox pause persistence attempted")
+    finally:
+        # The save is complete (or failed) and the pause owns the state; the
+        # next lock holder may now proceed.
+        for lock in reversed(acquired):
+            lock.release()
 
     logger.info(f"[{self.session_id}] Workflow paused successfully")
     return {
         "success": True,
         "status": analysis_state.status.value,
         "still_blocked": False,
+        "reason": (
+            PAUSE_REASON_PAUSED
+            if runtime_persisted
+            else PAUSE_REASON_RUNTIME_NOT_PERSISTED
+        ),
+        # The route needs the exact key pause() used so a refused state save
+        # releases this park without touching another owner's park.
+        "budget_park_generation": park_generation,
     }

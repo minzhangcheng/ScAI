@@ -357,21 +357,9 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
         # Annotation is an executor callback, not a graph node. Reuse only its
         # confirmation loop; repeating annotation/validation would change the
         # evidence the already-published question asks about.
-        from backend.workflow import annotation
-        from backend.workflow.annotation_parts import callback
+        from backend.workflow.annotation_parts.callback import resume_parked_annotation_confirmation
 
-        ann = state.annotation_state
-        if ann is None:
-            raise ValueError("A cold annotation decision has no saved annotation payload")
-        callback.bind_facade(annotation)
-        annotations = workflow._annotations_from_cluster_annotations(ann.cluster_annotations)
-        markers = {item.cluster_id: list(item.key_markers) for item in ann.cluster_annotations}
-        result = {"annotations": annotations, "tissue_summary": ann.tissue_summary}
-        await callback.review_and_confirm_annotations(
-            workflow, {"state": state, "result": result, "annotations": annotations},
-            markers, ann.tissue, ann.organism,
-            annotation_source=ann.annotation_source, resume_parked=True,
-        )
+        await resume_parked_annotation_confirmation(workflow, state)
         if state.status == TaskStatus.STOPPED or not state.annotation_state.confirmed:
             return state
         from backend.services.escalations import record_resolution

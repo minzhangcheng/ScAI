@@ -11,6 +11,16 @@ interface SessionAnalysisStore {
   updateSession: (updates: Partial<Session>) => void
 }
 
+/**
+ * What the caller may tell the user about a Pause request. The store is still
+ * the source of truth for the page; this only distinguishes a retryable
+ * refusal (the analysis keeps running) from a stale response that was ignored.
+ */
+export interface PauseOutcome {
+  applied: boolean
+  reason: string | null
+}
+
 export function useSessionAnalysis(store: SessionAnalysisStore) {
   const startAnalysis = useCallback(async () => {
     if (!store.currentSession) throw new Error('No active session')
@@ -61,20 +71,62 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
     await apiFetch(`/session/${session.id}/run`, { method: 'POST' })
     if (chatOwnerKey(useAppStore.getState().currentSession?.id,
       useAppStore.getState().currentSession?.restoreBranchId) === ownerKey) {
-      store.updateSession({ status: 'running' })
+      store.updateSession({ status: 'running', pauseWarning: null })
     }
     return syncFailures
   }, [store.currentSession, store.updateSession])
 
-  const pauseAnalysis = useCallback(async () => {
+  const pauseAnalysis = useCallback(async (): Promise<PauseOutcome> => {
     if (!store.currentSession) throw new Error('No active session')
     const session = store.currentSession
     const ownerKey = chatOwnerKey(session.id, session.restoreBranchId)
-    await apiFetch(`/session/${session.id}/pause`, { method: 'POST' })
-    if (chatOwnerKey(useAppStore.getState().currentSession?.id,
-      useAppStore.getState().currentSession?.restoreBranchId) === ownerKey) {
-      store.updateSession({ status: 'paused' })
+    const requestStateVersion = useAppStore.getState().stateVersion
+    const response = await apiFetch<any>(`/session/${session.id}/pause`, { method: 'POST' })
+    // A delayed response must not project this session's pause outcome onto a
+    // session selected while the request was in flight, nor onto a newer
+    // state_version of the same session that has already moved on.
+    const activeSession = useAppStore.getState().currentSession
+    if (
+      !activeSession
+      || activeSession.id !== session.id
+      || chatOwnerKey(activeSession.id, activeSession.restoreBranchId) !== ownerKey
+    ) return { applied: false, reason: 'stale_session' }
+    const data = response?.data ?? {}
+    const currentVersion = useAppStore.getState().stateVersion
+    const responseVersion = typeof data.state_version === 'number' ? data.state_version : null
+    if ((responseVersion ?? requestStateVersion) < currentVersion) {
+      return { applied: false, reason: 'stale_session' }
     }
+    const reason = typeof data.reason === 'string' ? data.reason : null
+    if (response?.success === false || reason === 'pause_not_acquired') {
+      // The backend rolled its freeze and landing marker back: the analysis is
+      // still running, so the page must not say paused. The caller surfaces
+      // the retryable refusal to the user.
+      return { applied: false, reason: reason ?? 'pause_not_acquired' }
+    }
+    if (
+      reason !== null
+      && reason !== 'paused'
+      && reason !== 'paused_runtime_not_persisted'
+    ) return { applied: false, reason }
+
+    const runtimeNotPersisted = reason === 'paused_runtime_not_persisted'
+    const updates: Partial<Session> = {}
+    if (reason !== null || response?.success === true) updates.status = 'paused'
+    // An idempotent "already paused" reply carries no reason; leave the
+    // existing runtime warning alone instead of silently clearing it.
+    if (reason === 'paused') updates.pauseWarning = null
+    if (runtimeNotPersisted) {
+      updates.pauseWarning = 'runtime_not_persisted'
+      // Mirror the committed projection so the existing persistence banner
+      // keeps explaining the failed dump after a reload.
+      if (data.runtime_persistence && typeof data.runtime_persistence === 'object') {
+        updates.runtimePersistence = data.runtime_persistence
+      }
+    }
+    if (Object.keys(updates).length > 0) store.updateSession(updates)
+    if (responseVersion !== null) useAppStore.getState().setStateVersion(responseVersion)
+    return { applied: true, reason }
   }, [store.currentSession, store.updateSession])
 
   const continueRound = useCallback(async () => {
@@ -111,7 +163,7 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
       }
       return
     }
-    useAppStore.getState().updateSession({ status: 'running' })
+    useAppStore.getState().updateSession({ status: 'running', pauseWarning: null })
     if (response?.data?.needs_reconnect) {
       const { wsConnect } = useAppStore.getState()
       if (wsConnect) setTimeout(() => wsConnect(), 100)
@@ -129,7 +181,10 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
     })
     const activeSession = useAppStore.getState().currentSession
     if (chatOwnerKey(activeSession?.id, activeSession?.restoreBranchId) === ownerKey) {
-      store.updateSession({ status: action === 'immediate' ? 'paused' : 'generating_report' })
+      store.updateSession({
+        status: action === 'immediate' ? 'paused' : 'generating_report',
+        pauseWarning: null,
+      })
     }
   }, [store.currentSession, store.updateSession])
 
