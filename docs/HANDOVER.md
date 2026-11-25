@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.65.87 · **Last updated**: 2026-11-26
+**Version**: 0.65.88 · **Last updated**: 2026-11-26
 
 ## Architecture and source map
 
@@ -90,6 +90,20 @@ save and resuming re-arms it only after the save succeeds; gate waits consult
 the Pause transition before treating an expiry as authoritative.
 
 A Pause in progress blocks timer consumption until the Pause explicitly rolls back or a later Resume is durable. A lock timeout returns `pause_not_acquired` and execution continues. A durable Pause with an unavailable runtime checkpoint returns `paused_runtime_not_persisted` and leaves the session paused. A failed session-state write returns `session_state_save_failed` and rolls the transition back.
+
+Pause takes locks in this order when they are needed: receipt, batch tail, executor turn, session, lifecycle. No session lock is held while a workflow yields its tail or executor turn. The landing marker and request-time gate clock stay in workflow memory until the final session commit freezes the clocks, stops the budget and saves the paused state. A declined write restores the fields from just before that commit. Cancellation before submitting a write leaves no receipt. Once submitted, the caller observes the actual writer result. After a successful write, it updates the cache and sends any required wake before propagating cancellation.
+
+| Resume caller | Durable authorization | Result |
+| --- | --- | --- |
+| User explicitly resumes a paused analysis | Current session and, where applicable, suspended intent | Rearm the clocks and resume the named work. An unresolved question remains open. |
+| Client requests recovery of an accepted answer or supplement | Matching presentation, revision and receipt or request | Start its consumer once. An intervening user Pause takes priority and returns 409. |
+| Reconnect or headless startup | Saved restart intent or already runnable state | Hold a user-paused session. A technical PAUSED state authorizes only the target recorded in the intent. |
+
+For a pre-intent cold plan approval, explicit Resume first reuses an existing dispatch or budget question uniquely tied to the old dispatch id. A provable approval with no handoff receives a dispatch intent. Ambiguous evidence quarantines the old dispatch and reopens the plan for explicit confirmation under a new identity. A cold report has one generation id. A replacement owner can take over its running record when the original worker has gone. The published report metadata carries the cold decision ID, lineage and lifecycle generation. A reconnect can match those fields to the current report even if the process stopped after publishing its files and before recording completion in the session.
+
+Round Continue submits an empty, identity-bound answer to `/human-input`. Species Skip is an explicit species-dialog action. An explicit Resume routes a frozen species question to its saved planning or validation node, including on the last round. After validation has been settled, the matching tool checkpoint can reconstruct the result without asking the question again. Supplement admission retires its presentation and keeps the request id and lineage for the consumer. Server-side data references join pending inputs only when the round answer is applied. Generic attachments use the returned stored filename. A retry with `client_upload_id` reconciles the durable publishing record and checks endpoint, metadata and digest before replaying a receipt.
+
+A stale answer without a request id receives 409 once the next presentation is current. Clients that supply a stable request id can replay the original receipt for the same identity and content. Conflicting content requires a new user decision. On a newer session version, the UI drops older lifecycle responses.
 
 For live plan answers, cold plan edits and native round input, a successful receipt means the answer is recoverable from disk. The gate remains waiting with `answer_state=answer_received`. A cold receipt can return `resume_required=true` so the client can start its consumer. While the receipt is pending, prepare reuses it, timers cannot decide the gate and a different answer receives HTTP 409. Withdrawal must be persisted before a new revision is actionable. Application of the original answer, its decision record and any dispatch intent share the workflow's save. A synchronously approved cold plan commits those effects before reconnect. A lost-response retry with the same identity and content can replay the saved result.
 
