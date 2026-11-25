@@ -3059,6 +3059,15 @@ async def request_supplementary_analysis(
         if not workflow:
             raise HTTPException(status_code=400, detail="No active workflow for this session")
 
+        from backend.services.supplementary_authority import presentation_retired
+
+        if presentation_retired(gate_context(state, gate_for_target)):
+            # The display that was on screen already produced its one result:
+            # the supplementary request that retired it (§7.2.2).  A retry of
+            # the *same* click was replayed above; a different request must
+            # wait for the successor presentation.
+            raise HTTPException(409, "supplementary_in_progress")
+
         # The request is admitted against the display the user actually saw.
         presentation_error_code = gate_presentation_error(
             state,
@@ -3180,6 +3189,22 @@ async def request_supplementary_analysis(
             sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
             sandbox_state["supplementary_requests_v1"] = request_map
             state.sandbox_state = sandbox_state
+            # §7.2.2: admission and the retirement of the display the user was
+            # looking at are the same durable fact.  After this save the old
+            # revision refuses answers and timers; the request keeps the
+            # execution authority the gate will pick up when it wakes.
+            from backend.services.supplementary_authority import (
+                retire_for_supplement,
+            )
+
+            retire_for_supplement(
+                context,
+                request_id=request_id,
+                gate=gate_for_target,
+                instance_id=body.gate_instance_id,
+                presentation_revision=context.get("presentation_revision"),
+                lineage_id=current_lineage_id(state),
+            )
             saved = await async_save_session(session_id, state, force=True)
             if saved is not True:
                 raise RuntimeError("session save refused")
@@ -3619,8 +3644,14 @@ def _native_prepare_data(
     from one presentation while submitting the identity of another.
     """
     from backend.services.gate_presentation import presentation_material
+    from backend.services.supplementary_authority import (
+        merge_resume_projection, supplementary_resume_projection,
+    )
 
-    data = dict(state.public_gate_protocol(live=live))
+    data = merge_resume_projection(
+        dict(state.public_gate_protocol(live=live)),
+        supplementary_resume_projection(state, gate, live=bool(live)),
+    )
     data.update({
         "prepared": bool(prepared),
         "created": bool(created),
@@ -3731,6 +3762,45 @@ async def _prepare_gate_presentation_locked(
             data["presentation_ready"] = True
             return APIResponse(
                 success=True, message="Live gate presentation", data=data,
+            )
+
+        from backend.services.supplementary_authority import (
+            bind_legacy_retirement, retirement_of,
+            supplementary_resume_projection,
+        )
+
+        # §7.2.4 (decision E6): a display retired by a supplementary request is
+        # not re-presented.  The cold page is told the exact owner and starts it
+        # with one automatic Resume.  An old pre-retirement legacy request is
+        # bound here, in this one save, so it has the same durable evidence as
+        # a request admitted by this build.
+        projection = supplementary_resume_projection(state, gate)
+        if projection is not None:
+            bound = None
+            if retirement_of(gate_context(state, gate)) is None:
+                bound = bind_legacy_retirement(state, gate)
+                if bound is not None:
+                    await state.increment_version()
+                    if await async_save_session(
+                        session_id, state, force=True,
+                    ) is not True:
+                        raise HTTPException(
+                            503,
+                            "Could not persist the supplementary retirement",
+                        )
+                    await _update_session_cache(session_id, state)
+            data = _native_prepare_data(
+                state, gate,
+                live=False,
+                prepared=False,
+                created=bound is not None,
+                reason="supplementary_pending",
+            )
+            data["answer_state"] = "supplementary_pending"
+            return APIResponse(
+                success=True,
+                message="Supplementary analysis pending",
+                data=data,
             )
 
         if pending is not None:

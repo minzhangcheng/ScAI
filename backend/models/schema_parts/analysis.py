@@ -422,7 +422,31 @@ class DataFile(BaseModel):
     description: Optional[str] = None                     # User-provided description
     extracted_data: Optional[Dict[str, Any]] = None       # For biochemistry: extracted values
 
+    # Upload idempotency receipt (T4 §7.3).  A client that names its upload
+    # gets this id recorded with the file, so a retried request replays the
+    # original reference instead of publishing a second copy.  None marks a
+    # file stored by a caller that predates the contract.
+    client_upload_id: Optional[str] = None
+
     timestamp: datetime = Field(default_factory=datetime.now)
+
+
+class GenericUploadReceipt(BaseModel):
+    """Durable receipt for one published generic attachment.
+
+    Generic attachments (`/upload/file` and the chunked ``file`` type) are
+    stored but are never analysis inputs: they are not DataFile records and
+    never enter ``pending_uploaded_files``.  They still need an idempotency
+    receipt, so they keep one small row on the session.  ``filename`` is the
+    stored (server-sanitized) name -- the reference a client sends back.
+    """
+
+    client_upload_id: str
+    filename: str
+    file_path: str = ""
+    size: int = 0
+    sha256: str = ""
+    created_at: datetime = Field(default_factory=datetime.now)
 
 class BiochemistryIndicator(BaseModel):
     """Biochemistry measurement with source notes and group/sample association."""

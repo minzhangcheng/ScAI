@@ -299,6 +299,13 @@ def presentation_error(
     context = gate_context(state, gate)
     if not context or context.get("presentation_revision") is None:
         return "missing_presentation"
+    # §7.2.2: a display retired by an admitted supplementary request has exactly
+    # one result.  Its old identity refuses new answers and the browser timer;
+    # only the successor revision the finish tail publishes is answerable.
+    from backend.services.supplementary_authority import presentation_retired
+
+    if presentation_retired(context):
+        return "supplementary_in_progress"
     if not gate_instance_id or str(
         context.get("instance_id") or ""
     ) != str(gate_instance_id):

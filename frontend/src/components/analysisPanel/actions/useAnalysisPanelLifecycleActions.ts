@@ -151,14 +151,73 @@ interface LifecycleActionOptions {
   setShowStopDialog: (show: boolean) => void
 }
 
+// §7.3: one attachment reference is `{type, filename, id?}`.  A data upload
+// carries the DataFile id the answer applies; a generic attachment is
+// referenced by the name the server stored it under.
+interface UploadedAttachmentRef {
+  type: string
+  filename: string
+  id?: string
+}
+
+/**
+ * Upload cache for one dialog draft.
+ *
+ * The key is the *file's* fingerprint, never the feedback text: editing the
+ * message and pressing send again must reuse the attachment that already
+ * exists on the server instead of uploading it twice.  A fingerprint that
+ * leaves the draft loses its entry (and with it a stale reference).  A failed
+ * upload keeps its entry and therefore its client_upload_id, so retrying the
+ * same file replays the idempotent upload instead of creating a second one.
+ */
+interface AttachmentUpload {
+  clientUploadId: string
+  reference?: UploadedAttachmentRef
+}
+
+function attachmentFingerprint(entry: UploadedFileWithAgent): string {
+  // Name, size and lastModified identify the bytes; the rest identifies what
+  // those bytes mean (target agent, group, sample, declared type).
+  return JSON.stringify([
+    entry.file.name,
+    entry.file.size,
+    entry.file.lastModified,
+    entry.targetAgent,
+    entry.groupId ?? '',
+    entry.sampleNumber ?? '',
+    entry.dataType ?? '',
+  ])
+}
+
+function attachmentSection(targetAgent: string): 'pathology' | 'sequencing' | 'biochemistry' | null {
+  if (targetAgent === 'pathology') return 'pathology'
+  if (targetAgent === 'bioinformatics') return 'sequencing'
+  if (targetAgent === 'biochemistry') return 'biochemistry'
+  return null
+}
+
+function attachmentReference(
+  entry: UploadedFileWithAgent,
+  section: 'pathology' | 'sequencing' | 'biochemistry' | null,
+  response: any,
+): UploadedAttachmentRef {
+  const type = entry.file.type.startsWith('image/') ? 'image' : 'file'
+  const filename = String(response?.data?.filename ?? entry.file.name)
+  if (!section) return { type, filename }
+  // An analysis input is referenced by the DataFile id the answer applies.
+  const id = response?.data?.file_id
+  return id == null ? { type, filename } : { type, filename, id: String(id) }
+}
+
 function roundAnswerDigest(
   message: string,
   files: UploadedFileWithAgent[],
   clearQueue: boolean,
 ): string {
-  // Identity of the *draft* the user wrote, not of the upload result: a retry
-  // after a lost response reuses the same client_request_id even though the
-  // attachment was uploaded again and received a new id.
+  // Identity of the *answer* the user wrote, not of the upload result: a retry
+  // after a lost response reuses the same client_request_id, and the
+  // attachments keep their own stable ids (see attachmentFingerprint), so
+  // editing only the text still replays the answer instead of applying twice.
   return JSON.stringify([
     message,
     files.map(entry => [
@@ -178,6 +237,12 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
   // One client_request_id per distinct answer draft. A retry after a lost
   // response reuses it; a new presentation (or an edited draft) gets a new id.
   const roundSubmissionRef = useRef<{ digest: string; id: string } | null>(null)
+  // Attachments keep their own identity: fingerprint -> stable upload id and,
+  // once published, the reference the answer should carry.
+  const attachmentUploadsRef = useRef({ scope: '', files: new Map<string, AttachmentUpload>() })
+  // The skip click has its own stable id: an empty answer is still one answer,
+  // and a retry of the same click must replay rather than record a second one.
+  const skipSubmissionRef = useRef<{ key: string; id: string } | null>(null)
   const activeOwner = () => {
     const session = useAppStore.getState().currentSession
     return chatOwnerKey(session?.id, session?.restoreBranchId)
@@ -251,41 +316,67 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       )
       return
     }
-    const uploadedData: Array<{ type: string; filename: string; id?: string }> = []
+    // Only the attachments still in this draft own a reference. Dropping a
+    // file from the draft drops its cached upload, so its reference can never
+    // ride along on a later answer.
+    const uploadScope = JSON.stringify([ownerKey, protocolNow?.instanceId, protocolNow?.presentationRevision])
+    if (attachmentUploadsRef.current.scope !== uploadScope) {
+      attachmentUploadsRef.current = { scope: uploadScope, files: new Map() }
+    }
+    const draftUploads = attachmentUploadsRef.current.files
+    const liveFingerprints = new Set(files.map(attachmentFingerprint))
+    for (const fingerprint of Array.from(draftUploads.keys())) {
+      if (!liveFingerprints.has(fingerprint)) {
+        draftUploads.delete(fingerprint)
+      }
+    }
+
+    const uploadedData: UploadedAttachmentRef[] = []
     const rejected: Array<{ name: string; reason: string }> = []
-    for (const { file, targetAgent, groupId, sampleNumber, dataType } of files) {
+    for (const entry of files) {
       if (activeOwner() !== ownerKey) return
+      const fingerprint = attachmentFingerprint(entry)
+      let upload = draftUploads.get(fingerprint)
+      if (!upload) {
+        upload = { clientUploadId: generateId() }
+        draftUploads.set(fingerprint, upload)
+      }
+      if (upload.reference) {
+        // Already on the server: editing the text must not re-upload it.
+        uploadedData.push(upload.reference)
+        continue
+      }
       try {
         const formData = new FormData()
-        formData.append('file', file)
+        formData.append('file', entry.file)
+        // Stable across retries of this exact file: the server replays the
+        // original reference instead of publishing a second copy.
+        formData.append('client_upload_id', upload.clientUploadId)
+        const section = attachmentSection(entry.targetAgent)
         let endpoint: string
-        const section = targetAgent === 'pathology' ? 'pathology'
-          : targetAgent === 'bioinformatics' ? 'sequencing'
-          : targetAgent === 'biochemistry' ? 'biochemistry'
-          : null
         if (section) {
           formData.append('section', section)
-          formData.append('data_type', dataType || (section === 'biochemistry'
-            ? (file.type.startsWith('image/') ? 'image' : 'file')
+          formData.append('data_type', entry.dataType || (section === 'biochemistry'
+            ? (entry.file.type.startsWith('image/') ? 'image' : 'file')
             : 'user_upload'))
-          if (groupId) formData.append('group_id', groupId)
-          if (sampleNumber != null) formData.append('sample_number', String(sampleNumber))
+          if (entry.groupId) formData.append('group_id', entry.groupId)
+          if (entry.sampleNumber != null) {
+            formData.append('sample_number', String(entry.sampleNumber))
+          }
           endpoint = `/session/${session.id}/upload/data`
         } else {
           endpoint = `/session/${session.id}/upload/file`
         }
         const response = await apiFetch<any>(endpoint, { method: 'POST', body: formData })
-        if (response) {
-          uploadedData.push({
-            type: file.type.startsWith('image/') ? 'image' : 'file',
-            filename: file.name,
-            id: response.data?.file_id || response.data?.image_id,
-          })
-        }
+        upload.reference = attachmentReference(entry, section, response)
+        uploadedData.push(upload.reference)
       } catch (error) {
-        console.error(`Failed to upload ${file.name}:`, error)
+        console.error(`Failed to upload ${entry.file.name}:`, error)
+        // Keep the entry (and its client_upload_id); drop only the reference
+        // so a retry uploads just this file, under the same id.
+        delete upload.reference
         rejected.push({
-          name: file.name,
+          name: entry.file.name,
           reason: error instanceof Error ? error.message : String(error),
         })
       }
@@ -342,6 +433,9 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       if (activeOwner() !== ownerKey) return
       options.setShowFeedbackDialog(false)
       roundSubmissionRef.current = null
+      // The draft was consumed: a later draft that re-adds the same file is a
+      // new attachment, not a replay of this one.
+      draftUploads.clear()
       const responseData = response?.data
       const escalationAnswer = typeof responseData?.escalation_id === 'string'
       const receipt = answerReceiptFromResponse(
@@ -459,7 +553,87 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
         }
         return
       }
-      await options.continueRound()
+      // §7.1.1: a legacy round "skip / continue" is an answer like any other.
+      // It goes to /human-input with empty text and the identity of the
+      // presentation the dialog rendered, never to /resume (which never
+      // answers a gate). Only a cold session then needs one automatic Resume,
+      // and that is the receipt's `resume_required`, handled by the page's
+      // resume hook.
+      const protocolNow = useAppStore.getState().currentSession?.gateProtocol
+      const identity = presentationIdentityFromProtocol(protocolNow)
+        ?? gatePresentationIdentity(session, 'round_acceptance')
+      const clickKey = JSON.stringify([
+        identity?.gate ?? 'round_acceptance',
+        identity?.instanceId ?? null,
+        identity?.presentationRevision ?? null,
+        Boolean(hardWaitConfirmed),
+      ])
+      if (!skipSubmissionRef.current || skipSubmissionRef.current.key !== clickKey) {
+        skipSubmissionRef.current = { key: clickKey, id: generateId() }
+      }
+      const skipClientRequestId = skipSubmissionRef.current
+        ? skipSubmissionRef.current.id
+        : generateId()
+      const response = await apiFetch<any>(`/session/${session.id}/human-input`, {
+        method: 'POST',
+        body: JSON.stringify({
+          message: '',
+          uploaded_files: [],
+          target_agent: 'pi',
+          origin: 'user',
+          ...(identity?.instanceId
+            ? { gate_instance_id: identity.instanceId } : {}),
+          ...(identity?.presentationRevision != null
+            ? { presentation_revision: identity.presentationRevision } : {}),
+          ...(identity?.planId ? { plan_id: identity.planId } : {}),
+          client_request_id: skipClientRequestId,
+          ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
+        }),
+      })
+      skipSubmissionRef.current = null
+      if (activeOwner() !== ownerKey) return
+      const responseData = response?.data
+      const receipt = answerReceiptFromResponse(
+        responseData && typeof responseData === 'object' ? responseData : null,
+        identity,
+        session,
+      )
+      if (receipt) {
+        // The answer is durable but has no consumer yet: project it so the
+        // page's resume hook starts the consumer exactly once for this
+        // identity. A live gate consumes it itself and needs no resume.
+        const latest = useAppStore.getState().currentSession
+        if (chatOwnerKey(latest?.id, latest?.restoreBranchId) === ownerKey) {
+          const protocol = latest?.gateProtocol
+          useAppStore.getState().updateSession({
+            gateProtocol: {
+              ...(protocol ?? {
+                gate: receipt.gate,
+                instanceId: null,
+                mode: null,
+                ready: false,
+                questionRevision: null,
+              }),
+              gate: receipt.gate ?? protocol?.gate ?? null,
+              instanceId: receipt.instanceId ?? protocol?.instanceId ?? null,
+              presentationRevision:
+                receipt.presentationRevision
+                ?? protocol?.presentationRevision
+                ?? null,
+              planId: receipt.planId ?? protocol?.planId ?? null,
+              answerState: 'answer_received',
+              resumeRequired: receipt.resumeRequired,
+              clientRequestId: receipt.clientRequestId,
+              lineageId: receipt.lineageId ?? protocol?.lineageId ?? null,
+              stateVersion: receipt.stateVersion ?? protocol?.stateVersion ?? null,
+            },
+          })
+        }
+      } else if (!responseData?.continuation_started) {
+        // A cold session without a receipt (the identity-less compatibility
+        // branch) is the only case that still needs a Resume to start work.
+        await options.resumeAnalysis()
+      }
       if (activeOwner() === ownerKey && !options.wsConnected) {
         setTimeout(() => {
           if (activeOwner() === ownerKey) options.wsConnect?.()
@@ -467,6 +641,13 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       }
     } catch (error) {
       console.error('Failed to continue round:', error)
+      const code = (error as { code?: string } | null)?.code
+      if (isStalePresentationError(error) || code === 'supplementary_in_progress') {
+        // The next click answers a different display: give it a fresh id and
+        // refresh the retired one from the server.
+        skipSubmissionRef.current = null
+        await refreshGatePresentation(session.id)
+      }
       if (activeOwner() === ownerKey) {
         options.setShowFeedbackDialog(true)
         await reportGateAnswerError(

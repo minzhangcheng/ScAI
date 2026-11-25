@@ -571,6 +571,23 @@ def _active_native_gate(state):
     return gate, context
 
 
+def _resume_gate_protocol(state, *, live) -> dict:
+    """The gate protocol plus the supplementary owner a page must resume.
+
+    §7.2.4: a retired supplementary request is a resume target of its own; the
+    Resume response has to carry the same projection a page load does, or the
+    caller cannot tell "answer the gate" from "start this request".
+    """
+    from backend.services.supplementary_authority import (
+        merge_resume_projection, supplementary_resume_projection,
+    )
+
+    return merge_resume_projection(
+        state.public_gate_protocol(live=live),
+        supplementary_resume_projection(state, live=bool(live)),
+    )
+
+
 def _resume_body_names_target(body) -> bool:
     """Whether this is an automatic Resume (it observed a specific owner).
 
@@ -1651,23 +1668,40 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         if pending is not None and not answer_scope_matches(pending, state, gate, context):
             raise HTTPException(409, "The saved answer belongs to a different presentation")
         supplementary_request_id = _resume_supplementary_request_id(body)
+        if supplementary_request_id and gate:
+            from backend.services.supplementary_authority import (
+                supplementary_execution_authority,
+            )
+
+            verdict = supplementary_execution_authority(
+                state, gate, context, supplementary_request_id,
+            )
+            if not verdict.accepted:
+                # §3.7: only when *every* evidence path fails is the request
+                # refused; the exact retirement, intent and round-2 match are
+                # all consulted by the shared function.
+                raise HTTPException(409, verdict.reason or "supplementary_not_authorized")
         semantic_wait = (
             state.restore_resume_kind == "semantic_gate"
             and state.restore_resume_gate in SEMANTIC_WAIT_GATES
         )
         has_presentation = context.get("presentation_revision") is not None
         if workflow and not (has_presentation or semantic_wait or pending):
-            # Older live workflows that predate presentation identities still
-            # use Resume as their continuation signal.
-            annotation = state.status == TaskStatus.WAITING_ANNOTATION
-            state.status = TaskStatus.RUNNING
-            await bindings._update_session_cache(session_id, state)
-            await bindings.async_save_session(session_id, state)
-            if annotation:
-                workflow.signal_annotation_confirmed()
-            else:
-                workflow.signal_continue()
-            return APIResponse(success=True, message="Continuing analysis")
+            # §7.1.2: the old "no presentation identity, so Resume continues
+            # the live workflow" branch is gone.  Resume never answers a gate:
+            # without a durable receipt there is no owner to wake, and a bare
+            # signal would be discarded by the published-presentation rule
+            # anyway.  Report the decision the user must submit instead.
+            return APIResponse(
+                success=True,
+                message="Waiting for the gate decision",
+                data={
+                    "needs_reconnect": False,
+                    "needs_decision": True,
+                    "status": state.status.value,
+                    "gate_protocol": _resume_gate_protocol(state, live=True),
+                },
+            )
 
         if not workflow:
             if pending is None and not supplementary_request_id:
@@ -1698,7 +1732,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                         "needs_reconnect": False,
                         "needs_decision": True,
                         "status": state.status.value,
-                        "gate_protocol": state.public_gate_protocol(),
+                        "gate_protocol": _resume_gate_protocol(state, live=False),
                     },
                 )
             if (
@@ -1805,7 +1839,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 "needs_reconnect": False,
                 "needs_decision": True,
                 "status": state.status.value,
-                "gate_protocol": state.public_gate_protocol(),
+                "gate_protocol": _resume_gate_protocol(state, live=False),
             },
         )
     elif state.status == TaskStatus.PAUSED:

@@ -113,10 +113,11 @@ describe('manual-input attachment uploads', () => {
   it('closes immediately for skip and restores the dialog if continuation fails', async () => {
     const lifecycle = options({
       language: 'zh',
-      continueRound: vi.fn().mockRejectedValue(new Error('continue rejected')),
+
     })
     const { result } = renderHook(() => useAnalysisPanelLifecycleActions(lifecycle))
 
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ detail: 'continue rejected' }, 503)))
     await act(async () => {
       await result.current.handleDialogSkip()
     })
