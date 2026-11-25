@@ -2411,6 +2411,159 @@ async def _consume_pending_round_answer(
     return True
 
 
+#: Actions returned by :func:`_decide_round_wake`.  The caller performs them
+#: after the receipt lock is released: waiting, running a supplementary
+#: analysis, or leaving the wait with the recorded outcome.
+ROUND_WAKE_RECORDED = "recorded"
+ROUND_WAKE_WAIT = "wait"
+ROUND_WAKE_REWAIT = "re-wait"
+ROUND_WAKE_APPLIED = "applied"
+ROUND_WAKE_DECIDED = "decided"
+ROUND_WAKE_SUPPLEMENTARY = "supplementary"
+
+
+def _round_wait_identity(analysis_state) -> tuple:
+    """The presentation identity a round wait is timed against (plan §4.3)."""
+    context = gate_context(analysis_state, "round_acceptance")
+    return (
+        str(context.get("instance_id") or ""),
+        context.get("presentation_revision"),
+    )
+
+
+def _supplementary_wake_target(workflow, decision_gate) -> Optional[str]:
+    """The supplementary request this signal is allowed to start, if any.
+
+    Step 3/6 of plan §4.3 keeps the existing supplementary queue handling at
+    T1; the arbitration only reports that the queue head belongs to this gate.
+    """
+    queue = getattr(workflow, "_supplementary_queue", None)
+    if not queue:
+        return None
+    target = "round" if decision_gate == GATE_ROUND_WAIT else "direction"
+    try:
+        request_id, queued_target = queue[0]
+    except (IndexError, TypeError, ValueError):
+        return None
+    return str(request_id) if queued_target == target else None
+
+
+async def _decide_round_wake(
+    workflow, state, analysis_state, *, waited, outcome: str,
+) -> str:
+    """Arbitrate one wake of the legacy round gate (plan §4.3, T1).
+
+    Implements steps 1, 2, 4, 5, 7 and 8 of §4.3; steps 3/6 keep the existing
+    supplementary queue handling (the caller runs it after the lock).  The
+    decision and the durable step it authorizes (applying the receipt, or the
+    timer/zero-wait continue) happen under the per-session receipt lock, the
+    same lock receipt acceptance, withdrawal and expiry hold.  Everything the
+    caller does afterwards (waiting, running a supplement, routing) happens
+    outside the lock.
+
+    ``waited`` is the ``(instance_id, presentation_revision)`` captured before
+    the caller blocked, so a presentation republished mid-wait is never
+    decided by the retired wait.
+    """
+    from backend.services.gate_receipts import (
+        ANSWER_APPLIED,
+        ANSWER_WITHDRAWN,
+        answer_projection,
+        answer_scope_matches,
+        pending_answer,
+    )
+    from backend.services.gate_decisions import gate_presentation_remaining
+    from backend.state import get_receipt_lock
+    from backend.workflow.gate_protocol import (
+        pause_in_progress,
+        pending_answer_may_apply,
+    )
+
+    lock_id = str(
+        getattr(workflow, "session_id", "")
+        or getattr(analysis_state, "id", "")
+        or ""
+    )
+    async with get_receipt_lock(lock_id):
+        context = gate_context(analysis_state, "round_acceptance")
+        # 1. Stop / terminal outcome already recorded by its own owner.  A
+        #    resolved display was also answered by its own owner (its answer
+        #    or its supplement); this wake must not decide it a second time.
+        if (
+            context.get("stop_recorded")
+            or context.get("terminal_recorded")
+            or context.get("presentation_resolved")
+        ):
+            return ROUND_WAKE_RECORDED
+        # A settled receipt for this exact display (applied or withdrawn) is
+        # its owner's answer; the display has one result already.
+        projection = answer_projection(analysis_state, "round_acceptance")
+        if projection.get("answer_state") in (
+            ANSWER_APPLIED, ANSWER_WITHDRAWN,
+        ):
+            return ROUND_WAKE_RECORDED
+        answer = pending_answer(analysis_state, "round_acceptance")
+        # 2. Pause: only this consumer's own resume grant, or a valid intent
+        #    naming this instance, authorizes it to continue.
+        if pause_in_progress(workflow, analysis_state) and not (
+            answer_scope_matches(answer, analysis_state, "round_acceptance", context)
+            and pending_answer_may_apply(workflow, analysis_state, answer)
+        ):
+            return ROUND_WAKE_WAIT
+        # 4. The presentation this wake was timed against has been retired.
+        #    (A zero-wait gate has no clock to retire, so it decides now.)
+        if waited is not None:
+            current = (
+                str(context.get("instance_id") or ""),
+                context.get("presentation_revision"),
+            )
+            if current != waited:
+                return ROUND_WAKE_REWAIT
+        # 5. A durable receipt bound to this presentation outranks both the
+        #    timer and a bare signal.  A receipt owned by a Pause stays pending.
+        if answer is not None and answer_scope_matches(
+            answer, analysis_state, "round_acceptance", context,
+        ):
+            if not pending_answer_may_apply(workflow, analysis_state, answer):
+                return ROUND_WAKE_WAIT
+            if await _consume_pending_round_answer(
+                workflow, state, analysis_state,
+                context=context, decision_gate=GATE_ROUND_WAIT, _locked=True,
+            ):
+                return ROUND_WAKE_APPLIED
+            return ROUND_WAKE_REWAIT
+        # 3/6. Supplementary requests keep their existing queue handling.
+        if outcome == "signaled" and _supplementary_wake_target(
+            workflow, GATE_ROUND_WAIT,
+        ):
+            return ROUND_WAKE_SUPPLEMENTARY
+        # 7. The timer (or zero-wait) decides only the instance it was timed
+        #    against, and only once its clock is truly due.
+        if outcome in ("timeout", "no_wait"):
+            if outcome == "timeout":
+                if context.get("presentation_revision") is None:
+                    return ROUND_WAKE_REWAIT
+                remaining = gate_presentation_remaining(
+                    analysis_state, "round_acceptance",
+                )
+                if remaining is None or remaining > 0:
+                    return ROUND_WAKE_REWAIT
+            await _commit_legacy_continue(
+                workflow, state, GATE_ROUND_WAIT,
+                actor="timer", resolved=False,
+            )
+            return ROUND_WAKE_DECIDED
+        # 8. A signal without a receipt only wakes a published presentation.
+        #    Only the identity-less legacy path may record a user continue.
+        if context.get("presentation_revision") is not None:
+            return ROUND_WAKE_REWAIT
+        await _commit_legacy_continue(
+            workflow, state, GATE_ROUND_WAIT,
+            actor="user", resolved=False,
+        )
+        return ROUND_WAKE_DECIDED
+
+
 async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     """Block between rounds, waiting for user input or continue signal from frontend.
 
@@ -2684,28 +2837,52 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     elif wait_seconds == 0:
         # No-wait mode: proceed immediately (with let-PI-decide for direction gate)
         logger.info(f"[{self.session_id}] No-wait mode, proceeding immediately (round {analysis_state.current_round})")
-        from backend.state import get_receipt_lock
+        if gate_kind == "round_acceptance":
+            # The zero-wait continue is a decision like any other: it goes
+            # through the same arbitration so a landing Pause, a durable
+            # receipt or an already-recorded stop cannot be overtaken.
+            from backend.workflow.gate_protocol import wait_until_resumed
 
-        receipt_lock_id = str(
-            getattr(self, "session_id", "")
-            or getattr(analysis_state, "id", "")
-            or ""
-        )
-        async with get_receipt_lock(receipt_lock_id):
-            # A receipt may have been committed between the check above and
-            # this lock; the receipt, not the zero-wait timer, owns it.
-            if gate_kind == "round_acceptance" and await _consume_pending_round_answer(
-                self, state, analysis_state,
-                context=gate_context(analysis_state, gate_kind),
-                decision_gate=decision_gate, _locked=True,
-            ):
-                receipt_applied = True
-                active_resolved = True
-            else:
-                await _commit_legacy_continue(
-                    self, state, decision_gate, actor="timer",
-                    resolved=active_resolved,
+            while True:
+                decision = await _decide_round_wake(
+                    self, state, analysis_state,
+                    waited=_round_wait_identity(analysis_state),
+                    outcome="no_wait",
                 )
+                if decision == ROUND_WAKE_WAIT:
+                    await wait_until_resumed(self, analysis_state)
+                    continue
+                if decision == ROUND_WAKE_APPLIED:
+                    receipt_applied = True
+                    active_resolved = True
+                elif decision == ROUND_WAKE_REWAIT:
+                    continue
+                elif decision == ROUND_WAKE_RECORDED:
+                    active_resolved = True
+                break
+        else:
+            from backend.state import get_receipt_lock
+
+            receipt_lock_id = str(
+                getattr(self, "session_id", "")
+                or getattr(analysis_state, "id", "")
+                or ""
+            )
+            async with get_receipt_lock(receipt_lock_id):
+                # A receipt may have been committed between the check above
+                # and this lock; the receipt, not the zero-wait timer, owns it.
+                if await _consume_pending_round_answer(
+                    self, state, analysis_state,
+                    context=gate_context(analysis_state, gate_kind),
+                    decision_gate=decision_gate, _locked=True,
+                ):
+                    receipt_applied = True
+                    active_resolved = True
+                else:
+                    await _commit_legacy_continue(
+                        self, state, decision_gate, actor="timer",
+                        resolved=active_resolved,
+                    )
     else:
         # Publish the identity before the status sync so any answer that
         # arrives while the dialog is painting joins this presentation. If the
@@ -2741,6 +2918,9 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             ):
                 active_resolved = True
                 break
+            # Record the presentation this wait is about to be timed against;
+            # a republish retires it (plan §4.3 step 4).
+            waited = _round_wait_identity(analysis_state)
             from backend.services.run_budget import (
                 park as budget_park, resume as budget_resume,
             )
@@ -2765,57 +2945,76 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             if outcome == "paused":
                 await self._pause_event.wait()
                 continue
-            if outcome == "timeout":
-                # A withdrawal (or any republish) retires the clock this wait
-                # was timed against; wait again on the new presentation instead
-                # of consuming the retired one.
-                current_context = gate_context(analysis_state, gate_kind)
-                if (
-                    str(current_context.get("instance_id") or "")
-                    != str(context.get("instance_id") or "")
-                    or current_context.get("presentation_revision")
-                    != context.get("presentation_revision")
-                ):
-                    context = current_context
-                    active_context = current_context
-                    continue
-            signaled = outcome == "signaled"
-            if not signaled:
-                # The receipt, not the expired clock, owns a presentation the
-                # user already answered.  The shared receipt lock makes the
-                # accept-vs-expire decision atomic: whichever commits first
-                # wins, and the loser re-reads the committed state.
-                from backend.state import get_receipt_lock
-
-                receipt_lock_id = str(
-                    getattr(self, "session_id", "")
-                    or getattr(analysis_state, "id", "")
-                    or ""
+            if gate_kind == "round_acceptance":
+                # Every wake of the legacy round gate -- timer, signal or the
+                # zero-wait path above -- is arbitrated under the receipt lock
+                # (plan §4.3).  Waiting, supplements and routing happen after.
+                decision = await _decide_round_wake(
+                    self, state, analysis_state, waited=waited,
+                    outcome=(
+                        "signaled" if outcome == "signaled" else "timeout"
+                    ),
                 )
-                async with get_receipt_lock(receipt_lock_id):
-                    if gate_kind == "round_acceptance" and await _consume_pending_round_answer(
-                        self, state, analysis_state,
-                        context=context, decision_gate=decision_gate,
-                        _locked=True,
-                    ):
-                        active_resolved = True
-                        break
-                    await _commit_legacy_continue(
-                        self, state, decision_gate, actor="timer",
-                        resolved=active_resolved,
+                if decision == ROUND_WAKE_WAIT:
+                    from backend.workflow.gate_protocol import (
+                        wait_until_resumed,
                     )
-                break
-            _consume_signal_then_clear(self._continue_event)
-            active_resolved = _boundary_resolved(analysis_state, state)
 
-            # A live /human-input signal only announces that a durable receipt
-            # exists; applying it is the gate's job, never a bare continue.
-            if gate_kind == "round_acceptance" and await _consume_pending_round_answer(
-                self, state, analysis_state,
-                context=context, decision_gate=decision_gate,
-            ):
-                active_resolved = True
-                break
+                    await wait_until_resumed(self, analysis_state)
+                    continue
+                if decision == ROUND_WAKE_REWAIT:
+                    # A bare signal, or a clock retired by a republish,
+                    # decides nothing; clear the signal so the next wait can
+                    # observe a new one.
+                    if outcome == "signaled":
+                        _consume_signal_then_clear(self._continue_event)
+                    continue
+                if decision != ROUND_WAKE_SUPPLEMENTARY:
+                    if decision in (ROUND_WAKE_APPLIED, ROUND_WAKE_RECORDED):
+                        active_resolved = True
+                    break
+                # Steps 3/6: the existing supplementary queue handling below
+                # owns this wake; the signal was only its wake-up.
+                _consume_signal_then_clear(self._continue_event)
+                active_resolved = _boundary_resolved(analysis_state, state)
+            else:
+                # Direction gates keep their existing semantics: their route
+                # writes the choice before it signals.
+                if outcome == "timeout":
+                    # A withdrawal (or any republish) retires the clock this
+                    # wait was timed against; wait again on the new
+                    # presentation instead of consuming the retired one.
+                    current_context = gate_context(analysis_state, gate_kind)
+                    if (
+                        str(current_context.get("instance_id") or "")
+                        != str(context.get("instance_id") or "")
+                        or current_context.get("presentation_revision")
+                        != context.get("presentation_revision")
+                    ):
+                        context = current_context
+                        active_context = current_context
+                        continue
+                signaled = outcome == "signaled"
+                if not signaled:
+                    # The receipt, not the expired clock, owns a presentation
+                    # the user already answered.  The shared receipt lock
+                    # makes the accept-vs-expire decision atomic: whichever
+                    # commits first wins, and the loser re-reads the state.
+                    from backend.state import get_receipt_lock
+
+                    receipt_lock_id = str(
+                        getattr(self, "session_id", "")
+                        or getattr(analysis_state, "id", "")
+                        or ""
+                    )
+                    async with get_receipt_lock(receipt_lock_id):
+                        await _commit_legacy_continue(
+                            self, state, decision_gate, actor="timer",
+                            resolved=active_resolved,
+                        )
+                    break
+                _consume_signal_then_clear(self._continue_event)
+                active_resolved = _boundary_resolved(analysis_state, state)
 
             if self._supplementary_queue and self._supplementary_queue[0][1] == "direction":
                 req, _target = self._supplementary_queue.popleft()

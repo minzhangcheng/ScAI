@@ -1185,6 +1185,11 @@ async def _answer_batch_review_locked(
         )
     if getattr(state.round_loop, "user_summary_requested", False):
         raise HTTPException(409, "the user stopped this session")
+    if row.status != "open":
+        # A timer (or a competing answer) already resolved this exact row.
+        # Re-read under the receipt lock must never turn a timed-out question
+        # into a user answer, or vice versa.
+        raise HTTPException(409, "the batch-review question is no longer open")
     if state.status != TaskStatus.WAITING_INPUT:
         raise HTTPException(409, "session is not waiting at the batch review")
     pending = getattr(state.round_loop, "pending_execution_review", None)
@@ -2089,6 +2094,14 @@ async def _send_human_input_locked(
                 )
             if lookup.action == RECEIPT_CONFLICT:
                 raise HTTPException(409, lookup.code)
+
+        if getattr(body, "gate_instance_id", None) is not None and (
+            state.status != TaskStatus.WAITING_INPUT
+            or round_context.get("terminal_recorded")
+            or round_context.get("presentation_resolved")
+            or round_context.get("stop_recorded")
+        ):
+            raise HTTPException(409, "gate_presentation_resolved")
 
         _ensure_writable(state)
 

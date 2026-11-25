@@ -166,27 +166,41 @@ async def run_bioinformatics_analysis(self, state):
         await collect_bioinformatics_results(self, ctx, result)
         return await finalize_bioinformatics_analysis(self, ctx, result)
 
-    async with tail_lock:
-        # pause() may have won the tail-lock race after the autonomous loop.
-        # In that case remain parked until Resume rather than starting review.
-        await self._pause_event.wait()
-        self.bioinformatics_agent._pause_gate_deferred = True
-        try:
-            if result.get("status") == "mid_batch_park":
-                from .mid_batch import persist_mid_batch_park
+    from ...workflow.tail_lock import (
+        acquire_tail_respecting_pause, tail_lock_owner,
+    )
 
-                await persist_mid_batch_park(self, analysis_state, result, ctx)
-                return {
-                    **state,
-                    "analysis_state": analysis_state,
-                    "bioinformatics_result": result,
-                    "mid_batch_park": True,
-                    "should_continue": True,
-                }
-            await collect_bioinformatics_results(self, ctx, result)
-            return await finalize_bioinformatics_analysis(self, ctx, result)
-        finally:
+    owner = tail_lock_owner(self)
+    try:
+        # First acquisition follows the same rule as every reacquisition: if
+        # the Pause owns the gate once the lock is ours, release it *outside*
+        # the pause wait and retry after Resume.  Waiting while holding the
+        # tail lock would deadlock the Pause that needs that same lock.
+        await acquire_tail_respecting_pause(self, analysis_state, owner=owner)
+        if self.bioinformatics_agent is not None:
+            self.bioinformatics_agent._pause_gate_deferred = True
+        if result.get("status") == "mid_batch_park":
+            from .mid_batch import persist_mid_batch_park
+
+            await persist_mid_batch_park(self, analysis_state, result, ctx)
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "bioinformatics_result": result,
+                "mid_batch_park": True,
+                "should_continue": True,
+            }
+        await collect_bioinformatics_results(self, ctx, result)
+        return await finalize_bioinformatics_analysis(self, ctx, result)
+    finally:
+        if self.bioinformatics_agent is not None:
             self.bioinformatics_agent._pause_gate_deferred = False
+        if owner.held:
+            owner.release()
+        # The node no longer owns the tail lock; do not leave a stale owner
+        # claiming otherwise for the next node entry or Pause.
+        if getattr(self, "_tail_lock_owner", None) is owner and not owner.held:
+            self._tail_lock_owner = None
 
 
 async def _prepare_text_bioinformatics_instruction(

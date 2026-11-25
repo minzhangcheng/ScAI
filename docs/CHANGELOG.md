@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.69` — Commits Pause and arbitrates live gate timers with their
+  owners.
+
 - `0.65.68` — Adds regression coverage for Pause blocked after the batch
   question is written.
 

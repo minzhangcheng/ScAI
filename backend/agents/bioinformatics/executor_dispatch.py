@@ -45,8 +45,9 @@ class TurnLockOwner:
         self._lock.release()
 
     @asynccontextmanager
-    async def released(self):
+    async def released(self, *, reacquire=None):
         """Temporarily yield the lock, then take it back only if still ours."""
+        acquire = reacquire or self.acquire
         was_held = self._held
         self.release()
         try:
@@ -57,11 +58,11 @@ class TurnLockOwner:
             raise
         except BaseException:
             if was_held and not self._held:
-                await self.acquire()
+                await acquire()
             raise
         else:
             if was_held and not self._held:
-                await self.acquire()
+                await acquire()
 
 
 def tool_call_descriptor(tool_call: Any, index: int) -> dict:

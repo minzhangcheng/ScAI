@@ -862,6 +862,7 @@ def clear_pause_markers(
         state.pre_pause_status = None
     if workflow is not None:
         workflow._pause_landing = False
+        workflow._pause_landing_capture = None
 
 
 async def wait_until_resumed(workflow, state: AnalysisState) -> None:

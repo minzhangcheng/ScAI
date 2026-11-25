@@ -274,10 +274,10 @@ def _landing_workflow(state: AnalysisState) -> SingleCellAnalysisWorkflow:
     workflow.landing_calls = 0
     real_begin = getattr(SingleCellAnalysisWorkflow, "begin_pause_landing", None)
 
-    def begin_pause_landing():
+    def begin_pause_landing(capture=None):
         workflow.landing_calls += 1
         if real_begin is not None:
-            real_begin(workflow)
+            real_begin(workflow, capture)
 
     workflow.begin_pause_landing = begin_pause_landing
     return workflow

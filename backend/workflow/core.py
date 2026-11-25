@@ -171,9 +171,9 @@ class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, Cal
         core_interventions.bind_facade(sys.modules[__name__])
         return core_interventions.signal_resume(self)
 
-    def begin_pause_landing(self):
+    def begin_pause_landing(self, capture=None):
         core_interventions.bind_facade(sys.modules[__name__])
-        return core_interventions.begin_pause_landing(self)
+        return core_interventions.begin_pause_landing(self, capture)
 
     def get_snapshot_workflow_state(self) -> dict[str, Any]:
         core_interventions.bind_facade(sys.modules[__name__])
@@ -281,6 +281,10 @@ class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, Cal
     async def resume(self, thread_id: str, analysis_state: Optional[AnalysisState]=None) -> AnalysisState:
         core_execution.bind_facade(sys.modules[__name__])
         return await core_execution.resume(self, thread_id, analysis_state)
+
+    async def pause_runtime(self, thread_id: str, analysis_state=None, *, deadline=None):
+        core_execution.bind_facade(sys.modules[__name__])
+        return await core_execution.pause_runtime(self, thread_id, analysis_state, deadline=deadline)
 
     async def pause(self, thread_id: str, analysis_state: Optional[AnalysisState]=None) -> Dict[str, Any]:
         core_execution.bind_facade(sys.modules[__name__])
