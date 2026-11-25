@@ -19,12 +19,15 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
     captured_row = run_budget_row(analysis_state)
     row = captured_row
 
-    async def _publish_ready_question() -> None:
+    async def _publish_ready_question(
+        transaction: Any = None,
+    ) -> None:
         """Durably save, acknowledge and expose one open host question."""
         from backend.services.escalations import acknowledge_host_questions
         from .text_plan_batch import persist_review_state
 
-        transaction = StateTransaction(analysis_state)
+        if transaction is None:
+            transaction = StateTransaction(analysis_state)
         try:
             self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
             if not await persist_review_state(self, analysis_state):
@@ -76,9 +79,13 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                         promote_next_queued_escalation,
                     )
 
+                    # The promotion is part of the durable transition: either
+                    # the promoted row and its ready projection are saved, or
+                    # the open row is rolled back to its queued state.
+                    transaction = StateTransaction(analysis_state)
                     promoted = promote_next_queued_escalation(analysis_state)
                     if promoted is row:
-                        await _publish_ready_question()
+                        await _publish_ready_question(transaction)
                         published = True
                         continue
                     if promoted is not None:
@@ -88,7 +95,7 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                         from .text_plan_batch import publish_promoted_question
 
                         await publish_promoted_question(
-                            self, analysis_state, promoted,
+                            self, analysis_state, promoted, transaction,
                         )
                         continue
                     await asyncio.sleep(0.05)

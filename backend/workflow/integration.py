@@ -125,9 +125,17 @@ async def _wait_for_integration_answer(
             transaction = StateTransaction(analysis_state)
             promoted = promote_next_queued_escalation(analysis_state)
             if promoted is not None:
+                # The shared queue may promote a row owned by another gate
+                # node.  Reuse the common publisher so the promoted row and
+                # its owner-specific readiness projection are committed
+                # together; a refused save rolls the promotion back.
+                from .agent_nodes.text_plan_batch import (
+                    publish_promoted_question,
+                )
+
                 try:
-                    await workflow._send_state_sync(
-                        analysis_state, "gate_protocol_ready", raise_on_save_error=True,
+                    await publish_promoted_question(
+                        workflow, analysis_state, promoted, transaction,
                     )
                 except BaseException:
                     transaction.rollback()

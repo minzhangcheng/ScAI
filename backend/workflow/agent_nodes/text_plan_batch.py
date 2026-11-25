@@ -183,6 +183,52 @@ async def _commit_review_state(self, state, transaction, message):
         raise
 
 
+def _mark_promoted_gate_ready(
+    state: Any, promoted: Any, transaction: StateTransaction,
+) -> None:
+    """Point the promoted gate's protocol projection at its now-open row.
+
+    The row was published once by its owning node; a cross-owner promotion only
+    needs to re-point the gate protocol at that durable row.  When the gate has
+    no usable context the promotion would leave a question nobody can answer,
+    so the caller's transaction is rolled back and the failure is explicit.
+    """
+    from backend.services.gate_decisions import (
+        gate_context,
+        mark_gate_protocol_ready,
+    )
+
+    gate = str(getattr(promoted, "gate", "") or "")
+    context = gate_context(state, gate) if gate else {}
+    instance_id = str(getattr(promoted, "gate_instance_id", "") or "")
+    expected_instance = str(context.get("instance_id") or "")
+    mismatch = (
+        bool(instance_id)
+        and bool(expected_instance)
+        and instance_id != expected_instance
+    )
+    if not gate or not context or mismatch:
+        logger.error(
+            "Cannot publish promoted question %s: gate=%r context=%r "
+            "instance=%r expected=%r",
+            getattr(promoted, "id", ""), gate, bool(context), instance_id,
+            expected_instance,
+        )
+        transaction.rollback()
+        raise RuntimeError(
+            "The promoted gate question has no usable gate context; it was "
+            "not published."
+        )
+    mark_gate_protocol_ready(
+        state,
+        gate,
+        ready=True,
+        escalation_id=str(getattr(promoted, "id", "") or ""),
+        question_revision=int(getattr(promoted, "question_revision", 1) or 1),
+        instance_id=instance_id or expected_instance or None,
+    )
+
+
 async def publish_promoted_question(
     self: Any,
     state: Any,
@@ -211,13 +257,6 @@ async def publish_promoted_question(
         )
         if isinstance(pending, dict):
             pending["ready"] = True
-    subcontext = str(
-        (getattr(promoted, "result_summary", None) or {}).get("subcontext") or ""
-    )
-    if context == "gate" and subcontext in {
-        "run_budget", "integration_conclusion_readiness",
-    }:
-        acknowledge_host_questions(state)
     elif context == "mid_batch":
         # Only the currently pending mid-batch park can be promoted by the
         # shared queue; mark its durable row ready before the commit, exactly
@@ -225,6 +264,27 @@ async def publish_promoted_question(
         from .mid_batch import republish_mid_batch_readiness
 
         republish_mid_batch_readiness(state)
+    elif context == "gate":
+        subcontext = str(
+            (getattr(promoted, "result_summary", None) or {}).get("subcontext")
+            or ""
+        )
+        if subcontext in {"run_budget", "integration_conclusion_readiness"}:
+            # Host-question acknowledgements own their readiness projection;
+            # the row itself carries the published question identity.
+            acknowledge_host_questions(state)
+        else:
+            _mark_promoted_gate_ready(state, promoted, transaction)
+    else:
+        logger.error(
+            "Cannot publish promoted question %s: unknown context %r",
+            getattr(promoted, "id", ""), context,
+        )
+        transaction.rollback()
+        raise RuntimeError(
+            "The promoted question has an unknown context; it was not "
+            "published."
+        )
     await _commit_review_state(
         self, state, transaction, "The promoted question could not be saved",
     )
