@@ -208,7 +208,7 @@ function DirectionCandidates({ controller }: ExplorationReportViewProps) {
 export function ExplorationReportView({ controller }: ExplorationReportViewProps) {
   const {
     addCustomDirection, canSubmit, customDirections, explorationReportUrl,
-    budgetBlocked, formatTime, handlePiDecide, handleSubmit, hasCountdown, isSupplementaryRunning, isZh,
+    budgetBlocked, supplementBlocked, formatTime, handlePiDecide, handleSubmit, hasCountdown, isSupplementaryRunning, isZh,
     language, onClose, onRequestSupplementary, onStopSummarize,
     removeCustomDirection, report, roundSummary,
     setShowFullReport, setShowSupplementaryInput, showFullReport, showSupplementaryInput,
@@ -435,8 +435,8 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
               </button>
             )}
             <button
-              onClick={() => { if (!budgetBlocked) setShowSupplementaryInput(true) }}
-              disabled={submitting || isSupplementaryRunning || budgetBlocked || !actionsReady}
+              onClick={() => { if (!supplementBlocked) setShowSupplementaryInput(true) }}
+              disabled={submitting || isSupplementaryRunning || supplementBlocked || !actionsReady}
               className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
             >
               {isSupplementaryRunning
@@ -465,7 +465,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
           </div>
         </div>
       </div>
-      {showSupplementaryInput && !budgetBlocked && (
+      {showSupplementaryInput && !supplementBlocked && (
         <SupplementaryAnalysisModal
           language={language}
           placeholder={isZh

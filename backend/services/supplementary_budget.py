@@ -380,6 +380,7 @@ def admit_supplementary_charge(
     plan_id: str = "",
     plan_version: str = "",
     dispatch_id: str = "",
+    lineage_id: Optional[str] = None,
 ) -> SupplementaryCharge:
     """Append the one immutable charge for an admitted request (idempotent).
 
@@ -413,9 +414,9 @@ def admit_supplementary_charge(
         plan_id = plan_id or str(gate_source.get("plan_id") or "")
         plan_version = plan_version or str(gate_source.get("plan_version") or "")
         dispatch_id = dispatch_id or str(gate_source.get("dispatch_id") or "")
-    source_plan = plan if plan is not None else getattr(
-        analysis_state, "current_plan", None,
-    )
+    source_plan = plan
+    if source_plan is None and source != "recovered":
+        source_plan = getattr(analysis_state, "current_plan", None)
     resolved_plan_id = str(plan_id or getattr(source_plan, "id", "") or "")
     # Legacy plans have no numeric version field; the plan id is the version
     # identity when no dispatch recorded one.
@@ -436,7 +437,7 @@ def admit_supplementary_charge(
         ),
         gate=str(gate or ""),
         gate_instance_id=str(gate_instance_id or ""),
-        lineage_id=current_lineage_id(analysis_state),
+        lineage_id=lineage_id or current_lineage_id(analysis_state),
         round_number=round_number,
         stage=stage_value,
         budget_scope=scope,
@@ -481,7 +482,12 @@ def _explicit_round(value: Any) -> Optional[int]:
     return parsed if parsed > 0 else None
 
 
-def _unique_decision(
+def supplementary_target_gate(target: Any) -> str:
+    """Request storage calls the round acceptance gate 'round'."""
+    return "round_acceptance" if target == "round" else str(target or "")
+
+
+def supplementary_admission_decision(
     analysis_state: Any,
     request_record: Dict[str, Any],
     *,
@@ -556,7 +562,7 @@ def _unique_decision(
     decision_round = _explicit_round(getattr(record, "round_number", None))
 
     for value in (
-        request_record.get("target"),
+        supplementary_target_gate(request_record.get("target")),
         getattr(charge, "gate", "") if charge is not None else "",
     ):
         text = str(value or "").strip()
@@ -706,7 +712,7 @@ def _repair_charge_provenance(
     # A complete charge is evidence by itself; do not consult unrelated
     # decision history just because this request has one.
     decision = (
-        _unique_decision(analysis_state, request_record, charge=charge)
+        supplementary_admission_decision(analysis_state, request_record, charge=charge)
         if needs_actor or needs_policy or needs_identity
         else None
     )
@@ -791,7 +797,7 @@ def _recover_missing_charge(
     request_record: Dict[str, Any],
 ) -> SupplementaryCharge:
     """Rebuild a historical request's charge from proven decision evidence."""
-    decision = _unique_decision(analysis_state, request_record)
+    decision = supplementary_admission_decision(analysis_state, request_record)
     missing: List[str] = []
     if decision is None:
         _refuse_uncertain_admission(
@@ -871,6 +877,7 @@ def _recover_missing_charge(
         run_scope_id=str(request_record.get("request_scope_id") or ""),
         settlement_scope_id=str(request_record.get("request_scope_id") or ""),
         source="recovered",
+        lineage_id=identity[0],
         mandate=mandate,
         stage=budget_scope_stage(scope) or None,
         budget_scope_value=scope,
@@ -888,6 +895,13 @@ def _recover_missing_charge(
             or ""
         ),
     )
+    if identity[0] != current_lineage_id(analysis_state) and not record_visible_for_state(charge, analysis_state):
+        # A restored branch can inherit just the decision. Bind the charge
+        # reconstructed from it to that same historic round for future loads.
+        analysis_state.inherited_record_bindings.append({
+            "kind": "supplementary_charge", "id": charge.id, "lineage_id": identity[0],
+            "round_number": charge.round_number, "budget_scope": charge.budget_scope, "plan_id": charge.plan_id,
+        })
     request_record.update({
         "charge_id": charge.id,
         "charge_actor": actor,

@@ -80,6 +80,7 @@ async def test_annotation_prompt_admission_and_reloaded_budget_share_policy(tmp_
     assert projection["budget_mandate_version"] == 5 and projection["budget_scope"] == charge.budget_scope
     assert projection["additional_execution_cycles_used"] == projection["additional_execution_cycles_limit"] == 1
     assert projection["wall_clock_exhausted"]
+    assert not projection["gate_supplementary_blocked"]
     with pytest.raises(SupplementaryBudgetError, match="wall-clock"):
         ensure_request_admission(restored, request)
     assert len(restored.round_loop.supplementary_charges) == 1
@@ -92,9 +93,11 @@ def test_wall_clock_interruption_stays_visible_only_on_its_own_gate():
     ctx["supplementary_budget_blocked"] = True
     restored = AnalysisState.model_validate_json(state.model_dump_json())
     assert restored.public_loop_projection()["wall_clock_exhausted"]
+    assert restored.public_loop_projection()["gate_supplementary_blocked"]
     begin_gate_context(restored, "direction", round_number=2, stage="exploration")
     bind_gate_mandate(restored, "direction")
     assert not restored.public_loop_projection()["wall_clock_exhausted"]
+    assert not restored.public_loop_projection()["gate_supplementary_blocked"]
 
 
 @pytest.mark.asyncio

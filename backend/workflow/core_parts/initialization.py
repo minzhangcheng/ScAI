@@ -357,6 +357,10 @@ async def _rebuild_supplementary_queue(self) -> None:
     from backend.models.schemas import TaskStatus
     from backend.services.round_snapshots.gates import round_boundary_gate
 
+    from backend.services.gate_decisions import active_gate_context, effective_gate_mode
+    from backend.workflow.gate_recovery import supplementary_request_matches_gate
+
+    gate, context = active_gate_context(state)
     restored_gate = None
     if getattr(state, "status", None) == TaskStatus.WAITING_INPUT:
         restored_gate = round_boundary_gate(state)
@@ -440,14 +444,18 @@ async def _rebuild_supplementary_queue(self) -> None:
                 and restored_gate == GATE_ROUND_WAIT
                 and request_round == int(getattr(state, "current_round", 0) or 0)
             )
-        if not match:
-            from backend.services.gate_decisions import active_gate_context, effective_gate_mode
-            from backend.workflow.gate_recovery import pending_gate_supplementary
-            gate, context = active_gate_context(state)
-            if (gate and effective_gate_mode(state, gate) != "legacy"
-                    and not context.get("terminal_recorded") and not context.get("stop_recorded")
-                    and state_status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}):
-                match = any(key == request_id for key, _ in pending_gate_supplementary(state, gate, context))
+        if gate:
+            # Legacy needs the semantic graph position as well as the exact
+            # display. Nonlegacy can also have an active parked gate owner.
+            has_owner = (
+                effective_gate_mode(state, gate) != "legacy"
+                and state_status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
+            )
+            match = (match or has_owner) and supplementary_request_matches_gate(
+                state, record, gate, context, request_id=request_id,
+            )
+        elif any(record.get(key) is not None for key in ("gate_instance_id", "presentation_revision")) or record.get("decision_id"):
+            match = False
         if not match:
             record["status"] = "failed"
             record["error_summary"] = (

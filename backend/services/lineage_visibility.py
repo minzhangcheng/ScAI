@@ -151,6 +151,11 @@ def record_visible_for_state(record: Any, state: Any) -> bool:
         if round_number != int(binding.get("round_number") or 0):
             continue
         bound_id = str(binding.get("dispatch_id") or binding.get("id") or "")
+        if (binding.get("kind") == "supplementary_charge" and _field(record, "request_id", None)
+                and bound_id and bound_id == _field(record, "id", None)):
+            # A charge may also name its source dispatch. Snapshot bindings
+            # identify the charge itself by id.
+            return True
         if record_id and record_id == bound_id:
             return True
         dispatch_ids = _field(record, "dispatch_ids", None)

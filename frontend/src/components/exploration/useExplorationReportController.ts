@@ -138,7 +138,10 @@ export interface ExplorationReportDialogProps {
   onStopSummarize?: () => void
   onClose: () => void
   isSupplementaryRunning?: boolean
+  /** The active gate itself is restricted by the server (sticky). */
   budgetBlocked?: boolean
+  /** Supplementary analysis is unavailable (gate restriction or wall clock). */
+  supplementBlocked?: boolean
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
   actionReadiness?: GateActionReadiness
@@ -163,6 +166,7 @@ export function useExplorationReportController({
   onClose,
   isSupplementaryRunning = false,
   budgetBlocked = false,
+  supplementBlocked = false,
   escalation = null,
   actionReadiness = 'ready',
   paused = false,
@@ -182,11 +186,12 @@ export function useExplorationReportController({
   const [submitting, setSubmitting] = useState(false)
   const [showFullReport, setShowFullReport] = useState(false)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
-  // A gate interrupted by the wall-clock must not keep a nested request form
-  // open (or reopen one) after the sticky restriction arrives.
+  // Supplementary analysis must not keep a nested request form open (or
+  // reopen one) once the server gate is restricted or the wall clock is out.
+  const supplementUnavailable = budgetBlocked || supplementBlocked
   useEffect(() => {
-    if (budgetBlocked) setShowSupplementaryInput(false)
-  }, [budgetBlocked])
+    if (supplementUnavailable) setShowSupplementaryInput(false)
+  }, [supplementUnavailable])
   const [expandedEvidence, setExpandedEvidence] = useState<Set<number>>(new Set())
   const toggleEvidence = (index: number) => {
     setExpandedEvidence(prev => {
@@ -279,7 +284,8 @@ export function useExplorationReportController({
   return {
     addCustomDirection, canSubmit, candidateNotes, customDirections, detailedReportUrl,
     expandedEvidence, explorationReportUrl, formatTime, handlePiDecide, handleSubmit,
-    budgetBlocked, hasCountdown, isSupplementaryRunning, isZh, language, onClose,
+    budgetBlocked, supplementBlocked: supplementUnavailable,
+    hasCountdown, isSupplementaryRunning, isZh, language, onClose,
     onRequestSupplementary, onStopSummarize,
     removeCustomDirection, report, roundSummary, selectedIndices, setShowFullReport,
     setShowSupplementaryInput, showFullReport, showSupplementaryInput, submitting,

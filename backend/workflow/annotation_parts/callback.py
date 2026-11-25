@@ -843,8 +843,8 @@ async def review_and_confirm_annotations(
                         state, "annotation_timer_decided",
                         raise_on_save_error=True,
                     )
-                except BaseException:
-                    transaction.rollback()
+                except BaseException as exc:
+                    transaction.rollback(exc)
                     raise
                 break
             for candidate in reversed(state.escalations):
@@ -1006,8 +1006,8 @@ async def review_and_confirm_annotations(
                             state, "annotation_co_pi_decided",
                             raise_on_save_error=True,
                         )
-                    except BaseException:
-                        transaction.rollback()
+                    except BaseException as exc:
+                        transaction.rollback(exc)
                         raise
                     await send_decision_notice(self, result.record)
                     break
@@ -1072,8 +1072,8 @@ async def review_and_confirm_annotations(
                         # original gate ask the user (mirrors the 409 response).
                         transaction.rollback()
                         budget_refusal = exc
-                    except BaseException:
-                        transaction.rollback()
+                    except BaseException as exc:
+                        transaction.rollback(exc)
                         raise
                     if budget_refusal is not None:
                         trigger = {
@@ -1134,8 +1134,8 @@ async def review_and_confirm_annotations(
                             await publish_gate_question(
                                 self, state, "annotation", row,
                             )
-                        except BaseException:
-                            publication_transaction.rollback()
+                        except BaseException as exc:
+                            publication_transaction.rollback(exc)
                             raise
                         await self._send_state_sync(
                             state, "gate_protocol_ready", persist=False,
@@ -1304,8 +1304,8 @@ async def review_and_confirm_annotations(
                                 state, "annotation_timer_decided",
                                 raise_on_save_error=True,
                             )
-                        except BaseException:
-                            transaction.rollback()
+                        except BaseException as exc:
+                            transaction.rollback(exc)
                             raise
                         break
                     if outcome == "resolved":

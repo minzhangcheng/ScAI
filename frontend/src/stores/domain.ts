@@ -570,6 +570,7 @@ export interface RoundLoopPublic {
   additionalExecutionCyclesLimit?: number | null
   budgetScope?: string | null
   wallClockExhausted?: boolean
+  gateSupplementaryBlocked?: boolean
   budgetBlockedCodes?: string[]
   currentPlanId?: string | null
   currentPlanStage?: string | null

@@ -466,6 +466,7 @@ export function transformRoundLoopPublic(raw: unknown): import('../stores/appSto
     additionalExecutionCyclesLimit: value.additional_execution_cycles_limit == null ? null : Number(value.additional_execution_cycles_limit),
     budgetScope: (value.budget_scope as string | null | undefined) ?? null,
     wallClockExhausted: Boolean(value.wall_clock_exhausted),
+    gateSupplementaryBlocked: Boolean(value.gate_supplementary_blocked),
     budgetBlockedCodes: Array.isArray(value.budget_blocked_codes)
       ? value.budget_blocked_codes.map(String)
       : [],

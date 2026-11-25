@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.64` — Preserves committed gate answers and recovers the correct
+  supplementary request.
+
 - `0.65.63` — Requires durable write receipts and honors captured batch
   timers.
 
