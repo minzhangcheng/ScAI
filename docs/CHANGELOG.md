@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.80` — Adds regression coverage for stale lifecycle responses and
+  incorrect cold receipt projections.
+
 - `0.65.79` — Retires admitted supplementary displays and preserves
   idempotent round attachments.
 
