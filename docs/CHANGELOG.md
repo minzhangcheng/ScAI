@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.74` — Retains an integration decision received before the round
+  waiter resumes.
+
 - `0.65.73` — Adds regression coverage for cold approval loss and
   unsolicited startup from Pause.
 

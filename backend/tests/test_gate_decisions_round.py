@@ -13,6 +13,22 @@ from backend.services.gate_decisions import begin_gate_context, gate_context
 from backend.workflow.synthesis import SynthesisMixin
 
 
+def record_round_click(state):
+    """Represent an explicit click on the current published round question."""
+    from backend.services.gate_receipts import answer_digest, record_pending_answer
+
+    gate = "round_acceptance"
+    context = gate_context(state, gate)
+    if not context.get("presentation_revision") or context.get("terminal_recorded"):
+        return
+    text = state.pending_human_input or ""
+    return record_pending_answer(
+        state, gate, instance_id=context["instance_id"],
+        presentation_revision=context["presentation_revision"], digest=answer_digest(text=text),
+        text=text, actor="user", client_request_id=f"test-click-{context['presentation_revision']}",
+    )
+
+
 class _Harness(SynthesisMixin):
     def __init__(self):
         self.session_id = "s"
@@ -24,6 +40,8 @@ class _Harness(SynthesisMixin):
 
     async def _send_state_sync(self, state, change_type, **kwargs):
         self.sent.append((state.status, change_type))
+        if change_type == "waiting_input" and self._continue_event.is_set() and not self._supplementary_queue:
+            record_round_click(state)
 
     def _set_status(self, state, status):
         state.status = status

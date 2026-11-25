@@ -2490,7 +2490,8 @@ async def _decide_round_wake(
         #    resolved display was also answered by its own owner (its answer
         #    or its supplement); this wake must not decide it a second time.
         if (
-            context.get("stop_recorded")
+            _boundary_resolved(analysis_state, state)
+            or context.get("stop_recorded")
             or context.get("terminal_recorded")
             or context.get("presentation_resolved")
         ):

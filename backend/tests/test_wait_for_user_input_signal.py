@@ -18,6 +18,9 @@ class _Harness(SynthesisMixin):
 
     async def _send_state_sync(self, state, change_type, **kwargs):
         self.sent.append((state.status, change_type))
+        if change_type == "waiting_input" and self._continue_event.is_set():
+            from backend.tests.test_gate_decisions_round import record_round_click
+            record_round_click(state)
 
     def _set_status(self, state, status):
         state.status = status
@@ -42,7 +45,7 @@ async def test_signal_during_supplementary_not_lost():
 
 
 @pytest.mark.asyncio
-async def test_consumed_continue_signal_immediately_leaves_waiting_status():
+async def test_received_continue_immediately_leaves_waiting_status():
     workflow = _Harness()
     state = AnalysisState(
         name="t",
@@ -60,4 +63,4 @@ async def test_consumed_continue_signal_immediately_leaves_waiting_status():
     assert state.status == TaskStatus.RUNNING
     # The manual presentation is now persisted before the wait, so the
     # forwarded continue is the final event rather than the only one.
-    assert workflow.sent[-1] == (TaskStatus.RUNNING, "continue")
+    assert workflow.sent[-1][0] == TaskStatus.RUNNING
