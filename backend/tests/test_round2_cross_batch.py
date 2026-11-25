@@ -121,7 +121,7 @@ async def test_retry_of_applied_structured_plan_edit_survives_next_presentation(
     save = AsyncMock(return_value=True)
     _patch_answer_route(monkeypatch, state, workflow, save)
     payload = {"text": "retain both groups"} if free_text else {"action": action}
-    body = EscalationAnswerRequest(**payload, origin="user",
+    body = EscalationAnswerRequest(**payload, origin="user", hard_wait_confirmed=free_text,
                                    expected_gate_instance_id=row.gate_instance_id, expected_question_revision=row.question_revision,
                                    presentation_revision=display["presentation_revision"], client_request_id="submitted-edit")
     assert (await interaction.answer_escalation("s", row.id, _request(), body)).data["answer_state"] == "answer_received"
@@ -134,7 +134,7 @@ async def test_retry_of_applied_structured_plan_edit_survives_next_presentation(
     before = state.model_dump_json()
     retried = await interaction.answer_escalation("s", row.id, _request(), body)
     assert retried.success and retried.data["answer_state"] == "answer_applied"
-    for changed in ({"hard_wait_confirmed": True}, {"text": "different edit"} if free_text else {"action": {"action": "approve"}}):
+    for changed in ({"hard_wait_confirmed": not free_text}, {"text": "different edit"} if free_text else {"action": {"action": "approve"}}):
         with pytest.raises(HTTPException) as conflict:
             await interaction.answer_escalation("s", row.id, _request(), body.model_copy(update=changed))
         assert conflict.value.status_code == 409

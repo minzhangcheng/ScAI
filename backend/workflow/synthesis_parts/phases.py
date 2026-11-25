@@ -1599,6 +1599,17 @@ async def _nonlegacy_wait_gate(
         or ""
     )
 
+    def bind_current_display():
+        nonlocal context, instance_id, recovery_requires_user, row
+        context = gate_context(analysis_state, gate_kind)
+        instance_id = context.get("instance_id")
+        if not instance_id:
+            from backend.workflow.helpers import WorkflowSupersededError
+
+            raise WorkflowSupersededError("The gate presentation was removed during its timer wait")
+        recovery_requires_user = bool(context.get("recovery_requires_user"))
+        row = escalation_for_gate(analysis_state, gate_kind, instance_id)
+
     async def _decide_due_timer(waiting_row, waited_revision) -> str:
         """Apply an expired nonlegacy timer inside the shared receipt lock.
 
@@ -1613,6 +1624,8 @@ async def _nonlegacy_wait_gate(
         timer answer and its effects are durable.
         """
         async with get_receipt_lock(receipt_lock_id):
+            if gate_context(analysis_state, gate_kind).get("instance_id") != instance_id:
+                return "replaced"
             if _boundary_resolved(analysis_state, state) or gate_context(
                 analysis_state, gate_kind,
             ).get("terminal_recorded"):
@@ -1809,6 +1822,8 @@ async def _nonlegacy_wait_gate(
         nonlocal row
 
         async with get_receipt_lock(receipt_lock_id):
+            if gate_context(analysis_state, gate_kind).get("instance_id") != instance_id:
+                return "replaced"
             timed_out_row = next(
                 (
                     candidate
@@ -1918,6 +1933,9 @@ async def _nonlegacy_wait_gate(
 
     while True:
         recovered = await _recover_timed_out_row()
+        if recovered == "replaced":
+            bind_current_display()
+            continue
         if recovered != "wait":
             break
         # The Pause is landing or in force: yield for the durable Resume
@@ -2264,6 +2282,9 @@ async def _nonlegacy_wait_gate(
             # expiry is decided under the receipt lock against the gate's
             # current row (plan §3.2).
             timed = await _decide_due_timer(row, waited_revision)
+            if timed == "replaced":
+                bind_current_display()
+                continue
             if timed == "wait":
                 await wait_until_resumed(self, analysis_state)
                 continue
