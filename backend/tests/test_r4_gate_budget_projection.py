@@ -10,6 +10,36 @@ from backend.tests.test_supplementary_budget_charges import _PolicyHarness, _sta
 from backend.workflow.gate_protocol import decision_gate_context
 
 
+def test_direction_after_stage_two_uses_the_reviewed_plan_over_archived_stage_one():
+    from backend.services.supplementary_budget import gate_supplementary_scope
+
+    state = _state()
+    first = AnalysisPlan(id="first", phase="exploration", stage="stage1", status="approved")
+    second = AnalysisPlan(id="second", phase="exploration", stage="stage2", status="approved")
+    state.current_plan = first
+    _dispatch(state, "initial-stage1")
+    state.current_plan = second
+    _dispatch(state, "initial-stage2")
+    state.plan_versions = [first]
+    begin_gate_context(state, "direction", round_number=2, stage="exploration")
+    bind_gate_mandate(state, "direction")
+    assert gate_supplementary_scope(state, "direction")[1] == "r2:stage2"
+
+
+def test_gate_without_a_matching_dispatch_keeps_its_own_plan_identity():
+    from backend.services.supplementary_budget import gate_supplementary_source
+
+    state = _state()
+    state.current_plan = AnalysisPlan(id="older", phase="exploration", stage="stage1")
+    old_dispatch = _dispatch(state, "older-dispatch")
+    state.current_plan = AnalysisPlan(id="reviewed", phase="exploration", stage="stage2")
+    ctx = begin_gate_context(state, "direction", round_number=2, stage="exploration", plan_id="reviewed")
+    ctx["dispatch_id"] = old_dispatch.dispatch_id
+    source = gate_supplementary_source(state, "direction")
+    assert (source["plan_id"], source["plan_version"], source["budget_scope"]) == ("reviewed", "reviewed", "r2:stage2")
+    assert source["dispatch"] is None
+
+
 @pytest.mark.asyncio
 async def test_annotation_prompt_admission_and_reloaded_budget_share_policy(tmp_path):
     state = _state(research_mandate=ResearchMandate(version=4))
@@ -23,6 +53,8 @@ async def test_annotation_prompt_admission_and_reloaded_budget_share_policy(tmp_
     state.research_mandate = ResearchMandate(
         version=6, autonomy="tiered", budget={"max_additional_cycles": 0, "max_wall_clock_minutes": 60},
     )
+    display = state.public_loop_projection()
+    assert (display["budget_mandate_version"], display["budget_scope"]) == (5, "r2:stage1")
     pi = _PolicyHarness({})
     await pi._gate_policy_decision(
         state, "annotation", "pending labels", gate_context=decision_gate_context(state, "annotation"),
@@ -51,3 +83,44 @@ async def test_annotation_prompt_admission_and_reloaded_budget_share_policy(tmp_
     with pytest.raises(SupplementaryBudgetError, match="wall-clock"):
         ensure_request_admission(restored, request)
     assert len(restored.round_loop.supplementary_charges) == 1
+
+
+def test_wall_clock_interruption_stays_visible_only_on_its_own_gate():
+    state = _state()
+    ctx = begin_gate_context(state, "annotation", round_number=2, stage="stage1")
+    bind_gate_mandate(state, "annotation")
+    ctx["supplementary_budget_blocked"] = True
+    restored = AnalysisState.model_validate_json(state.model_dump_json())
+    assert restored.public_loop_projection()["wall_clock_exhausted"]
+    begin_gate_context(restored, "direction", round_number=2, stage="exploration")
+    bind_gate_mandate(restored, "direction")
+    assert not restored.public_loop_projection()["wall_clock_exhausted"]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_legacy_round_waits_for_a_user_even_at_zero_seconds():
+    import asyncio
+    from backend.services.gate_decisions import gate_context
+    from backend.tests.test_gate_decisions_round import _Harness, _state as round_state
+
+    workflow = _Harness()
+    state = round_state(round_wait_seconds=0)
+    gate = "round_acceptance"
+    ctx = begin_gate_context(state, gate, round_number=2, stage="innovation")
+    ctx["supplementary_budget_blocked"] = True
+    task = asyncio.create_task(workflow._wait_for_user_input({"analysis_state": state}))
+    try:
+        for _ in range(100):
+            if task.done() or gate_context(state, gate).get("presentation_revision"):
+                break
+            await asyncio.sleep(0.001)
+        assert not task.done() and not state.gate_decision_records
+        assert gate_context(state, gate)["wait_seconds"] == -1
+        state.pending_human_input = "Continue with the existing evidence"
+        workflow._continue_event.set()
+        await asyncio.wait_for(task, 2)
+        assert [row.actor for row in state.gate_decision_records] == ["user"]
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

@@ -22,7 +22,9 @@ from backend.workflow.core_parts import supplementary
 @pytest.mark.asyncio
 async def test_executor_budget_exhaustion_preserves_receipts_and_skips_literature(monkeypatch):
     state = _queued_state()
-    state.round_loop.supplementary_charges[0].mandate_snapshot = state.research_mandate
+    frozen = ResearchMandate(version=5, budget={"max_wall_clock_minutes": 2})
+    state.round_loop.supplementary_charges[0].mandate_snapshot = frozen
+    state.research_mandate = ResearchMandate(version=6, budget={"max_wall_clock_minutes": 60})
     literature = AsyncMock(return_value={"report": "unexpected"})
     wf = _supplementary_workflow(state, {
         "bioinformatics_tasks": ["review labels"], "literature_topics": ["check prior evidence"],
@@ -39,6 +41,7 @@ async def test_executor_budget_exhaustion_preserves_receipts_and_skips_literatur
     literature.assert_not_awaited()
     await supplementary._run_supplementary_analysis(wf, state, "supp-request", "round")
     wf.bioinformatics_agent.run_autonomous_analysis.assert_awaited_once()
+    assert wf.bioinformatics_agent.run_autonomous_analysis.await_args.kwargs["captured_mandate"] == frozen
     from backend.services.report.quality import build_quality_disclosures
     cautions = build_quality_disclosures(state)["cautions"]
     time_limits = [item.lower() for item in cautions
@@ -142,3 +145,62 @@ async def test_wall_clock_gates_each_literature_task_and_terminal_recovery(monke
     wf.pi_agent.plan_supplementary_analysis.assert_not_awaited()
     assert len(reloaded.round_loop.supplementary_charges) == 1
     assert reloaded.sandbox_state["supplementary_requests_v1"]["supp-request"]["status"] == "budget_blocked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["bioinformatics", "literature"])
+async def test_first_terminal_save_already_contains_the_partial_evidence(monkeypatch, tmp_path, work):
+    from backend.models.schemas import AnalysisState, CodeExecution, RunBudget
+    from backend.services.gate_decisions import gate_context
+
+    class PowerLoss(BaseException):
+        pass
+
+    state = _queued_state()
+    context = begin_gate_context(state, "round_acceptance", round_number=1)
+    charge = state.round_loop.supplementary_charges[0]
+    charge.gate_instance_id = context["instance_id"]
+    charge.mandate_snapshot = ResearchMandate(budget=RunBudget(max_wall_clock_minutes=1))
+    evidence = "Unique evidence returned by the first completed task."
+
+    async def fetch(*args, **kwargs):
+        state.budget_usage.accumulated_active_seconds = 61
+        return {"report": evidence}
+
+    plan = {"literature_topics": ["first", "second"]}
+    if work == "bioinformatics":
+        plan["bioinformatics_tasks"] = ["inspect the existing summary"]
+    workflow = _supplementary_workflow(state, plan, AsyncMock(side_effect=fetch))
+    workflow.bioinformatics_agent.run_autonomous_analysis.return_value.update(
+        status="budget_exhausted", findings=[evidence],
+        code_history=[CodeExecution(id="partial-execution", code="summary.shape")],
+        run_budget_issues=[{"code": "wall_clock_budget_exhausted"}],
+    )
+    disk = tmp_path / "session.json"
+
+    async def save(_id, value, *, force):
+        disk.write_text(value.model_dump_json())
+        if value.sandbox_state["supplementary_requests_v1"]["supp-request"]["status"] == "budget_blocked":
+            raise PowerLoss()
+        return True
+
+    async def capture(*args, **kwargs):
+        outcome = await _capture_and_settle(*args, **kwargs)
+        await save(state.id, state, force=True)
+        return outcome
+
+    monkeypatch.setattr("backend.services.session_store.async_save_session", save)
+    monkeypatch.setattr("backend.workflow.adata_checkpoint_hooks.capture_and_persist_boundary", capture)
+    with pytest.raises(PowerLoss):
+        await supplementary._run_supplementary_analysis(workflow, state, "supp-request", "round")
+    restored = AnalysisState.model_validate_json(disk.read_bytes())
+    assert evidence in restored.model_dump_json()
+    from backend.services.report.quality import build_quality_disclosures
+    assert any(evidence in entry for entry in build_quality_disclosures(restored)["cautions"])
+    if work == "bioinformatics":
+        assert [item.id for item in restored.code_history] == ["partial-execution"]
+    assert gate_context(restored, "round_acceptance").get("supplementary_budget_blocked")
+    after_restart = _supplementary_workflow(restored, {}, AsyncMock())
+    await supplementary._run_supplementary_analysis(after_restart, restored, "supp-request", "round")
+    after_restart.pi_agent.plan_supplementary_analysis.assert_not_awaited()
+    assert len(restored.round_loop.supplementary_charges) == 1

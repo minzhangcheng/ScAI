@@ -1,5 +1,5 @@
 import {
-  AlertTriangle, Brain, CheckSquare, ChevronDown, ChevronUp, Clock, Dna,
+  AlertTriangle, Brain, CheckCircle2, CheckSquare, ChevronDown, ChevronUp, Clock, Dna,
   Plus, Send, Square, Trash2, TrendingUp, X,
 } from 'lucide-react'
 
@@ -209,13 +209,21 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
   const {
     addCustomDirection, canSubmit, customDirections, explorationReportUrl,
     budgetBlocked, formatTime, handlePiDecide, handleSubmit, hasCountdown, isSupplementaryRunning, isZh,
-    language, onClose, onRequestSupplementary, removeCustomDirection, report, roundSummary,
+    language, onClose, onRequestSupplementary, onStopSummarize,
+    removeCustomDirection, report, roundSummary,
     setShowFullReport, setShowSupplementaryInput, showFullReport, showSupplementaryInput,
     submitting, timeRemaining, totalSelected, updateCustomDirection, escalation,
     actionReadiness, hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
+    presentationIdentityKey,
   } = controller
   const actionsReady = actionReadiness === 'ready'
   const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
+  const supplementaryPresentationKey = [
+    escalation?.id ?? '',
+    escalation?.gateInstanceId ?? '',
+    escalation?.questionRevision ?? '',
+    presentationIdentityKey ?? '',
+  ].join(':')
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal max-w-4xl w-full mx-4 max-h-[90vh] flex flex-col animate-scale-in">
@@ -385,7 +393,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
                 onChange={setHardWaitConfirmed}
               />
             )}
-            {hasCountdown && (
+            {hasCountdown && !budgetBlocked && (
               <div className="flex items-center gap-1.5 text-sm text-slate-500">
                 <Clock className="w-4 h-4" />
                 <span className={timeRemaining <= 30 ? 'text-amber-600 font-medium' : ''}>
@@ -393,25 +401,41 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
                 </span>
               </div>
             )}
-            <button
-              onClick={handlePiDecide}
-              disabled={submitting || isSupplementaryRunning || !actionsReady || hardWaitBlocked}
-              className="px-5 py-2.5 rounded-xl text-sm font-medium border border-accent-300 text-accent-700 hover:bg-accent-50 transition-all disabled:opacity-50"
-            >
-              <div className="flex items-center gap-2">
-                <Brain className="w-4 h-4" />
-                {isZh ? '让 Co-PI 决定' : 'Let co-PI decide'}
-              </div>
-            </button>
+            {/* The restricted gate offers no delegated decision: the co-PI
+                would have to supplement, and the wall-clock is exhausted. */}
+            {!budgetBlocked && (
+              <button
+                onClick={handlePiDecide}
+                disabled={submitting || isSupplementaryRunning || !actionsReady || hardWaitBlocked}
+                className="px-5 py-2.5 rounded-xl text-sm font-medium border border-accent-300 text-accent-700 hover:bg-accent-50 transition-all disabled:opacity-50"
+              >
+                <div className="flex items-center gap-2">
+                  <Brain className="w-4 h-4" />
+                  {isZh ? '让 Co-PI 决定' : 'Let co-PI decide'}
+                </div>
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-3">
             {budgetBlocked && (
               <span className="text-xs text-amber-700">
-                {isZh ? '运行预算已用尽：不能再请求补充分析。' : 'Run budget exhausted: supplementary analysis is unavailable.'}
+                {isZh
+                  ? '运行时长预算已用尽：不能再请求补充分析或延长预算。请基于当前结果决策或停止。'
+                  : 'The wall-clock budget is exhausted: supplementary analysis and extensions are unavailable. Decide with the current results or stop.'}
               </span>
             )}
+            {budgetBlocked && onStopSummarize && (
+              <button
+                onClick={onStopSummarize}
+                disabled={submitting}
+                className="flex items-center gap-1 px-3 py-1.5 text-sm rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-700 transition-colors disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {isZh ? '终止并总结' : 'Stop & Summarize'}
+              </button>
+            )}
             <button
-              onClick={() => setShowSupplementaryInput(true)}
+              onClick={() => { if (!budgetBlocked) setShowSupplementaryInput(true) }}
               disabled={submitting || isSupplementaryRunning || budgetBlocked || !actionsReady}
               className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
             >
@@ -441,13 +465,16 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
           </div>
         </div>
       </div>
-      {showSupplementaryInput && (
+      {showSupplementaryInput && !budgetBlocked && (
         <SupplementaryAnalysisModal
           language={language}
           placeholder={isZh
             ? '例如：请进一步搜索关于XXX通路在这个组织中的文献，以帮助判断研究方向'
             : 'e.g., Please search for more literature about XXX pathway to help determine research direction'}
           onSubmit={onRequestSupplementary}
+          hardWaitRequired={hardWaitRequired}
+          presentationKey={supplementaryPresentationKey}
+          draftKey="direction"
           onClose={() => setShowSupplementaryInput(false)}
         />
       )}

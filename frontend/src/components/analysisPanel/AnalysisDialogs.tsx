@@ -207,7 +207,10 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           language={language}
           countdownSeconds={annotationCountdown}
           onConfirm={handleConfirmAnnotations}
-          onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'annotation')}
+          onRequestSupplementary={(text, confirmed) => (
+            handleSupplementaryAnalysis(text, 'annotation', confirmed)
+          )}
+          onStopSummarize={() => handleStop('summarize')}
           isSupplementaryRunning={isSupplementaryRunning}
           budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
           escalation={annotationEscalation}
@@ -260,7 +263,10 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           countdownSeconds={directionCountdown}
           onChooseDirections={handleChooseDirections}
           onLetPiDecide={handleLetPiDecide}
-          onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'direction')}
+          onRequestSupplementary={(text, confirmed) => (
+            handleSupplementaryAnalysis(text, 'direction', confirmed)
+          )}
+          onStopSummarize={() => handleStop('summarize')}
           isSupplementaryRunning={isSupplementaryRunning}
           budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
           escalation={directionEscalation}
@@ -316,7 +322,9 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           treatmentGroups={currentSession.treatmentGroups || []}
           onSend={handleDialogSend}
           onSkip={handleDialogSkip}
-          onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'round')}
+          onRequestSupplementary={(text, confirmed) => (
+            handleSupplementaryAnalysis(text, 'round', confirmed)
+          )}
           isSupplementaryRunning={isSupplementaryRunning}
           budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
           onStopImmediate={() => handleStop('immediate')}

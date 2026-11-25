@@ -2,6 +2,7 @@
 
 Extracted from backend/main.py to decouple human-in-the-loop route handlers.
 """
+import asyncio
 import copy
 import hashlib
 import json
@@ -37,7 +38,9 @@ from backend.services.gate_actions import (
     validate_gate_action,
 )
 from backend.services.gate_decisions import (
+    active_gate_context,
     effective_gate_mode,
+    gate_mandate_policy,
     mark_gate_protocol_ready,
 )
 from backend.services.plan_approval import (
@@ -224,6 +227,76 @@ def _nonlegacy_open_row(state, gate: str):
     return escalation_for_gate(
         state, gate, context.get("instance_id"),
     )
+
+
+def _supplementary_request_map(state) -> Dict[str, Any]:
+    sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
+    request_map = sandbox_state.get("supplementary_requests_v1")
+    return dict(request_map) if isinstance(request_map, dict) else {}
+
+
+def _supplementary_request_digest(state, body, request_text: str) -> str:
+    """Bind one click to its session lineage, gate display and exact payload."""
+    from backend.services.lineage_visibility import current_lineage_id
+
+    payload = {
+        "session_id": str(getattr(state, "id", "") or ""),
+        "lineage_id": current_lineage_id(state),
+        "target": str(body.target or ""),
+        "request_text": str(request_text),
+        "gate_instance_id": str(getattr(body, "gate_instance_id", "") or ""),
+        "presentation_revision": getattr(body, "presentation_revision", None),
+        "hard_wait_confirmed": bool(
+            getattr(body, "hard_wait_confirmed", False)
+        ),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _supplementary_replay(state, body) -> Optional[APIResponse]:
+    """Return the durable result of the one click that already admitted work.
+
+    Checked before any status guard: a connection can lose the response after
+    the request was durably admitted and the session has already moved on.
+    """
+    client_request_id = str(
+        getattr(body, "client_request_id", "") or ""
+    ).strip()
+    if not client_request_id:
+        return None
+    request_text = str(body.request_text or "")[:2000]
+    digest = _supplementary_request_digest(state, body, request_text)
+    for record in _supplementary_request_map(state).values():
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("client_request_id") or "") != client_request_id:
+            continue
+        if str(record.get("client_request_digest") or "") != digest:
+            raise HTTPException(409, {
+                "code": "client_request_conflict",
+                "message": (
+                    "This client_request_id was already used for a different "
+                    "supplementary request."
+                ),
+                "client_request_id": client_request_id,
+            })
+        result = record.get("client_result")
+        if not isinstance(result, dict):
+            result = {
+                "request_id": str(
+                    record.get("request_id") or ""
+                ),
+                "target": str(record.get("target") or body.target),
+                "status": str(record.get("status") or "queued"),
+            }
+        return APIResponse(
+            success=True,
+            message="Supplementary analysis started",
+            data=dict(result),
+        )
+    return None
 
 
 def _plan_presentation_error(state, gate: str, body, *, live: bool = True) -> str:
@@ -1554,6 +1627,8 @@ async def _apply_structured_answer(
         action.get("action") == "let_pi_decide"
         and effective_gate_mode(state, gate) != "legacy"
     ):
+        if context.get("supplementary_budget_blocked"):
+            raise HTTPException(409, "supplementary_budget_blocked")
         if gate not in ("direction", "integration"):
             raise HTTPException(422, "delegation is not available at this gate")
         if not has_captured_gate_mandate(state, gate):
@@ -2513,6 +2588,37 @@ async def request_supplementary_analysis(
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         _ensure_writable(state)
 
+        # A lost response must be replayable even after the session moved on:
+        # the one click is identified by the client_request_id it sent.
+        replay = _supplementary_replay(state, body)
+        if replay is not None:
+            return replay
+
+        gate_for_target = {
+            "annotation": "annotation",
+            "direction": "direction",
+            "round": "round_acceptance",
+        }[body.target]
+
+        # Outside the legacy policy the question row owns both the identity and
+        # the answer.  This endpoint must never answer it on the user's behalf:
+        # a stale tab would otherwise close a question it never displayed.
+        if effective_gate_mode(state, gate_for_target) != "legacy":
+            row = _nonlegacy_open_row(state, gate_for_target)
+            if row is None:
+                raise HTTPException(409, "no open escalation for this target")
+            raise HTTPException(409, {
+                "code": "use_escalation_answer",
+                "message": (
+                    "Answer the current question through its escalation row; "
+                    "this request was not recorded."
+                ),
+                "escalation_id": str(row.id),
+                "question_revision": int(row.question_revision),
+                "gate_instance_id": str(row.gate_instance_id or ""),
+                "target": str(body.target),
+            })
+
         # `signal_supplementary_analysis` sets `_continue_event` for both the
         # "direction" and "round" targets — the same event `/human-input`
         # releases and the same one `_wait_for_user_input` blocks on. Releasing
@@ -2537,79 +2643,164 @@ async def request_supplementary_analysis(
         if not workflow:
             raise HTTPException(status_code=400, detail="No active workflow for this session")
 
-        gate_for_target = {
-            "annotation": "annotation",
-            "direction": "direction",
-            "round": "round_acceptance",
-        }[body.target]
-        if effective_gate_mode(state, gate_for_target) != "legacy":
-            row = _nonlegacy_open_row(state, gate_for_target)
-            if row is None:
-                raise HTTPException(409, "no open escalation for this target")
-            return await _answer_escalation_locked(
-                session_id, state, row,
-                action={
-                    "action": "supplementary",
-                    "request_text": body.request_text,
-                },
-            )
+        # The request is admitted against the display the user actually saw.
+        presentation_error_code = gate_presentation_error(
+            state,
+            gate_for_target,
+            instance_id=body.gate_instance_id,
+            presentation_revision=body.presentation_revision,
+        )
+        if presentation_error_code:
+            raise HTTPException(409, presentation_error_code)
+        context = gate_context(state, gate_for_target)
+        active_gate, active_context = active_gate_context(state)
+        if active_gate != gate_for_target or active_context.get("instance_id") != body.gate_instance_id:
+            raise HTTPException(409, "stale_gate_instance")
+        if pending_gate_answer(state, gate_for_target):
+            raise HTTPException(409, "answer_pending")
+        if context.get("presentation_resolved") or context.get("terminal_recorded"):
+            raise HTTPException(409, "stale_presentation_revision")
+        if context.get("supplementary_budget_blocked"):
+            raise HTTPException(409, "wall_clock_budget_exhausted")
+        if (
+            context.get("hard_wait") or context.get("requires_explicit_user")
+        ) and not body.hard_wait_confirmed:
+            raise HTTPException(409, {
+                "code": "hard_wait_confirmation_required",
+                "message": (
+                    "This gate requires an explicit confirmation of the "
+                    "displayed trigger before requesting supplementary analysis."
+                ),
+                "gate_instance_id": str(body.gate_instance_id or ""),
+                "presentation_revision": body.presentation_revision,
+            })
 
         from backend.services.supplementary_budget import (
             SupplementaryBudgetError,
             admit_supplementary_charge,
+            gate_supplementary_scope,
             validate_supplementary_admission,
         )
 
+        # The admission uses the mandate frozen on this gate, and the scope is
+        # resolved once here (not again when execution starts).
+        mandate = gate_mandate_policy(state, gate_for_target)
+        if mandate is None:
+            raise HTTPException(409, "supplementary_policy_unavailable")
+        stage_value, scope_value, _scope_round = gate_supplementary_scope(
+            state, gate_for_target,
+        )
         try:
-            validate_supplementary_admission(state, actor="user")
+            validate_supplementary_admission(
+                state, actor="user", mandate=mandate,
+                budget_scope_value=scope_value,
+            )
         except SupplementaryBudgetError as exc:
             raise HTTPException(409, exc.code) from exc
 
+        from backend.services.lineage_visibility import current_lineage_id
+
+        request_text = str(body.request_text or "")[:2000]
+        request_digest = _supplementary_request_digest(state, body, request_text)
         request_id = f"supp_{uuid.uuid4().hex[:12]}"
         request_scope_id = f"supp_scope_{uuid.uuid4().hex[:12]}"
-        charge = admit_supplementary_charge(
-            state,
-            request_id=request_id,
-            gate=gate_for_target,
-            actor="user",
-            delegated_by="user",
-            run_scope_id=request_scope_id,
-            settlement_scope_id=request_scope_id,
-            source="supplementary_route",
-        )
-        sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
-        request_map = dict(sandbox_state.get("supplementary_requests_v1") or {})
-        request_map[request_id] = {
+        result_data = {
             "request_id": request_id,
-            "decision_id": "",
-            "request_text": str(body.request_text or "")[:2000],
             "target": str(body.target or ""),
-            "round_number": int(getattr(state, "current_round", 0) or 0),
-            "request_scope_id": request_scope_id,
             "status": "queued",
-            "adata_source": None,
-            "source_selection_signature": None,
-            "adata_source_preparation_id": None,
-            "charge_id": charge.id,
-            "charge_actor": "user",
-            "charge_counts_toward_budget": False,
-            "budget_scope": charge.budget_scope,
-            "stage": charge.stage,
-            "created_at": datetime.now().isoformat(),
-            "updated_at": datetime.now().isoformat(),
-            "error_summary": None,
+            "budget_scope": scope_value,
         }
-        sandbox_state["supplementary_requests_v1"] = request_map
-        state.sandbox_state = sandbox_state
-        await async_save_session(session_id, state, force=True)
+        transaction = StateTransaction(state)
+        try:
+            charge = admit_supplementary_charge(
+                state,
+                request_id=request_id,
+                gate=gate_for_target,
+                actor="user",
+                delegated_by="user",
+                gate_instance_id=str(body.gate_instance_id or ""),
+                run_scope_id=request_scope_id,
+                settlement_scope_id=request_scope_id,
+                source="supplementary_route",
+                mandate=mandate,
+                stage=stage_value,
+                budget_scope_value=scope_value,
+            )
+            request_map = _supplementary_request_map(state)
+            request_map[request_id] = {
+                "request_id": request_id,
+                "decision_id": "",
+                "request_text": request_text,
+                "target": str(body.target or ""),
+                "round_number": int(getattr(state, "current_round", 0) or 0),
+                "request_scope_id": request_scope_id,
+                "status": "queued",
+                "adata_source": None,
+                "source_selection_signature": None,
+                "adata_source_preparation_id": None,
+                "charge_id": charge.id,
+                "charge_actor": "user",
+                "charge_counts_toward_budget": False,
+                "budget_scope": charge.budget_scope,
+                "stage": charge.stage,
+                "plan_id": charge.plan_id,
+                "plan_version": charge.plan_version,
+                "dispatch_id": charge.dispatch_id,
+                "gate_instance_id": str(body.gate_instance_id or ""),
+                "presentation_revision": body.presentation_revision,
+                "client_request_id": str(
+                    body.client_request_id or ""
+                ).strip(),
+                "client_lineage_id": current_lineage_id(state),
+                "client_request_digest": request_digest,
+                "request_text_digest": hashlib.sha256(
+                    request_text.encode("utf-8")
+                ).hexdigest(),
+                "client_result": dict(result_data),
+                "created_at": datetime.now().isoformat(),
+                "updated_at": datetime.now().isoformat(),
+                "error_summary": None,
+            }
+            sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
+            sandbox_state["supplementary_requests_v1"] = request_map
+            state.sandbox_state = sandbox_state
+            saved = await async_save_session(session_id, state, force=True)
+            if saved is False:
+                raise RuntimeError("session save refused")
+        except asyncio.CancelledError:
+            # The request is not durably admitted; undo the in-memory charge
+            # but let cancellation reach the caller instead of turning it into
+            # an HTTP error.
+            transaction.rollback()
+            raise
+        except SupplementaryBudgetError as exc:
+            transaction.rollback()
+            raise HTTPException(409, exc.code) from exc
+        except HTTPException:
+            transaction.rollback()
+            raise
+        except Exception:
+            # Admission and its request record are one durable fact: a failed
+            # save must not leave a charge (or a queue signal) behind.
+            transaction.rollback()
+            raise HTTPException(
+                503, "Could not persist the supplementary request",
+            )
 
+        # The request is on disk. Wake the gate that is still parked on this
+        # HITL point synchronously, before any further await: a cache refresh
+        # failure or a cancellation after this point must not strand a request
+        # the user was already charged for. The signal is deduplicated by
+        # request_id, so a live re-drive cannot enqueue it twice.
         workflow.signal_supplementary_analysis(
             request_id, body.target, request_id=request_id,
         )
+        await _update_session_cache(session_id, state)
 
     return APIResponse(
         success=True,
-        message="Supplementary analysis started"
+        message="Supplementary analysis started",
+        data=result_data,
     )
 
 
@@ -2698,6 +2889,8 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
 
     gate_kind = "integration" if integration_gate else "direction"
     gate_ctx = gate_context(state, gate_kind)
+    if body.let_pi_decide and gate_ctx.get("supplementary_budget_blocked"):
+        raise HTTPException(409, "supplementary_budget_blocked")
     if effective_gate_mode(state, gate_kind) != "legacy":
         row = _nonlegacy_open_row(state, gate_kind)
         if row is None:

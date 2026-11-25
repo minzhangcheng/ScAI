@@ -117,9 +117,50 @@ def _captured_mandate(context: Dict[str, Any]) -> Optional[ResearchMandate]:
         return None
 
 
+def _escalation_captured_mandate(
+    state: AnalysisState, gate: GateKind, instance_id: Any,
+) -> Optional[ResearchMandate]:
+    """The one policy snapshot this gate instance's own rows were shown under.
+
+    Multiple distinct snapshots for one instance are ambiguous, so they grant
+    no authority.  A withdrawn row is not evidence of what the user saw.
+    """
+    target = str(instance_id or "").strip()
+    if not target:
+        return None
+    snapshots: Dict[str, ResearchMandate] = {}
+    for row in getattr(state, "escalations", None) or []:
+        if row.gate != gate:
+            continue
+        if str(row.gate_instance_id or "").strip() != target:
+            continue
+        if row.status == "withdrawn" or row.mandate_snapshot is None:
+            continue
+        key = json.dumps(
+            row.mandate_snapshot.model_dump(mode="json"), sort_keys=True,
+        )
+        snapshots[key] = row.mandate_snapshot
+    if len(snapshots) != 1:
+        return None
+    return next(iter(snapshots.values()))
+
+
 def has_captured_gate_mandate(state: AnalysisState, gate: GateKind) -> bool:
     """Whether this presentation has a complete frozen policy."""
     return _captured_mandate(gate_context(state, gate)) is not None
+
+
+def gate_mandate_policy(
+    state: AnalysisState, gate: GateKind,
+) -> Optional[ResearchMandate]:
+    """The frozen policy of this presentation, from its context or own row."""
+    context = gate_context(state, gate)
+    captured = _captured_mandate(context)
+    if captured is not None:
+        return captured
+    return _escalation_captured_mandate(
+        state, gate, context.get("instance_id"),
+    )
 
 
 def effective_gate_mandate(
@@ -572,7 +613,7 @@ def publish_gate_presentation(
     if plan_id:
         context["plan_id"] = str(plan_id)
     wait = int(wait_seconds)
-    if hard_wait:
+    if hard_wait or context.get("supplementary_budget_blocked"):
         wait = -1
     context["presentation_revision"] = int(
         context.get("presentation_revision") or 0
@@ -775,6 +816,9 @@ def prepare_gate_presentation(
     # answer, nor restart the clock the user's receipt was bound to.
     if isinstance(context.get("pending_answer"), dict):
         return context, False
+    restricted = bool(context.get("supplementary_budget_blocked"))
+    if restricted:
+        wait_seconds = -1
     requested_identity = presentation_identity_key(
         gate=gate,
         plan_id=str(plan_id or context.get("plan_id") or ""),
@@ -795,6 +839,7 @@ def prepare_gate_presentation(
         context
         and not context.get("presentation_resolved")
         and not identity_changed
+        and (not restricted or context.get("wait_seconds") == -1)
     ):
         if status in _TRUSTED_WITHOUT_DEADLINE or status == PRESENTATION_RUNNING:
             return context, False

@@ -131,7 +131,11 @@ export interface ExplorationReportDialogProps {
   countdownSeconds: number  // -1=manual, 0=no wait, >0=countdown
   onChooseDirections: (directions: SelectedDirection[], hardWaitConfirmed: boolean) => Promise<void>
   onLetPiDecide: (hardWaitConfirmed: boolean) => Promise<void>
-  onRequestSupplementary: (requestText: string) => Promise<void>
+  onRequestSupplementary: (
+    requestText: string, hardWaitConfirmed?: boolean,
+  ) => Promise<void>
+  /** Stops the run and summarizes the evidence already collected. */
+  onStopSummarize?: () => void
   onClose: () => void
   isSupplementaryRunning?: boolean
   budgetBlocked?: boolean
@@ -155,6 +159,7 @@ export function useExplorationReportController({
   onChooseDirections,
   onLetPiDecide,
   onRequestSupplementary,
+  onStopSummarize,
   onClose,
   isSupplementaryRunning = false,
   budgetBlocked = false,
@@ -177,6 +182,11 @@ export function useExplorationReportController({
   const [submitting, setSubmitting] = useState(false)
   const [showFullReport, setShowFullReport] = useState(false)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
+  // A gate interrupted by the wall-clock must not keep a nested request form
+  // open (or reopen one) after the sticky restriction arrives.
+  useEffect(() => {
+    if (budgetBlocked) setShowSupplementaryInput(false)
+  }, [budgetBlocked])
   const [expandedEvidence, setExpandedEvidence] = useState<Set<number>>(new Set())
   const toggleEvidence = (index: number) => {
     setExpandedEvidence(prev => {
@@ -187,7 +197,7 @@ export function useExplorationReportController({
     })
   }
   const handlePiDecide = useCallback(async () => {
-    if (!actionsReady || paused) return
+    if (!actionsReady || paused || budgetBlocked) return
     if (hardWaitRequired && !hardWaitConfirmed) return
     setSubmitting(true)
     try {
@@ -195,13 +205,14 @@ export function useExplorationReportController({
     } finally {
       setSubmitting(false)
     }
-  }, [actionsReady, hardWaitConfirmed, hardWaitRequired, onLetPiDecide, paused])
+  }, [actionsReady, budgetBlocked, hardWaitConfirmed, hardWaitRequired, onLetPiDecide, paused])
   // Display only: a legacy direction timeout is applied by the server with
   // delegated_by="timer". Submitting "let PI decide" from the browser would
   // record a user decision before the server timer fires.
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
-    paused,
+    // A budget-interrupted gate is server-owned and cannot auto-decide.
+    paused: paused || budgetBlocked,
   })
   const toggleCandidate = (index: number) => {
     setSelectedIndices(prev => {
@@ -268,12 +279,13 @@ export function useExplorationReportController({
   return {
     addCustomDirection, canSubmit, candidateNotes, customDirections, detailedReportUrl,
     expandedEvidence, explorationReportUrl, formatTime, handlePiDecide, handleSubmit,
-    budgetBlocked, hasCountdown, isSupplementaryRunning, isZh, language, onClose, onRequestSupplementary,
+    budgetBlocked, hasCountdown, isSupplementaryRunning, isZh, language, onClose,
+    onRequestSupplementary, onStopSummarize,
     removeCustomDirection, report, roundSummary, selectedIndices, setShowFullReport,
     setShowSupplementaryInput, showFullReport, showSupplementaryInput, submitting,
     timeRemaining, toggleCandidate, toggleEvidence, totalSelected, updateCandidateNote,
     updateCustomDirection, escalation, actionReadiness, hardWaitConfirmed, hardWaitRequired,
-    setHardWaitConfirmed,
+    setHardWaitConfirmed, presentationIdentityKey,
   }
 }
 

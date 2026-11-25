@@ -236,14 +236,14 @@ async def test_annotation_hard_trigger_skips_model_call():
     wf.pi_agent.review_cluster_annotations.assert_not_called()
 
 
-def _direction_state(*, autonomy="tiered", phase=AnalysisPhase.EXPLORATION):
+def _direction_state(*, autonomy="tiered", phase=AnalysisPhase.EXPLORATION, budget=None):
     state = AnalysisState(
         user_id="owner",
         current_round=1,
         status=TaskStatus.WAITING_INPUT,
         analysis_phase=phase,
         research_mandate=ResearchMandate(
-            objective="x", autonomy=autonomy,
+            objective="x", autonomy=autonomy, budget=budget,
         ),
     )
     state.exploration_report = SimpleNamespace(
@@ -385,13 +385,7 @@ async def test_tiered_integration_gate_applies_model_select(monkeypatch):
 
 
 def _no_cycles_direction_state():
-    state = _direction_state()
-    state.research_mandate = ResearchMandate(
-        objective="x", autonomy="tiered",
-        budget=RunBudget(max_additional_cycles=0),
-    )
-    bind_gate_mandate(state, "direction")
-    return state
+    return _direction_state(budget=RunBudget(max_additional_cycles=0))
 
 
 @pytest.mark.asyncio

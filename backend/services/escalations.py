@@ -14,6 +14,7 @@ from backend.models.schemas import (
     ResearchMandate,
 )
 from backend.services.research_mandate import classify_escalation
+from backend.services.supplementary_budget import is_terminal_supplementary_status
 
 TIMER_ACTIONS = {
     "plan_review": {"approve", "skip"},
@@ -835,7 +836,7 @@ def cancel_pending_gate_continuations(
         for request_id, record in list(request_map.items()):
             if not isinstance(record, dict):
                 continue
-            if str(record.get("status") or "") in {"settled", "failed"}:
+            if is_terminal_supplementary_status(record.get("status")):
                 continue
             record["status"] = "failed"
             record["error_summary"] = (
@@ -919,6 +920,8 @@ def build_safe_escalation(
     why_asking: str = "",
     question_text: str = "",
     options: Optional[List[Dict[str, Any]]] = None,
+    budget_refused_supplementary: Optional[str] = None,
+    supplementary_blocked: bool = False,
 ) -> EscalationRequest:
     effective = mandate or getattr(state, "research_mandate", ResearchMandate())
     context = context or {}
@@ -951,6 +954,16 @@ def build_safe_escalation(
                 "Accept the co-PI's labels",
                 {"action": "confirm", "overrides": []},
             )]
+        if budget_refused_supplementary:
+            opts.append(_option(
+                "Request this supplementary analysis",
+                {
+                    "action": "supplementary",
+                    "request_text": budget_refused_supplementary,
+                },
+                "Runs the co-PI's refused proposal as an explicit user request; "
+                "a user request is exempt from the execution-cycle count.",
+            ))
     elif gate in ("direction", "integration"):
         opts = _candidate_options(state, gate)
         if gate == "direction":
@@ -967,11 +980,31 @@ def build_safe_escalation(
             opts.append(_option(
                 "Ask the co-PI to decide", {"action": "let_pi_decide"},
             ))
+        if budget_refused_supplementary:
+            opts.append(_option(
+                "Request this supplementary analysis",
+                {
+                    "action": "supplementary",
+                    "request_text": budget_refused_supplementary,
+                },
+                "Runs the co-PI's refused proposal as an explicit user request; "
+                "a user request is exempt from the execution-cycle count.",
+            ))
     elif gate == "round_acceptance":
         opts = [
             _option("Continue analysis", {"action": "continue"}),
             _option("Stop and report", {"action": "stop"}),
         ]
+        if budget_refused_supplementary:
+            opts.append(_option(
+                "Request this supplementary analysis",
+                {
+                    "action": "supplementary",
+                    "request_text": budget_refused_supplementary,
+                },
+                "Runs the co-PI's refused proposal as an explicit user request; "
+                "a user request is exempt from the execution-cycle count.",
+            ))
         if isinstance(recommendation, dict):
             action = recommendation.get("action")
             if action == "supplementary" and recommendation.get("request_text"):
@@ -1008,6 +1041,30 @@ def build_safe_escalation(
         opt for opt in opts if isinstance(opt.action, dict)
         and (delegation_allowed or opt.action.get("action") != "let_pi_decide")
     ]
+    if supplementary_blocked:
+        # The wall-clock allowance is exhausted: neither another supplement
+        # nor a delegation that could propose one may be offered.
+        opts = [
+            opt for opt in opts
+            if str(opt.action.get("action") or "")
+            not in {"supplementary", "let_pi_decide"}
+        ]
+        if not opts:
+            # Some hosts only had a supplementary option.  Offer the one
+            # current-evidence decision their gate supports instead of
+            # crashing the wait with an empty question.
+            fallback = {
+                "annotation": {"action": "confirm", "overrides": []},
+                "direction": {
+                    "action": "select", "selections": [],
+                    "decision_outcome": "none_selected",
+                },
+                "integration": {"action": "finalize"},
+            }.get(gate)
+            if fallback is not None:
+                opts = [_option(
+                    "Decide with the current evidence", fallback,
+                )]
     opts = opts[:4]
     if not opts:
         raise ValueError(f"no actionable options for {gate}")

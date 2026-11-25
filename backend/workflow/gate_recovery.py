@@ -66,11 +66,16 @@ async def _resume_bound_graph_owner(workflow, state, seed, config, target):
 
 def pending_gate_supplementary(state, gate, context):
     """Find nonterminal requests by their durable audit's exact presentation."""
+    from backend.services.supplementary_budget import (
+        is_terminal_supplementary_status,
+    )
+
     ids = {record.id for record in state.gate_decision_records
            if record.gate == gate and record.gate_instance_id == context.get("instance_id")}
     return [(request_id, request) for request_id, request in
             ((state.sandbox_state or {}).get("supplementary_requests_v1") or {}).items()
-            if request.get("decision_id") in ids and request.get("status") not in {"settled", "failed"}
+            if request.get("decision_id") in ids
+            and not is_terminal_supplementary_status(request.get("status"))
             and request.get("round_number") == state.current_round]
 
 

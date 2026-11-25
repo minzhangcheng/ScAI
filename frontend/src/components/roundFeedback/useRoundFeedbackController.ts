@@ -36,7 +36,9 @@ export interface RoundFeedbackDialogProps {
     presentationIdentity?: GatePresentationIdentity | null,
   ) => Promise<void>
   onSkip: (hardWaitConfirmed: boolean) => Promise<void>
-  onRequestSupplementary: (requestText: string) => Promise<void>
+  onRequestSupplementary: (
+    requestText: string, hardWaitConfirmed?: boolean,
+  ) => Promise<void>
   onStopImmediate?: () => void
   onStopSummarize?: () => void
   isSupplementaryRunning?: boolean
@@ -92,9 +94,15 @@ export function useRoundFeedbackController({
   const [customTypeError, setCustomTypeError] = useState('')
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  // A gate interrupted by the wall-clock must not keep a nested request form
+  // open (or reopen one) after the sticky restriction arrives.
+  useEffect(() => {
+    if (budgetBlocked) setShowSupplementaryInput(false)
+  }, [budgetBlocked])
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
-    paused,
+    // A budget-interrupted gate is server-owned and cannot auto-decide.
+    paused: paused || budgetBlocked,
   })
   const [openDropdownIndex, setOpenDropdownIndex] = useState<number | null>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)
@@ -122,8 +130,9 @@ export function useRoundFeedbackController({
     await onSkip(hardWaitConfirmed)
   }, [actionsReady, hardWaitConfirmed, hardWaitRequired, onSkip, paused])
   const openSupplementaryInput = useCallback(() => {
+    if (budgetBlocked) return
     setShowSupplementaryInput(true)
-  }, [])
+  }, [budgetBlocked])
   const handleSend = useCallback(async () => {
     if (sending || !actionsReady || paused) return
     if (hardWaitRequired && !hardWaitConfirmed) return
@@ -219,6 +228,7 @@ export function useRoundFeedbackController({
     showSupplementaryInput, t, timerDisplay, timerUrgent,
     treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType, userInput,
     escalation, actionReadiness, hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
+    presentationIdentityKey,
   }
 }
 

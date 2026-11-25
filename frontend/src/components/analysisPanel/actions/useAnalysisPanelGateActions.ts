@@ -1,6 +1,6 @@
-import { useCallback, type MutableRefObject } from 'react'
+import { useCallback, useRef, type MutableRefObject } from 'react'
 
-import { apiFetch } from '../../../hooks/useApi'
+import { apiFetch, generateId } from '../../../hooks/useApi'
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import {
@@ -69,6 +69,8 @@ interface GateActionOptions {
   roundSupplementaryPendingRef: MutableRefObject<boolean>
   onGateActionError?: (error: unknown, action: string) => void
   onPresentationStale?: (error: unknown, action: string) => void
+  /** Reload the authoritative session after a stale supplementary tab. */
+  reloadSession?: (sessionId: string) => Promise<unknown>
 }
 
 export function useAnalysisPanelGateActions(options: GateActionOptions) {
@@ -505,9 +507,25 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowIntegrationGateDialog(true))
   }
 
+  // One id per identical user click: a retry after a lost response reuses it,
+  // while a different text or a republished presentation gets a new id.
+  const supplementaryClickIds = useRef<Map<string, string>>(new Map())
+  const supplementaryClickId = useCallback((
+    ownerKey: string, target: string, requestText: string,
+    identity: Record<string, unknown>,
+  ) => {
+    const digest = JSON.stringify({ ownerKey, target, requestText, identity })
+    const existing = supplementaryClickIds.current.get(digest)
+    if (existing) return existing
+    const created = generateId()
+    supplementaryClickIds.current.set(digest, created)
+    return created
+  }, [])
+
   const handleSupplementaryAnalysis = useCallback(async (
     requestText: string,
     target: 'annotation' | 'direction' | 'round',
+    hardWaitConfirmed = false,
   ) => {
     const session = options.currentSession
     const ownerKey = chatOwnerKey(session?.id, session?.restoreBranchId)
@@ -522,32 +540,80 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     const gate = target === 'annotation' ? 'annotation'
       : target === 'round' ? 'round_acceptance' : 'direction'
     const row = escalationForGate(session, gate)
-    if (row) {
-      try {
-        await submitEscalationAnswer({ action: { action: 'supplementary', request_text: requestText } })
-      } catch (error) {
-        console.error('Supplementary analysis error:', error)
-        const current = useAppStore.getState().currentSession
-        if (chatOwnerKey(current?.id, current?.restoreBranchId) === ownerKey) {
-          options.setIsSupplementaryRunning(false)
-          options.roundSupplementaryPendingRef.current = false
-        }
-      }
-      return
-    }
-    try {
-      await apiFetch(`/session/${session.id}/supplementary-analysis`, {
-        method: 'POST', body: JSON.stringify({ request_text: requestText, target }),
-      })
-    } catch (error) {
-      console.error('Supplementary analysis error:', error)
+    const resetRunning = () => {
       const current = useAppStore.getState().currentSession
       if (chatOwnerKey(current?.id, current?.restoreBranchId) === ownerKey) {
         options.setIsSupplementaryRunning(false)
         options.roundSupplementaryPendingRef.current = false
       }
     }
-  }, [options.currentSession, options.setIsSupplementaryRunning, submitEscalationAnswer])
+    if (row) {
+      try {
+        // The row, not this panel, owns the answer identity.  A hard row must
+        // carry the acknowledgement the user gave in the modal.
+        await submitEscalationAnswer(
+          { action: { action: 'supplementary', request_text: requestText } },
+          hardWaitConfirmed,
+        )
+      } catch (error) {
+        console.error('Supplementary analysis error:', error)
+        resetRunning()
+        throw error
+      }
+      return
+    }
+    const identity = gatePresentationIdentity(session, gate)
+    const clientRequestId = supplementaryClickId(
+      ownerKey, target, requestText, identity,
+    )
+    try {
+      const response = await apiFetch<any>(
+        `/session/${session.id}/supplementary-analysis`,
+        { method: 'POST', body: JSON.stringify({
+          request_text: requestText,
+          target,
+          ...identity,
+          client_request_id: clientRequestId,
+          ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
+        }) },
+      )
+      // The request is durable now; a second intentional click is a new one.
+      supplementaryClickIds.current.delete(JSON.stringify({
+        ownerKey, target, requestText, identity,
+      }))
+      if (response?.success === false) {
+        throw new Error(response.message || 'Supplementary analysis failed')
+      }
+    } catch (error) {
+      console.error('Supplementary analysis error:', error)
+      resetRunning()
+      const status = (error as { status?: number } | null)?.status
+      const detail = (error as { details?: { code?: string } } | null)?.details
+      if (status === 409 && detail?.code === 'use_escalation_answer') {
+        // This tab was answering a presentation the server already replaced.
+        // Load the current question; the draft stays in its own storage and
+        // the user must request it again from the row they now see.
+        try {
+          await options.reloadSession?.(session.id)
+        } catch {
+          // The refreshed dialog still lets the user retry by hand.
+        }
+        const language = useAppStore.getState().language
+        useAppStore.getState().addMessage({
+          id: generateId(),
+          type: 'error',
+          content: language === 'zh'
+            ? '该问题已更新。已保留您的补充草稿，请查看当前问题后再次点击“请求补充分析”。'
+            : 'This question has changed. Your supplementary draft was kept; review the current question and click "Request More Analysis" again.',
+          timestamp: new Date().toISOString(),
+        })
+      }
+      throw error
+    }
+  }, [
+    options.currentSession, options.setIsSupplementaryRunning,
+    options.reloadSession, submitEscalationAnswer, supplementaryClickId,
+  ])
 
   return {
     submitEscalationAnswer,

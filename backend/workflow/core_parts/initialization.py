@@ -339,7 +339,10 @@ async def _rebuild_supplementary_queue(self) -> None:
     requests = dict(sandbox_state.get("supplementary_requests_v1") or {})
     if not requests:
         return
-    terminal = {"settled", "failed"}
+    from backend.services.supplementary_budget import (
+        is_terminal_supplementary_status,
+    )
+
     existing = {key for key, _target in self._supplementary_queue}
     ordered = sorted(
         requests.items(),
@@ -400,7 +403,7 @@ async def _rebuild_supplementary_queue(self) -> None:
             continue
         record = dict(raw)
         status = str(record.get("status") or "queued")
-        if status in terminal or request_id in existing:
+        if is_terminal_supplementary_status(status) or request_id in existing:
             continue
         target = str(record.get("target") or "")
         request_round = int(record.get("round_number") or 0)

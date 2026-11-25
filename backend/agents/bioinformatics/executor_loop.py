@@ -1276,6 +1276,10 @@ async def prepare_loop_context(
     _request_record = {}
     _owner_state_changed = False
     if _run_kind == "supplementary":
+        from backend.services.supplementary_budget import (
+            is_terminal_supplementary_status,
+        )
+
         _request_map = dict(
             (getattr(state, "sandbox_state", None) or {}).get(
                 "supplementary_requests_v1"
@@ -1288,7 +1292,7 @@ async def prepare_loop_context(
             not _request_id
             or not _request_record
             or _request_record.get("compacted")
-            or _request_record.get("status") in {"settled", "failed"}
+            or is_terminal_supplementary_status(_request_record.get("status"))
         ):
             from backend.services.adata_checkpoints.errors import (
                 AdataSourcePreparationError,
