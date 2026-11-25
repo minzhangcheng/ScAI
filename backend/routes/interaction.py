@@ -97,6 +97,7 @@ from backend.services.gate_receipts import (
     ANSWER_WITHDRAWN,
     CONFLICT as RECEIPT_CONFLICT,
     REPLAY as RECEIPT_REPLAY,
+    ReceiptLookup,
     # The receipt digest is keyword-only and semantically different from the
     # legacy escalation digest imported above; importing it under the same
     # name silently replaced that positional API and made every cold
@@ -105,11 +106,16 @@ from backend.services.gate_receipts import (
     answer_receipts,
     lineage_id as receipt_lineage_id,
     lookup_answer_receipt,
+    lookup_route_receipt,
     pending_answer as pending_gate_answer,
     pending_answer_for_escalation,
     pending_answer_summary,
     pending_gate,
+    receipt_matches_current_presentation,
+    receipt_scope_matches,
     record_pending_answer,
+    record_route_receipt,
+    route_receipt_digest,
     withdraw_pending_answer,
 )
 
@@ -341,6 +347,49 @@ def _supplementary_request_map(state) -> Dict[str, Any]:
     return dict(request_map) if isinstance(request_map, dict) else {}
 
 
+_TERMINAL_SUPPLEMENTARY_STATUSES = frozenset({
+    "completed", "failed", "cancelled", "withdrawn", "applied",
+    "consumed", "done",
+})
+
+_SUPPLEMENTARY_TARGET_GATE = {
+    "annotation": "annotation",
+    "direction": "direction",
+    "round": "round_acceptance",
+}
+
+
+def _retired_supplementary_owner(state, gate: str, context: Optional[dict]) -> str:
+    """The one nonterminal supplementary request that owns this gate.
+
+    A supplementary request retires the presentation that asked for it but
+    keeps execution authority.  A read-only prepare must return that owner
+    instead of publishing yet another presentation (T5 §8.1.3).
+    """
+    request_map = _supplementary_request_map(state)
+    if not request_map or not gate:
+        return ""
+    instance = str((context or {}).get("instance_id") or "")
+    lineage = str(getattr(state, "restore_branch_id", None) or "main")
+    matches: list[str] = []
+    for request_id, record in request_map.items():
+        if not isinstance(record, dict):
+            continue
+        if _SUPPLEMENTARY_TARGET_GATE.get(
+            str(record.get("target") or ""), "",
+        ) != str(gate):
+            continue
+        if instance and str(record.get("gate_instance_id") or "") != instance:
+            continue
+        if str(record.get("client_lineage_id") or "main") != lineage:
+            continue
+        status = str(record.get("status") or "").lower()
+        if status in _TERMINAL_SUPPLEMENTARY_STATUSES:
+            continue
+        matches.append(str(request_id))
+    return matches[0] if len(matches) == 1 else ""
+
+
 def _supplementary_request_digest(state, body, request_text: str) -> str:
     """Bind one click to its session lineage, gate display and exact payload."""
     from backend.services.lineage_visibility import current_lineage_id
@@ -402,6 +451,106 @@ def _supplementary_replay(state, body) -> Optional[APIResponse]:
             message="Supplementary analysis started",
             data=dict(result),
         )
+    return None
+
+
+def _notify_applied_native_click(workflow, state, gate: str) -> None:
+    from backend.workflow.gate_protocol import native_click_committed_event
+
+    event = native_click_committed_event(workflow, state, gate)
+    if event is not None:
+        event.set()
+    if gate == "annotation":
+        workflow.signal_annotation_confirmed()
+    else:
+        workflow.signal_continue()
+
+
+def _route_click_digest(payload: Dict[str, Any]) -> str:
+    return route_receipt_digest(payload)
+
+
+def _route_click_replay(
+    state, gate: str, body, digest: str,
+) -> Optional[APIResponse]:
+    """Replay one click that already applied, before any gate/status check.
+
+    A connection can lose the response after the decision reached disk while
+    the session has moved on (GENERATING_REPORT, PAUSED, another round).  The
+    retry is the same click, so it must return the original result rather than
+    re-apply the decision, start a second report or answer a later display.
+    """
+    lookup = lookup_route_receipt(
+        state,
+        gate,
+        client_request_id=getattr(body, "client_request_id", None),
+        digest=digest,
+        instance_id=getattr(body, "gate_instance_id", None),
+        presentation_revision=getattr(body, "presentation_revision", None),
+    )
+    if lookup.action == RECEIPT_REPLAY:
+        receipt = lookup.receipt or {}
+        return APIResponse(
+            success=True,
+            message=str(receipt.get("message") or "Decision already applied"),
+            data=dict(receipt.get("result") or {}),
+        )
+    if lookup.action == RECEIPT_CONFLICT:
+        raise HTTPException(409, lookup.code)
+    return None
+
+
+def _record_route_click(
+    state,
+    gate: str,
+    body,
+    digest: str,
+    *,
+    decision_id: Optional[str],
+    message: str,
+    actor: str = "user",
+) -> Dict[str, Any]:
+    """Append this click's receipt inside the caller's one forced save."""
+    context = gate_context(state, gate)
+    instance_id = getattr(body, "gate_instance_id", None) or context.get(
+        "instance_id",
+    )
+    revision = getattr(body, "presentation_revision", None)
+    if revision is None:
+        revision = context.get("presentation_revision")
+    return record_route_receipt(
+        state,
+        gate,
+        digest=digest,
+        client_request_id=getattr(body, "client_request_id", None),
+        instance_id=instance_id,
+        presentation_revision=revision,
+        decision_id=decision_id,
+        actor=actor,
+        message=message,
+    )
+
+
+def _answered_gate_row(state, gate: str, instance_id):
+    """The settled row this display answered, kept for an exact replay.
+
+    Once a nonlegacy row is answered it is no longer the gate's *open* row, so
+    looking only for an open row turns a retried click into "no open
+    escalation".  The row still owns the durable answer: the shared answer
+    path replays it when the digest matches and refuses a different answer.
+    """
+    target = str(instance_id or "")
+    if not target:
+        return None
+    for row in reversed(getattr(state, "escalations", None) or []):
+        if str(getattr(row, "gate", "") or "") != str(gate):
+            continue
+        if str(getattr(row, "gate_instance_id", "") or "") != target:
+            continue
+        if str(getattr(row, "status", "") or "") in (
+            "answered", "timed_out",
+        ):
+            return row
     return None
 
 
@@ -718,6 +867,8 @@ def _plan_escalation_answer_error(state, row, body, *, live: bool) -> str:
 
 async def _send_gate_state_sync(session_id: str, state, change_type: str) -> None:
     open_row = open_escalation(state)
+    async with _state_lock:
+        live = workflow_consumer_is_active(workflows.get(session_id))
     await send_analysis_json(session_id, {
         "type": "state_sync",
         "agent": None,
@@ -728,7 +879,10 @@ async def _send_gate_state_sync(session_id: str, state, change_type: str) -> Non
             "current_round": state.current_round,
             "analysis_phase": state.analysis_phase.value,
             "timestamp": datetime.now().isoformat(),
-            "gate_protocol": state.public_gate_protocol(),
+            # T5 §8.1: WebSocket state_sync is the second authoritative front
+            # door.  A live consumer must report resume_required=false;
+            # omitting ``live`` would leave a cold page waiting forever.
+            "gate_protocol": state.public_gate_protocol(live=live),
             "open_escalation": (
                 open_row.model_dump(mode="json") if open_row else None
             ),
@@ -1384,6 +1538,63 @@ async def _answer_batch_review_locked(
     )
 
 
+async def _free_text_receipt_replay(
+    state, row, body, *, text_digest: str, session_id: str,
+):
+    """Find the receipt of this exact free-text click, before any guard.
+
+    A free-text click is identified by its ``client_request_id`` plus the digest
+    of the text the user typed: the retry re-sends the text, while the action
+    the co-PI interpreted it into is the server's own record.  The lookup runs
+    before the row/question-revision guards so a lost response still replays
+    after a successor presentation was published (T5 §8.2.2), and it is never a
+    wildcard: the same id with different text is a conflict, while a receipt
+    written by another click is ignored.
+    """
+    client_request_id = str(
+        getattr(body, "client_request_id", None) or ""
+    )
+    gate = str(getattr(row, "gate", "") or "")
+    if not client_request_id or not gate:
+        return None
+    pending = pending_gate_answer(state, gate)
+    receipts = [pending, *reversed(answer_receipts(state, gate))]
+    for receipt in receipts:
+        if not isinstance(receipt, dict) or not receipt_scope_matches(state, gate, receipt):
+            continue
+        if str(receipt.get("client_request_id") or "") != client_request_id:
+            continue
+        extra = receipt.get("extra") or {}
+        recorded = receipt.get("free_text_digest") or extra.get("free_text_digest")
+        if (
+            recorded != text_digest
+            or (extra.get("escalation_id") and extra["escalation_id"] != row.id)
+            or (body.expected_gate_instance_id and receipt.get("instance_id") != body.expected_gate_instance_id)
+            or (body.presentation_revision is not None and receipt.get("presentation_revision") != body.presentation_revision)
+            or bool(extra.get("hard_wait_confirmed")) != bool(body.hard_wait_confirmed)
+            or (extra.get("origin") or "user") != (body.origin or "user")
+        ):
+            raise HTTPException(409, "client_request_id_conflict")
+        state_name = str(receipt.get("state") or "")
+        if state_name not in (ANSWER_APPLIED, ANSWER_RECEIVED):
+            continue
+        async with _state_lock:
+            live = workflow_consumer_is_active(workflows.get(session_id))
+        data = _receipt_response_data(state, gate, receipt, live=live)
+        if receipt.get("result") is not None:
+            data["result"] = receipt["result"]
+        return APIResponse(
+            success=True,
+            message=(
+                "Answer already received"
+                if state_name == ANSWER_RECEIVED
+                else "Answer already applied"
+            ),
+            data=data,
+        )
+    return None
+
+
 async def _answer_escalation_locked(
     session_id: str,
     state,
@@ -1456,6 +1667,7 @@ async def _answer_escalation_locked(
                 session_id, state, row, action,
                 coordinator={"workflow": workflow},
                 digest_override=intent_digest,
+                free_text_digest=(answer_extra or {}).get("last_free_text_digest"),
                 client_request_id=client_request_id,
                 origin=origin,
                 hard_wait_confirmed=hard_wait_confirmed,
@@ -1832,6 +2044,7 @@ async def _apply_structured_answer(
     coordinator,
     text: str = "",
     digest_override: str | None = None,
+    free_text_digest: str | None = None,
     origin: str | None = None,
     hard_wait_confirmed: bool = False,
     client_request_id: str | None = None,
@@ -2002,6 +2215,7 @@ async def _apply_structured_answer(
                     "origin": origin, "plan_id": plan_id,
                     "hard_wait_confirmed": bool(hard_wait_confirmed),
                     "escalation_id": row.id, "question_summary": question_summary,
+                    "free_text_digest": free_text_digest,
                 },
             )
         except ValueError as exc:
@@ -2137,6 +2351,22 @@ async def _apply_structured_answer(
             )
         elif gate in {"plan_review", "plan_revision"}:
             pass
+    # The answer and this applied receipt are one durable fact (§8.2.1).  It
+    # is written before the caller's forced save, so a retry can replay the
+    # committed result even after the row/status or presentation moved on.
+    _record_structured_applied_receipt(
+        state,
+        gate,
+        row,
+        action,
+        actor=actor,
+        client_request_id=client_request_id,
+        origin=origin,
+        hard_wait_confirmed=hard_wait_confirmed,
+        summary=summary,
+        context=context,
+        free_text_digest=free_text_digest,
+    )
     return summary
 
 
@@ -2149,6 +2379,282 @@ def _round_receipt_digest(body, files):
         clear_queue=body.clear_queue,
         action=action,
     ), action
+
+
+def _structured_action_for_body(state, row, body) -> Optional[dict]:
+    """Resolve the exact structured action a retry would submit.
+
+    This mirrors the action normalization performed by
+    ``_answer_escalation_locked`` so the receipt lookup compares the same
+    bytes the first request committed.  ``None`` means the body is not a
+    structured answer (free text) or cannot be normalized yet; the normal
+    validation path owns that error.
+    """
+    action = getattr(body, "action", None)
+    option_index = getattr(body, "option_index", None)
+    if option_index is not None:
+        if action is not None:
+            return None
+        options = getattr(getattr(row, "question", None), "options", None) or []
+        if not (0 <= int(option_index) < len(options)):
+            return None
+        action = dict(options[int(option_index)].action)
+    if not isinstance(action, dict) or not action:
+        return None
+    action = _sanitize_gate_action(state, row.gate, action)
+    if (
+        getattr(body, "origin", None) == "client_countdown"
+        and row.gate in _NATIVE_GATE_KINDS
+    ):
+        action = timer_action_for_gate(row.gate, action)
+    return action
+
+
+def _receipt_plan_id(receipt: dict) -> str:
+    extra = receipt.get("extra")
+    extra = extra if isinstance(extra, dict) else {}
+    return str(receipt.get("plan_id") or extra.get("plan_id") or "")
+
+
+def _structured_receipt_digest(
+    state,
+    gate: str,
+    action: dict,
+    *,
+    origin,
+    hard_wait_confirmed: bool,
+    plan_id: Optional[str] = None,
+) -> str:
+    """The digest the matching structured-answer receipt would have stored."""
+    if gate in _PLAN_GATE_KINDS:
+        if plan_id is None:
+            context = gate_context(state, gate)
+            plan_id = str(
+                context.get("presentation_plan_id")
+                or context.get("plan_id")
+                or ""
+            )
+        return _plan_row_receipt_digest(
+            action,
+            origin=origin,
+            plan_id=plan_id,
+            hard_wait_confirmed=bool(hard_wait_confirmed),
+        )
+    return answer_digest(action)
+
+
+def _lookup_structured_replay(state, row, body, action=None) -> Optional[ReceiptLookup]:
+    """Find this structured click's original receipt, before row/status checks.
+
+    T5 §8.2: a client_request_id is a one-click identity that outlives the
+    display it answered.  It is checked before the presentation/revision
+    guards so a lost response still replays after the row moved on or a
+    successor presentation was published.  The search is scoped by session,
+    branch, gate and escalation row; content is compared with the receipt's
+    own captured plan id, so a reused id with different content is a conflict.
+
+    A legacy request without ``client_request_id`` only replays while its
+    exact presentation is still current (T5 §8.2.4/T5-04b).  A successor
+    presentation is a different question, never a legacy replay.
+    """
+    gate = str(getattr(row, "gate", "") or "")
+    if not gate:
+        return None
+    if action is None:
+        action = _structured_action_for_body(state, row, body)
+    if action is None:
+        return None
+    client_request_id = str(
+        getattr(body, "client_request_id", None) or ""
+    )
+    origin = getattr(body, "origin", None)
+    hard_wait_confirmed = bool(
+        getattr(body, "hard_wait_confirmed", False)
+    )
+    expected_instance = getattr(body, "expected_gate_instance_id", None)
+    requested_revision = getattr(body, "presentation_revision", None)
+    row_instance = str(getattr(row, "gate_instance_id", "") or "")
+    row_id = str(getattr(row, "id", "") or "")
+
+    candidates: list[dict] = []
+    pending = pending_gate_answer(state, gate)
+    if isinstance(pending, dict):
+        candidates.append(pending)
+    candidates.extend(
+        receipt for receipt in reversed(answer_receipts(state, gate))
+        if isinstance(receipt, dict)
+    )
+
+    for receipt in candidates:
+        is_pending = receipt is pending
+        if not receipt_scope_matches(state, gate, receipt):
+            continue
+        receipt_instance = str(receipt.get("instance_id") or "")
+        receipt_revision = receipt.get("presentation_revision")
+        identity_mismatch = False
+        if expected_instance is not None and str(
+            expected_instance
+        ) != receipt_instance:
+            identity_mismatch = True
+        if requested_revision is not None:
+            try:
+                identity_mismatch = identity_mismatch or int(
+                    receipt_revision or 0
+                ) != int(requested_revision)
+            except (TypeError, ValueError):
+                identity_mismatch = True
+        receipt_cid = str(receipt.get("client_request_id") or "")
+        if client_request_id:
+            if receipt_cid != client_request_id:
+                if is_pending:
+                    return ReceiptLookup(
+                        RECEIPT_CONFLICT, "answer_pending", receipt,
+                    )
+                continue
+            if identity_mismatch:
+                return ReceiptLookup(
+                    RECEIPT_CONFLICT, "client_request_id_conflict", receipt,
+                )
+        else:
+            # Legacy clients: same display only, never a successor.
+            if identity_mismatch:
+                if is_pending:
+                    return ReceiptLookup(
+                        RECEIPT_CONFLICT, "answer_pending", receipt,
+                    )
+                continue
+            if not receipt_matches_current_presentation(state, gate, receipt):
+                return ReceiptLookup(
+                    RECEIPT_CONFLICT, "stale_presentation", receipt,
+                )
+            linked = receipt.get("escalation_id")
+            if not linked and isinstance(receipt.get("extra"), dict):
+                linked = receipt["extra"].get("escalation_id")
+            if linked and str(linked) != row_id:
+                if is_pending:
+                    return ReceiptLookup(
+                        RECEIPT_CONFLICT, "answer_pending", receipt,
+                    )
+                continue
+            if receipt_instance and row_instance and (
+                receipt_instance != row_instance
+            ):
+                continue
+        if not client_request_id and receipt_instance != row_instance:
+            continue
+        linked = receipt.get("escalation_id")
+        if not linked and isinstance(receipt.get("extra"), dict):
+            linked = receipt["extra"].get("escalation_id")
+        if linked and str(linked) != row_id:
+            if client_request_id:
+                return ReceiptLookup(
+                    RECEIPT_CONFLICT, "client_request_id_conflict", receipt,
+                )
+            if is_pending:
+                return ReceiptLookup(
+                    RECEIPT_CONFLICT, "answer_pending", receipt,
+                )
+            continue
+        digest = _structured_receipt_digest(
+            state, gate, action,
+            origin=origin,
+            hard_wait_confirmed=hard_wait_confirmed,
+            plan_id=_receipt_plan_id(receipt),
+        )
+        if digest != str(receipt.get("digest") or ""):
+            return ReceiptLookup(
+                RECEIPT_CONFLICT,
+                "answer_pending" if is_pending else (
+                    "client_request_id_conflict"
+                    if client_request_id else "answer_already_recorded"
+                ),
+                receipt,
+            )
+        state_name = str(receipt.get("state") or "")
+        if state_name in (ANSWER_APPLIED, ANSWER_RECEIVED):
+            return ReceiptLookup(RECEIPT_REPLAY, state_name, receipt)
+        if state_name == ANSWER_WITHDRAWN:
+            return ReceiptLookup(
+                RECEIPT_CONFLICT, "answer_withdrawn", receipt,
+            )
+    return None
+
+
+def _record_structured_applied_receipt(
+    state,
+    gate: str,
+    row,
+    action: dict,
+    *,
+    actor: str,
+    client_request_id: Optional[str],
+    origin,
+    hard_wait_confirmed: bool,
+    summary: dict,
+    context: Optional[dict] = None,
+    free_text_digest: Optional[str] = None,
+) -> None:
+    """Write the applied receipt for a synchronously applied structured answer.
+
+    T5 §8.2.1: the cold structured approval and its applied receipt share the
+    caller's one forced save.  The same receipt is what lets both the native
+    plan dialog and the generic decision panel replay a lost response after a
+    successor presentation has been published.
+
+    ``free_text_digest`` identifies a click whose payload was free text: the
+    retry re-sends the text, not the action the co-PI interpreted it into, so
+    the receipt has to carry that digest for the same click to be recognised.
+    """
+    from backend.services.gate_receipts import (
+        mark_answer_applied, record_pending_answer,
+    )
+
+    context = context if isinstance(context, dict) else gate_context(state, gate)
+    plan_id = str(
+        context.get("presentation_plan_id") or context.get("plan_id") or ""
+    )
+    try:
+        answer = record_pending_answer(
+            state,
+            gate,
+            instance_id=getattr(row, "gate_instance_id", None),
+            presentation_revision=context.get("presentation_revision"),
+            digest=_structured_receipt_digest(
+                state, gate, action,
+                origin=origin,
+                hard_wait_confirmed=hard_wait_confirmed,
+                plan_id=plan_id,
+            ),
+            text=str(action.get("user_input") or ""),
+            action=dict(action),
+            actor=actor,
+            client_request_id=client_request_id,
+            decision_id=summary.get("decision_id"),
+            extra={
+                "origin": origin,
+                "plan_id": plan_id,
+                "hard_wait_confirmed": bool(hard_wait_confirmed),
+                "escalation_id": str(getattr(row, "id", "") or ""),
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc) or "answer_pending") from exc
+    if free_text_digest:
+        answer["free_text_digest"] = str(free_text_digest)
+    mark_answer_applied(
+        state,
+        gate,
+        answer,
+        decision_id=summary.get("decision_id"),
+        result={
+            "plan_id": plan_id or None,
+            "decision_id": summary.get("decision_id"),
+            "escalation_id": str(getattr(row, "id", "") or ""),
+            "applied": summary.get("applied"),
+            "nonterminal": summary.get("nonterminal"),
+            "action": dict(action),
+        },
+    )
 
 
 def _receipt_response_data(
@@ -2261,6 +2767,15 @@ async def _send_human_input_locked(
                 digest=digest,
             )
             if lookup.action == RECEIPT_REPLAY:
+                # Legacy no-id replies may only replay while they still name
+                # the presentation on screen.  A successor presentation is a
+                # different question (T5 §8.2.4/T5-04b).
+                if not getattr(body, "client_request_id", None) and not (
+                    receipt_matches_current_presentation(
+                        state, "round_acceptance", lookup.receipt or {},
+                    )
+                ):
+                    raise HTTPException(409, "stale_presentation")
                 async with _state_lock:
                     replay_live = workflow_consumer_is_active(
                         workflows.get(session_id)
@@ -2847,6 +3362,20 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
     # P1-9: serialize read-modify-save with concurrent mutators on this session.
     async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        gate = "annotation"
+        click_digest = _route_click_digest({
+            "annotations": [
+                dict(item) for item in (body.annotations or [])
+                if isinstance(item, dict)
+            ],
+            "origin": body.origin,
+            "hard_wait_confirmed": bool(body.hard_wait_confirmed),
+        })
+        # A lost response is replayed before the status/presentation checks:
+        # the decision is already durable and the session may have moved on.
+        replay = _route_click_replay(state, gate, body, click_digest)
+        if replay is not None:
+            return replay
         _ensure_writable(state)
 
         if state.status != TaskStatus.WAITING_ANNOTATION:
@@ -2888,6 +3417,12 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
             raise HTTPException(409, hard_error)
 
         nonlegacy_row = _nonlegacy_open_row(state, "annotation")
+        if nonlegacy_row is None and effective_gate_mode(state, "annotation") != "legacy":
+            # The row that displayed this instance owns the answer even after
+            # it settled: a retried click replays it instead of 409-ing.
+            nonlegacy_row = _answered_gate_row(
+                state, "annotation", body.gate_instance_id,
+            )
         if nonlegacy_row is not None:
             prepared = _sanitize_gate_action(
                 state, "annotation",
@@ -2896,100 +3431,131 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
             return await _answer_escalation_locked(
                 session_id, state, nonlegacy_row,
                 action=prepared,
+                client_request_id=getattr(body, "client_request_id", None),
             )
-        if _nonlegacy_open_row(state, "annotation") is None and (
+        if (
             gate_context(state, "annotation")
             and effective_gate_mode(state, "annotation") != "legacy"
         ):
             raise HTTPException(409, "no open annotation escalation")
 
-        decision_id = None
-        if state.annotation_state:
-            copy_restored_gate_snapshot(state, "annotation")
-            decision_id = gate_decision_id(
-                state, "annotation", "timer" if countdown else "user",
-            )
-            if countdown:
-                # The default timeout behavior of the annotation gate accepts
-                # the PI labels; it is a timer decision, never a user confirm
-                # (plan §4.5.2, A09).
-                apply_gate_action(
+        # The confirmation, the receipt of this one click and the consumer that
+        # may re-apply it are one forced save; nothing is signalled before it.
+        transaction = StateTransaction(state)
+        workflow = None
+        try:
+            decision_id = None
+            if state.annotation_state:
+                copy_restored_gate_snapshot(state, "annotation")
+                decision_id = gate_decision_id(
+                    state, "annotation", "timer" if countdown else "user",
+                )
+                if countdown:
+                    # The default timeout behavior of the annotation gate accepts
+                    # the PI labels; it is a timer decision, never a user confirm
+                    # (plan §4.5.2, A09).
+                    apply_gate_action(
+                        state,
+                        "annotation",
+                        {"action": "accept_pi_labels"},
+                        actor="timer",
+                        decision_id=decision_id,
+                        effective_context=gate_context(state, "annotation"),
+                    )
+                else:
+                    prepared_overrides = []
+                    for ua in body.annotations:
+                        cluster_id = ua.get("cluster_id", "")
+                        entry = {"cluster_id": cluster_id}
+                        matched = any(
+                            ca.cluster_id == cluster_id
+                            for ca in state.annotation_state.cluster_annotations
+                        )
+                        # The old route only read/sanitized an override after
+                        # matching the raw cluster id; unmatched entries were
+                        # ignored untouched.
+                        if matched and ua.get("user_override"):
+                            override = ua["user_override"].strip()
+                            entry["user_override"] = _UNSAFE_PATTERN.sub('', override)[:200]
+                        prepared_overrides.append(entry)
+                    apply_gate_action(
+                        state,
+                        "annotation",
+                        {"action": "confirm", "overrides": prepared_overrides},
+                        actor="user",
+                        decision_id=decision_id,
+                        effective_context=gate_context(state, "annotation"),
+                    )
+
+            async with _state_lock:
+                workflow = workflows.get(session_id)
+            if not workflow:
+                from backend.constants import GATE_ANNOTATION_CONFIRMATION
+                from backend.workflow.restore_targets import (
+                    prepare_restored_semantic_action,
+                )
+
+                prepare_restored_semantic_action(
                     state,
-                    "annotation",
-                    {"action": "accept_pi_labels"},
-                    actor="timer",
+                    expected_gate=GATE_ANNOTATION_CONFIRMATION,
+                )
+                # The confirmation and the consumer that may re-apply it are one
+                # commit.  notify_reconnect below only closes the socket.
+                await _arm_cold_answer_redrive(
+                    state,
+                    gate="annotation",
+                    context=gate_context(state, "annotation"),
                     decision_id=decision_id,
-                    effective_context=gate_context(state, "annotation"),
+                    source="cold_confirm_annotations",
                 )
             else:
-                prepared_overrides = []
-                for ua in body.annotations:
-                    cluster_id = ua.get("cluster_id", "")
-                    entry = {"cluster_id": cluster_id}
-                    matched = any(
-                        ca.cluster_id == cluster_id
-                        for ca in state.annotation_state.cluster_annotations
-                    )
-                    # The old route only read/sanitized an override after
-                    # matching the raw cluster id; unmatched entries were
-                    # ignored untouched.
-                    if matched and ua.get("user_override"):
-                        override = ua["user_override"].strip()
-                        entry["user_override"] = _UNSAFE_PATTERN.sub('', override)[:200]
-                    prepared_overrides.append(entry)
-                apply_gate_action(
-                    state,
-                    "annotation",
-                    {"action": "confirm", "overrides": prepared_overrides},
-                    actor="user",
-                    decision_id=decision_id,
-                    effective_context=gate_context(state, "annotation"),
-                )
-
-        async with _state_lock:
-            workflow = workflows.get(session_id)
-        if not workflow:
-            from backend.constants import GATE_ANNOTATION_CONFIRMATION
-            from backend.workflow.restore_targets import (
-                prepare_restored_semantic_action,
-            )
-
-            prepare_restored_semantic_action(
-                state,
-                expected_gate=GATE_ANNOTATION_CONFIRMATION,
-            )
-            # The confirmation and the consumer that may re-apply it are one
-            # commit.  notify_reconnect below only closes the socket.
-            await _arm_cold_answer_redrive(
-                state,
-                gate="annotation",
-                context=gate_context(state, "annotation"),
+                await mark_gate_action_received(state)
+            data = _record_route_click(
+                state, gate, body, click_digest,
                 decision_id=decision_id,
-                source="cold_confirm_annotations",
+                message="Annotations confirmed",
+                actor="timer" if countdown else "user",
             )
-        else:
-            await mark_gate_action_received(state)
-
-        await _update_session_cache(session_id, state)
-        if await async_save_session(session_id, state, force=True) is not True:
+            await _update_session_cache(session_id, state)
+            if await async_save_session(session_id, state, force=True) is not True:
+                raise OSError("session state save was refused")
+        except BaseException as exc:
+            committed = durable_state_commit_confirmed(exc)
+            transaction.rollback(exc)
+            await _update_session_cache(session_id, state)
+            if committed:
+                # The confirmation and its receipt are durable; wake the owner
+                # the success path wakes, then propagate the marked cancellation.
+                if workflow:
+                    _notify_applied_native_click(workflow, state, gate)
+                else:
+                    await notify_reconnect(session_id)
+                raise
+            if isinstance(exc, HTTPException):
+                raise
+            if not isinstance(exc, Exception):
+                raise
+            logger.exception(
+                "[%s] Could not persist the annotation confirmation", session_id,
+            )
             raise HTTPException(
                 503,
                 "Could not persist the annotation confirmation; the session "
                 "was not reconnected.",
-            )
+            ) from exc
 
         if workflow:
+            _notify_applied_native_click(workflow, state, gate)
             await send_gate_action_received(
                 session_id, state, "annotation_confirmation_received",
             )
-            workflow.signal_annotation_confirmed()
         else:
             await notify_reconnect(session_id)
-
-    return APIResponse(
-        success=True,
-        message="Annotations confirmed"
-    )
+        return APIResponse(
+            success=True,
+            message="Annotations confirmed",
+            data=data,
+        )
 
 
 @router.post("/{session_id}/supplementary-analysis")
@@ -3266,213 +3832,273 @@ async def choose_direction(session_id: str, request: Request, body: DirectionCho
 
 async def _choose_direction_locked(session_id: str, user_id: str, body: DirectionChoice):
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
+    click_digest = _route_click_digest({
+        "direction": str(body.direction or ""),
+        "directions": [
+            dict(item) for item in (body.directions or [])
+            if isinstance(item, dict)
+        ],
+        "let_pi_decide": bool(body.let_pi_decide),
+        "origin": body.origin,
+        "hard_wait_confirmed": bool(body.hard_wait_confirmed),
+    })
+    # One click, one result: replay the durable answer before everything else.
+    # The same route serves the direction and integration displays, and applying
+    # a selection moves the phase, so both gates' receipts are consulted.
+    for candidate in ("direction", "integration"):
+        replay = _route_click_replay(state, candidate, body, click_digest)
+        if replay is not None:
+            return replay
     _ensure_writable(state)
 
-    if state.status != TaskStatus.WAITING_INPUT:
-        raise HTTPException(status_code=400, detail="Session is not waiting for input")
-    post_exploration_phase_drift = (
-        state.current_round == 1
-        and state.analysis_phase == AnalysisPhase.EXPLORATION
-        and state.exploration_report is not None
-        and not state.user_chosen_direction
-        and not state.user_chosen_directions
-    )
-    if post_exploration_phase_drift:
-        logger.warning(
-            "[%s] Repairing post-exploration direction gate phase drift "
-            "(EXPLORATION -> INNOVATION)",
-            session_id,
+    # The phase repair, the gate context, the decision, this click's receipt and
+    # the consumer handoff are one forced save; a refused save leaves the
+    # session exactly as it was and wakes nobody.
+    transaction = StateTransaction(state)
+    workflow = None
+    cache_updated = False
+    try:
+        if state.status != TaskStatus.WAITING_INPUT:
+            raise HTTPException(status_code=400, detail="Session is not waiting for input")
+        post_exploration_phase_drift = (
+            state.current_round == 1
+            and state.analysis_phase == AnalysisPhase.EXPLORATION
+            and state.exploration_report is not None
+            and not state.user_chosen_direction
+            and not state.user_chosen_directions
         )
-        state.analysis_phase = AnalysisPhase.INNOVATION
-    exploration_gate = (
-        state.current_round == 1
-        and state.analysis_phase == AnalysisPhase.INNOVATION
-        and not state.user_chosen_direction
-    )
-    integration_gate = (state.analysis_phase == AnalysisPhase.INTEGRATION)
-    if not (exploration_gate or integration_gate):
-        raise HTTPException(
-            status_code=400,
-            detail=("This endpoint is only valid at a direction selection gate "
-                    "(post-exploration or integration). For mid-analysis input use "
-                    "/supplementary-analysis or /human-input."),
+        if post_exploration_phase_drift:
+            logger.warning(
+                "[%s] Repairing post-exploration direction gate phase drift "
+                "(EXPLORATION -> INNOVATION)",
+                session_id,
+            )
+            state.analysis_phase = AnalysisPhase.INNOVATION
+        exploration_gate = (
+            state.current_round == 1
+            and state.analysis_phase == AnalysisPhase.INNOVATION
+            and not state.user_chosen_direction
         )
-    from backend.services.gate_presentation import presentation_error
+        integration_gate = (state.analysis_phase == AnalysisPhase.INTEGRATION)
+        if not (exploration_gate or integration_gate):
+            raise HTTPException(
+                status_code=400,
+                detail=("This endpoint is only valid at a direction selection gate "
+                        "(post-exploration or integration). For mid-analysis input use "
+                        "/supplementary-analysis or /human-input."),
+            )
+        from backend.services.gate_presentation import presentation_error
 
-    code = presentation_error(
-        state,
-        "integration" if integration_gate else "direction",
-        origin=getattr(body, "origin", None),
-        gate_instance_id=getattr(body, "gate_instance_id", None),
-        presentation_revision=getattr(body, "presentation_revision", None),
-    )
-    if code:
-        raise HTTPException(409, code)
-    if getattr(body, "origin", None) == "client_countdown":
-        # The timer allowlist of the direction/integration gates only carries
-        # explicit selections, and the gate's default timeout behavior (let PI
-        # decide / continue) is produced by the workflow, not by this route.
-        # A browser countdown may not submit a selection on the user's behalf.
-        raise HTTPException(409, "countdown_not_allowed")
-    hard_error = _native_gate_hard_wait_error(
-        state,
-        "integration" if integration_gate else "direction",
-        hard_wait_confirmed=body.hard_wait_confirmed,
-    )
-    if hard_error:
-        raise HTTPException(409, hard_error)
-    if integration_gate and (body.direction and not body.directions):
-        # Single direction string not allowed at integration gate;
-        # use directions list, let_pi_decide, or /finalize-from-integration.
-        raise HTTPException(
-            status_code=400,
-            detail="At the integration gate, select explicit new directions (list) or let PI decide.",
+        code = presentation_error(
+            state,
+            "integration" if integration_gate else "direction",
+            origin=getattr(body, "origin", None),
+            gate_instance_id=getattr(body, "gate_instance_id", None),
+            presentation_revision=getattr(body, "presentation_revision", None),
         )
-
-    has_direction_choice = bool(body.let_pi_decide or body.direction or body.directions)
-    if not has_direction_choice:
-        raise HTTPException(
-            status_code=400,
-            detail="No direction provided: specify direction, directions list, or let_pi_decide",
+        if code:
+            raise HTTPException(409, code)
+        if getattr(body, "origin", None) == "client_countdown":
+            # The timer allowlist of the direction/integration gates only carries
+            # explicit selections, and the gate's default timeout behavior (let PI
+            # decide / continue) is produced by the workflow, not by this route.
+            # A browser countdown may not submit a selection on the user's behalf.
+            raise HTTPException(409, "countdown_not_allowed")
+        hard_error = _native_gate_hard_wait_error(
+            state,
+            "integration" if integration_gate else "direction",
+            hard_wait_confirmed=body.hard_wait_confirmed,
         )
+        if hard_error:
+            raise HTTPException(409, hard_error)
+        if integration_gate and (body.direction and not body.directions):
+            # Single direction string not allowed at integration gate;
+            # use directions list, let_pi_decide, or /finalize-from-integration.
+            raise HTTPException(
+                status_code=400,
+                detail="At the integration gate, select explicit new directions (list) or let PI decide.",
+            )
 
-    gate_kind = "integration" if integration_gate else "direction"
-    gate_ctx = gate_context(state, gate_kind)
-    if body.let_pi_decide and gate_ctx.get("supplementary_budget_blocked"):
-        raise HTTPException(409, "supplementary_budget_blocked")
-    if effective_gate_mode(state, gate_kind) != "legacy":
-        row = _nonlegacy_open_row(state, gate_kind)
-        if row is None:
-            raise HTTPException(409, "no open gate escalation")
+        has_direction_choice = bool(body.let_pi_decide or body.direction or body.directions)
+        if not has_direction_choice:
+            raise HTTPException(
+                status_code=400,
+                detail="No direction provided: specify direction, directions list, or let_pi_decide",
+            )
+
+        gate_kind = "integration" if integration_gate else "direction"
+        gate_ctx = gate_context(state, gate_kind)
+        if body.let_pi_decide and gate_ctx.get("supplementary_budget_blocked"):
+            raise HTTPException(409, "supplementary_budget_blocked")
+        if effective_gate_mode(state, gate_kind) != "legacy":
+            row = _nonlegacy_open_row(state, gate_kind)
+            if row is None:
+                row = _answered_gate_row(
+                    state, gate_kind, body.gate_instance_id,
+                )
+            if row is None:
+                raise HTTPException(409, "no open gate escalation")
+            if body.let_pi_decide:
+                answer_action = {"action": "let_pi_decide"}
+            else:
+                selections = (
+                    list(body.directions) if body.directions
+                    else [{"direction": body.direction, "notes": ""}]
+                )
+                answer_action = {
+                    "action": "select",
+                    "selections": selections,
+                    "decision_outcome": "selected",
+                }
+            return await _answer_escalation_locked(
+                session_id, state, row,
+                action=answer_action,
+                client_request_id=getattr(body, "client_request_id", None),
+            )
+
+        if integration_gate:
+            existing_rec = find_open_integration_record(state)
+            round_number = (
+                existing_rec.round_number
+                if existing_rec is not None else state.current_round
+            )
+            record_stage = (
+                existing_rec.phase if existing_rec is not None else "integration"
+            )
+        else:
+            existing_rec = get_or_open_direction_record(
+                state, round_number=state.current_round, phase="exploration",
+            )
+            round_number = existing_rec.round_number
+            record_stage = existing_rec.phase
+
         if body.let_pi_decide:
             answer_action = {"action": "let_pi_decide"}
         else:
-            selections = (
+            raw_selections = (
                 list(body.directions) if body.directions
                 else [{"direction": body.direction, "notes": ""}]
             )
             answer_action = {
                 "action": "select",
-                "selections": selections,
+                "selections": raw_selections,
                 "decision_outcome": "selected",
             }
-        return await _answer_escalation_locked(
-            session_id, state, row, action=answer_action,
-        )
 
-    if integration_gate:
-        existing_rec = find_open_integration_record(state)
-        round_number = (
-            existing_rec.round_number
-            if existing_rec is not None else state.current_round
-        )
-        record_stage = (
-            existing_rec.phase if existing_rec is not None else "integration"
-        )
-    else:
-        existing_rec = get_or_open_direction_record(
-            state, round_number=state.current_round, phase="exploration",
-        )
-        round_number = existing_rec.round_number
-        record_stage = existing_rec.phase
-
-    if body.let_pi_decide:
-        answer_action = {"action": "let_pi_decide"}
-    else:
-        raw_selections = (
-            list(body.directions) if body.directions
-            else [{"direction": body.direction, "notes": ""}]
-        )
-        answer_action = {
-            "action": "select",
-            "selections": raw_selections,
-            "decision_outcome": "selected",
-        }
-
-    ensure_gate_context(
-        state,
-        gate_kind,
-        round_number=round_number,
-        stage=record_stage,
-    )
-    copy_restored_gate_snapshot(state, gate_kind)
-    decision_id = (
-        existing_rec.decision_id
-        if existing_rec is not None and existing_rec.decision_id
-        else uuid.uuid4().hex
-    )
-    apply_gate_action(
-        state,
-        gate_kind,
-        answer_action,
-        actor="user",
-        decision_id=decision_id,
-        effective_context=gate_context(state, gate_kind),
-        legacy_single_direction=(
-            body.direction
-            if not body.directions and body.direction else None
-        ),
-    )
-    if body.directions and len(body.directions) > 0:
-        logger.info(
-            f"[{session_id}] Multi-direction mode: "
-            f"{len(body.directions)} directions, max_rounds={state.max_rounds}"
-        )
-
-    async with _state_lock:
-        workflow = workflows.get(session_id)
-    if not workflow:
-        from backend.constants import (
-            GATE_DIRECTION_SELECTION,
-            GATE_INTEGRATION_SELECTION,
-        )
-        from backend.workflow.restore_targets import (
-            prepare_restored_semantic_action,
-        )
-
-        expected_gate = (
-            GATE_INTEGRATION_SELECTION
-            if integration_gate
-            else GATE_DIRECTION_SELECTION
-        )
-        prepare_restored_semantic_action(
+        ensure_gate_context(
             state,
-            expected_gate=expected_gate,
+            gate_kind,
+            round_number=round_number,
+            stage=record_stage,
         )
-        # Arm the exact gate owner in the same save as the decision/submit.
-        await _arm_cold_answer_redrive(
+        copy_restored_gate_snapshot(state, gate_kind)
+        decision_id = (
+            existing_rec.decision_id
+            if existing_rec is not None and existing_rec.decision_id
+            else uuid.uuid4().hex
+        )
+        apply_gate_action(
             state,
-            gate=gate_kind,
-            context=gate_context(state, gate_kind),
+            gate_kind,
+            answer_action,
+            actor="user",
             decision_id=decision_id,
-            source="cold_choose_direction",
+            effective_context=gate_context(state, gate_kind),
+            legacy_single_direction=(
+                body.direction
+                if not body.directions and body.direction else None
+            ),
         )
-    else:
-        # The workflow may still be copying a large decision snapshot before
-        # it reaches `_wait_for_user_input` and consumes this signal.  The
-        # direction is already validated and owned by this route, so keeping
-        # the authoritative status at WAITING_INPUT during that copy invites a
-        # duplicate submission and makes the UI look unresponsive.
-        await mark_gate_action_received(state)
+        if body.directions and len(body.directions) > 0:
+            logger.info(
+                f"[{session_id}] Multi-direction mode: "
+                f"{len(body.directions)} directions, max_rounds={state.max_rounds}"
+            )
 
-    await _update_session_cache(session_id, state)
-    if await async_save_session(session_id, state, force=True) is not True:
+        async with _state_lock:
+            workflow = workflows.get(session_id)
+        if not workflow:
+            from backend.constants import (
+                GATE_DIRECTION_SELECTION,
+                GATE_INTEGRATION_SELECTION,
+            )
+            from backend.workflow.restore_targets import (
+                prepare_restored_semantic_action,
+            )
+
+            expected_gate = (
+                GATE_INTEGRATION_SELECTION
+                if integration_gate
+                else GATE_DIRECTION_SELECTION
+            )
+            prepare_restored_semantic_action(
+                state,
+                expected_gate=expected_gate,
+            )
+            # Arm the exact gate owner in the same save as the decision/submit.
+            await _arm_cold_answer_redrive(
+                state,
+                gate=gate_kind,
+                context=gate_context(state, gate_kind),
+                decision_id=decision_id,
+                source="cold_choose_direction",
+            )
+        else:
+            # The workflow may still be copying a large decision snapshot before
+            # it reaches `_wait_for_user_input` and consumes this signal.  The
+            # direction is already validated and owned by this route, so keeping
+            # the authoritative status at WAITING_INPUT during that copy invites a
+            # duplicate submission and makes the UI look unresponsive.
+            await mark_gate_action_received(state)
+
+        direction_count = len(body.directions) if body.directions else (1 if body.direction else 0)
+        message = (
+            f"Direction selected: {'PI decides' if body.let_pi_decide else f'{direction_count} direction(s)'}"
+        )
+        data = _record_route_click(
+            state, gate_kind, body, click_digest,
+            decision_id=decision_id,
+            message=message,
+        )
+        await _update_session_cache(session_id, state)
+        cache_updated = True
+        if await async_save_session(session_id, state, force=True) is not True:
+            raise OSError("session state save was refused")
+    except BaseException as exc:
+        committed = durable_state_commit_confirmed(exc)
+        transaction.rollback(exc)
+        if cache_updated:
+            await _update_session_cache(session_id, state)
+        if committed:
+            # The decision and its receipt are durable; wake the owner the
+            # success path wakes before propagating the marked cancellation.
+            if workflow:
+                _notify_applied_native_click(workflow, state, gate_kind)
+            else:
+                await notify_reconnect(session_id)
+            raise
+        if isinstance(exc, HTTPException):
+            raise
+        if not isinstance(exc, Exception):
+            raise
+        logger.exception(
+            "[%s] Could not persist the direction selection", session_id,
+        )
         raise HTTPException(
             503,
             "Could not persist the direction selection; the session was not "
             "reconnected.",
-        )
+        ) from exc
 
     if workflow:
+        _notify_applied_native_click(workflow, state, gate_kind)
         await send_gate_action_received(session_id, state, "direction_selected")
-        workflow.signal_continue()
     else:
         await notify_reconnect(session_id)
-
-    direction_count = len(body.directions) if body.directions else (1 if body.direction else 0)
     return APIResponse(
         success=True,
-        message=f"Direction selected: {'PI decides' if body.let_pi_decide else f'{direction_count} direction(s)'}"
+        message=message,
+        data=data,
     )
 
 
@@ -3487,6 +4113,18 @@ async def finalize_from_integration(
     user_id = getattr(request.state, "user_id", "")
     async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        body = body or IntegrationFinalizeRequest()
+        gate = "integration"
+        click_digest = _route_click_digest({
+            "action": "finalize",
+            "origin": body.origin,
+            "hard_wait_confirmed": bool(body.hard_wait_confirmed),
+        })
+        # A lost response is replayed before the phase/status gate: after the
+        # first click the session is already GENERATING_REPORT.
+        replay = _route_click_replay(state, gate, body, click_digest)
+        if replay is not None:
+            return replay
         _ensure_writable(state)
         if not (state.analysis_phase == AnalysisPhase.INTEGRATION
                 and state.status == TaskStatus.WAITING_INPUT):
@@ -3496,7 +4134,6 @@ async def finalize_from_integration(
             )
         from backend.services.gate_presentation import presentation_error
 
-        body = body or IntegrationFinalizeRequest()
         code = presentation_error(
             state, "integration",
             origin=getattr(body, "origin", None),
@@ -3519,76 +4156,119 @@ async def finalize_from_integration(
         if effective_gate_mode(state, "integration") != "legacy":
             row = _nonlegacy_open_row(state, "integration")
             if row is None:
+                row = _answered_gate_row(
+                    state, "integration", body.gate_instance_id,
+                )
+            if row is None:
                 raise HTTPException(409, "no open integration escalation")
             return await _answer_escalation_locked(
                 session_id, state, row,
                 action={"action": "finalize"},
+                client_request_id=getattr(body, "client_request_id", None),
             )
-        # A required-snapshot failure at the integration gate leaves both
-        # conditions above intact — the gate parks on WAITING_INPUT and never
-        # touches `analysis_phase` — so the guard above cannot see it. Without
-        # this check `signal_continue()` below releases the same
-        # `_continue_event` `/human-input` was blocked from touching, the
-        # integration gate consumes `final_report_requested`, and the graph runs
-        # to a COMPLETED final report with the gate still armed. Nothing between
-        # here and `generate_final_report` rechecks it, so this endpoint is the
-        # only place the fail-closed contract can still hold.
-        state.final_report_requested = True
-        existing = find_open_integration_record(state)
-        ensure_gate_context(
-            state,
-            "integration",
-            round_number=(
-                existing.round_number
-                if existing is not None else state.current_round
-            ),
-            stage=(
-                existing.phase
-                if existing is not None else "integration"
-            ),
-        )
-        copy_restored_gate_snapshot(state, "integration")
-        decision_id = (
-            existing.decision_id
-            if existing is not None and existing.decision_id
-            else uuid.uuid4().hex
-        )
-        result = apply_gate_action(
-            state, "integration", {"action": "finalize"},
-            actor="user", decision_id=decision_id,
-            effective_context=gate_context(state, "integration"),
-        )
-        assert result.record is not None
-        async with _state_lock:
-            workflow = workflows.get(session_id)
-        if workflow:
-            await mark_gate_action_received(state)
-        else:
-            # A cold finalize authorizes report generation directly.  The
-            # intent and the finalize decision share this one forced save; the
-            # reconnect below is a notification, not a second write.
-            await _arm_cold_report(
+
+        # §6.8.1: the finalize decision, this click's receipt,
+        # ``final_report_requested``, GENERATING_REPORT and the ``cold_report``
+        # intent are one forced save.  A refused save changes nothing and the
+        # reconnect only happens after it succeeded.
+        transaction = StateTransaction(state)
+        workflow = None
+        try:
+            # A required-snapshot failure at the integration gate leaves both
+            # conditions above intact — the gate parks on WAITING_INPUT and never
+            # touches `analysis_phase` — so the guard above cannot see it. Without
+            # this check `signal_continue()` below releases the same
+            # `_continue_event` `/human-input` was blocked from touching, the
+            # integration gate consumes `final_report_requested`, and the graph runs
+            # to a COMPLETED final report with the gate still armed. Nothing between
+            # here and `generate_final_report` rechecks it, so this endpoint is the
+            # only place the fail-closed contract can still hold.
+            state.final_report_requested = True
+            existing = find_open_integration_record(state)
+            ensure_gate_context(
                 state,
-                gate="integration",
-                context=gate_context(state, "integration"),
-                decision_id=decision_id,
-                source="cold_finalize_from_integration",
+                "integration",
+                round_number=(
+                    existing.round_number
+                    if existing is not None else state.current_round
+                ),
+                stage=(
+                    existing.phase
+                    if existing is not None else "integration"
+                ),
             )
-        await _update_session_cache(session_id, state)
-        if await async_save_session(session_id, state, force=True) is not True:
+            copy_restored_gate_snapshot(state, "integration")
+            decision_id = (
+                existing.decision_id
+                if existing is not None and existing.decision_id
+                else uuid.uuid4().hex
+            )
+            result = apply_gate_action(
+                state, "integration", {"action": "finalize"},
+                actor="user", decision_id=decision_id,
+                effective_context=gate_context(state, "integration"),
+            )
+            assert result.record is not None
+            async with _state_lock:
+                workflow = workflows.get(session_id)
+            if workflow:
+                await mark_gate_action_received(state)
+            else:
+                # A cold finalize authorizes report generation directly.  The
+                # intent and the finalize decision share this one forced save; the
+                # reconnect below is a notification, not a second write.
+                await _arm_cold_report(
+                    state,
+                    gate="integration",
+                    context=gate_context(state, "integration"),
+                    decision_id=decision_id,
+                    source="cold_finalize_from_integration",
+                )
+            data = _record_route_click(
+                state, gate, body, click_digest,
+                decision_id=decision_id,
+                message="Finalizing: proceeding to the final report",
+            )
+            await _update_session_cache(session_id, state)
+            if await async_save_session(session_id, state, force=True) is not True:
+                raise OSError("session state save was refused")
+        except BaseException as exc:
+            committed = durable_state_commit_confirmed(exc)
+            transaction.rollback(exc)
+            await _update_session_cache(session_id, state)
+            if committed:
+                # The finalize and its intent are durable; wake the owner the
+                # success path wakes, then propagate the marked cancellation.
+                if workflow:
+                    _notify_applied_native_click(workflow, state, gate)
+                else:
+                    await notify_reconnect(session_id)
+                raise
+            if isinstance(exc, HTTPException):
+                raise
+            if not isinstance(exc, Exception):
+                raise
+            logger.exception(
+                "[%s] Could not persist the finalize request", session_id,
+            )
             raise HTTPException(
                 503,
                 "Could not persist the finalize request; the session was not "
                 "reconnected.",
-            )
+            ) from exc
+
         if workflow:
+            _notify_applied_native_click(workflow, state, gate)
             await send_gate_action_received(
                 session_id, state, "integration_finalize_received",
             )
-            workflow.signal_continue()
         else:
             await notify_reconnect(session_id)
-        return APIResponse(success=True, message="Finalizing: proceeding to the final report")
+        return APIResponse(
+            success=True,
+            message="Finalizing: proceeding to the final report",
+            data=data,
+        )
 
 
 @router.post("/{session_id}/request-input")
@@ -3690,8 +4370,20 @@ async def _prepare_gate_presentation_locked(
     user_id = getattr(request.state, "user_id", "")
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
-        _ensure_writable(state)
+        # Read-only on purpose until a mutation is actually needed.  A page
+        # that already has a received-but-unapplied answer calls prepare only
+        # to refresh ``resume_required``; that response must also work for a
+        # legacy read-only structured session (T5 §8.1.3).
+        workflow = workflows.get(session_id)
+        live = workflow_consumer_is_active(workflow)
         gate = _prepare_gate_for_state(state)
+        if not gate or live:
+            projection = state.public_gate_protocol(live=live)
+            if projection.get("supplementary_request_id"):
+                return APIResponse(
+                    success=True, message="Supplementary analysis pending",
+                    data={**projection, "prepared": False, "created": False, "live": live},
+                )
         if not gate:
             return APIResponse(
                 success=True,
@@ -3705,10 +4397,6 @@ async def _prepare_gate_presentation_locked(
                     ),
                 },
             )
-        workflow = workflows.get(session_id)
-        # A helper or a not-yet-started workflow object is not a consumer:
-        # reporting the answer as consumed would strand it until a reload.
-        live = workflow_consumer_is_active(workflow)
         # The gate that owns a durable receipt is the presentation the page
         # must show, even if the active pointer moved to a sibling boundary
         # with the same wait status.
@@ -3778,16 +4466,18 @@ async def _prepare_gate_presentation_locked(
         if projection is not None:
             bound = None
             if retirement_of(gate_context(state, gate)) is None:
+                _ensure_writable(state)
+                transaction = StateTransaction(state)
                 bound = bind_legacy_retirement(state, gate)
                 if bound is not None:
-                    await state.increment_version()
-                    if await async_save_session(
-                        session_id, state, force=True,
-                    ) is not True:
-                        raise HTTPException(
-                            503,
-                            "Could not persist the supplementary retirement",
-                        )
+                    try:
+                        await state.increment_version()
+                        await require_session_write(async_save_session(session_id, state, force=True))
+                    except BaseException as exc:
+                        transaction.rollback(exc)
+                        if not isinstance(exc, Exception):
+                            raise
+                        raise HTTPException(503, "Could not persist the supplementary retirement") from exc
                     await _update_session_cache(session_id, state)
             data = _native_prepare_data(
                 state, gate,
@@ -3821,12 +4511,37 @@ async def _prepare_gate_presentation_locked(
                 data=data,
             )
 
+        supplementary_owner = _retired_supplementary_owner(
+            state, gate, gate_context(state, gate),
+        )
+        if supplementary_owner:
+            # A retired supplementary request is already the owner of this
+            # presentation.  Read-only prepare reports it; it never opens a
+            # second presentation for the same gate (T5 §8.1.3).
+            data = _native_prepare_data(
+                state, gate,
+                live=False,
+                prepared=True,
+                created=False,
+            )
+            data["answer_state"] = "supplementary_pending"
+            data["resume_required"] = True
+            data["supplementary_request_id"] = supplementary_owner
+            return APIResponse(
+                success=True,
+                message="Supplementary request already pending",
+                data=data,
+            )
+
         before = copy.deepcopy(state.pending_gate_context or {})
         previous_version = int(getattr(state, "state_version", 0) or 0)
         previous_sync_timestamp = getattr(
             state, "last_sync_timestamp", None,
         )
         previous_updated_at = getattr(state, "updated_at", None)
+        # Only now can this request mutate (republish a presentation).  Live
+        # and pending branches above are deliberately read-only.
+        _ensure_writable(state)
         try:
             _, created = prepare_stopped_gate(state, gate)
             context = gate_context(state, gate)
@@ -3979,6 +4694,11 @@ def _plan_row_replay(state, row, body, *, live, text_digest=None):
         )
         if digest != receipt.get("digest"):
             raise HTTPException(409, "client_request_id_conflict")
+        if not getattr(body, "client_request_id", None) and not (
+            receipt_matches_current_presentation(state, gate, receipt)
+        ):
+            # The no-id legacy contract replays only the identical display.
+            raise HTTPException(409, "stale_presentation")
         data = _receipt_response_data(state, gate, receipt, live=live)
         if receipt.get("result") is not None:
             data["result"] = receipt["result"]
@@ -4283,6 +5003,12 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                 state, body=body, digest=digest,
             )
             if lookup is not None and lookup.action == RECEIPT_REPLAY:
+                if not getattr(body, "client_request_id", None) and not (
+                    receipt_matches_current_presentation(
+                        state, plan_gate, lookup.receipt or {},
+                    )
+                ):
+                    raise HTTPException(409, "stale_presentation")
                 async with _state_lock:
                     replay_live = workflow_consumer_is_active(
                         workflows.get(session_id)
@@ -4667,6 +5393,37 @@ async def answer_escalation(
                 session_id=session_id, user_id=user_id,
             )
             row = _find_escalation(state, escalation_id)
+            # T5 §8.2.2: a retried structured click is answered from its
+            # durable receipt *before* the presentation/row/status guards.
+            # A lost response may arrive after the row was applied or after a
+            # successor presentation was published; the original result is
+            # still that click's one result.  Legacy requests without a
+            # client_request_id are limited to the identical live display.
+            replay = _lookup_structured_replay(state, row, body)
+            if replay is not None:
+                if replay.action == RECEIPT_REPLAY:
+                    async with _state_lock:
+                        replay_live = workflow_consumer_is_active(
+                            workflows.get(session_id)
+                        )
+                    data = _receipt_response_data(
+                        state, row.gate, replay.receipt or {},
+                        live=replay_live,
+                    )
+                    if replay.receipt is not None and replay.receipt.get(
+                        "result"
+                    ) is not None:
+                        data["result"] = replay.receipt["result"]
+                    return APIResponse(
+                        success=True,
+                        message=(
+                            "Answer already received"
+                            if replay.code == ANSWER_RECEIVED
+                            else "Answer already applied"
+                        ),
+                        data=data,
+                    )
+                raise HTTPException(409, replay.code)
             if (
                 body.expected_question_revision is not None
                 and int(row.question_revision) != int(body.expected_question_revision)
@@ -4764,6 +5521,14 @@ async def answer_escalation(
             session_id=session_id, user_id=user_id,
         )
         row = _find_escalation(state, escalation_id)
+        # T5 §8.2: this exact free-text click replays its recorded result before
+        # the row/question-revision/presentation guards, so a lost response is
+        # still that click's one result after a successor was published.
+        replay = await _free_text_receipt_replay(
+            state, row, body, text_digest=text_digest, session_id=session_id,
+        )
+        if replay is not None:
+            return replay
         if (
             body.expected_question_revision is not None
             and int(row.question_revision) != int(body.expected_question_revision)

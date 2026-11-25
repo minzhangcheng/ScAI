@@ -1,3 +1,5 @@
+import { useRef } from 'react'
+import type { UploadedFileWithAgent } from '../RoundFeedbackDialog'
 import { AnnotationConfirmationDialog } from '../AnnotationConfirmationDialog'
 import ExplorationFailedDialog from '../ExplorationFailedDialog'
 import {
@@ -54,6 +56,10 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     t, timeRemaining,
   } = controller
 
+  // Keep the active round's draft while its dialog is closed for receipt processing.
+  const roundDraft = useRef<{ key: string; message: string; files: UploadedFileWithAgent[] } | null>(null)
+  const draftKey = JSON.stringify([currentSession?.id, currentSession?.restoreBranchId,
+    feedbackRoundData?.round, currentSession?.gateProtocol?.instanceId])
   const annotationEscalation = escalationForGate(currentSession, 'annotation')
   const planEscalation = escalationForGate(currentSession, planGateName(currentSession))
   const directionEscalation = escalationForGate(currentSession, 'direction')
@@ -250,7 +256,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           triggerDetail={planDialogData.trigger_detail ?? gateProtocol?.triggerDetail}
           sampleConflicts={planDialogData.sample_conflicts ?? gateProtocol?.sampleConflicts}
           onRetryAnswer={controller.retryAnswerResume}
-          onWithdrawAnswer={controller.withdrawPlanAnswer}
+          onWithdrawAnswer={controller.withdrawGateAnswer}
           onPause={controller.handlePause}
           onResume={controller.handleResume}
           onStopSummarize={() => handleStop('summarize')}
@@ -328,6 +334,9 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
         && feedbackRoundData && feedbackRoundData.phase !== 'integration'
         && currentSession && !llmFailureInfo && (
         <RoundFeedbackDialog
+          key={draftKey}
+          savedDraft={roundDraft.current?.key === draftKey ? roundDraft.current : undefined}
+          onDraftChange={draft => { roundDraft.current = { key: draftKey, ...draft } }}
           roundNumber={feedbackRoundData.round}
           maxRounds={maxRounds}
           roundSummary={feedbackRoundData}

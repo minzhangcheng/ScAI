@@ -421,10 +421,18 @@ async def generate_report(
         if initial_state.status == TaskStatus.COMPLETED:
             return initial_state
 
-    # §6.5.2 (cold_report): bind this report run to exactly one generation.
-    # A cold finalize intent names that generation; an ordinary report run
-    # mints a fresh id so an older completion can never satisfy a later intent.
-    from backend.services.restart_intent import active_restart_intent
+    # §6.5.2 / §6.8.3 (cold_report): bind this report run to exactly one
+    # generation.  A cold finalize intent names that generation; an ordinary
+    # report run mints a fresh id so an older completion can never satisfy a
+    # later intent.
+    from backend.services.restart_intent import (
+        REPORT_START_ADOPT,
+        REPORT_START_COMPLETED,
+        active_restart_intent,
+        begin_report_generation,
+        publish_report_generation,
+        report_generation_start_decision,
+    )
 
     cold_report_intent = active_restart_intent(initial_state)
     expected_report_generation = ""
@@ -437,6 +445,44 @@ async def generate_report(
         initial_state.report_generation_id = expected_report_generation
     elif not getattr(initial_state, "report_generation_id", None):
         initial_state.report_generation_id = uuid.uuid4().hex
+
+    output_committed = False
+    if expected_report_generation:
+        from backend.services.report.output_generation import cold_report_already_published
+        from backend.services.report.paths import resolve_report_output_dir
+
+        lineage = cold_report_intent.lineage_id
+        output_dir = resolve_report_output_dir(self.session_id, None if lineage == "main" else lineage)
+        output_committed = await asyncio.to_thread(
+            cold_report_already_published, initial_state, output_dir,
+        )
+    if output_committed or report_generation_start_decision(initial_state) == REPORT_START_COMPLETED:
+        # The generation this connection would publish already has a completed
+        # publication: publishing again would duplicate the report and its
+        # artifacts, so the recorded result is the result (§6.8.3).
+        logger.info(
+            "[%s] Report generation %s already published; not regenerating",
+            self.session_id, initial_state.report_generation_id,
+        )
+        from backend.services.state_transaction import StateTransaction
+
+        transaction = StateTransaction(initial_state)
+        requested = bool(initial_state.consume_final_report_request())
+        changed = publish_report_generation(initial_state) or requested
+        if initial_state.status == TaskStatus.GENERATING_REPORT:
+            # A crash between the publication save and the terminal status
+            # leaves the session GENERATING_REPORT forever otherwise.
+            initial_state.status = TaskStatus.COMPLETED
+            changed = True
+        if changed:
+            try:
+                await self._send_state_sync(
+                    initial_state, "report_generation_already_published", raise_on_save_error=True,
+                )
+            except BaseException as exc:
+                transaction.rollback(exc)
+                raise
+        return initial_state
 
     # Store state for settings provider initialization
     self._state = initial_state
@@ -453,6 +499,20 @@ async def generate_report(
         await self._send_message("status", "Resuming report generation (analysis already complete)...")
         await self.initialize()
         logger.info(f"[{self.session_id}] Workflow initialized for report-only generation")
+        # §6.8.2: register the generation in one forced save *before* any output
+        # exists, and never consume the intent here.  A record this process
+        # already owns as running is adopted as-is (the standalone runner wrote
+        # it); anything else is (re)registered before the report runs.
+        if report_generation_start_decision(initial_state) != REPORT_START_ADOPT:
+            _record, _created = begin_report_generation(
+                initial_state, source="generate_report",
+            )
+            if _created:
+                await self._send_state_sync(
+                    initial_state,
+                    "report_generation_registered",
+                    raise_on_save_error=True,
+                )
     except Exception as e:
         logger.exception(f"[{self.session_id}] Failed to initialize for report generation")
         await self._send_message("error", f"Initialization failed: {str(e)}")
@@ -542,23 +602,14 @@ async def generate_report(
         state = await _ainvoke_durably(self.compiled_graph, None, config)
         logger.info(f"[{self.session_id}] Report generation completed")
         final = state["analysis_state"]
-        # §6.5.2 (cold_report): the handoff completes on the save that published
-        # the report -- registering the generation record is not enough, and a
-        # completion of a different generation cannot satisfy this intent.
-        final_generation = str(
-            getattr(final, "report_generation_id", None) or ""
-        )
-        if (
-            getattr(final, "status", None) == TaskStatus.COMPLETED
-            and expected_report_generation
-            and final_generation == expected_report_generation
-        ):
-            from backend.services.restart_intent import consume_restart_intent
-
-            consume_restart_intent(
-                final, kinds={"cold_report"},
-                consumed_by=f"report_publication:{final_generation}",
-                clear_paused=False,
+        # §6.5.2 / §6.8.3 (cold_report): the handoff completes on the save that
+        # published the report -- registering the generation record is not
+        # enough, and a completion of a different generation cannot satisfy this
+        # intent.  The publication node already wrote both in its one save; this
+        # is the same rule applied to the state it returned.
+        if getattr(final, "status", None) == TaskStatus.COMPLETED:
+            publish_report_generation(
+                final, generation_id=expected_report_generation or None,
             )
         return final
     except WorkflowSupersededError as e:

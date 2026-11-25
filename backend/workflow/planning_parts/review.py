@@ -1626,7 +1626,7 @@ async def _nonlegacy_plan_review_gate(
                 if (
                     analysis_state.status == TaskStatus.PAUSED
                 ):
-                    await self._pause_event.wait()
+                    await wait_until_resumed(self, analysis_state)
                 if (
                     context_now.get("stop_recorded")
                     or context_now.get("terminal_recorded")
@@ -1895,12 +1895,11 @@ async def _nonlegacy_plan_review_gate(
                 trigger = cohort_trigger
             decision = None
             if trigger is None:
+                await wait_until_resumed(self, analysis_state)
                 decision = await call_gate_model(
                     self, analysis_state, gate, gate_ctx,
                 )
-            if analysis_state.status == TaskStatus.PAUSED:
-                await self._pause_event.wait()
-                continue
+            await wait_until_resumed(self, analysis_state)
             current_context = gate_context(analysis_state, gate)
             if (
                 current_context.get("stop_recorded")
@@ -2027,7 +2026,7 @@ async def _nonlegacy_plan_review_gate(
             self, self._plan_review_event, analysis_state, row,
         )
         if outcome == "paused":
-            await self._pause_event.wait()
+            await wait_until_resumed(self, analysis_state)
             rearm_paused_timer(row)
             continue
         if outcome == "timeout":

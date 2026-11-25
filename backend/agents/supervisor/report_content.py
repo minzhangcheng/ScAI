@@ -43,7 +43,7 @@ from ...services.report.report_outline import (
 from ...services.report.output_cleanup import reset_report_asset_directories
 from ...services.report.output_generation import (
     ReportGenerationError,
-    ReportGenerationTransaction,
+    ReportGenerationTransaction, cold_report_publication,
 )
 from ...utils.asyncio_tasks import run_in_owned_thread
 from ...services.report.quality import (
@@ -100,6 +100,9 @@ class ReportContentMixin:
                 chat_messages=chat_messages,
                 force_fallback=force_fallback,
             )
+            owner = cold_report_publication(analysis_state)
+            if owner is not None:
+                report["cold_report_publication"] = owner
             await run_in_owned_thread(transaction.commit_report, report)
             return report
         except BaseException:

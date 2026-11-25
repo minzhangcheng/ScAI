@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.85` — Persists native decisions, rechecks timers, and recovers cold
+  report publication.
+
 - `0.65.84` — Projects the current consumer and replays structured clicks by
   identity.
 

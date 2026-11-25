@@ -300,7 +300,7 @@ export function useAnalysisPanelController() {
     currentSession: store.currentSession,
     stateVersion: store.stateVersion,
     wsConnected: store.wsConnected, wsConnect: store.wsConnect,
-    setShowAnnotationDialog, setShowPlanReviewDialog, setShowExplorationDialog,
+    setShowAnnotationDialog, setShowPlanReviewDialog, setShowFeedbackDialog, setShowExplorationDialog,
     setShowIntegrationGateDialog, setIntegrationGateData, setIsSupplementaryRunning,
     roundSupplementaryPendingRef,
     onGateActionError: (error, action) => {

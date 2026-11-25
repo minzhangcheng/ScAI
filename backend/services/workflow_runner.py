@@ -328,7 +328,25 @@ async def start_report_generation(
     expected_state=None,
     prepare: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
-    """Reserve the sole workflow slot for one current lifecycle generation."""
+    """Report start entry: reserve the sole report slot for this generation.
+
+    §6.8.3 — the durable record decides, the process registry only says whether
+    *this* process already runs it:
+
+    * the recorded generation already completed → start nothing and return
+      ``False``; the published report is the result;
+    * a ``running`` record with no active task here (the process that wrote it
+      exited) → adopt that exact ``report_generation_id`` and continue it;
+    * this process already runs that generation → do not start a second one.
+
+    Returns True only when this call actually started a report task.
+    """
+    from backend.services.restart_intent import (
+        REPORT_START_COMPLETED,
+        report_generation_id,
+        report_generation_start_decision,
+    )
+
     loop = asyncio.get_running_loop()
     preparation_done = loop.create_future()
 
@@ -368,7 +386,17 @@ async def start_report_generation(
                 )
             if session_id in report_workflows:
                 return False
-            if session_id in _report_tasks and not _report_tasks[session_id].done():
+            generation = report_generation_id(current_state)
+            decision = report_generation_start_decision(current_state)
+            if decision == REPORT_START_COMPLETED:
+                logger.info(
+                    "[%s] Report generation %s is already published; not "
+                    "starting another one",
+                    session_id, generation,
+                )
+                return False
+            running = _report_tasks.get(session_id)
+            if running is not None and not running.done():
                 return False
             task = asyncio.create_task(
                 _reserved_runner(), name=f"standalone-report:{session_id}",
@@ -414,26 +442,6 @@ async def start_report_generation(
     return True
 
 
-async def _persist_report_intent_consumption(session_id: str, state) -> None:
-    """Persist the ``cold_report`` handoff consumed by report publication.
-
-    §6.5.2: the intent is consumed in the save that publishes the report.  The
-    graph path saves through ``state_callback``; the standalone headless report
-    runner has no such write, so it writes the consumed intent itself.
-    """
-    intent = getattr(state, "restart_intent", None)
-    if intent is None or getattr(intent, "kind", "") != "cold_report":
-        return
-    if getattr(intent, "consumed_at", None) is None:
-        return
-    try:
-        await async_save_session(session_id, state, force=True)
-    except Exception:
-        logger.exception(
-            "Could not persist the consumed cold-report intent for %s", session_id,
-        )
-
-
 async def _run_report_generation(session_id: str):
     """Run only the report generation phase, bypassing analysis rounds."""
     workflow, state = await _build_workflow_for_session(session_id)
@@ -450,8 +458,33 @@ async def _run_report_generation(session_id: str):
         await workflow.close(save_runtime=False)
         return
     try:
-        report_state = await workflow.generate_report(state, session_id)
-        await _persist_report_intent_consumption(session_id, report_state)
+        # §6.8.2: one forced save registers the generation this task publishes.
+        # A restarted run adopts the same record (same id, same started_at) and
+        # never mints a second generation; the intent is not consumed here.
+        from backend.services.restart_intent import (
+            REPORT_START_COMPLETED,
+            begin_report_generation,
+            report_generation_start_decision,
+        )
+
+        if report_generation_start_decision(state) != REPORT_START_COMPLETED:
+            from backend.services.session_save_receipt import require_session_write
+            from backend.services.state_transaction import StateTransaction
+
+            transaction = StateTransaction(state)
+            record, created = begin_report_generation(
+                state, source="standalone_report_task",
+            )
+            async with _state_lock:
+                if sessions.get(session_id) is state:
+                    state.report_generation_id = record["id"]
+            if created:
+                try:
+                    await require_session_write(async_save_session(session_id, state, force=True))
+                except BaseException as exc:
+                    transaction.rollback(exc)
+                    raise
+        await workflow.generate_report(state, session_id)
     except WorkflowSupersededError:
         logger.info(
             "Standalone report workflow superseded by restore for %s",
@@ -551,6 +584,11 @@ async def _headless_workflow_runner(
             return
         if start_action == "resume":
             await workflow.resume(session_id, state)
+        elif start_action == "report_only":
+            # §6.8.3: a valid ``cold_report`` intent authorizes the report
+            # phase only.  Falling through to resume() would re-enter the graph
+            # instead of publishing the one report the intent names.
+            await workflow.generate_report(state, session_id)
         elif start_action == "run":
             await workflow.run(state, session_id)
         elif should_resume_workflow(state):

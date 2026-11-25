@@ -230,6 +230,9 @@ class AnnotationConfirmation(BaseModel):
     presentation_revision: Optional[int] = None
     # A hard wait requires the user to acknowledge the displayed trigger.
     hard_wait_confirmed: Optional[bool] = None
+    # Stable id for one click; a retry after a lost response replays the
+    # durable receipt instead of confirming the presentation twice.
+    client_request_id: Optional[str] = Field(default=None, max_length=200)
 
 
 class SupplementaryAnalysisRequest(BaseModel):
@@ -263,6 +266,9 @@ class DirectionChoice(BaseModel):
     presentation_revision: Optional[int] = None
     # A hard wait requires the user to acknowledge the displayed trigger.
     hard_wait_confirmed: Optional[bool] = None
+    # Stable id for one click; a retry after a lost response replays the
+    # durable receipt instead of recording a second direction decision.
+    client_request_id: Optional[str] = Field(default=None, max_length=200)
 
 
 class IntegrationFinalizeRequest(BaseModel):
@@ -272,6 +278,9 @@ class IntegrationFinalizeRequest(BaseModel):
     presentation_revision: Optional[int] = None
     # A hard wait requires the user to acknowledge the displayed trigger.
     hard_wait_confirmed: Optional[bool] = None
+    # Stable id for one click; a retry after a lost response replays the
+    # durable receipt instead of starting a second report.
+    client_request_id: Optional[str] = Field(default=None, max_length=200)
 
 
 class LlmFailureActionRequest(BaseModel):

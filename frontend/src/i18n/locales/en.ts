@@ -476,6 +476,7 @@ export const en = {
     gateTimingOfflineExpired: 'The countdown expired while this session was offline. No automatic decision will be made — please decide directly.',
     gateTimingUnverifiable: 'The countdown could not be verified. No automatic decision will be made — please decide directly.',
     gateAnswerResumeFailed: 'The answer was received but processing could not start.',
+    gateSupplementResume: 'Supplementary analysis is in progress.',
     gateAnswerResumeManual: 'Continue processing',
     gatePresentationStaleRefresh: 'This decision was stale. The latest presentation has been prepared again — review it and submit.',
     gateHardWaitTitle: 'This decision needs your explicit confirmation',

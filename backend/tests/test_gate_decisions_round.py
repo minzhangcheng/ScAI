@@ -419,3 +419,257 @@ async def test_declared_restored_boundary_overrides_stale_active_pointer():
     })
     assert gate_context(state, "integration")["delegated_by"] == "timer"
     assert state.gate_decision_records == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["direction", "integration"])
+async def test_legacy_selection_expiry_rechecks_pause_and_answer_under_receipt_lock(gate):
+    from backend.services.gate_decisions import begin_gate_context, publish_gate_presentation
+    from backend.state import get_receipt_lock
+    from backend.workflow.synthesis_parts import phases
+
+    workflow = _Harness()
+    state = _state(current_round=1, round_wait_seconds=0)
+    begin_gate_context(state, gate, round_number=1, stage="exploration")
+    shown = publish_gate_presentation(state, gate, wait_seconds=0)
+    identity = (shown["instance_id"], shown["presentation_revision"])
+    graph = {"analysis_state": state}
+    lock = get_receipt_lock(state.id)
+    async with lock:
+        timer = asyncio.create_task(phases._commit_selection_timeout(workflow, graph, gate, identity, no_wait=True))
+        await asyncio.sleep(0)
+        assert not timer.done()
+        state.status = TaskStatus.PAUSED
+    assert await asyncio.wait_for(timer, 1) == phases.ROUND_WAKE_WAIT
+    assert state.user_chosen_direction is None and state.status == TaskStatus.PAUSED
+    state.status = TaskStatus.RUNNING
+    state.user_chosen_direction = "chosen by user"
+    assert await phases._commit_selection_timeout(workflow, graph, gate, identity, no_wait=True) == phases.ROUND_WAKE_RECORDED
+    assert state.user_chosen_direction == "chosen by user"
+
+
+# ---------------------------------------------------------------------------
+# Nonlegacy timer: the expiry is decided under the shared receipt lock
+# ---------------------------------------------------------------------------
+
+GATE_ROUND = "round_acceptance"
+
+
+class _NonlegacyHarness:
+    """The workflow surface ``_nonlegacy_wait_gate`` drives."""
+
+    def __init__(self, state):
+        self.session_id = state.id
+        self._continue_event = asyncio.Event()
+        self._pause_event = asyncio.Event()
+        self._pause_event.set()
+        self._pause_transition_event = asyncio.Event()
+        self._pause_landing = False
+        self._supplementary_queue = deque()
+        self.sent = []
+        self.pi_agent = None
+
+    async def _send_state_sync(self, state, change_type, **kwargs):
+        self.sent.append(change_type)
+
+    def _set_status(self, state, status):
+        state.status = status
+
+    async def _run_supplementary_analysis(self, state, request_id, target):
+        raise AssertionError("a timer wake must not start supplementary work")
+
+
+def _nonlegacy_round_state(state_id):
+    """A published, protocol-ready round question with its due clock."""
+    from backend.models.schemas import ResearchMandate
+    from backend.services.escalations import (
+        build_safe_escalation, enqueue_escalation,
+    )
+    from backend.services.gate_decisions import (
+        mark_gate_protocol_ready, publish_gate_presentation,
+    )
+
+    state = _state(
+        id=state_id, current_round=1, round_wait_seconds=1,
+        status=TaskStatus.WAITING_INPUT,
+    )
+    state.research_mandate = ResearchMandate(
+        autonomy="tiered", soft_escalation_timeout_seconds=1,
+    )
+    begin_gate_context(state, GATE_ROUND, round_number=1, stage="stage1")
+    publish_gate_presentation(state, GATE_ROUND, wait_seconds=1)
+    row = build_safe_escalation(
+        state, GATE_ROUND,
+        reason="round_acceptance_policy",
+        recommendation={"action": "continue"},
+        mandate=state.research_mandate,
+        context=gate_context(state, GATE_ROUND),
+        why_asking="Should the round continue with the stored results?",
+    )
+    row = enqueue_escalation(state, row)
+    mark_gate_protocol_ready(
+        state, GATE_ROUND, ready=True,
+        escalation_id=row.id,
+        question_revision=row.question_revision,
+        instance_id=row.gate_instance_id,
+    )
+    return state, row
+
+
+def _expire(row):
+    """Make the row's own clock due without sleeping for it."""
+    from datetime import datetime, timedelta, timezone
+
+    row.deadline_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    row.paused_remaining_seconds = None
+
+
+def _timer_wakes(monkeypatch, phases):
+    """Stand in for the wait: every wake reports an expired clock."""
+    calls = []
+
+    async def wait_for_escalation_or_pause(workflow, event, state, row):
+        calls.append(None if row is None else row.id)
+        return "timeout"
+
+    monkeypatch.setattr(
+        phases, "wait_for_escalation_or_pause",
+        wait_for_escalation_or_pause,
+    )
+    return calls
+
+
+async def _run_nonlegacy_gate(workflow, state):
+    from backend.constants import GATE_ROUND_WAIT
+    from backend.workflow.synthesis_parts import phases
+
+    return await phases._nonlegacy_wait_gate(
+        workflow, {"analysis_state": state}, state,
+        GATE_ROUND_WAIT, GATE_ROUND,
+        context=gate_context(state, GATE_ROUND),
+        active_resolved=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_nonlegacy_timer_yields_to_an_answer_committed_while_it_waited(
+    monkeypatch,
+):
+    """A receipt that wins the lock is never overwritten by the expiry."""
+    from backend.services.escalations import utcnow
+    from backend.services.gate_actions import apply_gate_action
+    from backend.services.gate_decisions import gate_decision_id
+    from backend.state import get_receipt_lock
+    from backend.workflow.synthesis_parts import phases
+
+    state, row = _nonlegacy_round_state("nonlegacy-timer-race")
+    _expire(row)
+    workflow = _NonlegacyHarness(state)
+    _timer_wakes(monkeypatch, phases)
+
+    async def answer_in_the_lock():
+        """The durable half of the row answer, as the answer route commits it."""
+        result = apply_gate_action(
+            state, GATE_ROUND, {"action": "continue"}, actor="user",
+            decision_id=gate_decision_id(state, GATE_ROUND, "terminal"),
+            escalation=row,
+        )
+        row.status = "answered"
+        row.answered_by = "user"
+        row.answer = {"action": "continue"}
+        row.answered_at = utcnow()
+        row.decision_id = result.record.id if result.record else None
+        row.resolution_phase = "applied"
+        await workflow._send_state_sync(state, "gate_answer_applied")
+
+    lock = get_receipt_lock(state.id)
+    await lock.acquire()
+    try:
+        timer = asyncio.create_task(_run_nonlegacy_gate(workflow, state))
+        await asyncio.sleep(0.05)
+        assert not timer.done(), (
+            "the expiry must wait for the receipt lock the answer holds"
+        )
+        await answer_in_the_lock()
+    finally:
+        lock.release()
+
+    await asyncio.wait_for(timer, 3)
+    assert [
+        (record.actor, dict(record.action or {}).get("action"))
+        for record in state.gate_decision_records
+    ] == [("user", "continue")]
+    assert row.resolution_phase == "consumed"
+    assert state.status == TaskStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_nonlegacy_timer_waits_out_a_landing_pause_then_decides_once(
+    monkeypatch,
+):
+    """A due clock does not decide while the Pause lands; Resume expires it once."""
+    from backend.workflow.synthesis_parts import phases
+
+    state, row = _nonlegacy_round_state("nonlegacy-timer-pause")
+    _expire(row)
+    workflow = _NonlegacyHarness(state)
+    _timer_wakes(monkeypatch, phases)
+    workflow._pause_landing = True
+    workflow._pause_transition_event.set()
+    releases = []
+
+    async def wait_until_resumed(workflow_, analysis_state):
+        releases.append(True)
+        workflow_._pause_landing = False
+        workflow_._pause_transition_event.clear()
+
+    monkeypatch.setattr(phases, "wait_until_resumed", wait_until_resumed)
+
+    await asyncio.wait_for(_run_nonlegacy_gate(workflow, state), 3)
+    assert releases == [True]
+    assert [
+        (record.actor, dict(record.action or {}).get("action"))
+        for record in state.gate_decision_records
+    ] == [("timer", "continue")]
+    assert row.resolution_phase == "consumed"
+
+
+@pytest.mark.asyncio
+async def test_persisted_timed_out_recovery_needs_the_lock_and_no_deadline(
+    monkeypatch,
+):
+    """A recorded timeout is recovered once, even without a deadline."""
+    from backend.state import get_receipt_lock
+    from backend.workflow.synthesis_parts import phases
+
+    state, row = _nonlegacy_round_state("nonlegacy-timed-out-recovery")
+    row.status = "timed_out"
+    row.answered_by = "timer"
+    row.answer = {"action": "continue"}
+    row.resolution_phase = "received"
+    row.deadline_at = None
+    row.paused_remaining_seconds = None
+    workflow = _NonlegacyHarness(state)
+    waits = _timer_wakes(monkeypatch, phases)
+
+    lock = get_receipt_lock(state.id)
+    await lock.acquire()
+    try:
+        task = asyncio.create_task(_run_nonlegacy_gate(workflow, state))
+        await asyncio.sleep(0.05)
+        assert not task.done(), (
+            "the persisted recovery must wait for the receipt lock"
+        )
+        assert not state.gate_decision_records
+        assert row.resolution_phase == "received"
+    finally:
+        lock.release()
+
+    await asyncio.wait_for(task, 3)
+    assert waits == [], "a recovered decision is not a new wait"
+    assert [
+        (record.actor, dict(record.action or {}).get("action"))
+        for record in state.gate_decision_records
+    ] == [("timer", "continue")]
+    assert row.resolution_phase == "consumed"
+    assert state.status == TaskStatus.RUNNING

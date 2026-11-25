@@ -56,7 +56,9 @@ from backend.services.report.interaction_records import (
     write_interaction_record_files,
 )
 from backend.services.report.output_cleanup import reset_report_asset_directories
-from backend.services.report.output_generation import ReportGenerationTransaction
+from backend.services.report.output_generation import (
+    ReportGenerationTransaction, cold_report_publication,
+)
 from backend.utils.asyncio_tasks import run_in_owned_thread
 from backend.workflow.direction_coverage import normalize_legacy_round_result
 from backend.services.report.quality import (
@@ -212,6 +214,9 @@ class DetailedReportGenerator(AnalysisLogMixin, FiguresMixin, ScoringMixin, LLMC
                 state,
                 **staged_kwargs,
             )
+            owner = cold_report_publication(state)
+            if owner is not None:
+                report["cold_report_publication"] = owner
             published_dir = await run_in_owned_thread(
                 transaction.commit_report,
                 report,

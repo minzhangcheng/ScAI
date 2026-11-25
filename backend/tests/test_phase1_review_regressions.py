@@ -803,7 +803,7 @@ async def test_plan_pause_during_model_await_does_not_apply():
     state.status = TaskStatus.RUNNING
     wf._pause_event.set()
     await asyncio.wait_for(task, 2)
-    assert calls["n"] >= 2
+    assert calls["n"] == 1
     record = state.gate_decision_records[0]
     assert record.actor == "co_pi"
     assert state.current_plan.status == "approved"
