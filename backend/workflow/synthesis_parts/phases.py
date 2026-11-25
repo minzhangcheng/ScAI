@@ -209,7 +209,7 @@ async def _commit_legacy_continue(workflow, state, decision_gate, *, actor, reso
         await workflow._send_state_sync(analysis_state, change, raise_on_save_error=True)
     except BaseException as exc:
         if not durable_state_commit_confirmed(exc):
-            transaction.rollback()
+            transaction.rollback(exc)
         raise
 
 
@@ -962,8 +962,8 @@ async def persist_round_result(
     )
     try:
         _capture_outcome = await _capture_coro
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
     if not _capture_outcome.available and _capture_outcome.disclosure:
         round_result.evidence_notes = list(round_result.evidence_notes or []) + [
@@ -2402,7 +2402,7 @@ async def _consume_pending_round_answer(
         )
     except BaseException as exc:
         if not durable_state_commit_confirmed(exc):
-            transaction.rollback()
+            transaction.rollback(exc)
         elif getattr(workflow, "_continue_event", None) is not None:
             workflow._continue_event.clear()
         raise

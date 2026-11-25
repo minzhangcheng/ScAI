@@ -165,7 +165,27 @@ async def _build_workflow_for_session(
                     sessions[session_id] = updated_state
                     session_access_times[session_id] = time.time()
 
-            saved = await _async_save_session_under_lifecycle(session_id, updated_state, force=force)
+            try:
+                saved = await _async_save_session_under_lifecycle(
+                    session_id, updated_state, force=force,
+                )
+            except BaseException as exc:
+                from backend.services.state_transaction import (
+                    durable_state_commit_confirmed,
+                )
+
+                if not force or not durable_state_commit_confirmed(exc):
+                    raise
+                # The forced write is durable: the cache must hold the exact
+                # object that was written before the marked cancellation goes
+                # on to the caller.
+                async with _state_lock:
+                    current = sessions.get(session_id)
+                    if _owner_is_current(owner_registry, owner, current):
+                        _preserve_realtime_stream(current, updated_state)
+                        sessions[session_id] = updated_state
+                        session_access_times[session_id] = time.time()
+                raise
             if force:
                 if saved is not True:
                     return False

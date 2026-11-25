@@ -198,8 +198,8 @@ async def _approve_text_revision_directly(
             "The revised plan could not be approved: " + str(exc)[:1200]
         )
         return False
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
 
 
@@ -651,8 +651,8 @@ async def _finalize_text_plan_from_dialogue(
                 )
                 if not await persist_review_state(self, analysis_state):
                     raise RuntimeError("The PI withdrawal could not be force-saved")
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             state["plan_approved"] = False
             state["plan_revision_needed"] = False

@@ -32,8 +32,8 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
             self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
             if not await persist_review_state(self, analysis_state):
                 raise RuntimeError("The run-budget question could not be saved; no new work was started.")
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         acknowledge_host_questions(analysis_state)
         send_sync = getattr(self, "_send_state_sync", None)
@@ -175,8 +175,8 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                 analysis_state, "run_budget_gate_stopped",
                 raise_on_save_error=True,
             )
-        except BaseException:
-            stop_tx.rollback()
+        except BaseException as exc:
+            stop_tx.rollback(exc)
             raise
         return {
             **state,
@@ -200,8 +200,8 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                 analysis_state, "run_budget_gate_withdrawn",
                 raise_on_save_error=True,
             )
-        except BaseException:
-            withdrawn_tx.rollback()
+        except BaseException as exc:
+            withdrawn_tx.rollback(exc)
             raise
         return {
             **state,
@@ -321,8 +321,8 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
         await self._send_state_sync(
             analysis_state, "run_budget_gate_consumed", raise_on_save_error=True,
         )
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
     return {
         **state,

@@ -418,7 +418,7 @@ async def update_independent_reviewer(
             if saved is not True:
                 raise RuntimeError("session save refused")
         except BaseException as exc:
-            transaction.rollback()
+            transaction.rollback(exc)
             await update_session_cache(session_id, state)
             raise HTTPException(
                 503, "The reviewer setting could not be saved",
@@ -547,8 +547,8 @@ async def update_research_mandate(
         try:
             await update_session_cache(session_id, state)
             await require_session_write(async_save_session(session_id, state, force=True))
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             await update_session_cache(session_id, state)
             raise HTTPException(503, "Could not persist the research mandate")
     return APIResponse(

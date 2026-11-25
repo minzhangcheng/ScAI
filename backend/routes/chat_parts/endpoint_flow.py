@@ -237,8 +237,8 @@ async def _preflight_chat_escalation(
             saved = await async_save_session(session_id, state, force=True)
             if saved is not True:
                 raise HTTPException(503, "Could not persist the chat answer")
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         escalation_id = row.id
         expected_revision = int(
@@ -532,8 +532,8 @@ async def chat_with_pi(
                 )
                 if saved is not True:
                     raise HTTPException(503, "Could not persist the chat message")
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             return dict(assistant)
 

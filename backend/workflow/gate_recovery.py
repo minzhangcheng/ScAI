@@ -54,8 +54,8 @@ async def _resume_bound_graph_owner(workflow, state, seed, config, target):
         try:
             workflow._consume_restore_routing_metadata(state)
             await workflow.compiled_graph.aupdate_state(config, seed, as_node="restore_entry")
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         final = await _ainvoke_durably(workflow.compiled_graph, None, config)
         return final["analysis_state"]
@@ -432,8 +432,8 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
             await workflow.compiled_graph.aupdate_state(
                 config, seed, as_node="restore_entry",
             )
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         final = await _ainvoke_durably(workflow.compiled_graph, None, config)
         return final["analysis_state"]
@@ -463,8 +463,8 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
                     record_resolution(row, "consumed", row.result_summary or {})
             state.status = TaskStatus.RUNNING
             await workflow._send_state_sync(state, "annotation_resumed", raise_on_save_error=True)
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         # The confirmation loop already applied the receipt; continue at the
         # node that follows annotation, through the bound-owner helper so the
