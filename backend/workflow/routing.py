@@ -161,15 +161,10 @@ class RoutingMixin:
             and str(stop.lineage_id or "main")
             == str(getattr(analysis_state, "restore_branch_id", None) or "main")
         )
-        if stop_matches_round and (
-            state.get("human_stop_requested", False)
-            or state.get("should_continue") is False
-        ):
-            # A stop resolved at the round gate consumes the recommendation so
-            # an explicit later Start cannot re-enter the old gate.
-            stop.consumed = True
-            stop_matches_round = False
-
+        # Routing only reads the persisted facts.  The gate answer owner (or
+        # the lifecycle Stop owner) consumes the recommendation in the same
+        # save as the decision; a router that consumed it would make the same
+        # input mutate state on every call.
         # Check if human requested stop (processed by PI Agent)
         if state.get("human_stop_requested", False):
             logger.info(f"[{self.session_id}] Stopping: human stop requested")

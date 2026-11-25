@@ -899,6 +899,12 @@ def _batch_recommended_action(question: EscalationQuestion) -> Optional[Dict[str
     if not action or action.get("accept_design") or action.get("extension_cycles"):
         return None
     control = str(action.get("control_action") or action.get("action") or "")
+    if control in {"stop", "end_analysis"}:
+        provided = str(action.get("continuation") or "")
+        if provided and provided != "end_analysis":
+            # The option contradicts its own terminal control; do not arm a
+            # timer that would have to choose one interpretation for the user.
+            return None
     if control in {
         "continue", "close_with_limitations", "close_review", "stop",
         "end_analysis",

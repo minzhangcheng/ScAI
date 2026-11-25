@@ -71,6 +71,11 @@ def _restore_entry(self, state: WorkflowState) -> WorkflowState:
     # the successful node return.
     returned_analysis = analysis_state.model_copy(deep=True)
     self._consume_restore_routing_metadata(returned_analysis)
+    # A restore entry always leaves the paused generation; stale pause
+    # bookkeeping must not survive into the graph.
+    from ..gate_protocol import clear_pause_markers
+
+    clear_pause_markers(returned_analysis, self)
 
     returned: WorkflowState = {**state, "analysis_state": returned_analysis}
 
@@ -196,6 +201,9 @@ def __init__(
     self._pause_event = asyncio.Event()
     self._pause_event.set()
     self._pause_transition_event = asyncio.Event()
+    # Set synchronously by the Pause route before it freezes any clock; cleared
+    # once that Pause is durable (PAUSED then owns it) or rolled back.
+    self._pause_landing = False
     # Serializes pause persistence with the workflow-owned work that follows
     # the autonomous Bioinformatics loop (review, figure follow-up, PI summary).
     self._pause_bioinformatics_tail_lock = asyncio.Lock()

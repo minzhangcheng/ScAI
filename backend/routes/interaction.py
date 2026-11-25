@@ -33,6 +33,7 @@ from backend.services.escalations import (
 from backend.services.gate_actions import (
     GateActionError,
     apply_gate_action,
+    enter_stage2_after_round_continue,
     validate_gate_action,
 )
 from backend.services.gate_decisions import (
@@ -1661,6 +1662,8 @@ async def _apply_structured_answer(
                 "return_to_gate": True,
             },
         ) from exc
+    if gate == "round_acceptance" and action.get("action") == "continue" and not result.already_applied:
+        enter_stage2_after_round_continue(state)
     row.status = "answered"
     row.answered_by = actor
     row.answer = dict(action)

@@ -452,6 +452,7 @@ def record_user_summary_request(analysis_state: Any, *, reason: str = "") -> Non
     """Persist a user stop before cancelling runtime work and routing to report."""
     loop = _loop(analysis_state)
     loop.user_summary_requested = True
+    loop.summary_request_origin = "user"
     current_round = int(analysis_state.current_round or 0)
     now = datetime.now(timezone.utc).isoformat()
     for record in loop.additional_execution_dispatches:
@@ -496,20 +497,20 @@ def record_user_summary_request(analysis_state: Any, *, reason: str = "") -> Non
 
 
 def clear_user_summary_stop(analysis_state: Any) -> bool:
-    """An explicit later Start clears only the user's summary stop.
+    """An explicit later Start clears any durable summary stop.
 
     Cancelled dispatches, charges, reviews, plans and durable history remain.
     Returns whether this was a summary restart, so the caller can start a new
     round instead of treating it as an idle-restore continuation.
     """
     loop = _loop(analysis_state)
-    if not loop.user_summary_requested:
+    if not loop.summary_requested:
         return False
     loop.user_summary_requested = False
+    loop.summary_request_origin = None
     continuation = loop.execution_review_continuation
     if (
         continuation is not None
-        and str(continuation.origin or "") == "user"
         and str(continuation.action or "") == "end_analysis"
     ):
         loop.execution_review_continuation = None

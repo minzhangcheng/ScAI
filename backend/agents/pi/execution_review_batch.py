@@ -759,30 +759,86 @@ def normalize_escalation_question(
     if not isinstance(raw, dict):
         return None
     text = str(raw.get("text") or "").strip()
+    raw_options = raw.get("options")
+    if not isinstance(raw_options, list):
+        raw_options = []
     options = []
-    for item in (raw.get("options") or [])[:4]:
+    filtered: List[Dict[str, Any]] = []
+    filtered_omitted = 0
+
+    def note_filtered(index: int, reason: str, label: str = "") -> None:
+        nonlocal filtered_omitted
+        if len(filtered) >= 8:
+            # The durable diagnostic is bounded; the count still tells the
+            # reader that more options were dropped than are listed here.
+            filtered_omitted += 1
+            return
+        entry: Dict[str, Any] = {"index": index, "reason": reason}
+        if label:
+            entry["label"] = label[:80]
+        filtered.append(entry)
+
+    for index, item in enumerate(raw_options):
+        if index >= 4:
+            # The model contract admits at most four options.  Anything past
+            # the fourth is discarded, which renumbers nothing visible but is
+            # still an incomplete question: no recommendation may survive it.
+            note_filtered(index, "truncated", str(
+                item.get("label") if isinstance(item, dict) else ""
+            ))
+            continue
         if not isinstance(item, dict):
+            note_filtered(index, "malformed_option")
+            continue
+        label = str(item.get("label") or "").strip()
+        if not label:
+            note_filtered(index, "missing_label")
             continue
         action = item.get("action")
         if not _legal_option_action(action, plan_stage):
+            note_filtered(index, "illegal_action", label)
             continue
         options.append({
-            "label": str(item.get("label") or "Choose")[:200],
+            "label": label[:200],
             "description": str(item.get("description") or "")[:2_000],
             "action": dict(action),
         })
     if not text or not (2 <= len(options) <= 4):
+        if filtered or filtered_omitted:
+            logger.warning(
+                "Batch-review question rejected after filtering options: %s",
+                filtered,
+            )
         return None
     recommended = raw.get("recommended")
-    if not isinstance(recommended, int) or not (0 <= recommended < len(options)):
+    if (
+        filtered
+        or filtered_omitted
+        or not isinstance(recommended, int)
+        or isinstance(recommended, bool)
+        or not (0 <= recommended < len(options))
+    ):
+        # Filtering renumbers the list, so the model's index no longer names
+        # the action it pointed at.  Incomplete questions never arm a timer.
         recommended = None
-    return {
+    normalized = {
         "text": text[:2_000],
         "options": options,
         "recommended": recommended,
         "why_asking": str(raw.get("why_asking") or "")[:2_000],
         "impact_if_wrong": str(raw.get("impact_if_wrong") or "")[:2_000],
     }
+    if filtered or filtered_omitted:
+        normalized["filtered_options"] = filtered
+        if filtered_omitted:
+            normalized["filtered_options_omitted"] = filtered_omitted
+        logger.warning(
+            "Batch-review question options filtered; recommendation disabled: "
+            "%s%s",
+            filtered,
+            f" (+{filtered_omitted} omitted)" if filtered_omitted else "",
+        )
+    return normalized
 
 
 def _bounded_dict_list(value: Any, limit: int) -> List[Dict[str, Any]]:
@@ -886,6 +942,20 @@ def normalize_batch_review_result(
         result["question"] = question
         result["requested_change"] = ""
         result["continuation"] = ""
+        filtered = question.get("filtered_options")
+        if filtered or question.get("filtered_options_omitted"):
+            # Keep the reason the model's options were dropped in the review
+            # record, so an answer that appears to be missing a choice is
+            # explainable and no timer recommendation was silently retained.
+            diagnostics: Dict[str, Any] = {
+                "recommended_disabled": True,
+            }
+            if filtered:
+                diagnostics["question_options_filtered"] = filtered
+            omitted = int(question.get("filtered_options_omitted") or 0)
+            if omitted:
+                diagnostics["question_options_omitted"] = omitted
+            result["review_diagnostics"] = diagnostics
     if (
         projected_round_status == "partial"
         and action == "close_review"

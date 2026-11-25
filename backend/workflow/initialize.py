@@ -1,7 +1,9 @@
 """Round initialization logic."""
 import asyncio
+import copy
 import logging
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Dict, Tuple
 
 from ..constants import PI_DECIDE_SIGNAL
 from ..models.schemas import AgentType, AnalysisPhase, BiochemistryIndicator, TaskStatus
@@ -13,6 +15,233 @@ else:
     WorkflowState = dict
 
 logger = logging.getLogger(__name__)
+
+
+def _round_stop_terminal_records(
+    analysis_state: Any, stop: Any, instance_id: Any,
+) -> list:
+    """Terminal round-gate answers that could belong to this recommendation.
+
+    ``instance_id=None`` scans every instance for the same round and lineage;
+    an explicit id restricts the scan to the presentation being repaired.
+    """
+    from backend.services.lineage_visibility import record_visible_for_state
+
+    target_round = int(getattr(stop, "round_number", 0) or 0)
+    target_lineage = str(getattr(stop, "lineage_id", None) or "main")
+    records = []
+    for record in getattr(analysis_state, "gate_decision_records", None) or []:
+        if str(getattr(record, "gate", "")) != "round_acceptance":
+            continue
+        if instance_id is not None and str(
+            getattr(record, "gate_instance_id", None) or ""
+        ) != str(instance_id):
+            continue
+        if int(getattr(record, "round_number", 0) or 0) != target_round:
+            continue
+        if str(getattr(record, "lineage_id", None) or "main") != target_lineage:
+            continue
+        if str(getattr(record, "actor", "")) not in ("user", "co_pi", "timer"):
+            continue
+        action = getattr(record, "action", None) or {}
+        if str(action.get("action") or "") not in ("continue", "stop"):
+            continue
+        if not record_visible_for_state(record, analysis_state):
+            continue
+        records.append(record)
+    return records
+
+
+def _batch_review_proves_round_stop(analysis_state: Any, stop: Any) -> bool:
+    """Whether one close review directly produced this recommendation."""
+    from backend.services.lineage_visibility import record_visible_for_state
+
+    review_id = str(getattr(stop, "review_id", "") or "")
+    dispatch_id = str(getattr(stop, "dispatch_id", "") or "")
+    if not review_id or not dispatch_id:
+        return False
+    target_round = int(getattr(stop, "round_number", 0) or 0)
+    target_lineage = str(getattr(stop, "lineage_id", None) or "main")
+    matching = []
+    for review in getattr(analysis_state, "batch_reviews", None) or []:
+        # ``BatchReview.id`` is ``review_id:control_action[:suffix]``.  The
+        # attempt id is the batch id, never the review identity, so it must
+        # not be compared with the recommendation's review id.
+        actual_review_id = str(getattr(review, "id", "") or "").split(":", 1)[0]
+        if actual_review_id != review_id:
+            continue
+        if str(getattr(review, "dispatch_id", "") or "") != dispatch_id:
+            continue
+        if int(getattr(review, "round_number", 0) or 0) != target_round:
+            continue
+        if str(getattr(review, "lineage_id", None) or "main") != target_lineage:
+            continue
+        if not record_visible_for_state(review, analysis_state):
+            continue
+        matching.append(review)
+    closes = [
+        review for review in matching
+        if str(getattr(review, "control_action", "") or "") == "close_review"
+    ]
+    if not closes:
+        return False
+    continuations = {
+        str(getattr(review, "continuation", None) or "") for review in closes
+    }
+    if continuations - {"", "end_analysis"}:
+        # Two close actions with different outcomes cannot both own this one
+        # recommendation; leave it to the user instead of picking one.
+        return False
+    return "end_analysis" in continuations
+
+
+def _begin_round_stop_recovery(
+    analysis_state: Any, stop: Any, old_context: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Replace an unprovable presentation with one explicit user question."""
+    from backend.services.gate_decisions import begin_gate_context
+
+    phase = getattr(analysis_state, "analysis_phase", None)
+    stage = str(getattr(phase, "value", None) or phase or "")
+    context = begin_gate_context(
+        analysis_state,
+        "round_acceptance",
+        round_number=int(
+            getattr(stop, "round_number", 0)
+            or getattr(analysis_state, "current_round", 0)
+        ),
+        stage=stage,
+    )
+    context["recovery_requires_user"] = True
+    context["recovery_of"] = {
+        "review_id": str(getattr(stop, "review_id", "") or ""),
+        "dispatch_id": str(getattr(stop, "dispatch_id", "") or ""),
+        "round_number": int(getattr(stop, "round_number", 0) or 0),
+        "lineage_id": str(getattr(stop, "lineage_id", None) or "main"),
+        "gate_instance_id": str(old_context.get("instance_id") or ""),
+        "decision_ids": dict(old_context.get("decision_ids") or {}),
+        "record_ids": list(old_context.get("record_ids") or []),
+        # The old presentation stays intact as history; the new instance is
+        # the only one that may be answered.
+        "context": copy.deepcopy(old_context),
+    }
+    return context
+
+
+def _round_stop_round_result(analysis_state: Any, stop: Any):
+    target_round = int(getattr(stop, "round_number", 0) or 0)
+    target_lineage = str(getattr(stop, "lineage_id", None) or "main")
+    review_id = str(getattr(stop, "review_id", "") or "")
+    dispatch_id = str(getattr(stop, "dispatch_id", "") or "")
+    fallback = None
+    for result in reversed(getattr(analysis_state, "round_results", None) or []):
+        if int(getattr(result, "round_number", -1) or -1) != target_round:
+            continue
+        if str(getattr(result, "lineage_id", None) or "main") != target_lineage:
+            continue
+        if fallback is None:
+            fallback = result
+        recorded = getattr(result, "pi_stop_recommendation", None)
+        if not isinstance(recorded, dict):
+            continue
+        if (
+            str(recorded.get("review_id") or "") == review_id
+            and str(recorded.get("dispatch_id") or "") == dispatch_id
+        ):
+            # Prefer the result that actually created this recommendation;
+            # a later result for the same round does not own it.
+            return result
+    return fallback
+
+
+def _round_result_proves_round_stop(analysis_state: Any, stop: Any) -> bool:
+    """The recommendation must still be the one a round result recorded."""
+    target_round = int(getattr(stop, "round_number", 0) or 0)
+    target_lineage = str(getattr(stop, "lineage_id", None) or "main")
+    review_id = str(getattr(stop, "review_id", "") or "")
+    dispatch_id = str(getattr(stop, "dispatch_id", "") or "")
+    for result in reversed(getattr(analysis_state, "round_results", None) or []):
+        if int(getattr(result, "round_number", -1) or -1) != target_round:
+            continue
+        if str(getattr(result, "lineage_id", None) or "main") != target_lineage:
+            continue
+        recorded = getattr(result, "pi_stop_recommendation", None)
+        if not isinstance(recorded, dict):
+            continue
+        if not review_id and not dispatch_id:
+            return True
+        if (
+            str(recorded.get("review_id") or "") == review_id
+            and str(recorded.get("dispatch_id") or "") == dispatch_id
+        ):
+            return True
+    return False
+
+
+def _answer_follows_round_result(record: Any, round_result: Any) -> bool:
+    """An answer to this recommendation cannot predate the round result.
+
+    The recommendation itself has no timestamp, but it is created with the
+    round result.  A reused gate instance can still hold an answer to an
+    earlier recommendation; that answer predates this result and must not be
+    applied to the newer one.
+    """
+    created = getattr(record, "created_at", None)
+    completed = (
+        getattr(round_result, "timestamp", None)
+        if round_result is not None else None
+    )
+    if created is None or completed is None:
+        return False
+    try:
+        if created.tzinfo is None:
+            created = created.astimezone()
+        if completed.tzinfo is None:
+            completed = completed.astimezone()
+        return created >= completed
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+def _pending_same_round_stage2(analysis_state: Any):
+    """The Stage 1 -> Stage 2 transition that a consumed recommendation owns.
+
+    ``_commit_stage1_same_round_continue`` consumes this recommendation and
+    clears the plan in one durable write, then routes the graph.  A restart
+    before Stage 2 has produced a plan must reconstruct that route from the
+    consumed recommendation; a repaired Stop instead leaves a durable summary
+    request, so it cannot be mistaken for this transition.
+    """
+    from backend.services.lineage_visibility import current_lineage_id
+
+    loop = getattr(analysis_state, "round_loop", None)
+    stop = getattr(loop, "round_stop_recommendation", None)
+    if (
+        stop is None
+        or not getattr(stop, "consumed", False)
+        or getattr(stop, "resume_stage", None) != "stage2"
+        or getattr(loop, "summary_requested", False)
+        or int(getattr(stop, "round_number", 0) or 0)
+        != int(getattr(analysis_state, "current_round", 0) or 0)
+        or str(getattr(stop, "lineage_id", None) or "main")
+        != current_lineage_id(analysis_state)
+        or getattr(analysis_state, "current_plan", None) is not None
+        or not _round_result_proves_round_stop(analysis_state, stop)
+    ):
+        return None
+    return stop
+
+
+def _stage2_repair_updates(
+    state: Any, analysis_state: Any, stop: Any,
+) -> Dict[str, Any]:
+    """Graph channels for the same-round Stage 1 -> Stage 2 transition."""
+    from .agent_nodes.shared import stage2_continuation_updates
+
+    return stage2_continuation_updates(
+        _round_stop_round_result(analysis_state, stop),
+        state.get("pi_instructions") or {},
+    )
 
 
 class InitializeMixin:
@@ -29,6 +258,196 @@ class InitializeMixin:
         from .gate_recovery import bind_cold_gate_state
 
         return await mid_batch_park_node(self, bind_cold_gate_state(self, state, "mid_batch_park"))
+
+    async def _route_archived_round_stop(
+        self, state: WorkflowState, analysis_state: Any, stop: Any,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Decide how one durable round-stop recommendation is honoured.
+
+        A fresh recommendation goes to the ordinary round gate, which owns the
+        decision and applies the normal wait policy.  A recommendation that
+        sits behind an already-recorded round answer is repaired only when one
+        close review and one terminal decision prove the exit; otherwise the
+        old presentation is kept as history and one new user-only recovery
+        presentation waits without a timer.
+        """
+        from backend.services.gate_actions import (
+            consume_round_stop_recommendation,
+            enter_stage2_after_round_continue,
+        )
+        from backend.services.gate_decisions import gate_context
+        from backend.services.lineage_visibility import current_lineage_id
+        from backend.services.state_transaction import StateTransaction
+
+        context = gate_context(analysis_state, "round_acceptance")
+        target_round = int(getattr(stop, "round_number", 0) or 0)
+        same_round = target_round == int(
+            getattr(analysis_state, "current_round", 0) or 0
+        )
+        same_lineage = str(
+            getattr(stop, "lineage_id", None) or "main"
+        ) == current_lineage_id(analysis_state)
+        if context.get("recovery_requires_user") and same_round:
+            # A restart must reuse the same recovery instance and keep waiting.
+            return "round_gate", {}
+        if not (same_round and same_lineage):
+            # This recommendation can never be applied to the current round.
+            # It is ignored for this entry (not consumed) so a later fresh
+            # recommendation can replace it.
+            logger.warning(
+                "[%s] Ignoring a round-stop recommendation for another "
+                "round/lineage (round=%s lineage=%s)",
+                self.session_id, target_round,
+                getattr(stop, "lineage_id", None),
+            )
+            return "ignored", {}
+
+        instance_id = str(context.get("instance_id") or "")
+        instance_records = (
+            _round_stop_terminal_records(analysis_state, stop, instance_id)
+            if instance_id else []
+        )
+        context_answered = bool(
+            instance_id
+            and int(context.get("round_number", -1) or -1) == target_round
+            and (
+                context.get("terminal_recorded")
+                or context.get("presentation_resolved")
+            )
+        )
+        previously_answered = bool(
+            context_answered
+            or _round_stop_terminal_records(analysis_state, stop, None)
+        )
+        if not previously_answered:
+            # Fresh end_analysis: the ordinary round gate must still decide
+            # with its normal policy.  Migration never turns it into a wait.
+            return "round_gate", {}
+
+        record = None
+        all_records = _round_stop_terminal_records(
+            analysis_state, stop, None,
+        )
+        if len(instance_records) == 1 and len(all_records) == 1:
+            candidate = instance_records[0]
+            terminal_id = str(
+                (context.get("decision_ids") or {}).get("terminal") or ""
+            )
+            bound_ids = {
+                str(item) for item in (context.get("record_ids") or [])
+            }
+            if terminal_id:
+                bound_ids.add(terminal_id)
+            if (
+                candidate.id in bound_ids
+                and (not terminal_id or terminal_id == candidate.id)
+                and _round_result_proves_round_stop(analysis_state, stop)
+                and _answer_follows_round_result(
+                    candidate, _round_stop_round_result(analysis_state, stop),
+                )
+                and _batch_review_proves_round_stop(analysis_state, stop)
+            ):
+                record = candidate
+        if record is None:
+            transaction = StateTransaction(analysis_state)
+            try:
+                _begin_round_stop_recovery(analysis_state, stop, context)
+                await self._send_state_sync(
+                    analysis_state, "round_stop_recovery_required",
+                    raise_on_save_error=True,
+                )
+            except BaseException:
+                transaction.rollback()
+                raise
+            logger.warning(
+                "[%s] Round-stop recommendation for round %s is not uniquely "
+                "provable; returning to a user-only recovery gate",
+                self.session_id, target_round,
+            )
+            return "round_gate", {}
+
+        kind = str((record.action or {}).get("action") or "")
+        if kind == "stop":
+            from backend.models.schema_parts.round_loop import ReviewContinuation
+
+            transaction = StateTransaction(analysis_state)
+            try:
+                if not consume_round_stop_recommendation(
+                    analysis_state, "stop",
+                ):
+                    transaction.rollback()
+                    return "ignored", {}
+                # Reconstruct only the durable summary destination for the
+                # archived actor.  This answer was already recorded when the
+                # round stopped; replaying it must not run the live Stop sweep,
+                # which cancels sibling dispatches/parks and rewrites the
+                # archived review origin.  One forced write carries the whole
+                # destination so a restart after it routes to the report.
+                loop = analysis_state.round_loop
+                actor = str(getattr(record, "actor", "") or "co_pi")
+                if actor not in {"user", "co_pi", "timer"}:
+                    actor = "co_pi"
+                if actor == "user":
+                    loop.user_summary_requested = True
+                loop.summary_request_origin = actor
+                loop.phase = "stopped"
+                analysis_state.final_report_requested = True
+                if loop.execution_review_continuation is None:
+                    # An archived review continuation is history and is never
+                    # rewritten; only a missing cursor is reconstructed for
+                    # older records that have no durable summary route.
+                    loop.execution_review_continuation = ReviewContinuation(
+                        action="end_analysis",
+                        origin=actor,
+                        reason="Recovered archived Stop & Summarize decision.",
+                        review_available=False,
+                    )
+                if getattr(analysis_state, "original_max_rounds", None) is None:
+                    analysis_state.original_max_rounds = analysis_state.max_rounds
+                analysis_state.max_rounds = analysis_state.current_round
+                await self._send_state_sync(
+                    analysis_state, "round_stop_recovered",
+                    raise_on_save_error=True,
+                )
+            except BaseException:
+                transaction.rollback()
+                raise
+            return "stop", {}
+
+        if getattr(stop, "resume_stage", None) == "stage2":
+            transaction = StateTransaction(analysis_state)
+            try:
+                # This repair path is the same-round transition owner: it
+                # commits the transition, so it may consume the recommendation.
+                if not enter_stage2_after_round_continue(analysis_state):
+                    transaction.rollback()
+                    return "ignored", {}
+                self._set_status(analysis_state, TaskStatus.RUNNING)
+                updates = _stage2_repair_updates(state, analysis_state, stop)
+                await self._send_state_sync(
+                    analysis_state, "round_stop_recovered_stage2",
+                    raise_on_save_error=True,
+                )
+            except BaseException:
+                transaction.rollback()
+                raise
+            return "stage2", updates
+
+        transaction = StateTransaction(analysis_state)
+        try:
+            if not consume_round_stop_recommendation(
+                analysis_state, "continue",
+            ):
+                transaction.rollback()
+                return "ignored", {}
+            await self._send_state_sync(
+                analysis_state, "round_stop_recovered",
+                raise_on_save_error=True,
+            )
+        except BaseException:
+            transaction.rollback()
+            raise
+        return "continue", {}
 
     @with_retry("initialize_round")
     async def _initialize_round(self, state: WorkflowState) -> WorkflowState:
@@ -58,22 +477,50 @@ class InitializeMixin:
             analysis_state.round_loop.pending_mid_batch_park_id = None
         loop_entry = resolve_loop_entry(analysis_state, state)
         if loop_entry.round_stop_recommendation is not None:
-            logger.info(
-                "[%s] Restart at the durable round-stop recommendation; "
-                "preserving round %s and routing to the existing round gate",
-                self.session_id,
-                analysis_state.current_round,
+            route, updates = await self._route_archived_round_stop(
+                state, analysis_state, loop_entry.round_stop_recommendation,
             )
-            return {
-                **state,
-                "analysis_state": analysis_state,
-                "_preserve_round_on_initialize": False,
-                "_resume_loop_target": None,
-                "_resume_round_gate": True,
-                "current_round": analysis_state.current_round,
-                "should_continue": True,
-                "human_stop_requested": False,
-            }
+            if route == "round_gate":
+                logger.info(
+                    "[%s] Restart at the durable round-stop recommendation; "
+                    "preserving round %s and routing to the round gate",
+                    self.session_id,
+                    analysis_state.current_round,
+                )
+                return {
+                    **state,
+                    "analysis_state": analysis_state,
+                    "_preserve_round_on_initialize": False,
+                    "_resume_loop_target": None,
+                    "_resume_round_gate": True,
+                    "current_round": analysis_state.current_round,
+                    "should_continue": True,
+                    "human_stop_requested": False,
+                }
+            if route in ("stop", "stage2"):
+                return {
+                    **state,
+                    "analysis_state": analysis_state,
+                    "_preserve_round_on_initialize": False,
+                    "_resume_loop_target": (
+                        "planning_dialogue" if route == "stage2" else None
+                    ),
+                    "_resume_round_gate": False,
+                    "current_round": analysis_state.current_round,
+                    "should_continue": route != "stop",
+                    "human_stop_requested": route == "stop",
+                    **updates,
+                }
+            if route == "continue":
+                # The recommendation and its continuation were consumed in
+                # this write; re-resolve every remaining durable entry fact.
+                loop_entry = resolve_loop_entry(analysis_state, state)
+            else:
+                # It cannot apply here (another round/lineage); ignore it for
+                # this entry without consuming historical state.
+                loop_entry = replace(
+                    loop_entry, round_stop_recommendation=None,
+                )
         loop_target = loop_entry_target(loop_entry)
         if loop_target is not None:
             # A durable loop owner survives restarts: keep the round, plan,
@@ -118,6 +565,31 @@ class InitializeMixin:
                 "current_round": analysis_state.current_round,
                 "should_continue": True,
                 "human_stop_requested": False,
+            }
+
+        pending_stage2 = _pending_same_round_stage2(analysis_state)
+        if pending_stage2 is not None:
+            # The same-round Stage 2 continuation was committed before the
+            # process restarted; resume its exact owner without a new round.
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            updates = _stage2_repair_updates(
+                state, analysis_state, pending_stage2,
+            )
+            logger.info(
+                "[%s] Re-entering the committed Stage 2 continuation for "
+                "round %s",
+                self.session_id, analysis_state.current_round,
+            )
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "_preserve_round_on_initialize": False,
+                "_resume_loop_target": "planning_dialogue",
+                "_resume_round_gate": False,
+                "current_round": analysis_state.current_round,
+                "should_continue": True,
+                "human_stop_requested": False,
+                **updates,
             }
 
         # Only an explicit Start on an idle/manual restore preserves the round

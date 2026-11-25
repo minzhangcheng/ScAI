@@ -294,31 +294,105 @@ def validate_gate_action(
     return normalized
 
 
-def _consume_round_stop_recommendation(state: AnalysisState) -> None:
-    """Consume the advisory that applying this answer has superseded.
+def _stop_recommendation_is_proven(state: AnalysisState, stop) -> bool:
+    """Whether this exact recommendation is the one its round result recorded.
 
-    The gate answer owner commits the consumption with the decision record;
-    routing only reads the persisted facts.
+    A reused gate instance can be replayed after a later recommendation
+    replaced the earlier one.  When the recommendation carries review/dispatch
+    identity, only an identity recorded with a round result of the same round
+    and lineage may be consumed; legacy recommendations with no identity keep
+    their historical behavior.  A later result for the same round (for example
+    an integration result) does not hide the exploration result that owns the
+    recommendation.
+    """
+    review_id = str(getattr(stop, "review_id", "") or "")
+    dispatch_id = str(getattr(stop, "dispatch_id", "") or "")
+    if not review_id and not dispatch_id:
+        return True
+    target_round = int(getattr(stop, "round_number", -1) or 0)
+    target_lineage = str(getattr(stop, "lineage_id", None) or "main")
+    for result in reversed(getattr(state, "round_results", None) or []):
+        if int(getattr(result, "round_number", -1) or -1) != target_round:
+            continue
+        if str(getattr(result, "lineage_id", None) or "main") != target_lineage:
+            continue
+        recorded = getattr(result, "pi_stop_recommendation", None)
+        if not isinstance(recorded, dict):
+            continue
+        if (
+            str(recorded.get("review_id") or "") == review_id
+            and str(recorded.get("dispatch_id") or "") == dispatch_id
+        ):
+            return True
+    return False
+
+
+def consume_round_stop_recommendation(
+    state: AnalysisState, action: str, *, stage2_owner_commits: bool = False,
+) -> bool:
+    """Consume the advisory that this terminal answer has superseded.
+
+    Only a gate answer owner or the lifecycle Stop owner calls this, in the
+    same save as the decision it records; routing only reads the persisted
+    facts.  A ``stage2`` Continue normally belongs to the same-round
+    transition owner, which consumes the recommendation together with the
+    transition it commits; that owner passes ``stage2_owner_commits=True``.
+    A Stop always consumes, including on a Stage 1 ``stage2`` recommendation
+    (the transition must not run).
     """
     loop = getattr(state, "round_loop", None)
     stop = getattr(loop, "round_stop_recommendation", None)
     if stop is None or getattr(stop, "consumed", False):
-        return
-    if getattr(stop, "resume_stage", None) == "stage2":
-        # The Stage 1 -> Stage 2 same-round continuation has its own owner,
-        # which consumes this recommendation together with the transition it
-        # commits.  Consuming it here would make that owner skip the
-        # transition and route an ordinary next round instead.
-        return
+        return False
+    if (
+        action == "continue"
+        and getattr(stop, "resume_stage", None) == "stage2"
+        and not stage2_owner_commits
+    ):
+        return False
     from backend.services.lineage_visibility import current_lineage_id
 
     if int(getattr(stop, "round_number", -1)) != int(
         getattr(state, "current_round", 0) or 0
     ):
-        return
+        return False
     if str(getattr(stop, "lineage_id", "") or "main") != current_lineage_id(state):
-        return
+        return False
+    if not _stop_recommendation_is_proven(state, stop):
+        return False
     stop.consumed = True
+    # The durable recommendation is a copy of this end-analysis continuation.
+    # Consuming the copy must also retire the original, or a restart would
+    # route back through literature research instead of honouring the answer.
+    continuation = getattr(loop, "execution_review_continuation", None)
+    if (
+        continuation is not None
+        and not getattr(continuation, "consumed", False)
+        and str(getattr(continuation, "action", "") or "") == "end_analysis"
+        and str(getattr(continuation, "review_id", "") or "")
+        == str(getattr(stop, "review_id", "") or "")
+        and str(getattr(continuation, "dispatch_id", "") or "")
+        == str(getattr(stop, "dispatch_id", "") or "")
+    ):
+        continuation.consumed = True
+    recovery = gate_context(state, "round_acceptance")
+    if recovery.get("recovery_requires_user"):
+        # The explicit answer superseded the user-only recovery presentation;
+        # ``recovery_of`` keeps the old context as history.
+        recovery["recovery_requires_user"] = False
+    return True
+
+
+def enter_stage2_after_round_continue(state: AnalysisState) -> bool:
+    """Apply the durable part of a same-round Continue in the answer transaction."""
+    stop = state.round_loop.round_stop_recommendation
+    if stop is None or stop.resume_stage != "stage2":
+        return False
+    if not consume_round_stop_recommendation(state, "continue", stage2_owner_commits=True):
+        return False
+    state.current_plan = None
+    state.final_report_requested = False
+    return True
 
 
 def _record_exists(state: AnalysisState, decision_id: str) -> Optional[GateDecisionRecord]:
@@ -798,6 +872,9 @@ def _apply_gate_action_unchecked(
             if existing.action.get("action") == "supplementary"
             else None
         )
+        # A replay is a read: the original answer consumed the recommendation
+        # that existed when it was recorded.  A later recommendation may belong
+        # to a different dispatch/review and is left for its own answer owner.
         return GateApplyResult(
             True, dict(existing.action), existing, True,
             nonterminal=existing.action.get("action") == "supplementary",
@@ -879,6 +956,13 @@ def _apply_gate_action_unchecked(
         )
 
     # round acceptance
+    if context.get("recovery_requires_user") and (
+        actor != "user" or kind not in {"continue", "stop"}
+    ):
+        # A gate whose archived answer could not be proven is a dedicated
+        # user-only recovery presentation: no timer/co-PI answer and no new
+        # supplement may stand in for the user's explicit choice.
+        _err("the archived round decision requires an explicit user answer")
     if kind == "supplementary":
         return _apply_supplementary_action(
             state, gate, target="round",
@@ -888,13 +972,19 @@ def _apply_gate_action_unchecked(
     record_action = {"action": kind}
     if kind == "continue" and actor == "user":
         record_action["has_input"] = bool(normalized.get("has_input", False))
-        _consume_round_stop_recommendation(state)
+    if kind in {"continue", "stop"}:
+        consume_round_stop_recommendation(state, kind)
     if kind == "stop":
         if getattr(state, "original_max_rounds", None) is None:
             state.original_max_rounds = state.max_rounds
         state.max_rounds = state.current_round
-    return _finish_record(
+    result = _finish_record(
         state, gate, record_action,
         actor=actor, decision_id=decision_id, rationale=rationale,
         context=context, meta=meta, claim_ids=claim_ids,
     )
+    if context.get("recovery_requires_user"):
+        # The explicit user answer superseded the recovery presentation; the
+        # old context stays recorded in ``recovery_of`` as history.
+        context["recovery_requires_user"] = False
+    return result

@@ -17,11 +17,14 @@ correct outcome until then. The admin manuals say so; this refuses regardless.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from backend.config import get_session_dir
 from backend.models.schemas import TaskStatus
+
+logger = logging.getLogger(__name__)
 
 #: Journal kinds whose unfinished transaction really does leave the session's
 #: own files at different points in the run. ``journals/`` was a single
@@ -103,6 +106,20 @@ def _stable_status(value: object, *, workflow_active: bool) -> TaskStatus:
 def sanitize_legacy_state(state: Any, *, workflow_active: bool = False) -> bool:
     """Clear retired snapshot blockers. Returns whether anything changed."""
     session_id = str(getattr(state, "id", "") or "")
+
+    # ``pre_pause_status`` is restart bookkeeping for a session that is still
+    # PAUSED.  Any other status means an older build left it behind (or a run
+    # left PAUSED without clearing it); keeping it made gate waits believe a
+    # Pause was landing forever.  Migrate once, on load.
+    pre_pause_stale = (
+        getattr(state, "status", None) != TaskStatus.PAUSED
+        and getattr(state, "pre_pause_status", None) is not None
+    )
+    if pre_pause_stale:
+        setattr(state, "pre_pause_status", None)
+        logger.info(
+            "[%s] Cleared stale pre_pause_status outside PAUSED", session_id,
+        )
     journal_pending = has_unfinished_restore_journal(session_id)
     failure = getattr(state, "snapshot_failure", None)
     pending = getattr(state, "pending_required_snapshot", None)
@@ -148,7 +165,7 @@ def sanitize_legacy_state(state: Any, *, workflow_active: bool = False) -> bool:
         from backend.services.plan_format import apply_structured_read_only
 
         read_only_changed = apply_structured_read_only(state)
-        return foundation_changed or read_only_changed
+        return foundation_changed or read_only_changed or pre_pause_stale
 
     recovery_marked = False
     if journal_pending and not getattr(state, "recovery_blocked", False):
@@ -170,7 +187,10 @@ def sanitize_legacy_state(state: Any, *, workflow_active: bool = False) -> bool:
         from backend.services.plan_format import apply_structured_read_only
 
         read_only_changed = apply_structured_read_only(state)
-        return recovery_marked or recovery_cleared or read_only_changed
+        return (
+            recovery_marked or recovery_cleared or read_only_changed
+            or pre_pause_stale
+        )
 
     retry_context = failure.get("retry_context", {}) if isinstance(failure, dict) else {}
     if not isinstance(retry_context, dict):
@@ -207,4 +227,4 @@ def sanitize_legacy_state(state: Any, *, workflow_active: bool = False) -> bool:
     from backend.services.plan_format import apply_structured_read_only
 
     read_only_changed = apply_structured_read_only(state)
-    return changed or foundation_changed or read_only_changed
+    return changed or foundation_changed or read_only_changed or pre_pause_stale

@@ -31,6 +31,14 @@ from backend.utils.llm_client import UpstreamExhaustedError
 
 logger = logging.getLogger(__name__)
 
+#: How long a gate may stay blocked behind a Pause before the wait reports it
+#: once.  It keeps waiting: a slow durable save must never be mistaken for
+#: progress, and no answer or timer may be consumed while it runs.
+PAUSE_WAIT_DIAGNOSTIC_SECONDS = 30.0
+#: Yield interval while the pause event is already set but the landing or
+#: rollback has not cleared the pause condition yet.
+PAUSE_LANDING_YIELD_SECONDS = 0.1
+
 
 def decision_gate_context(state: AnalysisState, gate: str) -> Dict[str, Any]:
     context = dict(gate_context(state, gate))
@@ -515,8 +523,8 @@ async def wait_for_escalation_or_pause(
         context = gate_context(state, row.gate or "")
         if context.get("terminal_recorded") or context.get("presentation_resolved"):
             return "resolved"
-        if state.status == TaskStatus.PAUSED:
-            await workflow._pause_event.wait()
+        if pause_in_progress(workflow, state):
+            await wait_until_resumed(workflow, state)
             return "paused"
         remaining = timer_remaining_seconds(row)
         timeout = remaining if remaining is not None else None
@@ -532,38 +540,90 @@ async def wait_for_escalation_or_pause(
             for task in (gate_task, pause_task):
                 if not task.done():
                     task.cancel()
+        if pause_in_progress(workflow, state):
+            # An ordinary answer/timer signal that arrived while the Pause was
+            # landing or in force is deferred.  Report "paused" immediately so
+            # the caller waits for Resume and re-arms the frozen timer before
+            # any signal or expiry can be consumed.
+            return "paused"
         if gate_event.is_set():
             return "signaled"
-        if workflow._pause_transition_event.is_set():
-            return "paused"
         if not done:
-            # The deadline may have expired in the same tick as a Pause that is
-            # still landing.  Never let the expiry path consume the row while a
-            # session Pause is in progress; the caller waits and re-arms.
-            if pause_in_progress(workflow, state):
-                return "paused"
             return "timeout"
         await asyncio.sleep(0)
     return "timeout"
 
 
 def pause_in_progress(workflow, state: AnalysisState) -> bool:
-    """True while the session Pause is landing or still in force."""
+    """True while the session Pause is landing or still in force.
+
+    ``pre_pause_status`` is persisted restart bookkeeping (which WAITING state
+    to restore); it is not evidence that a Pause is active.  Treating it as one
+    made waiters spin on an already-set ``_pause_event`` and froze the backend.
+    The in-memory landing marker, set synchronously by the Pause route before
+    it freezes the clock, owns the landing window instead.  A set transition
+    event is pause authority in its own right: only a durable Resume (or the
+    explicit rollback) clears it.
+    """
     transition = getattr(workflow, "_pause_transition_event", None)
-    # An unset ``_pause_event`` is also cleared during a controlled restart;
-    # it only means "paused" together with an active transition or the paused
-    # status the pause transaction commits.
-    #
-    # The HTTP pause route freezes the gate clock and the open timer before it
-    # calls ``workflow.pause()``, and that call only sets the transition event
-    # after an ``await``.  ``pre_pause_status`` is assigned before the freeze,
-    # so it marks the pause as already landing and closes that window: a
-    # deadline that fires in between must not consume the row.
     return bool(
-        state.status == TaskStatus.PAUSED
-        or getattr(state, "pre_pause_status", None) is not None
+        getattr(state, "status", None) == TaskStatus.PAUSED
+        or getattr(workflow, "_pause_landing", False)
         or (transition is not None and transition.is_set())
     )
+
+
+def clear_pause_markers(
+    state: AnalysisState,
+    workflow=None,
+    *,
+    clear_pre_pause_status: bool = True,
+) -> None:
+    """Clear the in-memory landing marker and a stale persisted pause field."""
+    if clear_pre_pause_status:
+        state.pre_pause_status = None
+    if workflow is not None:
+        workflow._pause_landing = False
+
+
+async def wait_until_resumed(workflow, state: AnalysisState) -> None:
+    """Yield until the Pause has landed and a durable Resume released it.
+
+    An already-set ``_pause_event`` must never be awaited in a loop: that
+    returns immediately without yielding and blocks the whole event loop.  The
+    landing/rollback window therefore sleeps, and a wait that stays paused past
+    the diagnostic threshold is logged once without being treated as progress.
+    """
+    if not pause_in_progress(workflow, state):
+        return
+    pause_event = getattr(workflow, "_pause_event", None)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    reported = False
+    while pause_in_progress(workflow, state):
+        elapsed = loop.time() - started
+        if not reported and elapsed >= PAUSE_WAIT_DIAGNOSTIC_SECONDS:
+            reported = True
+            logger.error(
+                "[%s] Pause has not released this gate after %.0fs; it stays "
+                "paused and will not consume an answer or start a timer.",
+                getattr(workflow, "session_id", ""),
+                elapsed,
+            )
+        if pause_event is not None and not pause_event.is_set():
+            timeout = (
+                None
+                if reported
+                else max(0.0, PAUSE_WAIT_DIAGNOSTIC_SECONDS - elapsed)
+            )
+            try:
+                await asyncio.wait_for(pause_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            # The event is already set but the pause is still landing or
+            # rolling back: yield instead of spinning on it.
+            await asyncio.sleep(PAUSE_LANDING_YIELD_SECONDS)
 
 
 async def wait_for_gate_presentation_or_pause(
@@ -578,22 +638,24 @@ async def wait_for_gate_presentation_or_pause(
     adds a grace period.  A Pause that lands while the clock runs suspends the
     clock and this wait blocks until Resume re-arms the same remainder.
     """
-    pause_event = getattr(workflow, "_pause_event", None)
     transition = getattr(workflow, "_pause_transition_event", None)
     while True:
-        if gate_event.is_set():
-            return "signaled"
-        if pause_event is not None and pause_in_progress(workflow, state):
-            await pause_event.wait()
+        # Pause owns every ordinary gate signal: even an already-set answer or
+        # timer event must wait for a durable Resume (or the explicit Pause
+        # rollback).  Stop/cancel/withdraw are lifecycle paths, not this event.
+        if pause_in_progress(workflow, state):
+            await wait_until_resumed(workflow, state)
             if gate_event.is_set():
                 return "signaled"
             continue
+        if gate_event.is_set():
+            return "signaled"
         remaining = gate_presentation_remaining(state, gate)
         timeout = None if remaining is None else max(0.0, float(remaining))
         waiters = [asyncio.create_task(gate_event.wait())]
         pause_task = (
             asyncio.create_task(transition.wait())
-            if transition is not None
+            if transition is not None and not transition.is_set()
             else None
         )
         if pause_task is not None:
@@ -608,16 +670,16 @@ async def wait_for_gate_presentation_or_pause(
             for task in waiters:
                 if not task.done():
                     task.cancel()
+        if pause_in_progress(workflow, state):
+            # The Pause landed while this wait was scheduled.  Its release,
+            # not the signal, decides when the answer may be consumed.
+            await wait_until_resumed(workflow, state)
+            if gate_event.is_set():
+                return "signaled"
+            continue
         if gate_event.is_set():
             return "signaled"
         if not done:
-            # Re-read before declaring expiry: Pause may have landed while the
-            # timeout fired.  Expiry must never act behind an active pause.
-            if pause_event is not None and pause_in_progress(workflow, state):
-                await pause_event.wait()
-                if gate_event.is_set():
-                    return "signaled"
-                continue
             return "timeout"
         await asyncio.sleep(0)
 

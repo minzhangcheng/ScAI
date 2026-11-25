@@ -22,7 +22,7 @@ class _Harness(SynthesisMixin):
         self.sent = []
         self.supplementary_targets = []
 
-    async def _send_state_sync(self, state, change_type):
+    async def _send_state_sync(self, state, change_type, **kwargs):
         self.sent.append((state.status, change_type))
 
     def _set_status(self, state, status):

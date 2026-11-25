@@ -31,6 +31,16 @@ from backend.services.escalations import (
 )
 
 
+def _clear_pause_markers(state, workflow=None, *, clear_pre_pause_status=True):
+    """Clear pause bookkeeping without importing the workflow package early."""
+    from backend.workflow.gate_protocol import clear_pause_markers
+
+    clear_pause_markers(
+        state, workflow,
+        clear_pre_pause_status=clear_pre_pause_status,
+    )
+
+
 def _boundary_stage(state, gate_kind: str) -> str:
     if gate_kind == "direction":
         return "exploration"
@@ -266,6 +276,7 @@ async def _run_analysis_locked(session_id: str, user_id: str):
                 # Keep the existing object identity for cached route references.
                 for name in type(state).model_fields:
                     setattr(state, name, getattr(paired_state, name))
+                _clear_pause_markers(state)
                 await bindings.async_save_session(session_id, state, force=True)
                 restored = restore_generation_pair(session_id, revision=int(committed))
                 if restored:
@@ -317,18 +328,54 @@ async def _run_analysis_locked(session_id: str, user_id: str):
     # read the files it retires.
     state.runtime_restore_status = "complete"
     state.runtime_restore_warning = None
-    state.status = TaskStatus.RUNNING
-    # Forced: this write carries the cleared runtime block and the explicit
-    # start intent, and RUNNING is not one of the statuses that bypasses the
-    # 5s save throttle. Losing it to the throttle would leave a restarted
-    # backend still refusing to start the session the user just started.
-    await bindings.async_save_session(session_id, state, force=True)
+    workflow = bindings.workflows.get(session_id)
+    if state.status == TaskStatus.PAUSED:
+        # A live paused gate still owns the wait. An imported session with no
+        # live owner follows the explicit Start/recompute intent prepared above.
+        target = (
+            state.pre_pause_status
+            if workflow is not None and state.pre_pause_status in WAITING_HITL_STATUSES
+            else TaskStatus.RUNNING
+        )
+        await _commit_pause_exit(session_id, state, target, workflow)
+    else:
+        _clear_pause_markers(state)
+        state.status = TaskStatus.RUNNING
+        await bindings.async_save_session(session_id, state, force=True)
 
     return APIResponse(
         success=True,
         message="Analysis started. Connect to WebSocket for updates.",
         data={"websocket_url": f"/ws/{session_id}"}
     )
+
+async def _commit_pause_exit(session_id, state, target, workflow):
+    """Save the destination and both clocks before a live waiter can start."""
+    from backend.services.run_budget import resume as resume_budget
+
+    transaction = StateTransaction(state)
+    try:
+        gate, _ = active_gate_context(state)
+        if gate:
+            rearm_gate_presentation(state, gate)
+        row = open_escalation(state)
+        if row is not None:
+            rearm_paused_timer(row)
+        resume_budget(state, "pause", str(state.lifecycle_generation or 0))
+        state.status = target
+        state.pre_pause_status = None
+        await bindings.async_save_session(session_id, state, force=True)
+    except BaseException as exc:
+        transaction.rollback()
+        if isinstance(exc, Exception):
+            raise HTTPException(500, "Could not persist the resumed gate clock; the session remains paused.") from exc
+        raise
+    _clear_pause_markers(state, workflow, clear_pre_pause_status=False)
+    if workflow is not None:
+        result = workflow.signal_resume()
+        if inspect.isawaitable(result):
+            await result
+
 
 async def pause_analysis(session_id: str, request: Request):
     """Pause running analysis"""
@@ -395,6 +442,16 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
         state.pre_pause_status = state.status
     else:
         state.pre_pause_status = None
+
+    # Resolve the workflow and mark the landing synchronously *before* the
+    # freeze below.  Waiters must see the pause during the whole slow forced
+    # save, not only once workflow.pause() gets to set its transition event.
+    async with _state_lock:
+        workflow = bindings.workflows.get(session_id)
+    begin_landing = getattr(workflow, "begin_pause_landing", None)
+    if callable(begin_landing):
+        begin_landing()
+
     from backend.services.escalations import suspend_open_timer
 
     gate, _presentation = active_gate_context(state)
@@ -410,11 +467,22 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     suspend_open_timer(state)
     if gate:
         suspend_gate_presentation(state, gate)
-    # Grab workflow reference under lock to avoid race with cleanup_stale_sessions
-    async with _state_lock:
-        workflow = bindings.workflows.get(session_id)
     if workflow:
-        result = await workflow.pause(session_id, analysis_state=state)
+        try:
+            result = await workflow.pause(session_id, analysis_state=state)
+        except BaseException:
+            _rollback_pause_freeze(
+                state,
+                gate=gate,
+                presentation_snapshot=presentation_snapshot,
+                suspended_timer=suspended_timer,
+                previous_status=previous_status,
+                previous_pre_pause=previous_pre_pause,
+            )
+            _clear_pause_markers(state, workflow)
+            await bindings._update_session_cache(session_id, state)
+            await _signal_runtime_resume(workflow, session_id)
+            raise
         await bindings._update_session_cache(session_id, state)
         try:
             # Same forced save freezes the gate clock; a partial save must not
@@ -429,6 +497,7 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
                 previous_status=previous_status,
                 previous_pre_pause=previous_pre_pause,
             )
+            _clear_pause_markers(state, workflow)
             await bindings._update_session_cache(session_id, state)
             await _signal_runtime_resume(workflow, session_id)
             raise HTTPException(
@@ -438,6 +507,11 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
                     "session was left unchanged."
                 ),
             )
+        # The PAUSED status is durable now and owns the pause; the persisted
+        # pre_pause_status remains the resume target.
+        _clear_pause_markers(
+            state, workflow, clear_pre_pause_status=False,
+        )
         if not result.get("success", True):
             return APIResponse(
                 success=False,
@@ -911,55 +985,12 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
                     "node_name": state.sandbox_state["failed_node"], "skip": False,
                 },
             }
-        previous_status = state.status
-        previous_pre_pause = state.pre_pause_status
-        gate, _presentation = active_gate_context(state)
-        presentation_snapshot = (
-            snapshot_gate_presentation(state, gate) if gate else {}
-        )
-        timer_row = open_escalation(state)
-        suspended_timer = (
-            (timer_row, timer_row.deadline_at, timer_row.paused_remaining_seconds)
-            if timer_row is not None
-            else None
-        )
-        if gate:
-            # Re-arm before the save so the persisted deadline is the one the
-            # workflow will read after signal_resume().
-            rearm_gate_presentation(state, gate)
-        if timer_row is not None:
-            rearm_paused_timer(timer_row)
-        if state.pre_pause_status in WAITING_HITL_STATUSES:
-            restored_status = state.pre_pause_status
-            state.status = restored_status
-            state.pre_pause_status = None
-        else:
-            state.status = TaskStatus.RUNNING
-            state.pre_pause_status = None
-        await bindings._update_session_cache(session_id, state)
-        try:
-            await bindings.async_save_session(session_id, state, force=True)
-        except BaseException:
-            _rollback_pause_freeze(
-                state,
-                gate=gate,
-                presentation_snapshot=presentation_snapshot,
-                suspended_timer=suspended_timer,
-                previous_status=previous_status,
-                previous_pre_pause=previous_pre_pause,
-            )
-            await bindings._update_session_cache(session_id, state)
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Resume could not persist the re-armed gate clock; the "
-                    "session remains paused."
-                ),
-            )
+        target = state.pre_pause_status if state.pre_pause_status in WAITING_HITL_STATUSES else TaskStatus.RUNNING
         async with _state_lock:
             workflow = bindings.workflows.get(session_id)
+        await _commit_pause_exit(session_id, state, target, workflow)
+        await bindings._update_session_cache(session_id, state)
         if workflow:
-            workflow.signal_resume()
             # The gate clock was re-armed above; publish the new deadline so a
             # connected client drops the frozen countdown instead of showing
             # the pre-pause remaining time until the next reload.
@@ -1027,20 +1058,15 @@ async def stop_analysis(session_id: str, request: Request, req: StopAnalysisRequ
         return await _stop_analysis_locked(session_id, user_id, req)
 
 def _consume_round_stop_recommendation(state) -> None:
-    """Consume the durable round-stop advisory owned by this stop request."""
-    from backend.services.lineage_visibility import current_lineage_id
+    """Consume the durable round-stop advisory owned by this stop request.
 
-    loop = getattr(state, "round_loop", None)
-    stop = getattr(loop, "round_stop_recommendation", None)
-    if stop is None or getattr(stop, "consumed", False):
-        return
-    if int(getattr(stop, "round_number", -1)) != int(
-        getattr(state, "current_round", 0) or 0
-    ):
-        return
-    if str(getattr(stop, "lineage_id", "") or "main") != current_lineage_id(state):
-        return
-    stop.consumed = True
+    Stop & Summarize is a Stop for every actor and every resume_stage, so it
+    shares the answer owner's single consume helper instead of keeping a
+    second implementation that could drift from it.
+    """
+    from backend.services.gate_actions import consume_round_stop_recommendation
+
+    consume_round_stop_recommendation(state, "stop")
 
 
 async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysisRequest):

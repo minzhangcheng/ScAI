@@ -166,7 +166,10 @@ async def test_expiry_is_rejected_when_pause_lands_while_the_clock_runs():
 
 
 @pytest.mark.asyncio
-async def test_signal_wins_while_paused():
+@pytest.mark.parametrize("already_signaled", [False, True])
+async def test_gate_signal_arriving_during_pause_is_delivered_after_resume(already_signaled):
+    from backend.workflow.core import SingleCellAnalysisWorkflow
+
     state = _state()
     _publish(state, wait_seconds=60)
     assert suspend_gate_presentation(state, "plan_review") is True
@@ -177,6 +180,8 @@ async def test_signal_wins_while_paused():
     )
     workflow._pause_transition_event.set()
     gate_event = asyncio.Event()
+    if already_signaled:
+        gate_event.set()
 
     waiter = asyncio.create_task(
         wait_for_gate_presentation_or_pause(
@@ -186,9 +191,11 @@ async def test_signal_wins_while_paused():
     await asyncio.sleep(0)
     assert not waiter.done()
 
-    state.status = TaskStatus.WAITING_PLAN_REVIEW
-    workflow._pause_event.set()
     gate_event.set()
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    state.status = TaskStatus.WAITING_PLAN_REVIEW
+    SingleCellAnalysisWorkflow.signal_resume(workflow)
     assert await asyncio.wait_for(waiter, timeout=2) == "signaled"
 
 
@@ -220,8 +227,9 @@ async def test_expiry_during_pause_landing_returns_paused(monkeypatch):
         return set(), set()
 
     monkeypatch.setattr(gp.asyncio, "wait", fake_wait)
-    outcome = await wait_for_escalation_or_pause(
-        workflow, asyncio.Event(), state, row,
+    outcome = await asyncio.wait_for(
+        wait_for_escalation_or_pause(workflow, asyncio.Event(), state, row),
+        timeout=2,
     )
     assert outcome == "paused"
 

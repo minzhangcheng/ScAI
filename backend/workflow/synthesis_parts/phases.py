@@ -135,26 +135,77 @@ def _supplementary_decision_id(analysis_state, gate_kind: str, queue_key: str) -
     return uuid.uuid4().hex
 
 
-def _record_round_continue(analysis_state, actor: str, *, has_input: bool = False) -> None:
-    context = gate_context(analysis_state, "round_acceptance")
-    if context.get("stop_recorded"):
+def _apply_stage1_same_round_continue(
+    analysis_state, graph_state, *, action: str = "continue",
+    already_applied: bool = False,
+) -> bool:
+    """Commit the Stage 1 -> Stage 2 transition owned by this gate answer.
+
+    The terminal decision and the transition it owns must reach the same
+    durable write; this runs immediately after the answer is recorded and
+    before the caller saves or notifies.  The graph channels are updated here
+    too, so re-entry reads the same transition.  An unprovable historical
+    recommendation is left unconsumed for the archived-decision owner, which
+    replaces it with an independent user-only recovery gate.
+    """
+    from backend.services.gate_actions import enter_stage2_after_round_continue
+    from backend.workflow.agent_nodes.shared import stage2_continuation_updates
+
+    if str(action or "") != "continue" or already_applied:
+        # Stop consumes the recommendation itself; a supplementary answer
+        # leaves the round gate open and must not transition it.  A replayed
+        # decision already owned the recommendation it answered; a newer one
+        # belongs to a different dispatch/review and to its own answer.
+        return False
+    if (
+        graph_state.get("human_stop_requested")
+        or graph_state.get("should_continue") is False
+    ):
+        return False
+    if not enter_stage2_after_round_continue(analysis_state):
+        return False
+    graph_state.update(stage2_continuation_updates(
+        graph_state.get("round_result"),
+        graph_state.get("pi_instructions") or {},
+    ))
+    return True
+
+
+async def _commit_legacy_continue(workflow, state, decision_gate, *, actor, resolved):
+    """Commit the decision and its destination before notifying the waiting UI."""
+    analysis_state = state["analysis_state"]
+    change = "continue" if actor == "user" else "auto_continue"
+    if decision_gate != GATE_ROUND_WAIT or resolved:
+        if decision_gate == GATE_DIRECTION_SELECTION and not analysis_state.user_chosen_direction:
+            if not resolved:
+                mark_gate_context(analysis_state, "direction", delegated_by=actor)
+            if actor == "timer":
+                analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
+                analysis_state.pending_human_input = PI_DECIDE_SIGNAL
+        workflow._set_status(analysis_state, TaskStatus.RUNNING)
+        await workflow._send_state_sync(analysis_state, change)
         return
-    action = {"action": "continue"}
-    if actor == "user":
-        action["has_input"] = bool(has_input)
-    decision_id = gate_decision_id(
-        analysis_state, "round_acceptance", "terminal",
-    )
-    apply_gate_action(
-        analysis_state,
-        "round_acceptance",
-        action,
-        actor=actor,
-        decision_id=decision_id,
-        effective_context=context or gate_context(
-            analysis_state, "round_acceptance",
-        ),
-    )
+
+    transaction = StateTransaction(state)
+    try:
+        context = gate_context(analysis_state, "round_acceptance")
+        if not context.get("stop_recorded"):
+            action = {"action": "continue"}
+            if actor == "user":
+                action["has_input"] = _has_real_pending_input(analysis_state)
+            result = apply_gate_action(
+                analysis_state, "round_acceptance", action, actor=actor,
+                decision_id=gate_decision_id(analysis_state, "round_acceptance", "terminal"),
+                effective_context=context,
+            )
+            _apply_stage1_same_round_continue(
+                analysis_state, state, already_applied=result.already_applied,
+            )
+        workflow._set_status(analysis_state, TaskStatus.RUNNING)
+        await workflow._send_state_sync(analysis_state, change, raise_on_save_error=True)
+    except BaseException:
+        transaction.rollback()
+        raise
 
 
 def _pathology_image_projection(detailed_results):
@@ -1422,6 +1473,7 @@ async def _nonlegacy_wait_gate(
     from backend.services.escalations import open_escalation
 
     instance_id = context.get("instance_id")
+    recovery_requires_user = bool(context.get("recovery_requires_user"))
 
     async def consume_terminal_answers() -> None:
         transaction = StateTransaction(analysis_state)
@@ -1506,13 +1558,20 @@ async def _nonlegacy_wait_gate(
                 analysis_state, gate_kind,
                 "terminal" if gate_kind == "round_acceptance" else "timer",
             )
-            transaction = StateTransaction(analysis_state)
+            transaction = StateTransaction(state)
             try:
                 result = apply_gate_action(
                     analysis_state, gate_kind, validated,
                     actor="timer", decision_id=decision_id,
                     effective_context=gate_context(analysis_state, gate_kind),
                     escalation=timed_out_row,
+                )
+                # This save is the first durable record of the timer answer:
+                # the Stage 1 -> Stage 2 transition it owns must be in it.
+                _apply_stage1_same_round_continue(
+                    analysis_state, state,
+                    action=str(validated.get("action") or ""),
+                    already_applied=result.already_applied,
                 )
                 timed_out_row.decision_id = (
                     result.record.id if result.record else None
@@ -1567,12 +1626,27 @@ async def _nonlegacy_wait_gate(
         mode = effective_gate_mode(analysis_state, gate_kind)
         if row is None:
             gate_ctx = decision_gate_context(analysis_state, gate_kind)
-            trigger = predecision_trigger(analysis_state, gate_kind)
+            trigger = (
+                None if recovery_requires_user
+                else predecision_trigger(analysis_state, gate_kind)
+            )
             decision = None
-            if trigger is None:
+            if trigger is None and not recovery_requires_user:
                 decision = await call_gate_model(
                     self, analysis_state, gate_kind, gate_ctx,
                 )
+            if recovery_requires_user:
+                # The archived round answer cannot be proven: the co-PI must
+                # not decide it, and the question never gets a timer or a
+                # recommendation.  This is the dedicated user-only instance.
+                trigger = {
+                    "code": "recovery_requires_user",
+                    "detail": (
+                        "The archived round-stop recommendation cannot be "
+                        "matched to exactly one recorded round decision. "
+                        "Choose how the round should proceed."
+                    ),
+                }
             if analysis_state.status == TaskStatus.PAUSED:
                 await self._pause_event.wait()
                 continue
@@ -1676,7 +1750,7 @@ async def _nonlegacy_wait_gate(
                         analysis_state, gate_kind, "co_pi",
                     )
                 )
-                transaction = StateTransaction(analysis_state)
+                transaction = StateTransaction(state)
                 try:
                     result = apply_gate_action(
                         analysis_state, gate_kind, validated,
@@ -1695,6 +1769,14 @@ async def _nonlegacy_wait_gate(
                             gate=gate_kind,
                             gate_instance_id=instance_id,
                         )
+                    # This save is the first durable record of the co-PI
+                    # answer: the Stage 1 -> Stage 2 transition it owns must
+                    # be in it, before any notification.
+                    _apply_stage1_same_round_continue(
+                        analysis_state, state,
+                        action=str(validated.get("action") or ""),
+                        already_applied=result.already_applied,
+                    )
                     self._set_status(analysis_state, TaskStatus.RUNNING)
                     await self._send_state_sync(
                         analysis_state, "gate_co_pi_decided",
@@ -1890,7 +1972,7 @@ async def _nonlegacy_wait_gate(
                     self, analysis_state, gate_kind, row, expiry_transaction,
                 )
                 continue
-            transaction = StateTransaction(analysis_state)
+            transaction = StateTransaction(state)
             try:
                 row.status = "timed_out"
                 row.answered_by = "timer"
@@ -1905,6 +1987,13 @@ async def _nonlegacy_wait_gate(
                     ),
                     effective_context=gate_context(analysis_state, gate_kind),
                     escalation=row,
+                )
+                # This save is the first durable record of the timer answer:
+                # the Stage 1 -> Stage 2 transition it owns must be in it.
+                _apply_stage1_same_round_continue(
+                    analysis_state, state,
+                    action=str(validated.get("action") or ""),
+                    already_applied=result.already_applied,
                 )
                 row.decision_id = result.record.id if result.record else None
                 mark_gate_protocol_ready(
@@ -1999,10 +2088,22 @@ async def _nonlegacy_wait_gate(
                         analysis_state, "supplementary_complete",
                     )
                     continue
-                row.decision_id = row.decision_id or None
-                record_resolution(row, "consumed", row.result_summary)
-            self._set_status(analysis_state, TaskStatus.RUNNING)
-            await self._send_state_sync(analysis_state, "gate_decision_consumed")
+            # The row was answered elsewhere; this is the first save in the
+            # graph that can own the Stage 1 -> Stage 2 transition, so it must
+            # be included before the state sync is published.
+            transaction = StateTransaction(state)
+            try:
+                if row.status == "answered":
+                    record_resolution(row, "consumed", row.result_summary)
+                _apply_stage1_same_round_continue(
+                    analysis_state, state,
+                    action=str((row.answer or {}).get("action") or ""),
+                )
+                self._set_status(analysis_state, TaskStatus.RUNNING)
+                await self._send_state_sync(analysis_state, "gate_decision_consumed", raise_on_save_error=True)
+            except BaseException:
+                transaction.rollback()
+                raise
             return _nonlegacy_wait_result(
                 analysis_state, state, decision_gate,
             )
@@ -2057,60 +2158,31 @@ async def _commit_stage1_same_round_continue(self, state) -> None:
     analysis_state = state["analysis_state"]
     loop = analysis_state.round_loop
     stop = loop.round_stop_recommendation
-    if stop is None or stop.consumed or stop.resume_stage != "stage2":
+    if stop is None or stop.resume_stage != "stage2":
         return
     if state.get("human_stop_requested") or state.get("should_continue") is False:
         return
-    from backend.workflow.agent_nodes.shared import (
-        _reset_pi_instructions_for_stage2,
-    )
-    from backend.services.state_transaction import StateTransaction
+    if stop.consumed:
+        # A structured HTTP answer can commit the transition while the graph
+        # is waiting. Derive its in-memory channels just as cold recovery does.
+        from backend.workflow.initialize import _pending_same_round_stage2, _stage2_repair_updates
 
-    transaction = StateTransaction(analysis_state)
-    _missing = object()
-    original_graph = {
-        key: state.get(key, _missing)
-        for key in (
-            "planning_stage", "plan_approved", "plan_revision_needed",
-            "resume_stage2_same_round", "pi_instructions",
-            "planning_context",
-        )
-    }
+        if not state.get("resume_stage2_same_round") and _pending_same_round_stage2(analysis_state):
+            state.update(_stage2_repair_updates(state, analysis_state, stop))
+        return
+    transaction = StateTransaction(state)
     try:
-        stop.consumed = True
-        analysis_state.current_plan = None
-        analysis_state.final_report_requested = False
-        state["planning_stage"] = "stage2"
-        state["plan_approved"] = False
-        state["plan_revision_needed"] = False
-        state["resume_stage2_same_round"] = True
-        state["pi_instructions"] = _reset_pi_instructions_for_stage2(
-            state.get("pi_instructions") or {}
-        )
-        round_result = state.get("round_result")
-        if round_result is not None:
-            state["planning_context"] = {
-                "stage1_summary": str(getattr(round_result, "pi_summary", "") or ""),
-                "stage1_findings": list(
-                    getattr(round_result, "bioinformatics_findings", None) or []
-                ),
-                "stage1_steps_executed": 0,
-                "pi_review_assessment": str(
-                    getattr(round_result, "pi_summary", "") or ""
-                )[:4000],
-                "pi_selected_continuation": "stage2_planning",
-                "same_round": True,
-            }
+        # The live answer owners already committed this transition in their
+        # first save; this remains the owner for entries that arrive with the
+        # decision recorded but no transition (e.g. a route-answered gate).
+        if not _apply_stage1_same_round_continue(analysis_state, state):
+            transaction.rollback()
+            return
         await self._send_state_sync(
             analysis_state, "stage1_stage2_continue", raise_on_save_error=True,
         )
     except BaseException:
         transaction.rollback()
-        for key, value in original_graph.items():
-            if value is _missing:
-                state.pop(key, None)
-            else:
-                state[key] = value
         raise
 
 
@@ -2150,13 +2222,35 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     # snapshot writer also asks (Part B spec 3.3). The node used to spell the
     # two predicates itself, forty lines apart; a capture that classified the
     # same boundary differently would restore a session onto the wrong dialog.
+    recovery_context = gate_context(analysis_state, "round_acceptance")
+    recovery_active = bool(
+        recovery_context.get("recovery_requires_user")
+        and int(recovery_context.get("round_number", -1) or -1)
+        == int(analysis_state.current_round or 0)
+    )
     decision_gate = round_boundary_gate(analysis_state, state)
-    active_gate, active_context = _active_boundary_context(analysis_state, state)
-    active_resolved = _boundary_resolved(analysis_state, state)
+    if recovery_active:
+        # The unprovable archive is always the round-acceptance decision; the
+        # recovery presentation takes precedence over the ordinary gate kind.
+        decision_gate = GATE_ROUND_WAIT
+        active_gate, active_context = "round_acceptance", recovery_context
+        active_resolved = bool(
+            recovery_context.get("terminal_recorded")
+            or recovery_context.get("stop_recorded")
+        )
+    else:
+        active_gate, active_context = _active_boundary_context(
+            analysis_state, state,
+        )
+        active_resolved = _boundary_resolved(analysis_state, state)
     gate_kind = gate_kind_for_wait_gate(decision_gate)
     if gate_kind is None:
         raise ValueError(f"unmapped round-boundary gate: {decision_gate!r}")
-    if active_resolved:
+    if recovery_active:
+        # The recovery instance owns this presentation; never replace it with
+        # an ordinary context that would drop the user-only marker.
+        context = recovery_context
+    elif active_resolved:
         # The published gate was already answered while this node was waiting
         # (often during the round-boundary save). Keep the old routing and
         # capture below, but do not create a second boundary context or audit
@@ -2288,7 +2382,13 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     # Note: _continue_event is cleared in _pi_synthesis before the waiting
     # status is announced, to prevent a race condition with signal_continue().
 
-    wait_seconds = analysis_state.round_wait_seconds  # -1=manual, 0=no wait, >0=countdown
+    # An unprovable archived answer is a dedicated user-only presentation: it
+    # waits indefinitely in legacy mode, regardless of round_wait_seconds.
+    recovery_requires_user = bool(context.get("recovery_requires_user"))
+    wait_seconds = (
+        -1 if recovery_requires_user
+        else analysis_state.round_wait_seconds
+    )  # -1=manual, 0=no wait, >0=countdown
     is_direction_gate = decision_gate == GATE_DIRECTION_SELECTION
 
     # Filter out empty/whitespace-only directions from queue
@@ -2300,21 +2400,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     if wait_seconds == 0:
         # No-wait mode: proceed immediately (with let-PI-decide for direction gate)
         logger.info(f"[{self.session_id}] No-wait mode, proceeding immediately (round {analysis_state.current_round})")
-        if is_direction_gate and not analysis_state.user_chosen_direction:
-            if not active_resolved:
-                mark_gate_context(
-                    analysis_state, "direction", delegated_by="timer",
-                )
-            analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
-            analysis_state.pending_human_input = PI_DECIDE_SIGNAL
-        elif (
-            not active_resolved
-            and not is_direction_gate
-            and decision_gate == GATE_ROUND_WAIT
-        ):
-            _record_round_continue(analysis_state, "timer")
-        self._set_status(analysis_state, TaskStatus.RUNNING)
-        await self._send_state_sync(analysis_state, "auto_continue")
+        await _commit_legacy_continue(self, state, decision_gate, actor="timer", resolved=active_resolved)
     else:
         # Publish the identity before the status sync so any answer that
         # arrives while the dialog is painting joins this presentation. If the
@@ -2360,22 +2446,9 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 continue
             signaled = outcome == "signaled"
             if not signaled:
-                # Auto-skip on timeout
-                if is_direction_gate and not analysis_state.user_chosen_direction:
-                    if not active_resolved:
-                        mark_gate_context(
-                            analysis_state, "direction", delegated_by="timer",
-                        )
-                    analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
-                    analysis_state.pending_human_input = PI_DECIDE_SIGNAL
-                elif (
-                    not active_resolved
-                    and not is_direction_gate
-                    and decision_gate == GATE_ROUND_WAIT
-                ):
-                    _record_round_continue(analysis_state, "timer")
-                self._set_status(analysis_state, TaskStatus.RUNNING)
-                await self._send_state_sync(analysis_state, "auto_continue")
+                await _commit_legacy_continue(
+                    self, state, decision_gate, actor="timer", resolved=active_resolved,
+                )
                 break
             _consume_signal_then_clear(self._continue_event)
             active_resolved = _boundary_resolved(analysis_state, state)
@@ -2496,20 +2569,9 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 await self._send_state_sync(analysis_state, "waiting_input")
                 continue
             else:
-                if not active_resolved:
-                    if is_direction_gate:
-                        if not analysis_state.user_chosen_direction:
-                            mark_gate_context(
-                                analysis_state, "direction", delegated_by="user",
-                            )
-                    elif decision_gate == GATE_ROUND_WAIT:
-                        _record_round_continue(
-                            analysis_state,
-                            "user",
-                            has_input=_has_real_pending_input(analysis_state),
-                        )
-                self._set_status(analysis_state, TaskStatus.RUNNING)
-                await self._send_state_sync(analysis_state, "continue")
+                await _commit_legacy_continue(
+                    self, state, decision_gate, actor="user", resolved=active_resolved,
+                )
                 logger.info(f"[{self.session_id}] Continue signal received")
                 break
 
