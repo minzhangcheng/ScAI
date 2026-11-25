@@ -18,6 +18,7 @@ from ...services.gate_decisions import (
     mark_gate_protocol_ready,
 )
 from ...services.gate_actions import GateActionError, apply_gate_action, validate_gate_action
+from ...services.supplementary_budget import SupplementaryBudgetError
 from ...services.state_transaction import StateTransaction
 from ...services.escalations import (
     apply_expiry_checks, enqueue_escalation, escalation_for_gate,
@@ -25,6 +26,7 @@ from ...services.escalations import (
     recommended_timer_action, record_resolution, timer_action_for_gate, utcnow,
 )
 from ..gate_protocol import (
+    attach_trigger_context,
     call_gate_model, decision_gate_context, escalation_for_decision,
     predecision_trigger, publish_gate_identity, publish_gate_question,
     republish_gate_question, send_decision_notice,
@@ -1018,6 +1020,7 @@ async def review_and_confirm_annotations(
                                 state, "annotation",
                             ).get("instance_id"),
                         )
+                    budget_refusal = None
                     transaction = StateTransaction(state)
                     try:
                         result = apply_gate_action(
@@ -1044,17 +1047,59 @@ async def review_and_confirm_annotations(
                             state, "annotation_supplementary_queued",
                             raise_on_save_error=True,
                         )
+                    except SupplementaryBudgetError as exc:
+                        # An over-budget automatic supplement is a gate outcome,
+                        # not a workflow failure: undo this apply and let the
+                        # original gate ask the user (mirrors the 409 response).
+                        transaction.rollback()
+                        budget_refusal = exc
                     except BaseException:
                         transaction.rollback()
                         raise
-                    await send_decision_notice(self, result.record)
-                    if result.supplementary_request_id:
-                        self.signal_supplementary_analysis(
-                            result.supplementary_request_id, "annotation",
-                            request_id=result.supplementary_request_id,
+                    if budget_refusal is not None:
+                        trigger = {
+                            "code": budget_refusal.code,
+                            "detail": (
+                                "The co-PI proposed a supplementary analysis, "
+                                "but the shared budget refused it: "
+                                f"{budget_refusal} "
+                                "The decision returns to the original gate."
+                            ),
+                        }
+                        row = existing_row
+                        if row is None:
+                            row = escalation_for_decision(
+                                state, "annotation",
+                                decision_gate_context(state, "annotation"),
+                                None,
+                                hard_trigger=trigger,
+                                reason="annotation_policy",
+                            )
+                            row = enqueue_escalation(state, row)
+                        attach_trigger_context(state, row, trigger)
+                        row.result_summary = {
+                            **(row.result_summary or {}),
+                            "budget_blocked": budget_refusal.code,
+                            "return_to_gate": True,
+                        }
+                        await self._send_message(
+                            "status",
+                            "Supplementary analysis was not started: "
+                            f"{budget_refusal} "
+                            "The decision returns to the original gate.",
+                            AgentType.PI,
                         )
-                    pre_signaled = True
-                    signaled = True
+                        pre_signaled = False
+                        signaled = False
+                    else:
+                        await send_decision_notice(self, result.record)
+                        if result.supplementary_request_id:
+                            self.signal_supplementary_analysis(
+                                result.supplementary_request_id, "annotation",
+                                request_id=result.supplementary_request_id,
+                            )
+                        pre_signaled = True
+                        signaled = True
                 else:
                     row = enqueue_escalation(state, nonlegacy_action["row"])
 

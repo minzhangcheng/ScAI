@@ -12,6 +12,9 @@ from backend.models.schemas import (
     AnalysisState,
     AnnotationConfirmationState,
     ClusterAnnotation,
+    GateDecision,
+    ResearchMandate,
+    RunBudget,
     TaskStatus,
 )
 from backend.services.gate_decisions import (
@@ -386,3 +389,116 @@ def test_snapshot_written_while_capture_awaits_is_attached():
         state, "annotation", instance_id=instance_id, snapshot_id="snap-route",
     )
     assert record.snapshot_id == "snap-route"
+
+
+def _tiered_no_cycles_state():
+    state = _state()
+    state.research_mandate = ResearchMandate(
+        objective="x", autonomy="tiered",
+        budget=RunBudget(max_additional_cycles=0),
+    )
+    state.annotation_state = AnnotationConfirmationState(
+        cluster_annotations=[
+            ClusterAnnotation(
+                cluster_id="0", cell_type="T cell", confidence="high",
+            ),
+        ],
+        annotation_source={"partition_digest": "digest"},
+        validation_status="completed",
+        pending=True,
+    )
+    return state
+
+
+@pytest.mark.asyncio
+async def test_callback_supplementary_budget_refusal_returns_to_gate(monkeypatch):
+    from backend.workflow import annotation
+    from backend.workflow.annotation_parts import callback
+    from backend.services.report import stage_reviews
+    from backend.agents.bioinformatics import annotation_preview
+
+    state = _tiered_no_cycles_state()
+    decision = GateDecision(
+        gate="annotation",
+        outcome="decide",
+        action={
+            "action": "supplementary",
+            "request_text": "Re-run annotation with more markers.",
+        },
+        rationale="labels need more evidence",
+    )
+    wf = annotation.AnnotationMixin()
+    wf.session_id = state.id
+    wf.pi_agent = SimpleNamespace(
+        review_cluster_annotations=AsyncMock(return_value=decision),
+    )
+    wf.bioinformatics_agent = SimpleNamespace(
+        compute_cluster_group_proportions=AsyncMock(return_value={
+            "group_labels": [], "dimension": "group",
+        }),
+        sandbox=object(),
+        code_history=[],
+    )
+    annotations = {
+        "0": {
+            "cell_type": "T cell",
+            "key_markers": ["M1"],
+            "confidence": "high",
+        },
+    }
+    wf._run_annotation_validation_round = AsyncMock(
+        return_value=(annotations, {}),
+    )
+    wf._build_annotation_context_report = lambda *args, **kwargs: ""
+    wf._build_and_save_detailed_segment = AsyncMock()
+    wf._current_graph_state = {}
+    wf._annotation_event = asyncio.Event()
+    wf._continue_event = asyncio.Event()
+    wf._pause_transition_event = asyncio.Event()
+    wf._supplementary_queue = deque()
+    wf._send_message = AsyncMock()
+    wf._send_state_sync = AsyncMock()
+    wf._set_status = lambda st, status: setattr(st, "status", status)
+    monkeypatch.setattr(
+        stage_reviews, "build_stage_review", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        annotation_preview, "render_candidate_annotation_preview",
+        AsyncMock(return_value={"image": None, "note": ""}),
+    )
+    callback.bind_facade(annotation)
+    monkeypatch.setattr(callback, "_capture_annotation_snapshot", AsyncMock())
+    task = asyncio.create_task(callback.review_and_confirm_annotations(
+        wf,
+        {"state": state, "result": {}, "annotations": annotations},
+        {"0": ["M1"]},
+        "",
+        "",
+        annotation_source={
+            "adata_var": "chosen",
+            "cluster_key": "groups",
+            "partition_digest": "digest",
+        },
+    ))
+    for _ in range(100):
+        await asyncio.sleep(0)
+        if state.escalations:
+            break
+    assert state.escalations, "budget refusal must ask the original gate"
+    row = state.escalations[0]
+    assert row.category == "hard"
+    assert row.hard_trigger == "supplementary_cycle_budget_exhausted"
+    summary = row.result_summary or {}
+    assert summary.get("budget_blocked") == "supplementary_cycle_budget_exhausted"
+    assert summary.get("return_to_gate") is True
+    assert state.status == TaskStatus.WAITING_ANNOTATION
+    assert state.gate_decision_records == []
+    assert state.round_loop.supplementary_charges == []
+    assert not (state.sandbox_state or {}).get("supplementary_requests_v1")
+    assert any(
+        call.args and call.args[0] == "status"
+        for call in wf._send_message.await_args_list
+    )
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
