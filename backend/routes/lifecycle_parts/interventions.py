@@ -1,6 +1,7 @@
 """Lifecycle interventions action owners."""
 from __future__ import annotations
 
+from backend.routes._helpers import reject_pause_landing
 from backend.services.session_save_receipt import require_session_write
 from backend.routes._helpers import (
     mark_gate_action_received,
@@ -40,6 +41,7 @@ async def llm_failure_action(session_id: str, request: Request, req: LlmFailureA
 
 async def _llm_failure_action_locked(session_id: str, user_id: str, req: LlmFailureActionRequest):
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+    reject_pause_landing(bindings.workflows.get(session_id))
     from backend.services.plan_format import (
         StructuredReadOnlyError, ensure_plan_writable,
     )
@@ -103,6 +105,7 @@ async def _retry_node_locked(session_id: str, request: Request, body: RetryNodeR
 
     user_id = getattr(request.state, "user_id", "")
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+    reject_pause_landing(bindings.workflows.get(session_id))
     from backend.services.plan_format import (
         StructuredReadOnlyError, ensure_plan_writable,
     )
