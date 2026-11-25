@@ -390,6 +390,7 @@ class BioinformaticsAgent(
         marker_db_intervention_callback: Optional[Callable[[], Awaitable["LlmFailureAction"]]] = None,
         execution_intervention_callback: Optional[Callable[[UpstreamExhaustedError], Awaitable["LlmFailureAction"]]] = None,
         handoff_callback: Optional[Callable] = None,
+        resume_annotation_confirmation: Optional[Callable[[AnalysisState], Awaitable[Dict[str, Any]]]] = None,
     ):
         super().__init__(
             agent_type=AgentType.BIOINFORMATICS,
@@ -400,6 +401,7 @@ class BioinformaticsAgent(
         self.pi_callback = pi_callback
         self.typed_pi_callback = typed_pi_callback
         self.annotate_clusters_callback = annotate_clusters_callback
+        self.resume_annotation_confirmation = resume_annotation_confirmation
         self.message_callback = message_callback
         self.figure_review_callback = figure_review_callback
         self.supervisor_callback = supervisor_callback

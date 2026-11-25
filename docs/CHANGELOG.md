@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.48` — Resumes annotation replies safely across pause and restart.
+
 - `0.65.47` — Adds regression coverage for curated labels and sibling tools
   across interruptions.
 

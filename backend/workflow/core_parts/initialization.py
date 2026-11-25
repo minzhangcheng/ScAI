@@ -594,6 +594,7 @@ async def initialize(self):
         pi_callback=self._pi_callback,
         typed_pi_callback=self._typed_pi_callback,
         annotate_clusters_callback=self._annotate_clusters_callback,
+        resume_annotation_confirmation=self._resume_annotation_confirmation,
         message_callback=self._agent_message_callback,
         supervisor_callback=self._supervisor_callback,
         figure_plan_binding_callback=self._figure_plan_binding_callback,

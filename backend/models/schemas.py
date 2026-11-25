@@ -564,6 +564,7 @@ class AnalysisState(BaseModel):
     sandbox_state: Optional[Dict[str, Any]] = Field(
         default_factory=lambda: {"runtime_revision": 0, "saved_runtime_revision": 0}
     )
+    pause_warning: Optional[Literal["runtime_not_persisted"]] = None
     runtime_persistence: Dict[str, Any] = Field(default_factory=lambda: {
         "status": "stale",
         "current_revision": 0,
@@ -651,6 +652,7 @@ class AnalysisState(BaseModel):
         "cohort_declarations": "cohort_declarations",
         "agent_errors": "agent_errors",
         "runtime_persistence": "runtime_persistence",
+        "pause_warning": "pause_warning",
         "evidence_gate_degraded": "evidence_gate_degraded",
         "evidence_gate_findings": "evidence_gate_findings",
         "detected_sample_counts": "detected_sample_counts",

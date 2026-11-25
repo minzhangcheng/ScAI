@@ -1,11 +1,25 @@
 """Executor checkpoint validation and payload construction."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import re
 from typing import Any, Awaitable, Callable, Optional
+
+
+#: What the model reads when a restored session resumes into an annotation
+#: tool call.  The call has no real result yet -- the user is reviewing the
+#: labels -- so the checkpoint pairs it with this instruction.  It lives here
+#: because both the executor (which checkpoints before yielding the turn lock)
+#: and the workflow annotation callback need the exact same text.
+ANNOTATION_RESUME_NOTE = (
+    "[ANNOTATION AWAITING USER REVIEW] The cluster annotations were produced "
+    "and handed to the user for confirmation. If you are reading this after a "
+    "session was restored from this point, call annotate_clusters again with "
+    "the same arguments: it returns the confirmed annotations directly. Do not "
+    "re-run clustering or differential expression."
+)
 
 
 #: One central recognizer for every legacy or scoped bioinformatics executor
@@ -263,13 +277,33 @@ class PendingToolCheckpoint:
     tool_call_id: str
     tool_name: str
     save: Callable[..., Awaitable[None]]
+    #: Calls still outstanding in the same assistant reply, starting with this
+    #: one, each carrying its position in the message.  A checkpoint that keeps
+    #: them can resume a partially executed reply instead of discarding it.
+    pending_tool_calls: list = field(default_factory=list)
+    #: Calls before this one whose results are already in the transcript.
+    executed_tool_calls: list = field(default_factory=list)
+    #: Root source and confirmation context for the annotation being reviewed.
+    annotation: dict | None = None
 
     async def checkpoint_now(self, step_name: str, *, result_text: str) -> None:
-        await self.save(step_name, extra_messages=[{
-            "role": "tool",
-            "tool_call_id": self.tool_call_id,
-            "content": result_text,
-        }])
+        await self.save(
+            step_name,
+            extra_messages=[{
+                "role": "tool",
+                "tool_call_id": self.tool_call_id,
+                "content": result_text,
+            }],
+            pending_tool_calls=(
+                [dict(item) for item in self.pending_tool_calls] or None
+            ),
+            executed_tool_calls=(
+                [dict(item) for item in self.executed_tool_calls] or None
+            ),
+            pending_annotation=(
+                dict(self.annotation) if self.annotation else None
+            ),
+        )
 
 
 def validate_checkpoint(
@@ -394,6 +428,9 @@ def build_checkpoint_payload(
     annotation_retry_attempts: int = 0,
     annotation_failure_reason: str = "",
     mid_batch_binding: dict | None = None,
+    pending_tool_calls: list | None = None,
+    executed_tool_calls: list | None = None,
+    pending_annotation: dict | None = None,
 ) -> dict:
     payload = {
         # Which runtime generation this position belongs to. Spec §3.11: the
@@ -432,6 +469,21 @@ def build_checkpoint_payload(
         "annotation_retry_attempts": annotation_retry_attempts,
         "annotation_failure_reason": annotation_failure_reason,
         "mid_batch_binding": dict(mid_batch_binding or {}) or None,
+        # A checkpoint taken while the annotation tool is outstanding records
+        # the exact unexecuted suffix of its assistant reply.  The restore path
+        # uses this to keep the transcript and finish the reply instead of
+        # rebuilding messages from nothing.
+        "pending_tool_calls": (
+            [dict(item) for item in pending_tool_calls]
+            if pending_tool_calls else None
+        ),
+        "executed_tool_calls": (
+            [dict(item) for item in executed_tool_calls]
+            if executed_tool_calls else None
+        ),
+        "pending_annotation": (
+            dict(pending_annotation) if pending_annotation else None
+        ),
         "budget_exhausted": budget_exhausted,
         "completed": False,
     }

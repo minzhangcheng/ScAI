@@ -27,7 +27,8 @@ def _nested_analysis_child(tmp_path, action):
 
 async def _exercise_nested_analysis(monkeypatch, tmp_path, action):
     agent = _bare_agent(monkeypatch, tmp_path)
-    state = AnalysisState(id=agent.session_id, user_id="owner")
+    state = AnalysisState(user_id="owner")
+    agent.session_id = state.id
     client = MagicMock(base_url="https://example.invalid")
     monkeypatch.setattr(BioinformaticsAgent, "llm_client", property(lambda self: client))
     executor_loop.bind_facade(facade)
@@ -43,7 +44,7 @@ async def _exercise_nested_analysis(monkeypatch, tmp_path, action):
     )
     agent._current_analysis_state = state
     source = {"var": "adata", "cluster_key": "leiden", "object_name": "adata",
-              "cluster_partition_sha256": "partition-a"}
+              "partition_digest": "partition-a"}
     agent.resolve_analysis_source_metadata = AsyncMock(side_effect=lambda *a, **k: dict(source))
     agent.sandbox.execute = AsyncMock(return_value=SimpleNamespace(success=True, result="ok"))
     marker_db = SimpleNamespace(usable=lambda: False)
@@ -181,3 +182,69 @@ def _drain_tail_child(tmp_path):
             assert not agent._pause_turn_lock.locked() and not tail.locked()
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_pause_between_supplementary_turns_settles_the_request_once(monkeypatch):
+    from backend.tests.test_supplementary_request_persistence import (
+        _capture_and_settle, _queued_state, _supplementary_workflow,
+    )
+    executor_loop.bind_facade(facade)
+    state = _queued_state()
+    state.status = TaskStatus.WAITING_ANNOTATION
+    charge = state.round_loop.supplementary_charges[0]
+    charge.mandate_snapshot = state.research_mandate.model_copy(deep=True)
+    job = _supplementary_workflow(state, {"bioinformatics_tasks": ["inspect once"]}, AsyncMock())
+    workflow = _landing_workflow(state)
+    workflow.bioinformatics_agent = job.bioinformatics_agent
+    agent = job.bioinformatics_agent
+    agent._pause_event = workflow._pause_event
+    agent._pause_turn_lock = asyncio.Lock()
+    agent._notify = AsyncMock()
+    active = asyncio.Event()
+    release = asyncio.Event()
+    turns = []
+    capture = AsyncMock(side_effect=_capture_and_settle)
+
+    async def turn(context):
+        assert agent._pause_turn_lock.locked()
+        context.step_count += 1
+        turns.append(context.step_count)
+        if context.step_count == 1:
+            active.set()
+            await release.wait()
+            return SimpleNamespace(exit=None, response=None)
+        return SimpleNamespace(exit=executor_loop.LoopExit.TERMINAL)
+
+    async def execute(*args, **kwargs):
+        return await executor_loop.run_turn_loop(SimpleNamespace(
+            agent=agent, analysis_state=state, completed=False, step_count=0, max_steps=2,
+        ))
+
+    agent.run_autonomous_analysis.side_effect = execute
+    monkeypatch.setattr(executor_loop, "start_turn", turn)
+    monkeypatch.setattr(executor_loop, "finalize_run", AsyncMock(return_value={"status": "completed"}))
+    monkeypatch.setattr("backend.services.session_store.async_save_session", AsyncMock(return_value=True))
+    monkeypatch.setattr("backend.workflow.adata_checkpoint_hooks.capture_and_persist_boundary", capture)
+    work = asyncio.create_task(job._run_supplementary_analysis(state, "supp-request", "annotation"))
+    try:
+        async with asyncio.timeout(3):
+            await active.wait()
+            pause = asyncio.create_task(workflow.pause(state.id, analysis_state=state))
+            while agent._pause_event.is_set():
+                await asyncio.sleep(0)
+            assert not pause.done() and turns == [1]
+            release.set()
+            assert (await pause)["success"]
+            await asyncio.sleep(0.01)
+            assert turns == [1] and not work.done() and not capture.await_count
+            state.status = TaskStatus.WAITING_ANNOTATION
+            workflow.signal_resume()
+            await work
+        assert turns == [1, 2]
+        capture.assert_awaited_once()
+        assert state.sandbox_state["supplementary_requests_v1"]["supp-request"]["status"] == "settled"
+    finally:
+        if not work.done():
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)

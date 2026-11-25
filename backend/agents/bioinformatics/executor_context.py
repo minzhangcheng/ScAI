@@ -100,6 +100,20 @@ class ExecutorLoopContext:
     mid_batch_executed_tool_ids: list | None = None
     mid_batch_resume_park: dict | None = None
     mandate_snapshot: Any = None
+    # Per-task turn-lock ownership and the pause boundary awaitable installed
+    # by ``run_turn_loop``; handlers cross the annotation review boundary
+    # through them.
+    turn_lock_owner: Any = None
+    pause_gate: Any = None
+    # A validated partially executed assistant reply recovered from a
+    # checkpoint taken inside the annotation callback.
+    pending_reply: dict | None = None
+    # Set only when the confirmed labels were written into the kernel.
+    annotation_written: bool = False
+    # A Stage 1 completion instruction that must be appended after the whole
+    # reply's tool results, never between an assistant tool_calls message and
+    # its sibling results.
+    stage1_annotation_complete_pending: bool = False
 
     def __post_init__(self) -> None:
         if self.evidence_gate_findings is None:

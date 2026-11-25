@@ -641,6 +641,7 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
       ? { explorationReportUrl: data.exploration_report_url ?? '' } : {}),
     ...opt('integrationReportUrl', data.integration_report_url),
     ...opt('restoreBranchId', data.restore_branch_id ?? undefined),
+    ...(data.pause_warning !== undefined ? { pauseWarning: data.pause_warning } : {}),
     ...opt(
       'runtimePersistence',
       data.runtime_persistence && typeof data.runtime_persistence === 'object'

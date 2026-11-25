@@ -44,6 +44,20 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
     gateContinuationPending
     && gateContinuationPending.ownerKey === currentOwnerKey,
   )
+  // The durable persistence projection already explains a failed runtime
+  // save after a reload (and immediately, because a paused session is not a
+  // live status). Do not stack the client-only pause warning on top of it.
+  const durableRuntimeRecord = currentSession.runtimePersistence as unknown as
+    | { coherence?: string | null; pair_restore?: unknown }
+    | undefined
+  const durableRuntimeWarningShown = Boolean(
+    durableRuntimeRecord
+    && (
+      durableRuntimeRecord.pair_restore
+      || (durableRuntimeRecord.coherence
+        && durableRuntimeRecord.coherence !== 'current')
+    ),
+  )
 
   return (
     <>
@@ -102,6 +116,21 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
             warning={runtimeRestoreWarning}
             isZh={language === 'zh'}
           />
+        </div>
+      )}
+
+      {/* Pause landed but its kernel dump did not commit (R2-04). The session
+          is genuinely paused, so this must stay visible as a status — not a
+          transient toast — until the next Pause/Resume outcome supersedes it. */}
+      {isPaused
+        && currentSession.pauseWarning === 'runtime_not_persisted'
+        && !durableRuntimeWarningShown && (
+        <div
+          role="status"
+          className="mb-2 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-sm text-amber-900 dark:text-amber-200"
+        >
+          <div className="font-medium">{t('pausedRuntimeNotSavedTitle')}</div>
+          <p className="text-xs mt-0.5">{t('pausedRuntimeNotSavedBody')}</p>
         </div>
       )}
 

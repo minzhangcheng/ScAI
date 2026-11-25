@@ -90,6 +90,12 @@ export const zh = {
     analyzingDesc: '各Agent正在协作分析...',
     analysisComplete: '分析完成',
     analysisFailed: '分析失败',
+    pauseNotAcquired: '暂停未生效：分析仍处在无法中断的步骤。分析仍在运行，请稍后重试。',
+    pauseSaveFailed: '暂停状态未能保存，会话保持原状，分析仍在运行。',
+    pauseFailed: '暂停分析失败',
+    pausedRuntimeNotSavedTitle: '已暂停，但运行时未保存',
+    pausedRuntimeNotSavedBody:
+      '分析已暂停，但当前内核状态未能保存。继续时可能无法精确从中断处恢复。',
     checkConfigAndRetry: '请检查配置和数据后重试',
     agentStatus: 'Agent 状态',
     analysisRounds: '分析轮次',

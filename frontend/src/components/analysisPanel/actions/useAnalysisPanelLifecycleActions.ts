@@ -8,6 +8,7 @@ import {
   hardWaitRejectionCode, isStalePresentationError, refreshGatePresentation,
 } from '../../../utils/gateErrors'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
+import type { PauseOutcome } from '../../../hooks/api/session/useSessionAnalysis'
 import type { UploadedFileWithAgent } from '../../RoundFeedbackDialog'
 
 interface StartActionOptions {
@@ -135,7 +136,7 @@ interface LifecycleActionOptions {
   addMessage: ReturnType<typeof useAppStore.getState>['addMessage']
   resumeAnalysis: () => Promise<void>
   continueRound: () => Promise<void>
-  pauseAnalysis: () => Promise<void>
+  pauseAnalysis: () => Promise<PauseOutcome | void>
   stopAnalysis: (action: 'immediate' | 'summarize') => Promise<void>
   wsConnected: boolean
   wsConnect: (() => void) | null
@@ -366,8 +367,40 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
     const session = options.currentSession
     const ownerKey = chatOwnerKey(session?.id, session?.restoreBranchId)
     if (!session || !ownerKey || activeOwner() !== ownerKey) return
-    try { await options.pauseAnalysis() } catch (error) { console.error('Failed to pause:', error) }
-  }, [options.currentSession, options.pauseAnalysis])
+    const strings = options.language === 'zh' ? translations.zh : translations.en
+    try {
+      const outcome = await options.pauseAnalysis()
+      if (activeOwner() !== ownerKey) return
+      if (outcome && !outcome.applied) {
+        if (outcome.reason === 'pause_not_acquired') {
+          // Retryable refusal: the backend rolled its freeze back and the
+          // analysis is still running. Say so; never pretend it paused.
+          options.addMessage({
+            id: generateId(),
+            type: 'error',
+            content: strings.pauseNotAcquired,
+            timestamp: new Date().toISOString(),
+          })
+        }
+        return
+      }
+    } catch (error) {
+      if (activeOwner() !== ownerKey) return
+      const code = (error as { code?: string } | null)?.code
+      const detail = error instanceof Error ? error.message : String(error)
+      options.addMessage({
+        id: generateId(),
+        type: 'error',
+        content: code === 'session_state_save_failed'
+          ? strings.pauseSaveFailed
+          : `${strings.pauseFailed}: ${detail}`,
+        timestamp: new Date().toISOString(),
+      })
+    }
+  }, [
+    options.currentSession, options.pauseAnalysis, options.language,
+    options.addMessage,
+  ])
 
   const handleResume = useCallback(async () => {
     const session = options.currentSession

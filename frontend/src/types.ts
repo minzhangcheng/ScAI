@@ -108,6 +108,7 @@ export interface SessionLoadResponse {
   annotation_state?: RawAnnotationState | null
   state_version?: number
   runtime_persistence?: Record<string, unknown>
+  pause_warning?: 'runtime_not_persisted' | null
   round_wait_seconds?: number
   independent_reviewer_enabled?: boolean
   waiting_input_started_at?: string

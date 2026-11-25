@@ -385,6 +385,8 @@ export interface Session {
   stateVersion?: number
   /** Projection of the host-owned NotebookState persistence lifecycle. */
   runtimePersistence?: Record<string, unknown>
+  /** Persisted warning for a Pause whose runtime could not be saved. */
+  pauseWarning?: 'runtime_not_persisted' | null
   // Species inference state
   species?: string
   speciesResolved?: boolean

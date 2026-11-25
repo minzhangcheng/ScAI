@@ -5,7 +5,17 @@ action enums, and LLM failure intervention constants.
 """
 from enum import Enum
 
-VERSION = "0.65.47"
+VERSION = "0.65.48"
+
+
+# ── Pause result reasons (R2-04) ───────────────────────────────────
+# The HTTP pause response carries one of these so the client can decide
+# whether the session actually reached PAUSED. Only PAUSED and
+# PAUSED_RUNTIME_NOT_PERSISTED set the page to paused.
+PAUSE_REASON_PAUSED = "paused"
+PAUSE_REASON_NOT_ACQUIRED = "pause_not_acquired"
+PAUSE_REASON_RUNTIME_NOT_PERSISTED = "paused_runtime_not_persisted"
+PAUSE_REASON_STATE_SAVE_FAILED = "session_state_save_failed"
 
 
 # ── Authoritative graph node registry — single source of truth ─────
