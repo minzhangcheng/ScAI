@@ -438,6 +438,12 @@ class AnalysisState(BaseModel):
     recovery_blocked: bool = False
 
     report_generation_id: Optional[str] = None
+    # §6.8.2: the durable report generation record.  The report task registry is
+    # per-process, so this record is what a restart reads to decide whether the
+    # generation it would publish is already running (adopt it, never mint a
+    # second id) or already completed (publish nothing).  Internal bookkeeping;
+    # not part of _API_KEY_MAP.
+    report_generation: Optional[Dict[str, Any]] = None
     # Also a retired-subsystem blocker; see snapshot_failure above.
     pending_required_snapshot: Optional[Dict[str, Any]] = None
     # Durable handoff from a bounded detailed-report LLM intervention. Once
@@ -759,7 +765,20 @@ class AnalysisState(BaseModel):
         "gate_decision_records": "gate_decision_records",
     }
 
-    def public_gate_protocol(
+    def public_gate_protocol(self, *, live: Optional[bool] = None) -> Dict[str, Any]:
+        from backend.services.supplementary_authority import (
+            merge_resume_projection, supplementary_resume_projection,
+        )
+
+        protocol = self._native_gate_protocol(live=live)
+        if not (self.sandbox_state or {}).get("supplementary_requests_v1"):
+            return protocol
+        projection = supplementary_resume_projection(self, live=False)
+        if projection and live is not False:
+            projection["resume_required"] = False
+        return merge_resume_projection(protocol, projection)
+
+    def _native_gate_protocol(
         self, *, live: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Computed, non-authoritative protocol readiness for UI controls.
@@ -1664,20 +1683,7 @@ class AnalysisState(BaseModel):
             f"/api/session/{self.id}/detailed-report/html"
             if getattr(self, 'detailed_report_html_path', None) else None
         )
-        # A retired supplementary request is its own resume target (§7.2.4):
-        # the protocol must say why and what to start, not just "an answer is
-        # waiting", even when there is no answer receipt at all.
-        from backend.services.supplementary_authority import (
-            merge_resume_projection, supplementary_resume_projection,
-        )
-
-        gate_protocol = self.public_gate_protocol(live=live)
-        result["gate_protocol"] = merge_resume_projection(
-            gate_protocol,
-            supplementary_resume_projection(
-                self, live=(live is not False),
-            ),
-        )
+        result["gate_protocol"] = self.public_gate_protocol(live=live)
         from backend.services.plan_format import is_structured_read_only
         result["plan_read_only"] = is_structured_read_only(self)
         result["round_loop_public"] = self.public_loop_projection()

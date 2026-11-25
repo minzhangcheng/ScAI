@@ -51,6 +51,37 @@ from backend.services.escalations import (
 _PLAN_GATE_KINDS = frozenset({"plan_review", "plan_revision"})
 
 
+def _versioned(data=None, state=None, *, status=None, version=None) -> dict:
+    """Return ``data`` carrying the version of the status it reports.
+
+    T5 §8.3: every /run, /resume and /pause success body (including early
+    exits that changed nothing) must let the client order the response
+    against its store.  Both fields are captured from the same state object
+    while the caller still holds the session lock, so a response can never
+    pair an old status with a version read after the lock was released.
+
+    A commit helper can pass the status/version it captured at its save
+    boundary.  That is what keeps a later workflow transition (which may run
+    while a signal is being delivered) from being attributed to the earlier
+    response.
+    """
+    payload = dict(data or {})
+    if version is None and state is not None:
+        version = getattr(state, "state_version", 0)
+    if version is not None:
+        payload["state_version"] = int(version or 0)
+    if status is not None:
+        payload["status"] = status
+    return payload
+
+
+def _live_consumer(session_id: str) -> bool:
+    """Whether this session has a real consumer for a received gate answer."""
+    from backend.state import workflow_consumer_is_active
+
+    return workflow_consumer_is_active(bindings.workflows.get(session_id))
+
+
 def _clear_pause_markers(state, workflow=None, *, clear_pre_pause_status=True):
     """Clear pause bookkeeping without importing the workflow package early."""
     from backend.workflow.gate_protocol import clear_pause_markers
@@ -188,11 +219,11 @@ async def _run_analysis_locked(session_id: str, user_id: str):
         return APIResponse(
             success=True,
             message="Answer the open decision before running the session.",
-            data={
+            data=_versioned({
                 "needs_decision": True,
                 "needs_reconnect": session_id not in bindings.workflows,
                 "status": state.status.value,
-            },
+            }, state),
         )
 
     try:
@@ -317,16 +348,34 @@ async def _run_analysis_locked(session_id: str, user_id: str):
             if workflow is not None and state.pre_pause_status in WAITING_HITL_STATUSES
             else TaskStatus.RUNNING
         )
-        await _commit_pause_exit(session_id, state, target, workflow)
+        committed = await _commit_pause_exit(
+            session_id, state, target, workflow,
+        )
     else:
         _clear_pause_markers(state)
         state.status = TaskStatus.RUNNING
+        # /run is a visible transition: the same forced save that persists
+        # RUNNING must advance the version clients order against (T5 §8.3).
+        await state.increment_version()
         await require_session_write(bindings.async_save_session(session_id, state, force=True))
+        committed = None
 
+    response_status = (
+        committed["status"] if committed else state.status.value
+    )
+    response_version = (
+        committed["state_version"] if committed
+        else int(getattr(state, "state_version", 0) or 0)
+    )
     return APIResponse(
         success=True,
         message="Analysis started. Connect to WebSocket for updates.",
-        data={"websocket_url": f"/ws/{session_id}"}
+        data=_versioned(
+            {"websocket_url": f"/ws/{session_id}"},
+            state,
+            status=response_status,
+            version=response_version,
+        )
     )
 
 async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gate=None):
@@ -336,6 +385,7 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
 
     transaction = StateTransaction(state)
     committed_after_cancel: BaseException | None = None
+    committed_snapshot: dict | None = None
     try:
         if receipt_gate:
             from backend.services.gate_receipts import mark_pending_answer_resume
@@ -350,15 +400,26 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.status = target
         state.pre_pause_status = None
+        # Resume is a visible transition.  The status, both re-armed clocks
+        # and this version advance in one save (T5 §8.3).
+        await state.increment_version()
         try:
             if await bindings.async_save_session(session_id, state, force=True) is not True:
                 raise OSError("Resume save refused")
+            committed_snapshot = {
+                "status": state.status.value,
+                "state_version": int(state.state_version or 0),
+            }
         except asyncio.CancelledError as exc:
             if not durable_state_commit_confirmed(exc):
                 raise
             # The resumed state and both clocks are already durable. Finish the
             # success path (clear the pause markers, wake the live owner) and
             # only then propagate the marked cancellation.
+            committed_snapshot = {
+                "status": state.status.value,
+                "state_version": int(state.state_version or 0),
+            }
             committed_after_cancel = exc
     except BaseException as exc:
         transaction.rollback(exc)
@@ -372,6 +433,7 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
             await result
     if committed_after_cancel is not None:
         raise committed_after_cancel
+    return committed_snapshot
 
 
 async def _commit_intent_resume(session_id, state, *, already_active: bool):
@@ -411,6 +473,8 @@ async def _commit_intent_resume(session_id, state, *, already_active: bool):
             if not durable_state_commit_confirmed(exc):
                 raise
             committed_cancel = exc
+        committed_status = state.status.value
+        committed_version = int(state.state_version or 0)
     except BaseException as exc:
         transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
@@ -439,11 +503,10 @@ async def _commit_intent_resume(session_id, state, *, already_active: bool):
     return APIResponse(
         success=True,
         message="Analysis resumed",
-        data={
+        data=_versioned({
             "needs_reconnect": workflow is None,
-            "status": state.status.value,
             "resume_required": False,
-        },
+        }, status=committed_status, version=committed_version),
     )
 
 
@@ -476,6 +539,7 @@ async def _commit_cold_gate_consumer_resume(
             rearm_paused_timer(row)
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.pre_pause_status = None
+        before_version = int(getattr(state, "state_version", 0) or 0)
         await arm_restart_intent(
             state,
             "cold_gate_consumer",
@@ -494,12 +558,19 @@ async def _commit_cold_gate_consumer_resume(
             supplementary_request_id=supplementary_request_id,
             source="explicit_resume",
         )
+        if int(getattr(state, "state_version", 0) or 0) == before_version:
+            # Authorizing an already-armed identical intent still re-arms the
+            # visible clocks; the page must observe a new authoritative
+            # version for this Resume (T5 §8.3).
+            await state.increment_version()
         try:
             await require_session_write(bindings.async_save_session(session_id, state, force=True))
         except asyncio.CancelledError as exc:
             if not durable_state_commit_confirmed(exc):
                 raise
             committed_cancel = exc
+        committed_status = state.status.value
+        committed_version = int(state.state_version or 0)
     except BaseException as exc:
         transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
@@ -518,9 +589,8 @@ async def _commit_cold_gate_consumer_resume(
     return APIResponse(
         success=True,
         message="Analysis resumed",
-        data={
+        data=_versioned({
             "needs_reconnect": True,
-            "status": state.status.value,
             "resume_required": False,
             "answer_gate": gate,
             "answer_state": (
@@ -528,7 +598,7 @@ async def _commit_cold_gate_consumer_resume(
                 else "answer_received"
             ),
             "supplementary_request_id": supplementary_request_id or None,
-        },
+        }, status=committed_status, version=committed_version),
     )
 
 
@@ -569,23 +639,6 @@ def _active_native_gate(state):
     if context.get("terminal_recorded") or context.get("stop_recorded"):
         return None, {}
     return gate, context
-
-
-def _resume_gate_protocol(state, *, live) -> dict:
-    """The gate protocol plus the supplementary owner a page must resume.
-
-    §7.2.4: a retired supplementary request is a resume target of its own; the
-    Resume response has to carry the same projection a page load does, or the
-    caller cannot tell "answer the gate" from "start this request".
-    """
-    from backend.services.supplementary_authority import (
-        merge_resume_projection, supplementary_resume_projection,
-    )
-
-    return merge_resume_projection(
-        state.public_gate_protocol(live=live),
-        supplementary_resume_projection(state, live=bool(live)),
-    )
 
 
 def _resume_body_names_target(body) -> bool:
@@ -645,48 +698,37 @@ def _supplementary_target_gate(record) -> str:
     }.get(str(record.get("target") or ""), "")
 
 
-_TERMINAL_SUPPLEMENTARY_STATUSES = frozenset({
-    "completed", "failed", "cancelled", "withdrawn", "applied",
-    "consumed", "done",
-})
-
-
 def _pending_supplementary_owner(state, gate, context) -> str:
-    """The one retired supplementary request this gate still owns, if unique.
+    """The one retired supplementary request this gate still owns, if any.
 
     An explicit Resume must target the owner that already holds execution
-    authority.  More than one nonterminal record on the same presentation is
-    ambiguous and is left as a hold rather than guessed.
+    authority, so this asks the shared projection (§7.2.4) rather than keeping
+    a second copy of the request statuses: the projection names the request
+    exactly when *this* display's retirement (or its unique round-2 match)
+    owns it and its successor is not published yet.  An ambiguous display
+    projects nothing and is left as a wait instead of being guessed.
     """
-    request_map = (
-        (getattr(state, "sandbox_state", None) or {}).get(
-            "supplementary_requests_v1"
-        )
+    from backend.services.supplementary_authority import (
+        supplementary_resume_projection,
     )
-    if not isinstance(request_map, dict) or not gate:
+
+    projection = supplementary_resume_projection(
+        state, gate or None, context or None, live=False,
+    )
+    if not projection:
         return ""
-    instance = str((context or {}).get("instance_id") or "")
-    lineage = str(getattr(state, "restore_branch_id", None) or "main")
-    matches = []
-    for request_id, record in request_map.items():
-        if not isinstance(record, dict):
-            continue
-        if _supplementary_target_gate(record) != str(gate):
-            continue
-        if instance and str(record.get("gate_instance_id") or "") != instance:
-            continue
-        record_lineage = str(record.get("client_lineage_id") or "main")
-        if record_lineage != lineage:
-            continue
-        status = str(record.get("status") or "").lower()
-        if status in _TERMINAL_SUPPLEMENTARY_STATUSES:
-            continue
-        matches.append(str(request_id))
-    return matches[0] if len(matches) == 1 else ""
+    return str(projection.get("supplementary_request_id") or "")
 
 
 def _supplementary_resume_error(state, body) -> str:
-    """Why an automatic Resume no longer targets the supplementary request."""
+    """Why an automatic Resume no longer targets the supplementary request.
+
+    The request's own identity (gate, instance, revision, lineage) is the
+    binding.  Its *status* is not a refusal: a terminal request whose successor
+    has not been published is exactly what the projection asks a page to
+    finish (§7.2.3/§7.2.4), and a request already finished is refused by the
+    gate's own exactly-once tail rather than by this identity check.
+    """
     request_id = _resume_supplementary_request_id(body)
     if not request_id:
         return ""
@@ -700,36 +742,24 @@ def _supplementary_resume_error(state, body) -> str:
         or ""
     )
     gate = {"round": "round_acceptance"}.get(gate, gate)
-    expected_gate = _supplementary_target_gate(record)
-    if gate and expected_gate and gate != expected_gate:
+    current_gate, context = _active_native_gate(state)
+    if not current_gate or (gate and current_gate != gate):
         return "stale_gate_instance"
-    instance = getattr(body, "expected_gate_instance_id", None)
-    if instance is None:
-        instance = getattr(body, "gate_instance_id", None)
-    if instance is not None and str(
-        record.get("gate_instance_id") or ""
-    ) != str(instance):
-        return "stale_gate_instance"
+    from backend.services.lineage_visibility import current_lineage_id
+    from backend.services.supplementary_authority import supplementary_execution_authority, successor_published
+    instance = getattr(body, "expected_gate_instance_id", None) or getattr(body, "gate_instance_id", None)
     revision = getattr(body, "expected_presentation_revision", None)
     if revision is None:
         revision = getattr(body, "presentation_revision", None)
-    if revision is not None:
-        try:
-            same_revision = int(
-                record.get("presentation_revision") or 0
-            ) == int(revision)
-        except (TypeError, ValueError):
-            same_revision = False
-        if not same_revision:
-            return "stale_presentation_revision"
-    expected_lineage = getattr(body, "lineage_id", None)
-    if expected_lineage is not None and str(
-        record.get("client_lineage_id") or "main"
-    ) != str(expected_lineage):
+    if instance is not None and str(instance) != str(context.get("instance_id") or ""):
+        return "stale_gate_instance"
+    if revision is not None and str(revision) != str(context.get("presentation_revision")):
+        return "stale_presentation_revision"
+    lineage = getattr(body, "lineage_id", None)
+    if lineage is not None and str(lineage) != current_lineage_id(state):
         return "stale_lineage"
-    if str(record.get("status") or "") in {
-        "failed", "cancelled", "withdrawn", "completed", "applied", "done",
-    }:
+    authority = supplementary_execution_authority(state, current_gate, context, request_id)
+    if not authority.accepted or successor_published(context, request_id):
         return "supplementary_request_not_current"
     return ""
 
@@ -891,6 +921,7 @@ async def _persist_cold_rebuild_and_reconnect(
     context = context or {}
     answer = pending_answer(state, gate) if gate else None
     try:
+        before_version = int(getattr(state, "state_version", 0) or 0)
         await arm_restart_intent(
             state,
             "cold_gate_consumer",
@@ -914,6 +945,8 @@ async def _persist_cold_rebuild_and_reconnect(
                 if supplementary_request_id else "cold_gate_consumer_resume"
             ),
         )
+        if int(getattr(state, "state_version", 0) or 0) == before_version:
+            await state.increment_version()
         await bindings._update_session_cache(session_id, state)
         try:
             saved = await bindings.async_save_session(
@@ -1363,24 +1396,25 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         if workflow_consumer_is_active(workflow):
             gate, _ = _active_native_gate(state)
             answer = pending_answer(state, gate) if gate else None
+            response_status = state.status.value
+            response_version = int(state.state_version or 0)
             if answer is not None:
                 await _signal_pending_answer(workflow, gate, answer)
             return APIResponse(
                 success=True, message="Resume already received",
-                data={
+                data=_versioned({
                     "needs_reconnect": False,
                     "resume_required": False,
-                    "status": state.status.value,
                     "answer_gate": gate if answer is not None else None,
                     "answer_state": (
                         "answer_received" if answer is not None else ""
                     ),
-                },
+                }, status=response_status, version=response_version),
             )
         gate, _ = _active_native_gate(state)
         return APIResponse(
             success=True, message="Resume already received",
-            data={
+            data=_versioned({
                 "needs_reconnect": True,
                 "resume_required": False,
                 "status": state.status.value,
@@ -1389,7 +1423,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 "supplementary_request_id": (
                     _resume_supplementary_request_id(body) or None
                 ),
-            },
+            }, state),
         )
 
     # An automatic cold resume names the presentation it observed.  Reject a
@@ -1464,12 +1498,12 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 return APIResponse(
                     success=True,
                     message="Analysis resumed",
-                    data={
+                    data=_versioned({
                         "needs_reconnect": True,
                         "status": state.status.value,
                         "resume_required": False,
                         "legacy_cold_approval_adopted": True,
-                    },
+                    }, state),
                 )
 
     if (
@@ -1486,7 +1520,10 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         return APIResponse(
             success=True,
             message="Resolve the active error dialog with Retry, Skip, or Terminate.",
-            data={"needs_reconnect": False, "status": state.status.value},
+            data=_versioned(
+                {"needs_reconnect": False, "status": state.status.value},
+                state,
+            ),
         )
 
     from backend.services.gate_receipts import answer_scope_matches, pending_answer
@@ -1507,11 +1544,11 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         return APIResponse(
             success=True,
             message="Answer the open decision before resuming.",
-            data={
+            data=_versioned({
                 "needs_reconnect": session_id not in bindings.workflows,
                 "needs_decision": True,
                 "status": state.status.value,
-            },
+            }, state),
         )
 
     from backend.utils.runtime_pairing import refresh_runtime_availability
@@ -1545,7 +1582,9 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         return APIResponse(
             success=False,
             message=str(exc),
-            data={"needs_reconnect": False, "recovery_blocked": True},
+            data=_versioned({
+                "needs_reconnect": False, "recovery_blocked": True,
+            }, state),
         )
 
     # A completed session first has to retire its old workflow. Do not consume
@@ -1573,6 +1612,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         remedies = _remedies_for_an_unusable_runtime(session_id, state)
         state.runtime_restore_status = "unavailable"
         state.runtime_restore_warning = f"{warning} {remedies}"
+        await state.increment_version()
         await bindings._update_session_cache(session_id, state)
         await require_session_write(bindings.async_save_session(session_id, state, force=True))
         return APIResponse(
@@ -1581,13 +1621,13 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 "This session cannot continue on the runtime it has. "
                 f"{remedies}"
             ),
-            data={
+            data=_versioned({
                 "needs_reconnect": False,
                 "runtime_unavailable": True,
                 "runtime_restore_status": state.runtime_restore_status,
                 "runtime_restore_warning": state.runtime_restore_warning,
                 "status": state.status.value,
-            },
+            }, state),
         )
 
     if state.status == TaskStatus.COMPLETED:
@@ -1616,11 +1656,11 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                     "Re-analysis was not started because the previous "
                     "workflow cleanup is incomplete"
                 ),
-                data={
+                data=_versioned({
                     "status": state.status.value,
                     "needs_reconnect": False,
                     "cleanup_incomplete": True,
-                },
+                }, state),
             )
         if state.original_max_rounds is not None:
             state.max_rounds = state.original_max_rounds
@@ -1641,6 +1681,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
             state.restore_resume_workflow_state = None
         state.runtime_restore_status = "complete"  # re-run recomputes kernel state
         state.runtime_restore_warning = None  # fresh rerun clears any restore warning
+        await state.increment_version()
         await bindings._update_session_cache(session_id, state)
         # Forced for the same reason as POST /run: the cleared runtime block and
         # the recompute flag must survive a restart, and RUNNING does not bypass
@@ -1649,11 +1690,11 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         return APIResponse(
             success=True,
             message="Re-analysis started",
-            data={"needs_reconnect": True}
+            data=_versioned({"needs_reconnect": True}, state)
         )
     elif state.status in {TaskStatus.WAITING_INPUT, TaskStatus.WAITING_ANNOTATION} or (
         state.status == TaskStatus.WAITING_PLAN_REVIEW and pending_plan
-    ):
+    ) or (state.status == TaskStatus.RUNNING and _resume_supplementary_request_id(body)):
         from backend.services.gate_receipts import (
             answer_scope_matches, mark_pending_answer_resume, pending_answer,
         )
@@ -1695,12 +1736,12 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
             return APIResponse(
                 success=True,
                 message="Waiting for the gate decision",
-                data={
+                data=_versioned({
                     "needs_reconnect": False,
                     "needs_decision": True,
                     "status": state.status.value,
-                    "gate_protocol": _resume_gate_protocol(state, live=True),
-                },
+                    "gate_protocol": state.public_gate_protocol(live=True),
+                }, state),
             )
 
         if not workflow:
@@ -1728,12 +1769,12 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 return APIResponse(
                     success=True,
                     message="Waiting for the gate decision",
-                    data={
+                    data=_versioned({
                         "needs_reconnect": False,
                         "needs_decision": True,
                         "status": state.status.value,
-                        "gate_protocol": _resume_gate_protocol(state, live=False),
-                    },
+                        "gate_protocol": state.public_gate_protocol(live=_live_consumer(session_id)),
+                    }, state),
                 )
             if (
                 automatic_resume
@@ -1747,14 +1788,14 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 return APIResponse(
                     success=True,
                     message="Resume the session explicitly to apply this answer.",
-                    data={
+                    data=_versioned({
                         "needs_reconnect": False,
                         "needs_decision": True,
                         "resume_required": True,
                         "status": state.status.value,
                         "answer_gate": gate,
                         "answer_state": "answer_received",
-                    },
+                    }, state),
                 )
             transaction = StateTransaction(state)
             if pending:
@@ -1785,12 +1826,12 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 return APIResponse(
                     success=True,
                     message="Waiting for the supplementary owner",
-                    data={
+                    data=_versioned({
                         "needs_reconnect": False,
                         "needs_decision": True,
                         "status": state.status.value,
                         "supplementary_request_id": supplementary_request_id,
-                    },
+                    }, state),
                 )
         return APIResponse(
             success=True,
@@ -1799,7 +1840,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 else "Supplementary request resumed" if supplementary_request_id
                 else "Waiting for the gate decision"
             ),
-            data={
+            data=_versioned({
                 "needs_reconnect": not bool(workflow),
                 "status": state.status.value,
                 "answer_state": (
@@ -1811,11 +1852,13 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 "supplementary_request_id": supplementary_request_id or None,
                 "needs_decision": not pending and not supplementary_request_id,
                 "gate_protocol": (
-                    state.public_gate_protocol()
+                    state.public_gate_protocol(
+                        live=_live_consumer(session_id),
+                    )
                     if not pending and not supplementary_request_id else None
                 ),
                 "resume_required": False,
-            },
+            }, state),
         )
     elif state.status == TaskStatus.WAITING_PLAN_REVIEW:
         # Plan review requires an explicit approve/skip/modify action via /plan-review.
@@ -1823,7 +1866,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         return APIResponse(
             success=True,
             message="Session is waiting for plan review. Submit /plan-review to approve, skip, or modify the plan.",
-            data={"needs_reconnect": False},
+            data=_versioned({"needs_reconnect": False}, state),
         )
     elif state.status == TaskStatus.WAITING_SPECIES_INPUT:
         # Resume never answers the species gate.  Explicit submission/skip is
@@ -1835,12 +1878,12 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 "Session is waiting for species input. Submit the species "
                 "decision to continue."
             ),
-            data={
+            data=_versioned({
                 "needs_reconnect": False,
                 "needs_decision": True,
                 "status": state.status.value,
-                "gate_protocol": _resume_gate_protocol(state, live=False),
-            },
+                "gate_protocol": state.public_gate_protocol(live=_live_consumer(session_id)),
+            }, state),
         )
     elif state.status == TaskStatus.PAUSED:
         if (state.sandbox_state or {}).get("failed_node") and not state.pre_pause_status:
@@ -1882,7 +1925,9 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                     session_id, state, gate, context, pending,
                     supplementary_request_id=supplementary_owner,
                 )
-        await _commit_pause_exit(session_id, state, target, workflow)
+        committed = await _commit_pause_exit(
+            session_id, state, target, workflow,
+        )
         await bindings._update_session_cache(session_id, state)
         if workflow:
             # The gate clock was re-armed above; publish the new deadline so a
@@ -1908,7 +1953,12 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
             # asked to unpause; they must still submit an explicit action via
             # /choose-direction, /confirm-annotation, or /plan-review to
             # advance past the restored WAITING_* gate.
-            if state.status in WAITING_HITL_STATUSES:
+            committed_status = (
+                committed.get("status") if committed else state.status.value
+            )
+            if committed_status in {
+                status.value for status in WAITING_HITL_STATUSES
+            }:
                 message = (
                     "Analysis resumed; awaiting explicit user input via the "
                     "appropriate gate endpoint"
@@ -1918,12 +1968,23 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
             return APIResponse(
                 success=True,
                 message=message,
-                data={"needs_reconnect": False, "status": state.status.value},
+                data=_versioned({
+                    "needs_reconnect": False,
+                }, state, status=committed_status,
+                version=(committed or {}).get("state_version")),
             )
         return APIResponse(
             success=True,
             message="Analysis resumed",
-            data={"needs_reconnect": True}
+            data=_versioned(
+                {"needs_reconnect": True},
+                state,
+                status=(
+                    (committed or {}).get("status")
+                    or state.status.value
+                ),
+                version=(committed or {}).get("state_version"),
+            )
         )
     elif state.status in (TaskStatus.GENERATING_REPORT, TaskStatus.FAILED):
         # Interrupted during report generation or failed — allow re-run
@@ -1937,6 +1998,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 },
             }
         state.status = TaskStatus.RUNNING
+        await state.increment_version()
         await bindings._update_session_cache(session_id, state)
         await bindings.async_save_session(
             session_id, state, force=bool((state.sandbox_state or {}).get("node_retry")),
@@ -1944,7 +2006,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         return APIResponse(
             success=True,
             message="Resuming analysis",
-            data={"needs_reconnect": True}
+            data=_versioned({"needs_reconnect": True}, state)
         )
 
 async def stop_analysis(session_id: str, request: Request, req: StopAnalysisRequest):
@@ -1976,14 +2038,24 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
                 (state.sandbox_state or {}).get("supplementary_requests_v1")
             ):
                 withdraw_escalations(state, reason="stop")
+                await state.increment_version()
                 await bindings._update_session_cache(session_id, state)
                 await require_session_write(bindings.async_save_session(session_id, state, force=True))
                 return APIResponse(
                     success=True,
                     message="Analysis is already paused; open decision withdrawn",
+                    data=_versioned(
+                        {"status": state.status.value}, state,
+                    ),
                 )
-            return APIResponse(success=True, message="Analysis is already paused")
-        return APIResponse(success=True, message=f"Analysis is {state.status.value}")
+            return APIResponse(
+                success=True, message="Analysis is already paused",
+                data=_versioned({"status": state.status.value}, state),
+            )
+        return APIResponse(
+            success=True, message=f"Analysis is {state.status.value}",
+            data=_versioned({"status": state.status.value}, state),
+        )
 
     # Handle GENERATING_REPORT state
     if state.status == TaskStatus.GENERATING_REPORT:
@@ -1992,7 +2064,10 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
                 session_id, state,
                 message="Report generation cancelled", notify=False,
             )
-        return APIResponse(success=True, message="Report generation already in progress")
+        return APIResponse(
+            success=True, message="Report generation already in progress",
+            data=_versioned({"status": state.status.value}, state),
+        )
 
     if req.action == "immediate":
         return await _terminate_analysis(
@@ -2030,6 +2105,9 @@ async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
     withdraw_escalations(state, reason="stop")
     state.status = TaskStatus.PAUSED
     try:
+        # Stop is a visible transition and its version is committed in the
+        # same forced save as PAUSED (T5 §8.3).
+        await state.increment_version()
         await bindings._update_session_cache(session_id, state)
         saved = await bindings.async_save_session(
             session_id, state, force=True,
@@ -2038,6 +2116,8 @@ async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
             raise RuntimeError(
                 "Could not persist the stopped analysis; the task was not cancelled"
             )
+        response_status = state.status.value
+        response_version = int(state.state_version or 0)
     except BaseException as exc:
         transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
@@ -2063,7 +2143,12 @@ async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
             "content": "Analysis terminated. State saved.",
             "timestamp": datetime.now().isoformat()
         })
-    return APIResponse(success=True, message=message)
+    return APIResponse(
+        success=True, message=message,
+        data=_versioned(
+            {}, status=response_status, version=response_version,
+        ),
+    )
 
 
 async def _summarize_stop(session_id, state):
@@ -2093,9 +2178,14 @@ async def _summarize_stop(session_id, state):
                     state.original_max_rounds = state.max_rounds
                 state.max_rounds = state.current_round
                 state.status = TaskStatus.RUNNING
+                await state.increment_version()
                 await _resume_workflow(session_id, state,
                     signal_fn=lambda w: w.signal_species_input(""))
-                return APIResponse(success=True, message="Skipping species input, generating report...")
+                return APIResponse(
+                    success=True,
+                    message="Skipping species input, generating report...",
+                    data=_versioned({"status": state.status.value}, state),
+                )
             # LLM-failure OR disabled-agent gate — both wait on
             # _llm_failure_events[node] and are released by
             # signal_llm_failure_action. Using signal_continue here would
@@ -2104,9 +2194,14 @@ async def _summarize_stop(session_id, state):
                 state.original_max_rounds = state.max_rounds
             state.max_rounds = state.current_round
             state.status = TaskStatus.RUNNING
+            await state.increment_version()
             await _resume_workflow(session_id, state,
                 signal_fn=lambda w, nn=node_name, g=generation: w.signal_llm_failure_action(nn, "skip", g))
-            return APIResponse(success=True, message="Skipping blocked step, generating report...")
+            return APIResponse(
+                success=True,
+                message="Skipping blocked step, generating report...",
+                data=_versioned({"status": state.status.value}, state),
+            )
         else:
             # Round completion wait — existing behavior
             if state.original_max_rounds is None:
@@ -2120,9 +2215,13 @@ async def _summarize_stop(session_id, state):
                 _record_stop_decision(
                     state, stop_gate, {"action": "stop"},
                 )
+            await state.increment_version()
             await _resume_workflow(session_id, state,
                 signal_fn=lambda w: w.signal_continue())
-            return APIResponse(success=True, message="Generating report...")
+            return APIResponse(
+                success=True, message="Generating report...",
+                data=_versioned({"status": state.status.value}, state),
+            )
     elif state.status == TaskStatus.WAITING_ANNOTATION:
         # Workflow is blocked at _annotation_event.wait() inside callback
         # Unblock it and let the round finish, then route to report gen
@@ -2137,9 +2236,13 @@ async def _summarize_stop(session_id, state):
                 "annotation",
                 {"reason": "stop_and_summarize"},
             )
+        await state.increment_version()
         await _resume_workflow(session_id, state,
             signal_fn=lambda w: w.signal_annotation_confirmed())
-        return APIResponse(success=True, message="Generating report...")
+        return APIResponse(
+            success=True, message="Generating report...",
+            data=_versioned({"status": state.status.value}, state),
+        )
     elif state.status == TaskStatus.WAITING_PLAN_REVIEW:
         # A Stop that precedes application retires the pending answer in the
         # same save as the Stop decision.
@@ -2172,9 +2275,13 @@ async def _summarize_stop(session_id, state):
         )
         # Distinct from Skip: the plan stays unapproved, no approval is
         # fabricated, and the gate routes directly to the report exit.
+        await state.increment_version()
         await _resume_workflow(session_id, state,
             signal_fn=lambda w: w.signal_plan_review("summarize"))
-        return APIResponse(success=True, message="Generating report...")
+        return APIResponse(
+            success=True, message="Generating report...",
+            data=_versioned({"status": state.status.value}, state),
+        )
     elif state.status == TaskStatus.WAITING_SPECIES_INPUT:
         # Workflow is blocked at _species_event.wait() inside planning or
         # gene validation callback. Release via empty signal (auto-skip).
@@ -2182,12 +2289,17 @@ async def _summarize_stop(session_id, state):
             state.original_max_rounds = state.max_rounds
         state.max_rounds = state.current_round
         state.status = TaskStatus.RUNNING
+        await state.increment_version()
         await _resume_workflow(session_id, state,
             signal_fn=lambda w: w.signal_species_input(""))
-        return APIResponse(success=True, message="Generating report...")
+        return APIResponse(
+            success=True, message="Generating report...",
+            data=_versioned({"status": state.status.value}, state),
+        )
     else:
         # RUNNING - mid-agent execution: cancel task, start report generation
         state.status = TaskStatus.GENERATING_REPORT
+        await state.increment_version()
         await bindings._update_session_cache(session_id, state)
         saved = await bindings.async_save_session(
             session_id, state, force=True,
@@ -2199,4 +2311,7 @@ async def _summarize_stop(session_id, state):
         task = _run_tasks.get(session_id)
         if task and not task.done():
             task.cancel()
-        return APIResponse(success=True, message="Generating report...")
+        return APIResponse(
+            success=True, message="Generating report...",
+            data=_versioned({"status": state.status.value}, state),
+        )

@@ -148,6 +148,38 @@ def resolve_current_report_dir(output_root: str | Path) -> Path:
     return resolved_candidate
 
 
+def cold_report_publication(state: Any) -> dict | None:
+    """Identify the cold decision and lineage that own this artifact."""
+    from backend.services.restart_intent import active_restart_intent
+
+    intent = active_restart_intent(state)
+    if intent is None or intent.kind != "cold_report" or not intent.decision_id:
+        return None
+    return {
+        "decision_id": intent.decision_id,
+        "lineage_id": intent.lineage_id,
+        "lifecycle_generation": intent.lifecycle_generation,
+    }
+
+
+def cold_report_already_published(state: Any, output_root: Path) -> bool:
+    """Recognize a pointer committed before the terminal session write."""
+    owner = cold_report_publication(state)
+    if owner is None:
+        return False
+    published = resolve_current_report_dir(output_root)
+    if published.parent.name != GENERATIONS_DIR_NAME:
+        return False
+    metadata = published / "report.json"
+    if metadata.is_symlink() or not metadata.is_file():
+        raise ReportGenerationError("published report metadata is unavailable")
+    report = json.loads(metadata.read_text(encoding="utf-8"))
+    return (
+        report_matches_published_dir(report, published)
+        and report.get("cold_report_publication") == owner
+    )
+
+
 def report_matches_published_dir(report: Any, published_dir: Path) -> bool:
     """Return whether a cached report belongs to the resolved generation."""
     if published_dir.parent.name != GENERATIONS_DIR_NAME:

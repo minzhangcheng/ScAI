@@ -21,6 +21,7 @@ async def test_supplement_reopens_round_with_a_new_instance_or_revision(monkeypa
         nonlocal clock, first
         assert (request_id, target) == ("supp_test", "round")
         first = dict(gate_decisions.gate_context(current, "round_acceptance"))
+        current.sandbox_state["supplementary_requests_v1"][request_id]["status"] = "settled"
         clock += timedelta(seconds=61)
         completed.set()
 

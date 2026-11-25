@@ -77,6 +77,7 @@ interface GateActionOptions {
   wsConnect: (() => void) | null
   setShowAnnotationDialog: (show: boolean) => void
   setShowPlanReviewDialog: (show: boolean) => void
+  setShowFeedbackDialog?: (show: boolean) => void
   setShowExplorationDialog: (show: boolean) => void
   setShowIntegrationGateDialog: (show: boolean) => void
   setIntegrationGateData: (data: any) => void
@@ -91,6 +92,41 @@ interface GateActionOptions {
 export function useAnalysisPanelGateActions(options: GateActionOptions) {
   const { gateContinuationPending, reconnectIfNeeded, submitGateAction } =
     useGateActionSubmission(options)
+
+  /**
+   * One id per identical user click on the generic decision panel.
+   *
+   * Every entry — a structured option, the free-text box, a supplementary
+   * request routed through the row, and the native dialogs that fall back to
+   * the row — submits through ``submitEscalationAnswer``, so the click id is
+   * minted here and nowhere else.  The digest names the click (session, branch,
+   * row, question revision, displayed presentation and exact payload), so a
+   * retry after a lost response reuses the id while a republished presentation
+   * or a different answer gets a new one.
+   *
+   * A 409 never mints a new id: the click keeps the identity the server may
+   * already have recorded for it, and a refused/conflicted click therefore
+   * cannot turn into a second, differently-identified answer.  The entry is
+   * dropped only after a successful submit, so the *next* deliberate click is a
+   * new one.
+   */
+  const escalationClickIds = useRef<Map<string, string>>(new Map())
+  const escalationClickKey = useCallback((
+    ownerKey: string | null,
+    row: { id: string; questionRevision?: number; gateInstanceId?: string | null },
+    presentationRevision: number | null | undefined,
+    payload: { action?: Record<string, unknown>; text?: string },
+    hardWaitConfirmed: boolean,
+  ) => JSON.stringify([
+    ownerKey,
+    row.id,
+    row.questionRevision ?? null,
+    row.gateInstanceId ?? null,
+    presentationRevision ?? null,
+    payload.action ?? null,
+    payload.text ?? null,
+    hardWaitConfirmed,
+  ]), [])
 
   const submitEscalationAnswer = useCallback(async (
     payload: { action?: Record<string, unknown>; text?: string },
@@ -131,6 +167,22 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       throw new Error('This decision is not ready or is no longer current.')
     }
     let data: any
+    // The id is derived from the click the user actually made, never from a
+    // fresh read of the store: a retry of the same click must reuse it even if
+    // the panel re-rendered in between.
+    const clickKey = escalationClickKey(
+      chatOwnerKey(current.id, current.restoreBranchId),
+      row,
+      protocol?.presentationRevision,
+      payload,
+      hardWaitConfirmed,
+    )
+    let requestId = clientRequestId
+    if (!requestId) {
+      const existing = escalationClickIds.current.get(clickKey)
+      requestId = existing ?? generateId()
+      escalationClickIds.current.set(clickKey, requestId)
+    }
     const accepted = await submitGateAction('escalation_answer', async token => {
       const response = await apiFetch<any>(
         `/session/${token.sessionId}/escalations/${row.id}/answer`,
@@ -139,7 +191,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
           // Manual answers are always user decisions; the gate instance and
           // revisions prove the user is answering the presentation they saw.
           origin: 'user',
-          ...(clientRequestId ? { client_request_id: clientRequestId } : {}),
+          client_request_id: requestId,
           expected_question_revision: row.questionRevision,
           expected_gate_instance_id: row.gateInstanceId ?? protocol?.instanceId,
           ...(protocol?.presentationRevision != null
@@ -185,7 +237,13 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       reconnectIfNeeded(ownerKey)
     })
     if (!accepted) throw new Error('Another decision is pending or this session changed.')
-  }, [options.currentSession, submitGateAction, reconnectIfNeeded])
+    // The click is durably answered; a second intentional click is a new one.
+    // Failures (including a 409) keep the id so the retry is the same click.
+    escalationClickIds.current.delete(clickKey)
+  }, [
+    options.currentSession, submitGateAction, reconnectIfNeeded,
+    escalationClickKey,
+  ])
 
   const answerEscalation = (
     gate: string,
@@ -204,6 +262,18 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       if (chatOwnerKey(current?.id, current?.restoreBranchId) === ownerKey) throw error
     }) }
   }
+
+  const nativeClick = useRef<{ key: string; id: string } | null>(null)
+  const nativeDecisionBody = useCallback((
+    gate: string, action: string, values: Record<string, unknown>, confirmed: boolean,
+  ) => {
+    const session = options.currentSession
+    const body = { ...values, ...gatePresentationIdentity(session, gate),
+      ...(confirmed ? { hard_wait_confirmed: true } : {}) }
+    const key = JSON.stringify([session?.id, session?.restoreBranchId, gate, action, body])
+    if (nativeClick.current?.key !== key) nativeClick.current = { key, id: generateId() }
+    return JSON.stringify({ ...body, client_request_id: nativeClick.current.id })
+  }, [options.currentSession])
 
   const handleConfirmAnnotations = useCallback(async (
     annotations: Array<{ cluster_id: string; user_override?: string; user_confirmed: boolean }>,
@@ -226,17 +296,16 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         options.setShowAnnotationDialog(false)
         return apiFetch(`/session/${token.sessionId}/confirm-annotations`, {
           method: 'POST',
-          body: JSON.stringify({
-            annotations,
-            ...gatePresentationIdentity(options.currentSession, 'annotation'),
-          }),
+          body: nativeDecisionBody('annotation', 'confirm-annotations', {
+            annotations
+          }, hardWaitConfirmed),
         })
       },
       (ownerKey) => {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowAnnotationDialog(true))
-  }, [options.currentSession, options.setShowAnnotationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+  }, [options.currentSession, options.setShowAnnotationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer, nativeDecisionBody])
 
   const ensureRenderedPresentation = (
     identity: GatePresentationIdentity | null | undefined,
@@ -298,13 +367,13 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
   const handlePlanSkip = (origin: PlanPresentationOrigin = 'user', identity?: GatePresentationIdentity | null) =>
     submitPlanAnswer('skip', '', false, origin, identity)
 
-  const withdrawPlanAnswer = async () => {
+  const withdrawGateAnswer = async () => {
     const session = options.currentSession
     const protocol = session?.gateProtocol
     if (!session || !protocol || protocol.answerState !== 'answer_received' || !protocol.instanceId) return
     type WithdrawData = { gate_protocol?: Parameters<typeof transformGateProtocol>[0]; state_version?: number }
     let data: WithdrawData | undefined
-    await submitGateAction('withdraw_plan_answer', async token => {
+    await submitGateAction('withdraw_gate_answer', async token => {
       const result = await apiFetch<{ data: WithdrawData }>(
         `/session/${token.sessionId}/human-input/withdraw`, {
           method: 'POST', body: JSON.stringify({
@@ -317,8 +386,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     }, () => {
       const store = useAppStore.getState()
       const next = transformGateProtocol(data?.gate_protocol)
-      if (next && Number(data?.state_version) >= store.stateVersion) store.updateSession({ gateProtocol: next })
-      options.setShowPlanReviewDialog(true)
+      const version = Number(data?.state_version)
+      if (!next || !Number.isFinite(version) || version < store.stateVersion) return
+      store.setStateVersion(version)
+      store.updateSession({ gateProtocol: next })
+      if (protocol.gate === 'round_acceptance') options.setShowFeedbackDialog?.(true)
+      else options.setShowPlanReviewDialog(true)
     }).catch(() => undefined) // The submission owner surfaces the error and refreshes stale revisions.
   }
 
@@ -347,17 +420,16 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         options.setShowExplorationDialog(false)
         return apiFetch(`/session/${token.sessionId}/choose-direction`, {
           method: 'POST',
-          body: JSON.stringify({
-            directions: buildDirectionsPayload(directions),
-            ...gatePresentationIdentity(options.currentSession, 'direction'),
-          }),
+          body: nativeDecisionBody('direction', 'choose-direction', {
+            directions: buildDirectionsPayload(directions)
+          }, hardWaitConfirmed),
         })
       },
       (ownerKey) => {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowExplorationDialog(true))
-  }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+  }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer, nativeDecisionBody])
 
   const handleLetPiDecide = useCallback(async (hardWaitConfirmed = false) => {
     if (!options.currentSession) return
@@ -376,18 +448,17 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         options.setShowExplorationDialog(false)
         return apiFetch(`/session/${token.sessionId}/choose-direction`, {
           method: 'POST',
-          body: JSON.stringify({
+          body: nativeDecisionBody('direction', 'choose-direction', {
             direction: '',
-            let_pi_decide: true,
-            ...gatePresentationIdentity(options.currentSession, 'direction'),
-          }),
+            let_pi_decide: true
+          }, hardWaitConfirmed),
         })
       },
       (ownerKey) => {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowExplorationDialog(true))
-  }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+  }, [options.currentSession, options.setShowExplorationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer, nativeDecisionBody])
 
   const submitIntegrationDirections = async (selected: any[], hardWaitConfirmed = false) => {
     if (!options.currentSession) return
@@ -415,14 +486,13 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         options.setShowIntegrationGateDialog(false)
         return apiFetch(`/session/${token.sessionId}/choose-direction`, {
           method: 'POST',
-          body: JSON.stringify({
+          body: nativeDecisionBody('integration', 'choose-direction', {
             directions: buildDirectionsPayload(selected.map(item => ({
               direction: item.direction,
               notes: item.notes ?? '',
               isCustom: !!item.isCustom,
-            }))),
-            ...gatePresentationIdentity(options.currentSession, 'integration'),
-          }),
+            })))
+          }, hardWaitConfirmed),
         })
       },
       (ownerKey) => {
@@ -449,9 +519,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         options.setShowIntegrationGateDialog(false)
         return apiFetch(`/session/${token.sessionId}/finalize-from-integration`, {
           method: 'POST',
-          body: JSON.stringify(
-            gatePresentationIdentity(options.currentSession, 'integration'),
-          ),
+          body: nativeDecisionBody('integration', 'finalize', {}, hardWaitConfirmed),
         })
       },
       (ownerKey) => {
@@ -478,10 +546,9 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         options.setShowIntegrationGateDialog(false)
         return apiFetch(`/session/${token.sessionId}/choose-direction`, {
           method: 'POST',
-          body: JSON.stringify({
-            let_pi_decide: true,
-            ...gatePresentationIdentity(options.currentSession, 'integration'),
-          }),
+          body: nativeDecisionBody('integration', 'choose-direction', {
+            let_pi_decide: true
+          }, hardWaitConfirmed),
         })
       },
       (ownerKey) => {
@@ -600,7 +667,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
   ])
 
   return {
-    withdrawPlanAnswer,
+    withdrawGateAnswer,
     submitEscalationAnswer,
     gateContinuationPending,
     handleConfirmAnnotations,

@@ -22,6 +22,8 @@ export interface UploadedFileWithAgent {
 }
 
 export interface RoundFeedbackDialogProps {
+  savedDraft?: { message: string; files: UploadedFileWithAgent[] }
+  onDraftChange?: (draft: { message: string; files: UploadedFileWithAgent[] }) => void
   roundNumber: number
   maxRounds: number
   roundSummary: RoundSummary
@@ -60,7 +62,7 @@ export interface RoundFeedbackDialogProps {
 }
 
 export function useRoundFeedbackController({
-  roundNumber,
+  savedDraft, onDraftChange, roundNumber,
   maxRounds,
   roundSummary,
   reportUrl,
@@ -90,8 +92,11 @@ export function useRoundFeedbackController({
     setHardWaitConfirmed(false)
   }, [escalation?.id, escalation?.questionRevision, presentationIdentityKey])
   const isManualMode = countdownSeconds === -1
-  const [userInput, setUserInput] = useState('')
-  const [files, setFiles] = useState<UploadedFileWithAgent[]>([])
+  const [userInput, setUserInput] = useState(savedDraft?.message ?? '')
+  const [files, setFiles] = useState<UploadedFileWithAgent[]>(savedDraft?.files ?? [])
+  useEffect(() => {
+    onDraftChange?.({ message: userInput, files })
+  }, [userInput, files, onDraftChange])
   const [sending, setSending] = useState(false)
   const [downloadingReport, setDownloadingReport] = useState(false)
   const [reportDownloadError, setReportDownloadError] = useState('')

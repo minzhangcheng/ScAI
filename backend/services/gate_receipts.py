@@ -29,6 +29,13 @@ PENDING_ANSWER_KEY = "pending_answer"
 #: next round cannot forget an applied answer that a late retry will replay.
 RECEIPTS_CONTEXT_KEY = "_answer_receipts"
 LEGACY_RECEIPTS_KEY = "answer_receipts"
+#: Receipts for the three native routes that apply their decision immediately
+#: (``/confirm-annotations``, ``/choose-direction``,
+#: ``/finalize-from-integration``).  They are kept apart from the answer
+#: receipts above on purpose: an applied answer receipt is evidence the *gate*
+#: consumed the answer, while these only prove the HTTP click was applied, so
+#: merging them would let ``_decision_applied`` mistake one for the other.
+ROUTE_RECEIPTS_KEY = "_route_receipts"
 
 ANSWER_RECEIVED = "answer_received"
 ANSWER_APPLIED = "answer_applied"
@@ -213,6 +220,11 @@ _COMPACT_RECEIPT_KEYS = (
     "presentation_revision", "plan_id", "actor", "client_request_id",
     "digest", "decision_id", "received_at", "applied_at", "withdrawn_at",
     "withdrawn_by", "withdraw_reason", "result", "clear_queue", "action",
+    # A free-text answer's one-click identity is the digest of the text the
+    # user typed (the action it was interpreted into is not part of the retry),
+    # so it has to survive compaction for the retry to replay instead of
+    # re-interpreting.
+    "free_text_digest",
 )
 
 
@@ -319,6 +331,54 @@ def answer_scope_matches(
         return False
     return _same_presentation(
         answer,
+        gate=gate,
+        instance_id=context.get("instance_id"),
+        presentation_revision=context.get("presentation_revision"),
+    )
+
+
+def receipt_scope_matches(
+    state: Any,
+    gate: str,
+    receipt: Any,
+    *,
+    require_session: bool = True,
+) -> bool:
+    """Whether a stored receipt is owned by this session and branch.
+
+    Replay lookup deliberately ignores the *current* presentation so a retried
+    click identified by ``client_request_id`` survives a successor
+    presentation.  This helper is the second half of that contract: the
+    session/branch half is always checked, while a caller deciding whether a
+    legacy no-id retry is still on the same display uses
+    :func:`receipt_matches_current_presentation`.
+    """
+    if not isinstance(receipt, Mapping):
+        return False
+    return _same_scope(
+        receipt, state, gate, require_session=require_session,
+    )
+
+
+def receipt_matches_current_presentation(
+    state: Any,
+    gate: str,
+    receipt: Any,
+) -> bool:
+    """Whether a receipt names the gate presentation currently on screen.
+
+    Required for a retry without ``client_request_id``: legacy clients may
+    replay the same answer only while its exact presentation is still current.
+    A successor presentation is a different display, so the legacy retry must
+    be rejected rather than applying/confirming the old question again.
+    """
+    if not isinstance(receipt, Mapping):
+        return False
+    context = gate_context(state, gate)
+    if not context:
+        return False
+    return _same_presentation(
+        receipt,
         gate=gate,
         instance_id=context.get("instance_id"),
         presentation_revision=context.get("presentation_revision"),
@@ -638,3 +698,149 @@ def answer_projection(state: Any, gate: str) -> Dict[str, Any]:
         "pending_answer": None,
         "client_request_id": None,
     }
+
+
+# --------------------------------------------------------------------------
+# Route receipts: one exact click on an immediately-applied native route
+# --------------------------------------------------------------------------
+
+#: How many settled route receipts to retain per gate.  Only a lost HTTP
+#: response is replayed, so a handful is ample and bounds the session file.
+ROUTE_RECEIPT_LIMIT = 8
+
+ROUTE_APPLIED = "applied"
+
+
+def route_receipt_digest(payload: Optional[Mapping[str, Any]] = None) -> str:
+    """Canonical digest of one route click: the display and the exact payload.
+
+    The gate is deliberately absent: the receipt's own scope carries it, and
+    the direction/integration displays share one route whose persisted phase
+    can legitimately name either gate when a click is retried.
+    """
+    return answer_digest(extra=dict(payload or {}))
+
+
+def _route_store(state: Any, gate: str, *, create: bool) -> List[Dict[str, Any]]:
+    contexts = _contexts(state)
+    store = contexts.get(ROUTE_RECEIPTS_KEY)
+    if not isinstance(store, dict):
+        if not create:
+            return []
+        store = {}
+        contexts[ROUTE_RECEIPTS_KEY] = store
+    receipts = store.get(str(gate))
+    if not isinstance(receipts, list):
+        if not create:
+            return []
+        receipts = []
+        store[str(gate)] = receipts
+    return receipts
+
+
+def route_receipts(state: Any, gate: str) -> List[Dict[str, Any]]:
+    """All route receipts retained for this gate, oldest first."""
+    return [
+        dict(item) for item in _route_store(state, gate, create=False)
+        if isinstance(item, Mapping)
+    ]
+
+
+def record_route_receipt(
+    state: Any,
+    gate: str,
+    *,
+    digest: str,
+    client_request_id: Optional[str] = None,
+    instance_id: Any = None,
+    presentation_revision: Any = None,
+    decision_id: Optional[str] = None,
+    actor: str = "user",
+    message: str = "",
+    result: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Append the receipt for a click that was applied in the caller's save.
+
+    The stored ``result`` is the exact response body the click produced, so a
+    retry after a lost response returns the original result verbatim instead of
+    applying the decision a second time.
+    """
+    revision: Optional[int]
+    try:
+        revision = (
+            None if presentation_revision is None
+            else int(presentation_revision)
+        )
+    except (TypeError, ValueError):
+        revision = None
+    stored_result = {
+        "gate": str(gate),
+        "gate_instance_id": (
+            str(instance_id) if instance_id is not None else None
+        ),
+        "presentation_revision": revision,
+        "client_request_id": (
+            str(client_request_id) if client_request_id else None
+        ),
+        "decision_id": str(decision_id) if decision_id else None,
+        "answer_state": ROUTE_APPLIED,
+        **dict(result or {}),
+    }
+    receipt = {
+        "state": ROUTE_APPLIED,
+        "session_id": session_id(state),
+        "lineage_id": lineage_id(state),
+        "gate": str(gate),
+        "instance_id": stored_result["gate_instance_id"],
+        "presentation_revision": revision,
+        "actor": str(actor or "user"),
+        "client_request_id": stored_result["client_request_id"],
+        "digest": str(digest),
+        "decision_id": stored_result["decision_id"],
+        "applied_at": _utcnow(),
+        "message": str(message or ""),
+        "result": stored_result,
+    }
+    receipts = _route_store(state, gate, create=True)
+    receipts.append(receipt)
+    if len(receipts) > ROUTE_RECEIPT_LIMIT:
+        del receipts[:-ROUTE_RECEIPT_LIMIT]
+    return stored_result
+
+
+def lookup_route_receipt(
+    state: Any,
+    gate: str,
+    *,
+    client_request_id: Optional[str],
+    digest: str,
+    instance_id: Any = None,
+    presentation_revision: Any = None,
+) -> ReceiptLookup:
+    """Replay the one click this request id already applied, if any.
+
+    The lookup runs *before* any status, phase or presentation check: the
+    response may have been lost after the decision reached disk and the session
+    has since moved on.  A request id that names different content, or a
+    different display, is a conflict rather than a replay.
+    """
+    target = str(client_request_id or "")
+    if not target:
+        return ReceiptLookup(NONE)
+    for receipt in reversed(route_receipts(state, gate)):
+        if str(receipt.get("client_request_id") or "") != target:
+            continue
+        if not _same_scope(receipt, state, gate, require_session=True):
+            continue
+        if str(receipt.get("digest") or "") != str(digest):
+            return ReceiptLookup(CONFLICT, "client_request_id_conflict", receipt)
+        if not _request_identity_matches(
+            receipt,
+            instance_id=instance_id,
+            presentation_revision=presentation_revision,
+        ):
+            return ReceiptLookup(CONFLICT, "client_request_id_conflict", receipt)
+        if str(receipt.get("state") or "") != ROUTE_APPLIED:
+            continue
+        return ReceiptLookup(REPLAY, ROUTE_APPLIED, receipt)
+    return ReceiptLookup(NONE)

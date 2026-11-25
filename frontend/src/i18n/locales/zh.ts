@@ -471,6 +471,7 @@ export const zh = {
     gateTimingOfflineExpired: '倒计时在会话离线期间已到期，系统不会自动决定，请直接做出选择。',
     gateTimingUnverifiable: '无法核验倒计时，系统不会自动决定，请直接做出选择。',
     gateAnswerResumeFailed: '答复已接收，但尚未开始处理。',
+    gateSupplementResume: '正在处理补充分析。',
     gateAnswerResumeManual: '继续处理',
     gatePresentationStaleRefresh: '该决定已过期，已为你重新准备最新展示，请确认后再提交。',
     gateHardWaitTitle: '此决定需要你明确确认',

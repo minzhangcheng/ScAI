@@ -639,8 +639,7 @@ async def publish_native_presentation(
     # revision here would let the user answer next to work that is running and
     # would strand the request; the gate keeps the retired identity and waits.
     from backend.services.supplementary_authority import (
-        presentation_retired, request_is_terminal, retirement_of,
-        successor_published, supplementary_request,
+        presentation_retired, retirement_of, successor_published,
     )
 
     if presentation_retired(context_now):
@@ -652,7 +651,6 @@ async def publish_native_presentation(
         if (
             retired_id
             and not successor_for_retired
-            and not request_is_terminal(supplementary_request(state, retired_id))
             and not successor_published(context_now, retired_id)
         ):
             return gate_presentation_identity(
@@ -936,6 +934,23 @@ async def wait_until_resumed(workflow, state: AnalysisState) -> None:
             await asyncio.sleep(PAUSE_LANDING_YIELD_SECONDS)
 
 
+def native_click_committed_event(workflow, state, gate: str) -> Optional[asyncio.Event]:
+    """Notify the matching live native waiter after the click reaches disk."""
+    if gate not in {"annotation", "direction", "integration"}:
+        return None
+    context = gate_context(state, gate)
+    identity = (context.get("instance_id"), context.get("presentation_revision"))
+    if not all(value is not None for value in identity):
+        return None
+    events = getattr(workflow, "_committed_native_clicks", None)
+    if not isinstance(events, dict):
+        events = workflow._committed_native_clicks = {}
+    entry = events.get(gate)
+    if entry is None or entry[0] != identity:
+        entry = events[gate] = (identity, asyncio.Event())
+    return entry[1]
+
+
 async def wait_for_gate_presentation_or_pause(
     workflow,
     gate_event: asyncio.Event,
@@ -949,20 +964,23 @@ async def wait_for_gate_presentation_or_pause(
     clock and this wait blocks until Resume re-arms the same remainder.
     """
     transition = getattr(workflow, "_pause_transition_event", None)
+    click = native_click_committed_event(workflow, state, gate)
     while True:
         # Pause owns every ordinary gate signal: even an already-set answer or
         # timer event must wait for a durable Resume (or the explicit Pause
         # rollback).  Stop/cancel/withdraw are lifecycle paths, not this event.
         if pause_in_progress(workflow, state):
             await wait_until_resumed(workflow, state)
-            if gate_event.is_set():
+            if gate_event.is_set() or (click is not None and click.is_set()):
                 return "signaled"
             continue
-        if gate_event.is_set():
+        if gate_event.is_set() or (click is not None and click.is_set()):
             return "signaled"
         remaining = gate_presentation_remaining(state, gate)
         timeout = None if remaining is None else max(0.0, float(remaining))
         waiters = [asyncio.create_task(gate_event.wait())]
+        if click is not None:
+            waiters.append(asyncio.create_task(click.wait()))
         pause_task = (
             asyncio.create_task(transition.wait())
             if transition is not None and not transition.is_set()
@@ -984,10 +1002,10 @@ async def wait_for_gate_presentation_or_pause(
             # The Pause landed while this wait was scheduled.  Its release,
             # not the signal, decides when the answer may be consumed.
             await wait_until_resumed(workflow, state)
-            if gate_event.is_set():
+            if gate_event.is_set() or (click is not None and click.is_set()):
                 return "signaled"
             continue
-        if gate_event.is_set():
+        if gate_event.is_set() or (click is not None and click.is_set()):
             return "signaled"
         if not done:
             return "timeout"

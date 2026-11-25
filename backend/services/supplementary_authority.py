@@ -13,8 +13,8 @@ the display that asked the question has exactly one result, and that result is
   reach the same verdict, because all three call
   :func:`supplementary_execution_authority`.
 
-Everything here is pure state mutation: no I/O, no locks, no save.  Callers put
-these writes inside the single forced save that owns the transition.
+The authority checks read the session. Admission and successor publication
+use the receipt lock and persist their changes before exposing a new display.
 """
 from __future__ import annotations
 
@@ -658,7 +658,7 @@ async def finish_supplement_presentation(
 ) -> bool:
     """The shared finish tail (§7.2.3): report once, successor once.
 
-    Runs after the request is terminal, in the caller's lock.  A gate whose
+    Takes the receipt lock after the request reaches its terminal state.  A gate whose
     successor is already published finishes nothing (exactly-once).  The
     direction gate regenerates the report for this request at most once; the
     marker and the successor publication then share the publish's own save.

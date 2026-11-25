@@ -96,6 +96,33 @@ def analysis_completion_message(report: Optional[Dict[str, Any]]) -> str:
 class FinalReportMixin:
     """Final report and detailed report generation nodes."""
 
+    async def _commit_report_publication(
+        self, analysis_state: AnalysisState,
+        change_type: str = "analysis_complete",
+    ) -> bool:
+        """Publish the generation record in the terminal report save (§6.8).
+
+        The record's ``completed`` status and the consumed ``cold_report``
+        intent are written *with* the completed report, and the save is forced
+        exactly then, so the authority can neither outlive its report nor be
+        consumed before one exists.  Returns whether anything was published.
+        """
+        from ...services.restart_intent import publish_report_generation
+
+        from ...services.state_transaction import StateTransaction
+
+        transaction = StateTransaction(analysis_state)
+        try:
+            self._set_status(analysis_state, TaskStatus.COMPLETED)
+            published = publish_report_generation(analysis_state)
+            await self._send_state_sync(
+                analysis_state, change_type, raise_on_save_error=published,
+            )
+        except BaseException as exc:
+            transaction.rollback(exc)
+            raise
+        return published
+
     async def _generate_final_report(self, state: WorkflowState) -> WorkflowState:
         """Generate final analysis report including integrated report with figures"""
         analysis_state = state["analysis_state"]
@@ -123,9 +150,8 @@ class FinalReportMixin:
             # increments before the early-stop check), so use the log/history as
             # the real "did anything run" predicate.
             logger.info(f"[{self.session_id}] No analysis work recorded, short-circuiting report generation")
-            self._set_status(analysis_state, TaskStatus.COMPLETED)
+            await self._commit_report_publication(analysis_state)
             await self._send_message("completed", {"reason": "stopped_before_execution"}, AgentType.PI)
-            await self._send_state_sync(analysis_state, "analysis_complete")
             return {**state, "analysis_state": analysis_state}
 
         # Mark status so interrupted report generation can be detected on resume
@@ -322,9 +348,8 @@ class FinalReportMixin:
 
         if not analysis_state.analysis_log and not analysis_state.code_history:
             logger.info(f"[{self.session_id}] No analysis work recorded, skipping detailed report")
-            self._set_status(analysis_state, TaskStatus.COMPLETED)
+            await self._commit_report_publication(analysis_state)
             await self._send_message("completed", {"reason": "stopped_before_execution"}, AgentType.PI)
-            await self._send_state_sync(analysis_state, "analysis_complete")
             return {**state, "analysis_state": analysis_state}
 
         logger.info(f"[{self.session_id}] Generating detailed report")
@@ -504,12 +529,10 @@ class FinalReportMixin:
         if (analysis_state.sandbox_state or {}).get("failed_node") == "generate_detailed_report":
             analysis_state.sandbox_state.pop("failed_node")
         analysis_state.detailed_report_fallback_pending = False
-        self._set_status(analysis_state, TaskStatus.COMPLETED)
+        await self._commit_report_publication(analysis_state)
         await self._send_message(
             "completed", analysis_completion_message(report), AgentType.PI
         )
-
-        await self._send_state_sync(analysis_state, "analysis_complete")
 
         logger.info(f"[{self.session_id}] Analysis workflow completed")
 

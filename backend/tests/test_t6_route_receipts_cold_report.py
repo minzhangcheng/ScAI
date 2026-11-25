@@ -38,8 +38,7 @@ from backend.models.schemas import (
 from backend.routes import interaction
 from backend.services import session_store, workflow_runner
 from backend.services.gate_decisions import (
-    begin_gate_context, bind_gate_mandate, gate_context,
-    publish_gate_presentation,
+    begin_gate_context, bind_gate_mandate, publish_gate_presentation,
 )
 from backend.services.restart_intent import (
     REPORT_STATUS_COMPLETED,
@@ -52,25 +51,26 @@ from backend.services.restart_intent import (
     report_generation_record,
     restart_intent_of,
 )
-from backend.state import _run_tasks, report_workflows, sessions, workflows
+from backend.state import (
+    _run_tasks, detailed_report_tasks, report_workflows, sessions, workflows,
+)
 from backend.tests.test_round3_batch_serialization import session_disk  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
 def _clear_owner_registries():
+    registries = (_run_tasks, detailed_report_tasks, report_workflows)
     sessions.clear()
     workflows.clear()
-    report_workflows.clear()
-    _run_tasks.clear()
+    for registry in registries:
+        registry.clear()
     workflow_runner._report_tasks.clear()
-    workflow_runner._report_task_generations.clear()
     yield
     sessions.clear()
     workflows.clear()
-    report_workflows.clear()
-    _run_tasks.clear()
+    for registry in registries:
+        registry.clear()
     workflow_runner._report_tasks.clear()
-    workflow_runner._report_task_generations.clear()
 
 
 def _reload(path) -> AnalysisState:
@@ -159,7 +159,7 @@ def _request(state):
     return SimpleNamespace(state=SimpleNamespace(user_id=state.user_id))
 
 
-async def _refused(monkeypatch, session_disk, build, call, _body):
+async def _refused(monkeypatch, session_disk, build, call):
     path, _writes = session_disk
     state, identity = build()
     sessions[state.id] = state
@@ -195,7 +195,7 @@ async def test_t6_03_refused_annotation_confirmation_changes_nothing(
 
     state = await _refused(
         monkeypatch, session_disk,
-        lambda: _annotation_state("t6-03-annotation"), call, None,
+        lambda: _annotation_state("t6-03-annotation"), call,
     )
     assert state.gate_decision_records == []
     assert not state.annotation_state.confirmed
@@ -215,7 +215,7 @@ async def test_t6_03_refused_direction_selection_changes_nothing(
 
     state = await _refused(
         monkeypatch, session_disk,
-        lambda: _direction_state("t6-03-direction"), call, None,
+        lambda: _direction_state("t6-03-direction"), call,
     )
     assert state.gate_decision_records == []
     assert state.user_chosen_direction is None
@@ -234,12 +234,51 @@ async def test_t6_03_refused_cold_finalize_changes_nothing(monkeypatch, session_
 
     state = await _refused(
         monkeypatch, session_disk,
-        lambda: _integration_state("t6-03-finalize"), call, None,
+        lambda: _integration_state("t6-03-finalize"), call,
     )
     assert state.gate_decision_records == []
     assert state.final_report_requested is False
     assert state.status == TaskStatus.WAITING_INPUT
     assert restart_intent_of(state) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["annotation", "direction"])
+async def test_native_wait_survives_lost_signal_and_socket_notification(
+    gate, monkeypatch, session_disk,
+):
+    from backend.workflow.gate_protocol import wait_for_gate_presentation_or_pause
+
+    path, _ = session_disk
+    state, identity = (
+        _annotation_state("live-annotation") if gate == "annotation"
+        else _direction_state("live-direction")
+    )
+    sessions[state.id] = state
+    assert await session_store.async_save_session(state.id, state, force=True)
+    signal = asyncio.Event()
+    live = SimpleNamespace(signal_annotation_confirmed=lambda: None, signal_continue=lambda: None)
+    _bind_routes(monkeypatch, state.id, live=live)
+    monkeypatch.setattr(interaction, "send_gate_action_received", AsyncMock(side_effect=ConnectionError))
+    waiter = asyncio.create_task(wait_for_gate_presentation_or_pause(live, signal, state, gate))
+    try:
+        await asyncio.sleep(0)
+        click = dict(origin="user", client_request_id="live-click", **identity)
+        with pytest.raises(ConnectionError):
+            if gate == "annotation":
+                await interaction.confirm_annotations(state.id, _request(state), AnnotationConfirmation(
+                    annotations=[{"cluster_id": "0", "user_override": None}], **click,
+                ))
+            else:
+                await interaction.choose_direction(state.id, _request(state), DirectionChoice(
+                    directions=[{"direction": "A", "notes": ""}], **click,
+                ))
+        assert await asyncio.wait_for(waiter, 1) == "signaled"
+        assert not signal.is_set()
+        assert len(_reload(path).gate_decision_records) == 1
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -510,3 +549,60 @@ async def test_t6_03e_running_report_record_is_adopted_after_a_crash(
     assert adopted["attempts"] >= 2, "the restarted run adopted, not replaced, it"
     assert restart_intent_of(final).consumed_at is not None
     assert final.status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_pointer_published_before_terminal_session_save(monkeypatch, session_disk):
+    from backend.services.report import paths
+    from backend.services.report.output_generation import (
+        ReportGenerationTransaction, cold_report_publication, resolve_current_report_dir,
+    )
+    from backend.tests.test_report_generation_transaction import _fill_generation
+    from backend.workflow.core import SingleCellAnalysisWorkflow
+
+    path, _ = session_disk
+    state, _ = _integration_state("t6-artifact")
+    state.final_report_requested = True
+    await arm_restart_intent(state, "cold_report", decision_id="decision-a")
+    begin_report_generation(state)
+    await session_store.async_save_session(state.id, state, force=True)
+    output = path.parent / "report"
+    transaction = ReportGenerationTransaction(output)
+    report = _fill_generation(transaction, "final")
+    report["cold_report_publication"] = cold_report_publication(state)
+    published = transaction.commit_report(report)
+
+    reloaded = _reload(path)
+    monkeypatch.setattr(paths, "resolve_report_output_dir", lambda *_: output)
+
+    async def sync(current, change, *, raise_on_save_error):
+        assert raise_on_save_error
+        assert await session_store.async_save_session(current.id, current, force=True)
+    owner = SimpleNamespace(session_id=state.id, _send_state_sync=sync, initialize=AsyncMock())
+    await SingleCellAnalysisWorkflow.generate_report(owner, reloaded, state.id)
+    owner.initialize.assert_not_awaited()
+    assert resolve_current_report_dir(output) == published
+    assert _reload(path).report_generation["status"] == REPORT_STATUS_COMPLETED
+    assert _reload(path).restart_intent.consumed_at
+    assert not _reload(path).final_report_requested
+
+
+@pytest.mark.asyncio
+async def test_refused_terminal_report_save_preserves_recovery_authority(session_disk):
+    from backend.workflow.reporting_parts.final_report import FinalReportMixin
+
+    path, _ = session_disk
+    state, _ = _integration_state("t6-terminal-write")
+    await arm_restart_intent(state, "cold_report", decision_id="terminal-write")
+    begin_report_generation(state)
+    assert await session_store.async_save_session(state.id, state, force=True)
+    owner = SimpleNamespace(
+        _set_status=lambda target, status: setattr(target, "status", status),
+        _send_state_sync=AsyncMock(side_effect=OSError("refused")),
+    )
+    with pytest.raises(OSError, match="refused"):
+        await FinalReportMixin._commit_report_publication(owner, state)
+    for candidate in (state, _reload(path)):
+        assert candidate.status == TaskStatus.GENERATING_REPORT
+        assert candidate.report_generation["status"] == REPORT_STATUS_RUNNING
+        assert active_restart_intent(candidate).kind == "cold_report"

@@ -63,7 +63,7 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
   const {
     agents, answerReceived, answerResumeFailed,
     answerResumePending, currentSession, expandedRound, getAgentStatus, language,
-    retryAnswerResume, withdrawPlanAnswer, roundSummaries, setExpandedRound, t, unresolvedErrors,
+    retryAnswerResume, withdrawGateAnswer, roundSummaries, setExpandedRound, t, unresolvedErrors,
   } = controller
   const [historyRound, setHistoryRound] = useState<number | null>(null)
   const [historyRoundInput, setHistoryRoundInput] = useState(1)
@@ -247,21 +247,21 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
             {t('readOnlyLegacySession')}
           </div>
         )}
-        {answerReceived && (
+        {(answerReceived || currentSession.gateProtocol?.supplementaryRequestId && currentSession.gateProtocol.resumeRequired) && (
           <div
             role="status"
             className="flex flex-wrap items-center gap-3 rounded-lg border border-blue-300 bg-blue-50 px-4 py-3 text-sm text-blue-900 dark:border-blue-700 dark:bg-blue-950/40 dark:text-blue-200"
           >
-            <span>{t('gateAnswerReceived')}</span>
+            <span>{t(currentSession.gateProtocol?.supplementaryRequestId ? 'gateSupplementResume' : 'gateAnswerReceived')}</span>
             {answerResumeFailed && (
               <span className="text-amber-800 dark:text-amber-200">
                 {t('gateAnswerResumeFailed')}
               </span>
             )}
-            {currentSession.status === 'waiting_plan_review' && (
-              <button type="button" onClick={withdrawPlanAnswer}>{t('planReviewWithdrawAnswer')}</button>
+            {!currentSession.gateProtocol?.supplementaryRequestId && (currentSession.status === 'waiting_plan_review' || currentSession.gateProtocol?.gate === 'round_acceptance') && (
+              <button type="button" onClick={withdrawGateAnswer}>{t('planReviewWithdrawAnswer')}</button>
             )}
-            {(answerResumeFailed || currentSession.status === 'waiting_plan_review') && !answerResumePending && (
+            {(answerResumeFailed || currentSession.gateProtocol?.resumeRequired) && !answerResumePending && (
               <button
                 type="button"
                 onClick={retryAnswerResume}

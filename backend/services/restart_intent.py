@@ -634,6 +634,38 @@ def _run_budget_row(state: Any) -> Any:
         return None
 
 
+def _supplementary_successor_published(state: Any, intent: RestartIntent) -> bool:
+    """Whether a retired display actually published the request's successor.
+
+    A supplementary request that retired a presentation hands over only when
+    its one successor presentation is out (§7.2.3).  The request becoming
+    terminal is *not* that handoff: the terminal record is what the finish tail
+    still has to publish from, so a restart between the two must keep the
+    ``cold_gate_consumer`` intent that starts that finish.  A request that did
+    not retire a display (a nonlegacy co-PI admission, an older archive) has no
+    successor publication of its own and is unaffected.
+    """
+    from backend.services.gate_decisions import gate_context
+
+    request_id = str(intent.supplementary_request_id or "")
+    gate = str(intent.gate or "")
+    context = gate_context(state, gate) if gate else {}
+    if not isinstance(context, dict) or not context:
+        return True
+    try:
+        from backend.services.supplementary_authority import (
+            retirement_of, successor_published,
+        )
+    except Exception:  # noqa: BLE001 - absence of the module is not a refusal
+        return True
+    retirement = retirement_of(context)
+    if retirement is None or str(
+        retirement.get("request_id") or ""
+    ) != request_id:
+        return True
+    return bool(successor_published(context, request_id))
+
+
 def handoff_result(state: Any, intent: RestartIntent) -> Optional[str]:
     """The durable evidence that this intent already handed its work over.
 
@@ -667,7 +699,10 @@ def handoff_result(state: Any, intent: RestartIntent) -> Optional[str]:
             return f"receipt:{intent.receipt_client_request_id}"
         if intent.supplementary_request_id and _supplementary_finished(
             state, intent.supplementary_request_id,
-        ):
+        ) and _supplementary_successor_published(state, intent):
+            # Terminal *and* published: only then did this intent hand its
+            # request over (§7.2.3).  A retired request whose successor is not
+            # out yet still needs the consumer this intent authorizes.
             return f"supplementary:{intent.supplementary_request_id}"
         return None
     if intent.kind == "cold_answer_redrive":
@@ -1042,3 +1077,152 @@ def quarantined_dispatch_ids(state: Any) -> List[str]:
 def dispatch_is_quarantined(state: Any, dispatch_id: Any) -> bool:
     target = str(dispatch_id or "")
     return bool(target and target in quarantined_dispatch_ids(state))
+
+
+# --------------------------------------------------------------------------
+# §6.8: the durable report generation record
+# --------------------------------------------------------------------------
+#
+# The report task registry (``_report_tasks``) lives in the process and dies with
+# it, so the record below is the authority: which report generation is running,
+# which one finished, and which intent it belonged to.  Pure state mutation; the
+# caller owns the forced save.
+
+REPORT_STATUS_RUNNING = "running"
+REPORT_STATUS_COMPLETED = "completed"
+
+#: ``report_generation_start_decision`` results (§6.8.3).
+REPORT_START_COMPLETED = "completed"
+REPORT_START_ADOPT = "adopt"
+REPORT_START_FRESH = "fresh"
+
+
+def report_generation_record(state: Any) -> Optional[Dict[str, Any]]:
+    """The durable report generation record, if this session has one."""
+    record = getattr(state, "report_generation", None)
+    return record if isinstance(record, dict) else None
+
+
+def report_generation_id(state: Any) -> str:
+    """The generation a report start must use, without minting a new one.
+
+    A ``cold_report`` intent names exactly one generation (§6.8.1); otherwise
+    the id stamped on the session (or none, letting the caller mint one).
+    """
+    intent = active_restart_intent(state)
+    if (
+        intent is not None
+        and intent.kind == "cold_report"
+        and str(intent.decision_id or "").strip()
+    ):
+        return str(intent.decision_id).strip()
+    return str(getattr(state, "report_generation_id", None) or "").strip()
+
+
+def report_generation_start_decision(state: Any) -> str:
+    """What a report start entry must do for the generation it would publish.
+
+    * the recorded generation already completed → start nothing, the published
+      report is the result;
+    * the recorded generation is still ``running`` → adopt it (no new record);
+    * anything else → this is a fresh start.
+    """
+    record = report_generation_record(state)
+    target = report_generation_id(state)
+    if record is None or not target or str(record.get("id") or "") != target:
+        return REPORT_START_FRESH
+    status = str(record.get("status") or "")
+    if status == REPORT_STATUS_COMPLETED:
+        return REPORT_START_COMPLETED
+    if status == REPORT_STATUS_RUNNING:
+        return REPORT_START_ADOPT
+    return REPORT_START_FRESH
+
+
+def begin_report_generation(
+    state: Any, *, source: str = "", lifecycle_generation: Optional[int] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """Register the running generation in the caller's forced save (§6.8.2).
+
+    Returns ``(record, changed)``.  ``changed`` is True only when the durable
+    record must be written: a restarted run that adopts the same generation is
+    not a new record and does not rewrite ``started_at``; it only counts the
+    attempt.  The intent is deliberately **not** consumed here.
+    """
+    generation = report_generation_id(state)
+    if not generation:
+        generation = str(
+            getattr(state, "report_generation_id", None) or uuid.uuid4()
+        )
+    try:
+        state.report_generation_id = generation
+    except Exception:  # noqa: BLE001 - a read-only mock state stays read-only
+        pass
+    generation_number = (
+        int(lifecycle_generation)
+        if lifecycle_generation is not None
+        else int(getattr(state, "lifecycle_generation", 0) or 0)
+    )
+    existing = report_generation_record(state)
+    if existing is not None and str(existing.get("id") or "") == generation:
+        if str(existing.get("status") or "") == REPORT_STATUS_COMPLETED:
+            # A published generation is never re-opened by a start entry.
+            return dict(existing), False
+        existing["attempts"] = int(existing.get("attempts") or 1) + 1
+        existing["resumed_at"] = _utcnow().isoformat()
+        if source:
+            existing["last_source"] = str(source)
+        return dict(existing), False
+    record = {
+        "id": generation,
+        "status": REPORT_STATUS_RUNNING,
+        "started_at": _utcnow().isoformat(),
+        "lifecycle_generation": generation_number,
+        "attempts": 1,
+        "source": str(source or ""),
+    }
+    state.report_generation = record
+    return dict(record), True
+
+
+def publish_report_generation(
+    state: Any, *, generation_id: Optional[str] = None,
+) -> bool:
+    """Mark the published generation and consume its intent in one save.
+
+    Called by the report publication boundary *before* the terminal status is
+    written, so the ``cold_report`` authority never outlives the report it
+    authorized and a crashed publication can never be mistaken for a finished
+    one.  Returns True when anything changed and therefore must be persisted.
+    """
+    record = report_generation_record(state)
+    generation = str(
+        generation_id
+        or (record or {}).get("id")
+        or getattr(state, "report_generation_id", None)
+        or ""
+    )
+    changed = False
+    if record is not None and generation and str(record.get("id") or "") == generation:
+        if str(record.get("status") or "") != REPORT_STATUS_COMPLETED:
+            record["status"] = REPORT_STATUS_COMPLETED
+            record["completed_at"] = _utcnow().isoformat()
+            changed = True
+    intent = restart_intent_of(state)
+    if (
+        generation
+        and intent is not None
+        and intent.kind == "cold_report"
+        and intent.consumed_at is None
+        and str(intent.decision_id or "") == generation
+    ):
+        changed = (
+            consume_restart_intent(
+                state,
+                kinds={"cold_report"},
+                consumed_by=f"report_publication:{generation}",
+                clear_paused=False,
+            )
+            is not None
+        ) or changed
+    return changed
