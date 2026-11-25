@@ -129,3 +129,39 @@ async def test_authority_revision_keeps_native_hard_wait():
     assert hard is True
     assert reason == "authority_reference"
     assert spec_trigger["code"] == "authority_reference"
+
+
+@pytest.mark.asyncio
+async def test_direct_approval_retires_the_revision_gate_context():
+    from backend.models.schemas import TaskStatus
+    from backend.routes.interaction import _current_plan_gate
+    from backend.services.gate_decisions import begin_gate_context, gate_context
+
+    state = _state("tiered")
+    plan = _revision()
+    owner = SimpleNamespace(_send_state_sync=AsyncMock(), session_id="s")
+    before = begin_gate_context(
+        state, "plan_revision", round_number=2, stage="stage2",
+        plan_id="plan-1",
+    )
+    before["forced_hard_trigger"] = {
+        "code": "authority_reference", "detail": "old gate",
+    }
+
+    approved = await _approve_text_revision_directly(
+        owner, {}, state, plan, previous_plan=state.current_plan,
+    )
+
+    assert approved is True
+    context = gate_context(state, "plan_revision")
+    assert context
+    assert context["terminal_recorded"] is True
+    assert context["presentation_resolved"] is True
+    assert "forced_hard_trigger" not in context
+
+    state.status = TaskStatus.WAITING_PLAN_REVIEW
+    begin_gate_context(
+        state, "plan_review", round_number=2, stage="stage2",
+        plan_id=str(getattr(state.current_plan, "id", "") or ""),
+    )
+    assert _current_plan_gate(state) == "plan_review"

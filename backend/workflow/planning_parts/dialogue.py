@@ -164,6 +164,19 @@ async def _approve_text_revision_directly(
                 if pending is not None else None
             ),
         )
+        # Retire the revision gate context once the revision is approved:
+        # leaving it open made the next initial-plan review look like another
+        # revision gate and required a fresh presentation that never came.
+        from ...services.gate_decisions import gate_context
+
+        revision_context = gate_context(analysis_state, "plan_revision")
+        if revision_context is not None:
+            revision_context["terminal_recorded"] = True
+            revision_context["presentation_resolved"] = True
+            revision_context.pop("forced_hard_trigger", None)
+            revision_context.pop("hard_wait", None)
+            revision_context.pop("hard_wait_reason", None)
+            revision_context.pop("requires_explicit_user", None)
         await self._send_state_sync(
             analysis_state, "plan_revision_approved", raise_on_save_error=True,
         )

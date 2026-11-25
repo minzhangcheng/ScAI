@@ -592,3 +592,25 @@ async def test_countdown_before_deadline_records_no_plan_decision(monkeypatch):
     assert caught.value.status_code == 409
     assert caught.value.detail == "countdown_before_deadline"
     assert state.gate_decision_records == []
+
+
+def test_retired_revision_context_does_not_capture_the_next_review():
+    from backend.models.schemas import AnalysisPlan
+    from backend.routes.interaction import _current_plan_gate
+
+    state = _state()
+    state.current_plan = AnalysisPlan(
+        id="plan-1", phase="innovation", stage="stage1", body="# Plan",
+    )
+    revision = begin_gate_context(
+        state, "plan_revision", round_number=0, stage="stage1",
+        plan_id="plan-1",
+    )
+    assert _current_plan_gate(state) == "plan_revision"
+
+    revision["presentation_resolved"] = True
+    assert _current_plan_gate(state) == "plan_review"
+
+    revision["presentation_resolved"] = False
+    revision["plan_id"] = "another-plan"
+    assert _current_plan_gate(state) == "plan_review"

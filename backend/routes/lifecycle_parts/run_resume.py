@@ -1,6 +1,7 @@
 """Lifecycle run resume action owners."""
 from __future__ import annotations
 
+import inspect
 import logging
 
 from backend.constants import CONTINUE_SIGNAL, PI_DECIDE_SIGNAL
@@ -959,6 +960,20 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
             workflow = bindings.workflows.get(session_id)
         if workflow:
             workflow.signal_resume()
+            # The gate clock was re-armed above; publish the new deadline so a
+            # connected client drops the frozen countdown instead of showing
+            # the pre-pause remaining time until the next reload.
+            publish_sync = getattr(workflow, "_send_state_sync", None)
+            if inspect.iscoroutinefunction(publish_sync):
+                try:
+                    await publish_sync(
+                        state, "gate_presentation_rearmed", persist=False,
+                    )
+                except Exception:
+                    logger.exception(
+                        "[%s] Failed to publish the re-armed gate clock",
+                        session_id,
+                    )
             # P0-5: do NOT auto-signal HITL gates on generic resume. The user
             # asked to unpause; they must still submit an explicit action via
             # /choose-direction, /confirm-annotation, or /plan-review to
@@ -1102,6 +1117,17 @@ async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
     except BaseException:
         transaction.rollback()
         await bindings._update_session_cache(session_id, state)
+        # Mirror the summarize owner: persist the rolled-back projection so a
+        # restart cannot resurrect the uncommitted cancellation.
+        try:
+            await bindings.async_save_session(
+                session_id, state, force=True,
+            )
+        except BaseException:
+            logger.warning(
+                "[%s] Could not persist the rolled-back stop request",
+                session_id, exc_info=True,
+            )
         raise
     task = _run_tasks.get(session_id)
     if task and not task.done():
@@ -1201,6 +1227,9 @@ async def _summarize_stop(session_id, state):
             "plan_revision"
             if gate_context(state, "plan_revision")
             and not gate_context(state, "plan_revision").get("terminal_recorded")
+            and not gate_context(state, "plan_revision").get(
+                "presentation_resolved",
+            )
             else "plan_review"
         )
         _record_stop_decision(
