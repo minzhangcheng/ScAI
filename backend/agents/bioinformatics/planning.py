@@ -561,7 +561,9 @@ alternative and its consequence in the plan body for PI review.
                     f"[... {len(unverified_maps) - 8} further unverified sample-to-group "
                     "maps omitted; their exact labels are not shown ...]"
                 )
-        parts.append(bounded("sample and group identity", "\n".join(identity_lines), 5_000))
+        # The verified/unverified omission notes live inside this block; a tight
+        # cap silently dropped them for wide maps while still showing labels.
+        parts.append(bounded("sample and group identity", "\n".join(identity_lines), 8_000))
 
         try:
             from ...services.plan_scope import resolve_foundation_inventory
@@ -627,7 +629,10 @@ alternative and its consequence in the plan body for PI review.
             # The card body is the useful part: method_decision_cards renders at
             # most two cards of ~2.6-3.3k characters, so it needs its own budget
             # instead of sharing one cap with the fixed policy text above.
-            parts.append(bounded("method decision guidance", guidance, 6_000))
+            # The card body is the useful part: method_decision_cards renders at
+            # most two cards of ~2.6-3.3k characters each, and the block adds a
+            # short preamble, so a 6.0k cap would always truncate a full pair.
+            parts.append(bounded("method decision guidance", guidance, 6_600))
 
         tasks_text = "\n".join(f"- {item}" for item in (pi_tasks or []))
         overview_text = bounded("PI overview", overview, 4_000)
@@ -641,12 +646,61 @@ alternative and its consequence in the plan body for PI review.
 
         context = "\n\n".join(parts)
         if len(context) > 32_000:
-            context = (
-                context[:20_000]
-                + f"\n[... plan input context truncated; {len(context) - 32_000} "
-                "characters omitted from the middle ...]\n"
-                + context[-12_000:]
-            )
+            # Cut whole blocks, not characters: a mid-block cut could delete the
+            # method/evidence boundary or the decision guidance entirely, which
+            # is exactly what the planner needs to stay honest.
+            core_indexes = [
+                index for index, part in enumerate(parts)
+                if part.startswith("## Method and evidence boundary")
+                or "Non-binding Method Decision Guidance" in part[:120]
+            ]
+            keep: List[int] = list(core_indexes)
+            head_size = sum(len(parts[index]) + 2 for index in keep)
+            for index in range(len(parts)):
+                if index in keep:
+                    continue
+                size = len(parts[index]) + 2
+                if head_size + size > 20_000:
+                    break
+                keep.append(index)
+                head_size += size
+            tail_indexes: List[int] = []
+            tail_size = 0
+            for index in range(len(parts) - 1, -1, -1):
+                if index in keep:
+                    continue
+                size = len(parts[index]) + 2
+                if tail_size + size > 12_000:
+                    break
+                tail_indexes.append(index)
+                tail_size += size
+            keep_set = set(keep) | set(tail_indexes)
+            omitted = [
+                index for index in range(len(parts)) if index not in keep_set
+            ]
+            boundary = min(tail_indexes) if tail_indexes else len(parts)
+            omitted_chars = sum(len(parts[index]) + 2 for index in omitted)
+            chunks: List[str] = []
+            if omitted:
+                titles = []
+                for index in omitted:
+                    lines = parts[index].splitlines()
+                    titles.append(lines[0][:120] if lines else "(block)")
+                marker = (
+                    f"[... {len(omitted)} plan input block(s) omitted from the "
+                    f"middle; {omitted_chars} characters ...]\n"
+                    + "\n".join(f"- {title}" for title in titles)
+                )
+            else:
+                marker = ""
+            for index in range(len(parts)):
+                if index == boundary and marker:
+                    chunks.append(marker)
+                if index in keep_set:
+                    chunks.append(parts[index])
+            if marker and boundary == len(parts):
+                chunks.append(marker)
+            context = "\n\n".join(chunks)
         return context
 
     async def generate_analysis_plan(
