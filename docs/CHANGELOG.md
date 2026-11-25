@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.43` — Adds regression coverage for a retargeted legacy batch timer
+  after option filtering.
+
 - `0.65.42` — Records the second review pass, its fixes, and the remaining
   deviations.
 
