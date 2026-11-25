@@ -98,6 +98,7 @@ async def test_answer_and_successor_are_committed_and_published_together(monkeyp
         if refuse:
             raise OSError("save refused")
         disk.write_text(writes[-1])
+        return True
 
     async def notify(*args):
         notifications.append(disk.read_text())

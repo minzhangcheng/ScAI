@@ -192,7 +192,7 @@ class SupplementaryCharge(BaseModel):
 
     The charge is the budget-accounting record only; request execution state
     stays in ``sandbox_state["supplementary_requests_v1"]`` and is linked back
-    with ``checkpoint_id``.  A charge id is never a dispatch or execution id.
+    with ``request_id``.  A charge id is never a dispatch or execution id.
     """
 
     model_config = ConfigDict(extra="ignore", validate_assignment=True)

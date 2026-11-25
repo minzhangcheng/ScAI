@@ -259,6 +259,7 @@ async def _run_owned_analysis_connection(
             if workflows.get(session_id) is not workflow:
                 logger.info(f"[{session_id}] Workflow superseded, skipping stale write")
                 return False
+            prior_status = state.status
             if set_paused and state.status == TaskStatus.RUNNING:
                 state.status = TaskStatus.PAUSED
             if set_failed:
@@ -266,10 +267,19 @@ async def _run_owned_analysis_connection(
             # Preserve the live realtime-message stream across state-object swaps
             # (see message_callback and _preserve_realtime_stream).
             bindings._preserve_realtime_stream(_sessions.get(session_id), state)
-            await bindings._update_session_cache(session_id, state)
             if force:
-                await bindings._async_save_session(session_id, state, force=True)
-            else:
+                try:
+                    saved = await bindings._async_save_session(session_id, state, force=True)
+                except BaseException:
+                    state.status = prior_status
+                    raise
+                if saved is not True:
+                    state.status = prior_status
+                    return False
+                if workflows.get(session_id) is not workflow:
+                    return False
+            await bindings._update_session_cache(session_id, state)
+            if not force:
                 await bindings._async_save_session(session_id, state)
             return True
 

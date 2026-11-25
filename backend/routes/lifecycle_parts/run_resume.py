@@ -6,6 +6,7 @@ import logging
 
 from fastapi import HTTPException
 
+from backend.services.session_save_receipt import require_session_write
 from backend.constants import (
     GATE_ANNOTATION_CONFIRMATION,
     PAUSE_REASON_NOT_ACQUIRED,
@@ -247,7 +248,7 @@ async def _run_analysis_locked(session_id: str, user_id: str):
                 for name in type(state).model_fields:
                     setattr(state, name, getattr(paired_state, name))
                 _clear_pause_markers(state)
-                await bindings.async_save_session(session_id, state, force=True)
+                await require_session_write(bindings.async_save_session(session_id, state, force=True))
                 restored = restore_generation_pair(session_id, revision=int(committed))
                 if restored:
                     refresh_runtime_persistence_projection(session_id, state)
@@ -311,7 +312,7 @@ async def _run_analysis_locked(session_id: str, user_id: str):
     else:
         _clear_pause_markers(state)
         state.status = TaskStatus.RUNNING
-        await bindings.async_save_session(session_id, state, force=True)
+        await require_session_write(bindings.async_save_session(session_id, state, force=True))
 
     return APIResponse(
         success=True,
@@ -338,7 +339,7 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.status = target
         state.pre_pause_status = None
-        if await bindings.async_save_session(session_id, state, force=True) is False:
+        if await bindings.async_save_session(session_id, state, force=True) is not True:
             raise OSError("Resume save refused")
     except BaseException as exc:
         transaction.rollback()
@@ -585,7 +586,7 @@ async def _persist_cold_rebuild_and_reconnect(
         saved = await bindings.async_save_session(
             session_id, state, force=True,
         )
-        if saved is False:
+        if saved is not True:
             raise OSError("session state save was refused")
     except BaseException as exc:
         transaction.rollback()
@@ -665,7 +666,7 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
             }.get(gate, TaskStatus.WAITING_INPUT)
             try:
                 await state.increment_version()
-                if await bindings.async_save_session(session_id, state, force=True) is False:
+                if await bindings.async_save_session(session_id, state, force=True) is not True:
                     raise OSError("Pause save refused")
             except BaseException as exc:
                 transaction.rollback()
@@ -794,7 +795,7 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     pause_version = state.state_version
     try:
         saved = await bindings.async_save_session(session_id, state, force=True)
-        if saved is False:
+        if saved is not True:
             raise OSError("session state save was refused")
     except BaseException as exc:
         if state.state_version == pause_version:
@@ -1091,7 +1092,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         state.runtime_restore_status = "unavailable"
         state.runtime_restore_warning = f"{warning} {remedies}"
         await bindings._update_session_cache(session_id, state)
-        await bindings.async_save_session(session_id, state, force=True)
+        await require_session_write(bindings.async_save_session(session_id, state, force=True))
         return APIResponse(
             success=True,
             message=(
@@ -1162,7 +1163,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         # Forced for the same reason as POST /run: the cleared runtime block and
         # the recompute flag must survive a restart, and RUNNING does not bypass
         # the save throttle on its own.
-        await bindings.async_save_session(session_id, state, force=True)
+        await require_session_write(bindings.async_save_session(session_id, state, force=True))
         return APIResponse(
             success=True,
             message="Re-analysis started",
@@ -1373,7 +1374,7 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
             ):
                 withdraw_escalations(state, reason="stop")
                 await bindings._update_session_cache(session_id, state)
-                await bindings.async_save_session(session_id, state, force=True)
+                await require_session_write(bindings.async_save_session(session_id, state, force=True))
                 return APIResponse(
                     success=True,
                     message="Analysis is already paused; open decision withdrawn",
@@ -1404,9 +1405,9 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
         transaction.rollback()
         await bindings._update_session_cache(session_id, state)
         try:
-            await bindings.async_save_session(
+            await require_session_write(bindings.async_save_session(
                 session_id, state, force=True,
-            )
+            ))
         except BaseException:
             logger.warning(
                 "[%s] Could not persist the rolled-back stop request",
@@ -1430,7 +1431,7 @@ async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
         saved = await bindings.async_save_session(
             session_id, state, force=True,
         )
-        if saved is False:
+        if saved is not True:
             raise RuntimeError(
                 "Could not persist the stopped analysis; the task was not cancelled"
             )
@@ -1440,9 +1441,9 @@ async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
         # Mirror the summarize owner: persist the rolled-back projection so a
         # restart cannot resurrect the uncommitted cancellation.
         try:
-            await bindings.async_save_session(
+            await require_session_write(bindings.async_save_session(
                 session_id, state, force=True,
-            )
+            ))
         except BaseException:
             logger.warning(
                 "[%s] Could not persist the rolled-back stop request",
@@ -1588,7 +1589,7 @@ async def _summarize_stop(session_id, state):
         saved = await bindings.async_save_session(
             session_id, state, force=True,
         )
-        if saved is False:
+        if saved is not True:
             raise RuntimeError(
                 "Could not persist the stopped analysis; the task was not cancelled"
             )

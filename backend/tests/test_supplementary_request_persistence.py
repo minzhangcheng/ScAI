@@ -161,7 +161,7 @@ async def test_literature_retry_is_local_and_request_settles_without_rerunning_b
     )
     workflow._wait_for_llm_intervention.return_value = LlmFailureAction.RETRY
     monkeypatch.setattr(
-        "backend.services.session_store.async_save_session", AsyncMock(),
+        "backend.services.session_store.async_save_session", AsyncMock(return_value=True),
     )
     monkeypatch.setattr(
         "backend.workflow.adata_checkpoint_hooks.capture_and_persist_boundary",

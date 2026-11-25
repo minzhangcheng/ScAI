@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 
+from backend.services.session_save_receipt import require_session_write
 from backend.models.api_requests import (
     HumanInputRequest, HumanInputWithdrawRequest, AnnotationConfirmation,
     SupplementaryAnalysisRequest, DirectionChoice, IntegrationFinalizeRequest,
@@ -747,7 +748,7 @@ async def _answer_integration_readiness_locked(
         await state.increment_version()
         await _update_session_cache(session_id, state)
         saved = await async_save_session(session_id, state, force=True)
-        if saved is False:
+        if saved is not True:
             raise RuntimeError("session save refused")
     except BaseException:
         transaction.rollback()
@@ -903,7 +904,7 @@ async def _answer_mid_batch_locked(
         await state.increment_version()
         await _update_session_cache(session_id, state)
         saved = await async_save_session(session_id, state, force=True)
-        if saved is False:
+        if saved is not True:
             raise RuntimeError("session save refused")
     except BaseException:
         transaction.rollback()
@@ -993,7 +994,7 @@ async def _answer_integration_conclusion_readiness_locked(
         await state.increment_version()
         await _update_session_cache(session_id, state)
         saved = await async_save_session(session_id, state, force=True)
-        if saved is False:
+        if saved is not True:
             raise RuntimeError("session save refused")
     except BaseException:
         transaction.rollback()
@@ -1072,7 +1073,7 @@ async def _answer_run_budget_locked(
         await state.increment_version()
         await _update_session_cache(session_id, state)
         saved = await async_save_session(session_id, state, force=True)
-        if saved is False:
+        if saved is not True:
             raise RuntimeError("session save refused")
     except BaseException:
         transaction.rollback()
@@ -1226,7 +1227,7 @@ async def _answer_batch_review_locked(
         await state.increment_version()
         await _update_session_cache(session_id, state)
         saved = await async_save_session(session_id, state, force=True)
-        if saved is False:
+        if saved is not True:
             raise RuntimeError("session save refused")
     except BaseException:
         transaction.rollback()
@@ -1436,14 +1437,14 @@ async def _answer_escalation_locked(
             await _update_session_cache(session_id, state)
             try:
                 saved = await async_save_session(session_id, state, force=True)
-                if saved is False:
+                if saved is not True:
                     raise RuntimeError("session save refused")
             except BaseException:
                 raise HTTPException(503, "Could not persist the gate answer")
-            # The answer is now durable.  ``async_save_session`` reports success
-            # by returning ``None``, so the pre-save ``saved = False`` sentinel
-            # must be cleared explicitly: otherwise any later await that raises
-            # would roll back the in-memory state (and overwrite the cache with
+            # The answer is now durable.  ``async_save_session`` acknowledges a
+            # forced write by returning ``True``; clearing the pre-save
+            # ``saved = False`` sentinel keeps any later await that raises from
+            # rolling back the in-memory state (and overwriting the cache with
             # the old snapshot) even though the answer is already on disk.
             saved = True
             await _send_gate_state_sync(
@@ -2231,7 +2232,7 @@ async def _send_human_input_locked(
                 saved = await async_save_session(
                     session_id, state, force=True,
                 )
-                if saved is False:
+                if saved is not True:
                     raise OSError("session state save was refused")
             except BaseException as exc:
                 transaction.rollback()
@@ -2514,7 +2515,7 @@ async def _withdraw_human_input_locked(
                 )
             await state.increment_version()
             saved = await async_save_session(session_id, state, force=True)
-            if saved is False:
+            if saved is not True:
                 raise OSError("session state save was refused")
         except BaseException as exc:
             transaction.rollback()
@@ -2613,7 +2614,7 @@ async def _republish_stopped_presentation(
     if not created:
         return False
     await _update_session_cache(session_id, state)
-    await async_save_session(session_id, state, force=True)
+    await require_session_write(async_save_session(session_id, state, force=True))
     return True
 
 
@@ -2943,7 +2944,7 @@ async def request_supplementary_analysis(
             sandbox_state["supplementary_requests_v1"] = request_map
             state.sandbox_state = sandbox_state
             saved = await async_save_session(session_id, state, force=True)
-            if saved is False:
+            if saved is not True:
                 raise RuntimeError("session save refused")
         except asyncio.CancelledError:
             # The request is not durably admitted; undo the in-memory charge
@@ -3523,7 +3524,7 @@ async def _prepare_gate_presentation_locked(
                 save_result = await async_save_session(
                     session_id, state, force=True,
                 )
-                if save_result is False:
+                if save_result is not True:
                     raise RuntimeError("gate presentation save was skipped")
                 await _update_session_cache(session_id, state)
         except BaseException:
@@ -3761,7 +3762,7 @@ async def _save_plan_review_transition(session_id, state, transaction):
     try:
         await state.increment_version()
         saved = await async_save_session(session_id, state, force=True)
-        if saved is False:
+        if saved is not True:
             raise OSError("session state save was refused")
     except asyncio.CancelledError:
         transaction.rollback()
@@ -4429,8 +4430,10 @@ async def answer_escalation(
                     if 0 <= option_index < len(row.question.options):
                         action = dict(row.question.options[option_index].action)
                     else:
-                        # An out-of-range index is not a usable answer; it must
-                        # not silently become a follow-up turn.
+                        # An out-of-range index is not a usable answer and is
+                        # never executed as one.  It falls through to the
+                        # clarification turn below (at most once), never to an
+                        # option or action the user did not select.
                         malformed = True
                 elif has_action:
                     if raw_action.get("action") in {
@@ -4467,7 +4470,7 @@ async def answer_escalation(
             try:
                 await _update_session_cache(session_id, state)
                 saved = await async_save_session(session_id, state, force=True)
-                if saved is False:
+                if saved is not True:
                     raise RuntimeError("session save refused")
             except BaseException:
                 transaction.rollback()
@@ -4539,7 +4542,7 @@ async def answer_escalation(
             try:
                 await _update_session_cache(session_id, state)
                 saved = await async_save_session(session_id, state, force=True)
-                if saved is False:
+                if saved is not True:
                     raise RuntimeError("session save refused")
             except BaseException:
                 transaction.rollback()
@@ -4612,7 +4615,7 @@ async def answer_escalation(
             try:
                 await _update_session_cache(session_id, state)
                 saved = await async_save_session(session_id, state, force=True)
-                if saved is False:
+                if saved is not True:
                     raise RuntimeError("session save refused")
             except BaseException:
                 transaction.rollback()
@@ -4696,7 +4699,7 @@ async def answer_escalation(
             try:
                 await _update_session_cache(session_id, state)
                 saved = await async_save_session(session_id, state, force=True)
-                if saved is False:
+                if saved is not True:
                     raise RuntimeError("session save refused")
             except BaseException:
                 transaction.rollback()
@@ -4764,7 +4767,7 @@ async def answer_escalation(
                 await state.increment_version()
                 try:
                     await _update_session_cache(session_id, state)
-                    await async_save_session(session_id, state, force=True)
+                    await require_session_write(async_save_session(session_id, state, force=True))
                 except BaseException:
                     transaction.rollback()
                     await _update_session_cache(session_id, state)
@@ -4862,7 +4865,7 @@ async def answer_escalation(
             await state.increment_version()
             try:
                 await _update_session_cache(session_id, state)
-                await async_save_session(session_id, state, force=True)
+                await require_session_write(async_save_session(session_id, state, force=True))
             except BaseException:
                 transaction.rollback()
                 await _update_session_cache(session_id, state)

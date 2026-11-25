@@ -85,7 +85,7 @@ async def test_restored_resume_reopens_the_exact_gate_without_a_decision(semanti
         workflows={},
         assert_recovery_clear=lambda *args, **kwargs: None,
         _update_session_cache=AsyncMock(),
-        async_save_session=AsyncMock(),
+        async_save_session=AsyncMock(return_value=True),
     )
     previous = run_resume.bindings
     run_resume.bindings = bindings
@@ -121,7 +121,7 @@ async def test_waiting_annotation_resume_does_not_claim_a_confirmation(monkeypat
             workflows={},
             assert_recovery_clear=lambda *args, **kwargs: None,
             _update_session_cache=AsyncMock(),
-            async_save_session=AsyncMock(),
+            async_save_session=AsyncMock(return_value=True),
             _pause_and_restart_ws=AsyncMock(),
         ),
     )
@@ -146,7 +146,7 @@ async def test_restored_let_pi_decide_then_next_round_pi_records(monkeypatch):
 
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {})
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
     monkeypatch.setattr(_helpers, "send_analysis_json", AsyncMock())
@@ -213,7 +213,7 @@ async def test_restored_direction_route_records_before_prepare(monkeypatch):
 
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "workflows", {})
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
     monkeypatch.setattr(_helpers, "send_analysis_json", AsyncMock())

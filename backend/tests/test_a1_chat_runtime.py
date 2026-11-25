@@ -40,7 +40,7 @@ async def test_concurrent_chat_runtime_has_one_exact_owner(monkeypatch):
         await release.wait()
 
     monkeypatch.setattr(endpoints, "_run_chat_delegation", run_delegation)
-    monkeypatch.setattr(endpoints, "_async_save_session_under_lifecycle", AsyncMock())
+    monkeypatch.setattr(endpoints, "_async_save_session_under_lifecycle", AsyncMock(return_value=True))
     monkeypatch.setattr(endpoints, "assert_generation_writable", lambda *_args: None)
 
     owner = await endpoints._publish_chat_delegation(

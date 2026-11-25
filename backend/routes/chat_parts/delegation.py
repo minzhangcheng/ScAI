@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Form, HTTPException, Request, UploadFile, File
 from fastapi.responses import JSONResponse
 
+from backend.services.session_save_receipt import require_session_write
 from backend.config import get_session_workspace, get_session_reports, get_session_uploads, get_session_states, PI_AGENT_NAME
 from backend.models.schemas import WebSocketMessage, AgentType, DataFile, AnalysisState
 from backend.services.session_store import (
@@ -67,9 +68,9 @@ async def _persist_chat_terminal(session_id: str, state: AnalysisState) -> bool:
                 if sessions.get(session_id) is not state:
                     return False
                 assert_generation_writable(session_id, state)
-            await _async_save_session_under_lifecycle(
+            await require_session_write(_async_save_session_under_lifecycle(
                 session_id, state, force=True,
-            )
+            ))
         return True
     except Exception:
         logger.warning(

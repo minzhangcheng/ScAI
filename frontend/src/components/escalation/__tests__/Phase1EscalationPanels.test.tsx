@@ -44,6 +44,42 @@ const escalation: EscalationRequest = {
   createdAt: '2026-11-12T00:00:00Z',
 }
 
+const batchEscalation: EscalationRequest = {
+  ...escalation,
+  context: 'batch_review',
+  gate: null,
+  gateInstanceId: 'batch:dispatch-1:review-1',
+  dispatchId: 'dispatch-1',
+  reviewId: 'review-1',
+  category: 'judgement',
+  timeoutSource: 'round_wait',
+  timeoutSeconds: 45,
+  capturedRoundWaitSeconds: 45,
+}
+
+function batchSession(
+  overrides: Partial<EscalationRequest> = {},
+  sessionOverrides: Partial<Session> = {},
+): Session {
+  const row = { ...batchEscalation, ...overrides }
+  return session({
+    escalations: [row],
+    batchReviewPublic: {
+      ready: true,
+      escalationId: row.id,
+      gateInstanceId: row.gateInstanceId,
+      dispatchId: row.dispatchId ?? 'dispatch-1',
+      reviewId: row.reviewId ?? 'review-1',
+      roundNumber: row.roundNumber,
+      stage: row.stage,
+      status: 'open',
+      questionRevision: row.questionRevision,
+      question: row.question,
+    },
+    ...sessionOverrides,
+  })
+}
+
 function session(overrides: Partial<Session> = {}): Session {
   return {
     id: 'session-1',
@@ -356,6 +392,53 @@ describe('NeedsDecisionPanel', () => {
     await waitFor(() => {
       expect(onAnswer).toHaveBeenCalledWith({ action: 'confirm' }, true)
     })
+  })
+
+  it.each([
+    ['en', 'round_wait', 45, 'review-boundary round wait · configured wait: 45s'],
+    ['en', 'round_wait', 0, 'review-boundary round wait · configured wait: 0s'],
+    ['zh', 'round_wait', -1, '评审开始时捕获的轮次等待 · 不会自动决定'],
+    ['en', 'soft', 30, 'mandate soft limit · configured wait: 30s'],
+    ['zh', 'soft', 30, '任务书软性时限 · 原定等待 30 秒'],
+    ['en', null, null, 'No automatic timer'],
+  ] as const)('shows the captured %s timer %s (%s)', (language, timeoutSource, timeoutSeconds, text) => {
+    const data = batchSession({ timeoutSource, timeoutSeconds, capturedRoundWaitSeconds: null })
+    render(<NeedsDecisionPanel session={data} language={language} onAnswer={vi.fn()} onReview={vi.fn()} />)
+    expect(screen.getByTestId('batch-review-timer')).toHaveTextContent(text)
+  })
+
+  it('keeps a historical deadline visible when its original duration was not recorded', () => {
+    const data = batchSession({
+      timeoutSource: null, timeoutSeconds: null, capturedRoundWaitSeconds: null,
+      deadlineAt: new Date(Date.now() + 45_000).toISOString(),
+    })
+    render(<NeedsDecisionPanel session={data} onAnswer={vi.fn()} onReview={vi.fn()} />)
+    expect(screen.getByTestId('batch-review-timer')).toHaveTextContent('original wait duration not recorded')
+  })
+
+  it('describes the pause separately from the captured duration', () => {
+    const data = batchSession({ timeoutSource: 'soft', timeoutSeconds: 12 }, { status: 'paused' })
+    render(<NeedsDecisionPanel session={data} onAnswer={vi.fn()} onReview={vi.fn()} />)
+    expect(screen.getByTestId('batch-review-timer')).toHaveTextContent('configured wait: 12s')
+    expect(screen.getByTestId('batch-review-timer')).toHaveTextContent('remaining time resumes')
+  })
+
+  it('does not show the batch-review timer on other gates', () => {
+    render(
+      <NeedsDecisionPanel
+        session={session({
+          escalations: [{
+            ...escalation,
+            timeoutSource: 'round_wait',
+            timeoutSeconds: 45,
+            capturedRoundWaitSeconds: 45,
+          }],
+        })}
+        onAnswer={vi.fn()}
+        onReview={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('batch-review-timer')).toBeNull()
   })
 })
 

@@ -664,6 +664,9 @@ export interface RawEscalationRequest {
   mandate_version: number
   question_revision: number
   soft_timeout_seconds?: number | null
+  timeout_source?: 'soft' | 'round_wait' | null
+  timeout_seconds?: number | null
+  captured_round_wait_seconds?: number | null
   deadline_at?: string | null
   created_at: string
   answered_at?: string | null

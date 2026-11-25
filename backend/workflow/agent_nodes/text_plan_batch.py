@@ -157,13 +157,13 @@ async def persist_review_state(self: Any, state: Any) -> bool:
             )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
-            return outcome is not False
+            return outcome is True
         from backend.services.session_store import async_save_session
 
         outcome = await async_save_session(
             str(getattr(state, "id", "")), state, force=True,
         )
-        return outcome is not False
+        return outcome is True
     except Exception:
         logger.warning("Could not force-save loop review state", exc_info=True)
         return False
@@ -1581,7 +1581,7 @@ async def _settle_exact_pending_consultation(
             settle_pending_consultation(
                 current, target, cancelled=True, note=note,
             )
-            if await async_save_session(session_id, current, force=True) is False:
+            if await async_save_session(session_id, current, force=True) is not True:
                 raise RuntimeError("The consultation disposition could not be saved")
         except BaseException:
             transaction.rollback()

@@ -10,6 +10,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Upload
 from fastapi.responses import JSONResponse
 from cryptography.fernet import InvalidToken
 
+from backend.services.session_save_receipt import require_session_write
 from backend.config import (
     SESSION_DIR, STATE_DIR, UPLOAD_DIR, WORKSPACE_DIR, REPORTS_DIR,
     SystemConfig, get_session_dir, resolve_agent_context_window_default,
@@ -567,6 +568,6 @@ async def save_session(session_id: str, request: Request):
     # Forced: an explicit "save now" that the throttle can swallow is not a
     # save. The endpoint reports success either way, so the user is told the
     # session is on disk when it may not be.
-    await async_save_session(session_id, state, force=True)
+    await require_session_write(async_save_session(session_id, state, force=True))
 
     return APIResponse(success=True, message="Session saved")

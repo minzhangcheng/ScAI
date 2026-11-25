@@ -39,7 +39,7 @@ async def _call(monkeypatch, state):
     async def owner(*args, **kwargs):
         return state
 
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
     cache = AsyncMock()
     monkeypatch.setattr(interaction, "require_session_ownership", owner)
     monkeypatch.setattr(interaction, "async_save_session", save)
@@ -90,7 +90,7 @@ async def test_prepare_is_idempotent_within_the_same_clock(monkeypatch):
 async def test_readonly_session_is_rejected_without_writing(monkeypatch):
     state = _state(plan_format="structured")
     monkeypatch.setattr(interaction, "workflows", {})
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
 
     async def owner(*args, **kwargs):
         return state
@@ -113,7 +113,7 @@ async def test_live_workflow_returns_its_identity_without_publishing(monkeypatch
     state = _state()
     publish_gate_presentation(state, "plan_review", wait_seconds=30)
     monkeypatch.setattr(interaction, "workflows", {"s": MagicMock()})
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
 
     async def owner(*args, **kwargs):
         return state
@@ -191,7 +191,7 @@ async def test_concurrent_prepare_calls_share_one_identity(monkeypatch):
 
     state = _state()
     monkeypatch.setattr(interaction, "workflows", {})
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
     cache = AsyncMock()
 
     async def owner(*args, **kwargs):

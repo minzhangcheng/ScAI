@@ -61,7 +61,7 @@ async def test_idle_session_is_saved_and_evicted():
     state_mod.sessions["s1"] = {"data": "hello"}
     state_mod.session_access_times["s1"] = time.time() - 10_000  # long idle
 
-    mock_save = AsyncMock()
+    mock_save = AsyncMock(return_value=True)
     with patch.object(sc_mod, "CLEANUP_INTERVAL", 0), \
          patch.object(sc_mod, "SESSION_CACHE_TTL", 1), \
          patch.object(sc_mod, "MAX_CACHED_SESSIONS", 100), \
@@ -80,7 +80,7 @@ async def test_report_owner_installed_after_selection_blocks_eviction():
     state_mod.sessions["s1"] = {"data": "x"}
     state_mod.session_access_times["s1"] = time.time() - 10_000
     state_mod.report_workflows["s1"] = object()
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
 
     with patch.object(sc_mod, "_async_save_session_under_lifecycle", save):
         await sc_mod._evict_single_session("s1", asyncio.Lock(), {})
@@ -100,7 +100,7 @@ async def test_chat_sandbox_stopped_on_eviction():
     with patch.object(sc_mod, "CLEANUP_INTERVAL", 0), \
          patch.object(sc_mod, "SESSION_CACHE_TTL", 1), \
          patch.object(sc_mod, "MAX_CACHED_SESSIONS", 100), \
-         patch.object(sc_mod, "_async_save_session_under_lifecycle", AsyncMock()):
+         patch.object(sc_mod, "_async_save_session_under_lifecycle", AsyncMock(return_value=True)):
         await _run_one_cleanup_cycle(
             asyncio.Lock(), chat_sandboxes, {}, asyncio.Lock(),
         )

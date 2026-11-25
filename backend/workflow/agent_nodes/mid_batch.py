@@ -446,7 +446,7 @@ async def _save_owner_state(state: Any, error_message: str) -> None:
         await state.increment_version()
         await update_session_cache(str(state.id), state)
         saved = await async_save_session(str(state.id), state, force=True)
-        if saved is False:
+        if saved is not True:
             raise RuntimeError("session save refused")
     except BaseException:
         await update_session_cache(str(state.id), state)

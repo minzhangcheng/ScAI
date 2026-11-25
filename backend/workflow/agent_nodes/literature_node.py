@@ -110,7 +110,7 @@ class LiteratureNodeMixin:
                 saved = await state_callback(analysis_state, force=True)
             else:
                 saved = await async_save_session(analysis_state.id, analysis_state, force=True)
-            if saved is False:
+            if saved is not True:
                 logger.warning("[%s] Literature extraction checkpoint was not acknowledged", self.session_id)
         except (WorkflowTerminatedError, WorkflowSupersededError):
             raise

@@ -8,6 +8,7 @@ import json
 import logging
 from uuid import uuid4
 
+from backend.services.session_save_receipt import require_session_write
 from .executor_checkpoint import ANNOTATION_RESUME_NOTE, PendingToolCheckpoint
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
@@ -65,7 +66,7 @@ async def _persist_figure_followup_attempt(context, tool_call) -> str:
 
     await state.increment_version()
     acknowledged = await async_save_session(str(state.id), state, force=True)
-    if acknowledged is False:
+    if acknowledged is not True:
         raise RuntimeError("Session persistence did not acknowledge the figure attempt.")
     persisted = load_session_from_disk(str(state.id))
     persisted_ids = list(
@@ -1838,7 +1839,7 @@ async def handle_complete_figure_followup(context, tool_call) -> ToolAction:
                 await state.increment_version()
                 from ...services.session_store import async_save_session
 
-                await async_save_session(str(state.id), state, force=True)
+                await require_session_write(async_save_session(str(state.id), state, force=True))
                 result = (
                     "Figure follow-up completion was recorded for "
                     f"{len(completion['delivered_task_ids'])} delivered and "

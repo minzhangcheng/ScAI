@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from backend.services.session_save_receipt import require_session_write
 from backend.constants import GATE_INTEGRATION_SELECTION
 
 from .layout import (
@@ -1005,7 +1006,7 @@ async def restore_snapshot_into_new_session(
         _rekey_runtime(state, bundle, manifest, session_id)
         _verify_restored_runtime(state, session_id, capsule)
 
-        await async_save_session(session_id, state, force=True)
+        await require_session_write(async_save_session(session_id, state, force=True))
         commit_import_generation(state)
         await update_session_cache(session_id, state)
     except BaseException:

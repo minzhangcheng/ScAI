@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Awaitable
 
+from backend.services.session_save_receipt import require_session_write
 from .figure_preflight import FigureAttemptState
 
 
@@ -38,7 +39,7 @@ async def persist_figure_record_boundary(agent, state, figures_dir) -> bool:
         return False
     from ...services.session_store import async_save_session
 
-    await async_save_session(state.id, state, force=True)
+    await require_session_write(async_save_session(state.id, state, force=True))
     return True
 
 

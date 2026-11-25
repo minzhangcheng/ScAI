@@ -96,6 +96,7 @@ async def test_human_input_route_commits_history_with_answer_or_rolls_back(monke
 
     async def save(session_id, saved_state, **kwargs):
         saved_states.append(saved_state.model_copy(deep=True))
+        return True
 
     _patch_route(monkeypatch, state, workflow, save)
     response = await interaction.send_human_input(
@@ -180,7 +181,7 @@ async def test_missing_captured_policy_disables_delegation(monkeypatch):
         instance_id=row.gate_instance_id,
     )
     workflow = MagicMock()
-    _patch_route(monkeypatch, state, workflow, AsyncMock())
+    _patch_route(monkeypatch, state, workflow, AsyncMock(return_value=True))
     with pytest.raises(HTTPException) as error:
         await interaction._answer_escalation_locked(
             "s", state, row,
@@ -206,7 +207,7 @@ async def test_cold_interpret_route_cleans_provider_and_client(monkeypatch):
     async def cold(*args, **kwargs):
         return agent, client
 
-    _patch_route(monkeypatch, state, MagicMock(), AsyncMock())
+    _patch_route(monkeypatch, state, MagicMock(), AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "workflows", {})
     monkeypatch.setattr(interaction, "_cold_pi_agent", cold)
     monkeypatch.setattr(
@@ -355,7 +356,7 @@ async def test_stop_then_rebuild_does_not_restore_cancelled_supplement(
         require_session_ownership=AsyncMock(return_value=state),
         workflows={},
         _update_session_cache=AsyncMock(),
-        async_save_session=AsyncMock(),
+        async_save_session=AsyncMock(return_value=True),
     )
     monkeypatch.setattr(run_resume, "bindings", bindings)
     response = await run_resume._stop_analysis_locked(

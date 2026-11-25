@@ -198,6 +198,7 @@ async def test_persisted_gates_sync_running_before_signalling(
 
     async def fake_save(session_id, updated):
         events.append("save")
+        return True
 
     async def fake_send(session_id, message):
         events.append(("sync", message))

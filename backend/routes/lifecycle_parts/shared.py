@@ -26,7 +26,7 @@ async def _resume_workflow(session_id, state, signal_fn=None):
     """
     await bindings._update_session_cache(session_id, state)
     saved = await bindings.async_save_session(session_id, state, force=True)
-    if saved is False:
+    if saved is not True:
         raise RuntimeError(
             "Could not persist the resumed workflow; it was not signalled"
         )

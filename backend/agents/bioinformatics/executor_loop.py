@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import uuid
 
+from backend.services.session_save_receipt import require_session_write
 from ...constants import NO_OUTPUT_TOKEN_CAP
 from ...utils.llm_client_parts.retry import retry_replay_safe_llm_call
 from ...utils.llm_client_parts.prompt_cache import (
@@ -1428,7 +1429,7 @@ async def prepare_loop_context(
         await state.increment_version()
         from backend.services.session_store import async_save_session
 
-        await async_save_session(str(state.id), state, force=True)
+        await require_session_write(async_save_session(str(state.id), state, force=True))
 
     if _run_kind != "figure_followup":
         await executor_runtime.prepare_sandbox(
@@ -1589,7 +1590,7 @@ async def prepare_loop_context(
         await state.increment_version()
         from backend.services.session_store import async_save_session
 
-        await async_save_session(str(state.id), state, force=True)
+        await require_session_write(async_save_session(str(state.id), state, force=True))
 
     # Build the scoped executor checkpoint identity only after runtime and
     # source resolution, so a transcript can never cross run/source/request.

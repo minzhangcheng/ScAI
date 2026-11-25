@@ -59,7 +59,7 @@ def _workflow(monkeypatch, state):
     wf._send_state_sync = AsyncMock(side_effect=save_projection)
     monkeypatch.setattr(interaction, "workflows", {state.id: wf})
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
-    monkeypatch.setattr(interaction, "async_save_session", AsyncMock())
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(interaction, "send_analysis_json", AsyncMock())
     monkeypatch.setattr(interaction, "mark_gate_action_received", AsyncMock())
     return wf, current

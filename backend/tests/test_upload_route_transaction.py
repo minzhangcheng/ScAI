@@ -69,7 +69,7 @@ async def test_data_upload_conflict_preserves_existing_file_and_state(
     final = uploads / "pathology" / "_ungrouped" / "sample.png"
     final.parent.mkdir(parents=True)
     final.write_bytes(b"existing")
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
     monkeypatch.setattr(
         upload_routes, "_async_save_session_under_lifecycle", save,
     )
@@ -129,6 +129,7 @@ async def test_cancellation_after_durable_save_keeps_committed_upload(
         assert kwargs["force"] is True
         save_started.set()
         await release_save.wait()
+        return True
 
     monkeypatch.setattr(
         upload_routes, "_async_save_session_under_lifecycle", save,

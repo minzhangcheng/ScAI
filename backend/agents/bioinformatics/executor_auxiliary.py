@@ -5,6 +5,7 @@ from enum import Enum
 from dataclasses import dataclass
 from typing import Any
 
+from backend.services.session_save_receipt import require_session_write
 from .executor_report import terminal_status
 
 
@@ -204,11 +205,11 @@ async def finalize_run(context) -> dict:
                 await context.analysis_state.increment_version()
                 from backend.services.session_store import async_save_session
 
-                await async_save_session(
+                await require_session_write(async_save_session(
                     str(context.analysis_state.id),
                     context.analysis_state,
                     force=True,
-                )
+                ))
             except Exception as exc:
                 logger.warning(
                     "Could not force-save figure-attempt IDs for %s: %s",
@@ -234,11 +235,11 @@ async def finalize_run(context) -> dict:
                 await context.analysis_state.increment_version()
                 from backend.services.session_store import async_save_session
 
-                await async_save_session(
+                await require_session_write(async_save_session(
                     str(context.analysis_state.id),
                     context.analysis_state,
                     force=True,
-                )
+                ))
             except Exception as exc:
                 logger.warning(
                     "Could not force-save executor settlement attempts for %s: %s",

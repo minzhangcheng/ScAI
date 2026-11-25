@@ -446,7 +446,7 @@ async def test_cross_owner_promotion_is_saved_and_published():
 
     async def state_callback(saved_state, force=False):
         saved.append(saved_state.model_dump(mode="json"))
-        return None
+        return True
 
     class Harness:
         _pause_event = asyncio.Event()
@@ -637,7 +637,7 @@ async def test_integration_cross_owner_promotion_publishes_readiness():
 
     async def state_callback(saved_state, force=False):
         saved.append(saved_state.model_dump(mode="json"))
-        return None
+        return True
 
     class Harness:
         _pause_event = asyncio.Event()

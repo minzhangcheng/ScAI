@@ -216,21 +216,11 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
     )
     source_error = current_execution_identity_error(state, source, executor_context=context)
     source_current = source_error is None
-    approved_steps = {
-        int(step.id) for step in (getattr(state.current_plan, "steps", None) or [])
-    }
-    candidate_steps = sorted({
-        int(value) for value in (args.get("plan_step_ids") or [])
-        if isinstance(value, int)
-        and not isinstance(value, bool)
-        and value in approved_steps
-    })
-    if (
-        str(getattr(state, "plan_format", "structured")) == "text"
-        or not source_current
-        or getattr(context, "executor_run_kind", None) == "chat"
-    ):
-        candidate_steps = []
+    # Step ids from an older tool call are tolerated but never bound.  The
+    # retired structured authoring path no longer derives approved steps, and a
+    # missing, scalar, string, mapping or otherwise malformed legacy value must
+    # not make registration fail.  Current-plan/dispatch provenance below is
+    # the only binding evidence this tool records.
     _text_plan = str(getattr(state, "plan_format", "structured")) == "text"
     _provenance, _provenance_error = artifact_provenance(
         state,
@@ -263,18 +253,17 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         lineage_id=_provenance["lineage_id"],
         plan_id=_provenance["plan_id"],
         dispatch_id=getattr(context, "dispatch_id", None),
-        plan_step_ids=candidate_steps,
+        plan_step_ids=[],
         plan_binding_status=(
-            "bound" if _text_plan and source_current else
-            "candidate" if candidate_steps else "unverified"
+            "bound" if _text_plan and source_current else "unverified"
         ),
         plan_binding_reason=(
-            "Current producer receipt and nominated plan step recorded for PI review."
-            if candidate_steps else
+            "Current producer receipt and text plan recorded for PI review."
+            if _text_plan and source_current else
             (
                 f"No current eligible producer receipt was available: {source_error}."
                 if source_error else
-                "No candidate current-plan step was supplied."
+                "The current plan format does not provide a table binding."
             )
         ),
         round_number=_provenance["round_number"],

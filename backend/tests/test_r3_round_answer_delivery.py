@@ -119,7 +119,7 @@ async def test_generic_resume_preserves_an_unanswered_live_native_gate(monkeypat
     monkeypatch.setattr(lifecycle, "require_session_ownership", AsyncMock(return_value=state))
     monkeypatch.setattr(lifecycle, "workflows", {state.id: workflow})
     monkeypatch.setattr(lifecycle, "_update_session_cache", AsyncMock())
-    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock())
+    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock(return_value=True))
     response = await lifecycle.resume_analysis(state.id, SimpleNamespace(state=SimpleNamespace(user_id=state.user_id)))
     assert response.success
     workflow.signal_continue.assert_not_called()
@@ -213,7 +213,7 @@ async def test_browser_receipt_resume_rejects_a_different_owner(monkeypatch, sta
     wf = MagicMock()
     monkeypatch.setattr(lifecycle, "workflows", {state.id: wf})
     monkeypatch.setattr(lifecycle, "require_session_ownership", AsyncMock(return_value=state))
-    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock())
+    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock(return_value=True))
     monkeypatch.setattr(lifecycle, "_update_session_cache", AsyncMock())
     app = FastAPI()
     app.include_router(lifecycle.router)

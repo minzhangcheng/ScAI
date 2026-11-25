@@ -305,7 +305,7 @@ async def test_unknown_provenance_request_does_not_enter_planning(monkeypatch):
         plan_supplementary_analysis=AsyncMock(),
     )
     monkeypatch.setattr(
-        "backend.services.session_store.async_save_session", AsyncMock(),
+        "backend.services.session_store.async_save_session", AsyncMock(return_value=True),
     )
 
     await supplementary._run_supplementary_analysis(
@@ -480,7 +480,7 @@ async def test_admitted_start_refuses_after_wall_clock_exhaustion(monkeypatch):
         plan_supplementary_analysis=AsyncMock(),
     )
     monkeypatch.setattr(
-        "backend.services.session_store.async_save_session", AsyncMock(),
+        "backend.services.session_store.async_save_session", AsyncMock(return_value=True),
     )
 
     await supplementary._run_supplementary_analysis(

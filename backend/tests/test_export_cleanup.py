@@ -38,7 +38,7 @@ async def test_export_cleans_temp_file_on_build_failure(tmp_path, route_name, se
                     "state_ref": kwargs["state"],
                 }
                 with patch_facade("backend.routes.export_import", "bind_export_path"):
-                    with patch_facade("backend.routes.export_import", "async_save_session"):
+                    with patch_facade("backend.routes.export_import", "async_save_session", return_value=True):
                         with patch_facade(
                             "backend.routes.export_import",
                             "run_in_owned_thread",

@@ -100,7 +100,7 @@ async def test_save_failure_rolls_back_file_and_remains_retryable(
     assert not (manager.temp_dir / f"{upload_id}.assembled.tmp").exists()
     assert manager._active_uploads[session_id] == 1
 
-    successful_save = AsyncMock()
+    successful_save = AsyncMock(return_value=True)
     monkeypatch.setattr(
         upload_routes,
         "_async_save_session_under_lifecycle",
@@ -141,6 +141,7 @@ async def test_request_cancellation_drains_state_commit_before_cleanup(
     async def delayed_save(*_args, **_kwargs):
         save_entered.set()
         await release_save.wait()
+        return True
 
     request = _patch_route(
         monkeypatch,
@@ -189,7 +190,7 @@ async def test_completed_marker_failure_is_successful_and_retry_idempotent(
         manager, session_id, file_type="biochemistry",
     )
     state = AnalysisState(id=session_id, user_id="owner")
-    save = AsyncMock()
+    save = AsyncMock(return_value=True)
     request = _patch_route(
         monkeypatch, manager, state, tmp_path / "uploads", save,
     )

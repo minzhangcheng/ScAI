@@ -46,3 +46,23 @@ async def test_resume_requires_positive_ack_before_releasing_pause(monkeypatch, 
         await run_resume._commit_pause_exit(state.id, state, TaskStatus.WAITING_INPUT, workflow)
     assert state.status == TaskStatus.PAUSED and state.pre_pause_status == TaskStatus.WAITING_INPUT
     assert not wake.is_set()
+
+
+@pytest.mark.asyncio
+async def test_refused_headless_save_preserves_the_published_state(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import backend.workflow as workflow_module
+    from backend.services import workflow_runner
+
+    state = AnalysisState(user_id="owner", name="published")
+    owner_registry = {}
+    monkeypatch.setitem(workflow_runner.sessions, state.id, state)
+    monkeypatch.setattr(workflow_runner, "resolve_config_for_user", AsyncMock(return_value=object()))
+    monkeypatch.setattr(workflow_module, "SingleCellAnalysisWorkflow", lambda **parts: SimpleNamespace(**parts))
+    monkeypatch.setattr(workflow_runner, "_async_save_session_under_lifecycle", AsyncMock(return_value=False))
+    workflow, _ = await workflow_runner._build_workflow_for_session(state.id, owner_registry=owner_registry)
+    owner_registry[state.id] = workflow
+    modified = state.model_copy(update={"name": "uncommitted"})
+    assert await workflow.state_callback(modified, force=True) is False
+    assert workflow_runner.sessions[state.id] is state

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 
+from backend.services.session_save_receipt import require_session_write
 def bind_facade(facade) -> None:
     globals().update(
         {name: value for name, value in vars(facade).items() if not name.startswith("__")}
@@ -469,7 +470,7 @@ async def _rebuild_supplementary_queue(self) -> None:
         await state.increment_version()
         from backend.services.session_store import async_save_session
 
-        await async_save_session(str(state.id), state, force=True)
+        await require_session_write(async_save_session(str(state.id), state, force=True))
 
 
 async def initialize(self):

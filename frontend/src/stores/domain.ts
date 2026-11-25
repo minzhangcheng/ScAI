@@ -293,6 +293,12 @@ export interface EscalationRequest {
   mandateVersion: number
   questionRevision: number
   softTimeoutSeconds?: number | null
+  // Frozen batch-review timer policy captured when the review began.  The
+  // source and window never change while the row waits, so the UI can explain
+  // an inherited legacy round wait or a soft limit without re-deriving it.
+  timeoutSource?: 'soft' | 'round_wait' | null
+  timeoutSeconds?: number | null
+  capturedRoundWaitSeconds?: number | null
   deadlineAt?: string | null
   createdAt: string
 }

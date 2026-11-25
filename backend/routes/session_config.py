@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from backend.services.session_save_receipt import require_session_write
 from backend.config import (
     AgentTemperatures,
     PI_AGENT_NAME,
@@ -410,7 +411,7 @@ async def update_independent_reviewer(
             await state.increment_version()
             await update_session_cache(session_id, state)
             saved = await async_save_session(session_id, state, force=True)
-            if saved is False:
+            if saved is not True:
                 raise RuntimeError("session save refused")
         except BaseException as exc:
             transaction.rollback()
@@ -539,7 +540,7 @@ async def update_research_mandate(
         await state.increment_version()
         try:
             await update_session_cache(session_id, state)
-            await async_save_session(session_id, state, force=True)
+            await require_session_write(async_save_session(session_id, state, force=True))
         except BaseException:
             transaction.rollback()
             await update_session_cache(session_id, state)

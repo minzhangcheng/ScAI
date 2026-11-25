@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.63` — Requires durable write receipts and honors captured batch
+  timers.
+
 - `0.65.62` — Adds regression coverage distinguishing durable session writes
   from throttled or missing receipts.
 

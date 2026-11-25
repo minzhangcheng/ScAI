@@ -85,7 +85,7 @@ async def _block(state, monkeypatch, tmp_path):
     # The controlled kernel represents the first permitted run. Results-only
     # imports require explicit recompute authorization before that run.
     prepare_runtime_recompute(state)
-    monkeypatch.setattr(session_store, "async_save_session", AsyncMock())
+    monkeypatch.setattr(session_store, "async_save_session", AsyncMock(return_value=True))
 
     class Checkpoint:
         def __init__(self, *args, **kwargs): pass

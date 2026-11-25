@@ -15,6 +15,7 @@ from typing import Dict, Callable, Awaitable, Optional
 
 from fastapi import HTTPException, Request
 
+from backend.services.session_save_receipt import require_session_write
 from backend.config import UPLOAD_CHUNK_SIZE, UPLOAD_TEMP_DIR, MAX_UPLOAD_SIZE, get_session_uploads
 from backend.models.schemas import DataFile
 from backend.utils.auth import get_db
@@ -157,7 +158,7 @@ async def _persist_binding(session_id: str, state, target: DataFile, path: Path)
     previous = target.file_path
     target.file_path = str(path)
     try:
-        await _async_save_session_under_lifecycle(session_id, state, force=True)
+        await require_session_write(_async_save_session_under_lifecycle(session_id, state, force=True))
     except BaseException:
         target.file_path = previous
         raise
