@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.71` — Adds regression coverage for cancelled HTTP receipts, resume
+  signals, and plan publication.
+
 - `0.65.70` — Adds regression coverage for rollback and missing
   notifications after committed writes.
 
