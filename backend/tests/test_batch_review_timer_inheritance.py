@@ -72,6 +72,33 @@ def test_legacy_soft_minus_one_inherits_zero_round_wait():
     assert row.deadline_at is not None
 
 
+def test_filtered_model_option_cannot_retarget_an_immediate_legacy_timer():
+    from backend.agents.pi.execution_review_batch import normalize_escalation_question
+
+    raw = {
+        "text": "How should the batch end?",
+        "options": [
+            {"label": "Invalid for Stage 2", "action": {
+                "control_action": "close_review", "continuation": "stage2_planning",
+            }},
+            {"label": "Continue", "action": {
+                "control_action": "close_review", "continuation": "continue_workflow",
+            }},
+            {"label": "Stop", "action": {
+                "control_action": "close_review", "continuation": "end_analysis",
+            }},
+        ],
+        "recommended": 1,
+    }
+    parsed = normalize_escalation_question(raw, plan_stage="stage2")
+    question = EscalationQuestion.model_validate(parsed)
+    row = _build(_state(0), ResearchMandate(autonomy="legacy"), question)
+
+    assert [option.label for option in row.question.options] == ["Continue", "Stop"]
+    assert row.deadline_at is None
+    assert row.question.recommended is None
+
+
 def test_legacy_soft_minus_one_inherits_positive_round_wait():
     row = _build(_state(45), ResearchMandate(autonomy="legacy", soft_escalation_timeout_seconds=-1), _question())
     assert row.timeout_source == "round_wait"
