@@ -56,10 +56,11 @@ def _round_gate():
 
 
 @pytest.mark.asyncio
-async def test_supplementary_route_defers_to_the_current_question(monkeypatch):
+@pytest.mark.parametrize("live", [True, False])
+async def test_supplementary_route_defers_to_the_current_question(monkeypatch, live):
     state, _, row = _round_gate()
     monkeypatch.setattr(interaction, "require_session_ownership", AsyncMock(return_value=state))
-    monkeypatch.setitem(interaction.workflows, state.id, object())
+    monkeypatch.setattr(interaction, "workflows", {state.id: object()} if live else {})
     # Only the question-answer endpoint may record an answer for this row.
     answer = AsyncMock()
     monkeypatch.setattr(interaction, "_answer_escalation_locked", answer)
@@ -69,6 +70,12 @@ async def test_supplementary_route_defers_to_the_current_question(monkeypatch):
             SupplementaryAnalysisRequest(target="round", request_text="check the summary"),
         )
     assert exc.value.status_code == 409 and row.status == "open"
+    detail = exc.value.detail
+    assert detail["code"] == "use_escalation_answer"
+    assert (detail["escalation_id"], detail["question_revision"], detail["gate_instance_id"]) == (
+        row.id, row.question_revision, row.gate_instance_id,
+    )
+    assert not state.round_loop.supplementary_charges and not state.gate_decision_records
     answer.assert_not_awaited()
 
 
