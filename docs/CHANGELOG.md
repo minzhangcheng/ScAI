@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.46` — Adds regression coverage for nested annotation and pause lock
+  deadlocks.
+
 - `0.65.45` — Persists round exits and serializes paused gate timers.
 
 - `0.65.44` — Adds regression coverage for a stalled pause, round recovery,
