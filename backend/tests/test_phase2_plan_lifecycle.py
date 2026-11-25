@@ -573,14 +573,14 @@ def test_shared_plan_context_keeps_verified_maps_beyond_the_old_union_cut():
     state.design_maps = [
         _design_map(object_name=f"stale{i}", labels=[f"OLD_{i}"], verified=False)
         for i in range(9)
-    ] + [_design_map(object_name="current", labels=["CUR_1", "CUR_2"], verified=True)]
+    ] + [_design_map(object_name="adata", labels=["CUR_1", "CUR_2"], verified=True)]
     block = agent._plan_shared_context(
         state, phase="exploration", planning_stage="full", pi_tasks=[], overview="",
     )
     assert "Verified sample-to-group maps (exact case preserved):" in block
     assert "'CUR_1' -> 'Control'" in block
     assert "No verified sample-to-group map is recorded" not in block
-    assert "1 further unverified sample-to-group maps omitted" in block
+    assert "OLD_0" not in block
     assert "OLD_8" not in block
 
 
@@ -588,14 +588,14 @@ def test_shared_plan_context_discloses_verified_map_omissions():
     agent = _PlanAgent()
     state = _design_state()
     state.design_maps = [
-        _design_map(object_name=f"cur{i}", labels=[f"CUR_{i}"], verified=True)
+        _design_map(object_name="adata", labels=["CUR"], verified=True).model_copy(update={"group_key": f"group_{i}"})
         for i in range(10)
     ]
     block = agent._plan_shared_context(
         state, phase="exploration", planning_stage="full", pi_tasks=[], overview="",
     )
-    assert "'CUR_7'" in block
-    assert "'CUR_8'" not in block
+    assert "'group_7'" in block
+    assert "'group_8'" not in block
     assert "2 further verified sample-to-group maps omitted" in block
     assert "No verified sample-to-group map is recorded" not in block
 
@@ -784,8 +784,8 @@ def test_shared_plan_context_omits_whole_blocks_and_keeps_method_guidance():
     ]
     state.design_maps = [
         _design_map(
-            object_name=f"cur{i}",
-            labels=[f"CUR_{i}_{j}" for j in range(40)],
+            object_name="adata",
+            labels=[f"CUR_{j}" for j in range(40)],
             verified=True,
         )
         for i in range(10)

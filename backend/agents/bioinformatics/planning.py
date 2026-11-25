@@ -9,6 +9,7 @@ from typing import Dict, Any, List, Optional, Callable, Awaitable, Tuple
 import asyncio
 import functools
 import json
+from itertools import islice
 import logging
 import base64
 import io
@@ -249,6 +250,33 @@ def _substantive_text_plan_body(body: str) -> bool:
     )
 
 
+def _planning_stage_objective(planning_stage: str, modalities: Dict[str, Any]) -> str:
+    """Describe the work appropriate to this stage and the observed assays."""
+    if planning_stage == "stage1":
+        tasks = ["inspect inputs, assess quality, filter and normalize"]
+        if "scRNA-seq" in modalities:
+            tasks.append("assess doublets and batches, select variable genes, cluster and annotate cell types")
+        if "bulk RNA-seq" in modalities:
+            tasks.append("inspect sample-level structure in the bulk matrix")
+        return "Stage 1 foundation: " + "; ".join(tasks) + ". Defer downstream comparisons to Stage 2."
+    if planning_stage == "stage2":
+        return ("Plan downstream comparisons, enrichment and direction candidates compatible with the "
+                "observed assays. Build on the accepted Stage 1 foundation without repeating it.")
+    return "Analyze the selected direction using the accepted foundation and its evidence."
+
+
+def _render_design_map_identity(identity: Dict[str, Any]) -> str:
+    """One design-map identity line without any of its sample labels."""
+    return (
+        f"- object={identity.get('object_name')!r}; "
+        f"data_type={identity.get('data_type')!r}; "
+        f"sample_key={dict(identity.get('sample_key') or {})!r}; "
+        f"group_key={identity.get('group_key')!r}; "
+        f"label_digest={str(identity.get('label_digest') or '')[:16]}; "
+        f"content_digest={str(identity.get('content_digest') or '')[:16]}"
+    )
+
+
 def _validate_text_plan_envelope(payload: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     from ...models.plan_text import structured_payload_as_text
 
@@ -397,6 +425,16 @@ alternative and its consequence in the plan body for PI review.
 
 {guidance}"""
 
+    async def _planning_label_context(self, state, *, plan=None):
+        """Freeze the observations used to write this version before awaiting the planner."""
+        from ...services.cohort_design import label_source_for_plan, sample_label_universe
+        from ...services.working_memory.probe import probe_kernel
+
+        observation = await probe_kernel(getattr(self, "sandbox", None))
+        universe = sample_label_universe(state, label_source_for_plan(state, plan))
+        snapshot = {key: universe[key] for key in ("source", "verified", "label_digest", "maps")}
+        return observation.probe if observation.ok else None, universe, snapshot
+
     def _plan_shared_context(
         self,
         state: AnalysisState,
@@ -405,6 +443,8 @@ alternative and its consequence in the plan body for PI review.
         planning_stage: PlanStage,
         pi_tasks: Optional[List[Any]],
         overview: str,
+        label_universe: Optional[Dict[str, Any]] = None,
+        kernel_observation: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Bounded host facts shared by initial and revised text-plan prompts.
 
@@ -458,12 +498,73 @@ alternative and its consequence in the plan body for PI review.
             stage_lines.extend(modality_lines)
         else:
             stage_lines.append("- No sequencing modality is recorded in the uploaded design.")
-        if "scRNA-seq" not in modalities:
-            stage_lines.append(
-                "Single-cell checklist items apply only when scRNA-seq is actually "
-                "present; do not add them to a bulk-only design."
-            )
+        if {"scRNA-seq", "bulk RNA-seq"}.issubset(modalities):
+            stage_lines.append("Keep the single-cell and bulk objects distinct; establish whether their samples are shared before comparing them.")
+        stage_lines.append(
+            _planning_stage_objective(str(planning_stage), modalities)
+        )
         parts.append("\n".join(stage_lines))
+
+        profiled_names = [
+            str(name) for name in (
+                dict(getattr(state, "sandbox_state", None) or {}).get(
+                    PROFILED_OBJECTS_KEY
+                ) or []
+            ) if str(name)
+        ]
+        observation = (
+            kernel_observation if isinstance(kernel_observation, dict) else None
+        )
+        observed_by_name: Dict[str, Any] = {}
+        if observation is not None:
+            observed_by_name = {
+                str(item.get("name")): item
+                for item in observation.get("objects") or []
+                if isinstance(item, dict) and str(item.get("name") or "")
+            }
+        observation_available = (
+            observation is not None
+            and isinstance(observation.get("objects"), list)
+        )
+        observation_complete = bool(
+            observation_available and observation.get("complete") is True
+        )
+        object_names = sorted(set(profiled_names) | set(observed_by_name))
+        if object_names:
+            kernel_lines = ["## Kernel object observation (bounded read-only probe)"]
+            if not observation_available:
+                kernel_lines.append(
+                    "No current kernel probe observation is available. The "
+                    "objects below are historical observations only; check "
+                    "whether each exists before use, and do not claim it is loaded."
+                )
+            elif not observation_complete:
+                kernel_lines.append(
+                    "The current kernel probe was bounded or incomplete. An "
+                    "object absent from it may still be loaded: check before use, "
+                    "and do not claim an unlisted object is loaded."
+                )
+            for name in object_names:
+                if name in observed_by_name:
+                    kernel_lines.append(
+                        f"- {name!r}: observed loaded in the current kernel; "
+                        "inspect it before use and do not reread it from disk."
+                    )
+                elif observation_complete:
+                    kernel_lines.append(
+                        f"- {name!r}: not present in the complete kernel "
+                        "observation at planning time; it is a historical "
+                        "observation only. Check whether it exists before use; do "
+                        "not claim it is loaded."
+                    )
+                else:
+                    kernel_lines.append(
+                        f"- {name!r}: historical observation only; it was not "
+                        "included in the current kernel observation, which may be "
+                        "bounded. Check whether it exists before use; do not claim "
+                        "it is loaded."
+                    )
+            parts.append(bounded("kernel object observation", "\n".join(kernel_lines), 2_500))
 
         design = bounded(
             "experimental design",
@@ -517,52 +618,28 @@ alternative and its consequence in the plan body for PI review.
         else:
             identity_lines.append("- No treatment groups are defined.")
 
-        verified_maps = []
-        unverified_maps = []
-        for design_map in list(getattr(state, "design_maps", None) or []):
-            pairs = list((design_map.sample_to_group or {}).items())
-            if len(pairs) > 60:
-                pairs = pairs[:60]
-                more = " ... [sample map truncated; remaining labels are not shown]"
-            else:
-                more = ""
-            rendered = ", ".join(f"{label!r} -> {group!r}" for label, group in pairs)
-            line = (
-                f"- object={design_map.object_name!r}; data_type={design_map.data_type!r}; "
-                f"source={design_map.source!r}; verified={bool(design_map.verified)}; "
-                f"labels: {rendered or '(empty)'}{more}"
-            )
-            if getattr(design_map, "verified", False):
-                verified_maps.append(line)
-            else:
-                unverified_maps.append(line)
-        if verified_maps:
+        from ...services.cohort_design import design_map_applies_to_source, sample_label_universe
+
+        universe = label_universe if label_universe is not None else sample_label_universe(state)
+        source = universe["source"]
+        identity_lines.append(f"Label source: object={source['object_name']!r}; modalities={source['modalities']!r}.")
+        if universe["verified"] is True:
             identity_lines.append("Verified sample-to-group maps (exact case preserved):")
-            identity_lines.extend(verified_maps[:8])
-            if len(verified_maps) > 8:
-                identity_lines.append(
-                    f"[... {len(verified_maps) - 8} further verified sample-to-group "
-                    "maps omitted; their exact labels are not shown ...]"
-                )
+            matches = (m for m in state.design_maps if m.verified and m.sample_to_group
+                       and design_map_applies_to_source(state, source, m))
+            for design_map in islice(matches, 8):
+                pairs = design_map.sample_to_group
+                rendered = ", ".join(f"{label!r} -> {group!r}" for label, group in islice(pairs.items(), 60))
+                if len(pairs) > 60:
+                    rendered += f" ... [{len(pairs) - 60} further sample labels omitted]"
+                identity_lines.append(f"- object={design_map.object_name!r}; group_key={design_map.group_key!r}; {rendered}")
         else:
-            identity_lines.append(
-                "No verified sample-to-group map is recorded. Exact sample labels "
-                "cannot be verified: do not invent labels, do not treat file names "
-                "as sample labels, and do not refuse planning solely because the map "
-                "is missing."
-            )
-        if unverified_maps:
-            identity_lines.append(
-                "Unverified or stale maps (provenance only; not current facts):"
-            )
-            identity_lines.extend(unverified_maps[:8])
-            if len(unverified_maps) > 8:
-                identity_lines.append(
-                    f"[... {len(unverified_maps) - 8} further unverified sample-to-group "
-                    "maps omitted; their exact labels are not shown ...]"
-                )
-        # The verified/unverified omission notes live inside this block; a tight
-        # cap silently dropped them for wide maps while still showing labels.
+            identity_lines.append("Exact sample labels cannot be verified for this source. Do not invent labels or reject a plan solely because its map is missing or ambiguous.")
+            if universe["conflicts"]:
+                identity_lines.append("Conflicting or ambiguous verified map identities:")
+                identity_lines.extend(_render_design_map_identity(item) for item in universe["conflicts"][:8])
+        if len(universe["maps"]) > 8:
+            identity_lines.append(f"[... {len(universe['maps']) - 8} further verified sample-to-group maps omitted ...]")
         parts.append(bounded("sample and group identity", "\n".join(identity_lines), 8_000))
 
         try:
@@ -754,6 +831,16 @@ alternative and its consequence in the plan body for PI review.
         from ...models.schemas import AdataSourceSelection, AnalysisPlan
         from ...services.plan_scope import render_innovation_text_context
 
+        draft_selection = (
+            existing_plan.adata_source.model_copy(deep=True)
+            if existing_plan is not None
+            else AdataSourceSelection()
+        )
+        kernel_observation, label_universe, label_snapshot = (
+            await self._planning_label_context(
+                state, plan=existing_plan,
+            )
+        )
         previous_text = truncate_for_llm(
             json.dumps(previous_results or {}, indent=2, default=str),
             max_chars=6_000,
@@ -767,7 +854,7 @@ alternative and its consequence in the plan body for PI review.
 
 {render_innovation_text_context(state, plan=existing_plan, phase=phase, planning_stage=planning_stage)}
 
-{self._plan_shared_context(state, phase=phase, planning_stage=planning_stage, pi_tasks=pi_tasks, overview=overview)}
+{self._plan_shared_context(state, phase=phase, planning_stage=planning_stage, pi_tasks=pi_tasks, overview=overview, label_universe=label_universe, kernel_observation=kernel_observation)}
 
 Previous results available at this boundary:
 {previous_text or '(none)'}
@@ -850,10 +937,8 @@ change_explanation describing what changed and why.
             )[:500] if previous is not None else None,
             change_explanation=change_explanation,
             cohort_declaration_draft=draft.model_dump(mode="json"),
-            adata_source=(
-                previous.adata_source.model_copy(deep=True)
-                if previous is not None else AdataSourceSelection()
-            ),
+            cohort_label_snapshot=label_snapshot,
+            adata_source=draft_selection,
             adata_source_preparation_id=(
                 previous.adata_source_preparation_id
                 if previous is not None else None
@@ -886,6 +971,9 @@ change_explanation describing what changed and why.
         from ...models.schemas import AnalysisPlan
         from ...services.plan_scope import render_innovation_text_context
 
+        kernel_observation, label_universe, label_snapshot = (
+            await self._planning_label_context(state, plan=current_plan)
+        )
         feedback = truncate_for_llm(str(pi_feedback or ""), 12_000)
         modifications = render_pi_modifications(pi_modifications)
         plan_stage = str(getattr(current_plan, "stage", "") or "full")
@@ -895,7 +983,7 @@ change_explanation describing what changed and why.
 
 {render_innovation_text_context(state, plan=current_plan, phase=str(getattr(current_plan, "phase", "") or ""), planning_stage=plan_stage)}
 
-{self._plan_shared_context(state, phase=str(getattr(current_plan, "phase", "") or ""), planning_stage=plan_stage, pi_tasks=pi_tasks, overview=overview)}
+{self._plan_shared_context(state, phase=str(getattr(current_plan, "phase", "") or ""), planning_stage=plan_stage, pi_tasks=pi_tasks, overview=overview, label_universe=label_universe, kernel_observation=kernel_observation)}
 
 ## Current plan document
 {truncate_for_llm(str(getattr(current_plan, "body", "") or ""), 24_000)}
@@ -964,6 +1052,7 @@ Return strict JSON:
             revision_reason=feedback[:500],
             change_explanation=change_explanation,
             cohort_declaration_draft=draft.model_dump(mode="json"),
+            cohort_label_snapshot=label_snapshot,
             adata_source=current_plan.adata_source.model_copy(deep=True),
             adata_source_preparation_id=current_plan.adata_source_preparation_id,
             bioinformatics_run_scope_id=current_plan.bioinformatics_run_scope_id,

@@ -33,6 +33,13 @@ class CohortDeclaration(BaseModel):
     excluded_groups: List[str] = Field(default_factory=list)
     regrouping: Optional[str] = None
     subset_rule: Optional[str] = None
+    # Host-owned label provenance.  None is the honest "unknown" value for
+    # legacy declarations and for sources whose applicable verified maps
+    # disagree; it is never inferred from the presence of any other map.
+    labels_verified: Optional[bool] = None
+    labels_source_changed: Optional[bool] = None
+    label_source_maps: List[Dict[str, Any]] = Field(default_factory=list)
+    label_universe_digest: Optional[str] = None
     mandate_version: Optional[int] = None
     accepted_by: Optional[Literal["user", "co_pi", "timer"]] = None
     accepted_decision_id: Optional[str] = None

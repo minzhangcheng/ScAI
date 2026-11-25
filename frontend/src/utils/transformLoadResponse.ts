@@ -35,6 +35,12 @@ function opt<K extends string, V>(key: K, value: V | null | undefined): Partial<
   return value != null ? { [key]: value } as Partial<Record<K, V>> : {}
 }
 
+// Tri-state flag from the backend: only literal true/false are meaningful;
+// anything else (null, missing, malformed) means "unknown", never a conclusion.
+export function parseTriStateBoolean(value: unknown): boolean | null {
+  return value === true ? true : value === false ? false : null
+}
+
 function hasInterventionTarget(
   value: unknown,
 ): value is Record<string, unknown> & { node_name: string; generation: number } {
@@ -807,6 +813,8 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
               subsetRule: (value.subset_rule as string | null | undefined) ?? null,
               mandateVersion: (value.mandate_version as number | null | undefined) ?? null,
               acceptedBy: (value.accepted_by as string | null | undefined) ?? null,
+              labelsVerified: parseTriStateBoolean(value.labels_verified),
+              labelsSourceChanged: parseTriStateBoolean(value.labels_source_changed),
               createdAt: value.created_at as string | undefined,
             }
           }),

@@ -109,3 +109,24 @@ async def test_pi_switches_the_source_between_drafting_and_binding():
     assert record.labels_verified is True and record.labels_source_changed is True
     projection, = state._bounded_cohort_projection()
     assert projection["labels_verified"] is True and projection["labels_source_changed"] is True
+
+
+@pytest.mark.parametrize("modality", ["bulk RNA-seq", "scRNA-seq", None])
+def test_stage_objectives_follow_the_observed_inputs(modality):
+    from backend.models.schemas import DataFile
+
+    state = _state()
+    if modality:
+        state.data_files = [DataFile(id="f", filename="input", file_path="/tmp/input", section="sequencing", data_type=modality)]
+    agent = _PlanAgent()
+    def objective(stage):
+        context = agent._plan_shared_context(state, phase="exploration", planning_stage=stage, pi_tasks=[], overview="")
+        return context.split("## Stage and observed modalities", 1)[1].split("\n## ", 1)[0].lower()
+    first, second, full = (objective(stage) for stage in ("stage1", "stage2", "full"))
+    assert "foundation" in first and "downstream" in second and "direction" in full
+    if modality == "scRNA-seq":
+        assert "cluster" in first and "annotat" in first
+    elif modality == "bulk RNA-seq":
+        assert "sample" in first and "cluster" not in first
+    else:
+        assert "this is a bulk-only design" not in first and "bulk foundation" not in first

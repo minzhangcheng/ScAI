@@ -335,6 +335,11 @@ class AnalysisPlan(BaseModel):
     # Transient host-bound draft carried from plan generation/revision to the
     # approval boundary. It never replaces the immutable CohortDeclaration.
     cohort_declaration_draft: Optional[Dict[str, Any]] = None
+    # Host-recorded label evidence at plan-text generation: the then-current
+    # source descriptor plus the composite map keys and their two digests.
+    # Binding compares this with the plan's current source; it never guesses
+    # recency from list order or timestamps.
+    cohort_label_snapshot: Optional[Dict[str, Any]] = None
     overview: str = ""
     steps: List[PlanStep] = Field(default_factory=list)
     key_decision_points: List[str] = Field(default_factory=list)

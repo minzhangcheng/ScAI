@@ -1,6 +1,9 @@
 """Cohort-declaration validation, mandate authorization and design triggers."""
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from backend.models.schema_parts.cohort import (
@@ -44,22 +47,158 @@ def normalize_group_refs(state: Any, values: Iterable[Any]) -> Tuple[List[str], 
     return normalized, unknown
 
 
-def known_samples(state: Any) -> set[str]:
-    samples: set[str] = set()
-    for design_map in getattr(state, "design_maps", None) or []:
-        samples.update(str(value) for value in (design_map.sample_to_group or {}))
-    return {value for value in samples if value}
+def _digest(value: Any) -> str:
+    data = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
-def normalize_sample_refs(state: Any, values: Iterable[Any]) -> Tuple[List[str], List[str]]:
+def design_map_identity(design_map) -> dict:
+    pairs = sorted(design_map.sample_to_group.items())
+    return {
+        "data_type": design_map.data_type,
+        "object_name": design_map.object_name,
+        "sample_key": dict(design_map.sample_key),
+        "group_key": design_map.group_key,
+        "label_digest": _digest([name for name, _ in pairs]),
+        "content_digest": _digest(pairs),
+    }
+
+
+def planning_label_source(state, selection=None, *, preparation_id=None) -> dict:
+    """Bind a plan selector to the object recorded by the execution host."""
+    from backend.models.schema_parts.adata_checkpoints import AdataSourceSelection
+    from .adata_checkpoints.selection import selection_signature
+    from .lineage_visibility import current_lineage_id
+    from .sample_design import samples_per_group_by_modality
+
+    selection = selection or AdataSourceSelection()
+    lineage = current_lineage_id(state)
+    signature = selection_signature(selection)
+    runtime = (state.sandbox_state or {}).get("resolved_adata_source_context_v1") or {}
+    same_runtime = (
+        runtime.get("lineage_id") == lineage and runtime.get("mode") == selection.mode
+        and runtime.get("source_selection_signature") == signature
+    )
+    name = None
+    if selection.mode == "current":
+        # A registered verified design can describe the conventional object
+        # even when it is not loaded. Only the separate probe reports liveness.
+        name = (runtime.get("active_adata_var") if same_runtime else None) or "adata"
+    elif selection.mode in {"live_binding", "promote_live"}:
+        binding = next((
+            item for item in state.adata_live_bindings
+            if item.binding_id == selection.live_binding_id and item.session_lineage_id == lineage
+            and item.status == "registered"
+        ), None)
+        if binding is not None:
+            name = binding.name
+    else:
+        # A checkpoint id alone does not identify a design map. Only its
+        # selected preparation, or the corresponding active runtime, does.
+        if not preparation_id and same_runtime:
+            preparation_id = runtime.get("active_source_preparation_id") or runtime.get("preparation_id")
+        preparation = next((
+            item for item in state.adata_source_preparations
+            if item.preparation_id == preparation_id and item.session_lineage_id == lineage
+            and item.selection == selection and item.status in {"applied_warm", "durable"}
+        ), None)
+        if preparation is not None:
+            name = "adata" if selection.mode == "checkpoint_branch" else preparation.binding_name
+    modalities = sorted(samples_per_group_by_modality(state))
+    return {
+        "selection": selection.model_dump(mode="json"), "selection_signature": signature,
+        "mode": selection.mode, "object_name": name or "", "modalities": modalities,
+        "resolved": bool(name),
+    }
+
+
+def label_source_for_plan(state, plan) -> dict:
+    return planning_label_source(
+        state, getattr(plan, "adata_source", None),
+        preparation_id=getattr(plan, "adata_source_preparation_id", None),
+    )
+
+
+def _label_source(state, source) -> dict:
+    from .sample_design import canonical_modality
+
+    if source is None or not isinstance(source, Mapping):
+        return planning_label_source(state, source)
+    # The planner and binder pass the frozen descriptor. The explicit
+    # object/data_type pair is also supported for callers selecting one assay.
+    if "resolved" in source:
+        return dict(source)
+    name = str(source.get("object_name") or "")
+    modality = canonical_modality("sequencing", str(source.get("data_type") or ""))
+    return {"object_name": name, "modalities": [modality], "resolved": bool(name and modality != "unknown")}
+
+
+def design_map_applies_to_source(state, source, design_map) -> bool:
+    from .sample_design import canonical_modality
+
+    scope = _label_source(state, source)
+    modality = canonical_modality("sequencing", design_map.data_type)
+    return bool(
+        scope["resolved"] and design_map.object_name == scope["object_name"]
+        and modality != "unknown" and modality in scope["modalities"]
+    )
+
+
+def sample_label_universe(state, source=None) -> dict:
+    """Return the verified label set, or why the selected source cannot verify it."""
+    from .sample_design import canonical_modality
+
+    source = _label_source(state, source)
+    matches = [
+        item for item in state.design_maps
+        if item.verified and item.sample_to_group and design_map_applies_to_source(state, source, item)
+    ]
+    maps = sorted((design_map_identity(item) for item in matches), key=lambda item: json.dumps(item, sort_keys=True))
+    assayed = {canonical_modality("sequencing", item.data_type) for item in matches}
+    digests = {item["label_digest"] for item in maps}
+    if not source["resolved"]:
+        verified = None
+    elif not matches:
+        verified = False
+    elif len(digests) != 1 or len(assayed) != 1:
+        verified = None
+    else:
+        verified = True
+    return {
+        "verified": verified, "source": source, "maps": maps,
+        "conflicts": maps if verified is None else [],
+        "labels": sorted(matches[0].sample_to_group) if verified else None,
+        "label_digest": maps[0]["label_digest"] if verified else None,
+    }
+
+
+def labels_basis_changed(snapshot, universe) -> Optional[bool]:
+    if not isinstance(snapshot, Mapping):
+        return None
+    previous = snapshot.get("source") or {}
+    keys = ("selection_signature", "object_name", "resolved")
+    return (any(previous.get(key) != universe["source"].get(key) for key in keys)
+            or snapshot.get("maps") != universe["maps"]
+            or snapshot.get("verified") != universe["verified"])
+
+
+def normalize_sample_refs(
+    state: Any,
+    values: Iterable[Any],
+    *,
+    universe: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[str], List[str]]:
     normalized: List[str] = []
     unknown: List[str] = []
-    universe = known_samples(state)
+    effective = universe if universe is not None else sample_label_universe(state)
+    verified = effective.get("verified") is True
+    labels = effective.get("labels") if verified else None
+    known = {str(label) for label in (labels or [])}
     for value in values or []:
-        text = _text(value)
+        text = str(value or "").strip()
         if not text:
             continue
-        if universe and text not in universe:
+        if known and text not in known:
             unknown.append(text)
             continue
         if text not in normalized:
@@ -71,6 +210,8 @@ def validate_declaration(
     state: Any,
     plan: Any,
     raw: Any,
+    *,
+    universe: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Validate and normalize one declaration draft for a host plan.
 
@@ -98,8 +239,12 @@ def validate_declaration(
     else:
         raise ValueError("cohort declaration has an unsupported shape")
 
+    if universe is None:
+        universe = sample_label_universe(
+            state, label_source_for_plan(state, plan),
+        )
     excluded_samples, unknown_samples = normalize_sample_refs(
-        state, draft.excluded_samples,
+        state, draft.excluded_samples, universe=universe,
     )
     excluded_groups, unknown_groups = normalize_group_refs(
         state, draft.excluded_groups,
