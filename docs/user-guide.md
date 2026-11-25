@@ -244,6 +244,8 @@ Select one or more directions and choose **Start Innovation Analysis** before fo
 
 ![Confirmed research direction selection](images/direction-selected.png)
 
+After refreshing a paused session, choose **Resume** when you are ready to continue. If an answer or supplementary analysis was already accepted, the page can resume processing it. A supplementary analysis closes the original question and opens its successor when ready. If you see a species question again after a restart, answer it or choose **Skip** in the dialog. Some older sessions ask you to confirm the plan again when the saved approval cannot be verified.
+
 ### Give round feedback
 
 At the end of a round, the **Round Feedback** dialog presents the PI summary, key findings by agent, and any requests for additional data.
@@ -256,6 +258,8 @@ At this gate you can:
 - Upload supplementary data and assign each file to the relevant agent, group, sample, and data type.
 - Continue without guidance using the skip/continue action.
 - Stop immediately, or stop and summarize completed work when that option is offered.
+
+Choose **Continue** without feedback to submit an empty round answer. While the answer is marked as received, you can withdraw it and edit the saved draft. Uploaded data files take effect when the workflow applies the answer.
 
 The countdown is owned by the server; typing, adding a file, or opening this dialog does not pause it, and there is no local timer pause. Pause the session to freeze the remaining time. **No wait** continues immediately. With a finite wait, expiry continues without unsent guidance or files. Before sending supplementary data, verify its sample identity and target agent.
 

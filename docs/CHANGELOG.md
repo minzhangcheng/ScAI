@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.88` — Records the third-round remediation evidence and recovery
+  contracts.
+
 - `0.65.87` — Resumes and settles the original species prompt across a
   restart.
 
