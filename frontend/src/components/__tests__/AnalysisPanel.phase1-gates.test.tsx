@@ -1,6 +1,7 @@
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ApiError } from '../../hooks/api/client'
 import { AnalysisPanel } from '../AnalysisPanel'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import { useAnalysisPanelGateActions } from '../analysisPanel/actions/useAnalysisPanelGateActions'
@@ -718,4 +719,183 @@ describe('Phase 1 live gate consumers', () => {
     expect(sessionMocks.apiFetch).not.toHaveBeenCalled()
   })
 
+})
+
+/**
+ * T5 §8.2: one click on the generic decision panel is one *identified* click.
+ *
+ * Every option and every free-text submit travels through
+ * ``submitEscalationAnswer``; the id it sends must be stable for a retry of that
+ * click (including after a 409 the user resolves by clicking again) and must
+ * change only when the user answers a different question or different content.
+ */
+describe('generic decision click identity (T5 §8.2)', () => {
+  beforeEach(() => {
+    sessionMocks.apiFetch.mockReset()
+    sessionMocks.continueRound.mockClear()
+    sessionMocks.resumeAnalysis.mockClear()
+    sessionMocks.loadSession.mockClear()
+    useAppStore.setState({
+      currentSession: null,
+      messages: [],
+      language: 'en',
+      wsConnected: true,
+      wsConnect: undefined,
+      readMode: false,
+      agentErrors: [],
+      authUser: { id: 'user-1', username: 'tester', role: 'admin', status: 'active' },
+      roundWaitSeconds: -1,
+    })
+  })
+
+  const answerBodies = () => sessionMocks.apiFetch.mock.calls
+    .filter(([path]) => String(path) === '/session/session-1/escalations/row-1/answer')
+    .map(([, init]) => JSON.parse(String(init?.body ?? '{}')))
+
+  const hookOptions = (session: Session) => ({
+    currentSession: session, wsConnected: true, wsConnect: null,
+    setShowAnnotationDialog: vi.fn(), setShowPlanReviewDialog: vi.fn(),
+    setShowExplorationDialog: vi.fn(), setShowIntegrationGateDialog: vi.fn(),
+    setIntegrationGateData: vi.fn(), setIsSupplementaryRunning: vi.fn(),
+    roundSupplementaryPendingRef: { current: false },
+  })
+
+  function decisionSession(presentationRevision = 4): Session {
+    const base = makeSession()
+    return makeSession({
+      escalations: [{
+        ...base.escalations![0],
+        question: {
+          text: 'Continue this round?',
+          options: [
+            { label: 'Proceed now', action: { action: 'continue' } },
+            { label: 'Stop here', action: { action: 'stop' } },
+          ],
+          recommended: 0,
+        },
+      }],
+      gateProtocol: {
+        ...base.gateProtocol!, presentationRevision,
+        presentationReady: true, waitSeconds: -1,
+      },
+    })
+  }
+
+  it('sends one stable click id from a real option click and keeps it across retries', async () => {
+    // No round summary message: the generic decision panel is the only surface
+    // that can answer this row, so the click below is that click.
+    useAppStore.setState({
+      currentSession: decisionSession(), messages: [], roundWaitSeconds: -1,
+    })
+    sessionMocks.apiFetch
+      // The first attempt is refused as stale; every later attempt loses its
+      // response. Neither outcome may re-mint the click id.
+      .mockRejectedValueOnce(new ApiError(409, 'stale_presentation', 'stale'))
+      .mockRejectedValue(new Error('network down'))
+    render(<AnalysisPanel />)
+
+    const option = await screen.findByRole('button', { name: /^Proceed now/ })
+    fireEvent.click(option)
+    await waitFor(() => expect(answerBodies()).toHaveLength(1))
+    const first = answerBodies()[0]
+    expect(first).toMatchObject({
+      action: { action: 'continue' },
+      origin: 'user',
+      expected_question_revision: 1,
+      expected_gate_instance_id: 'gate-1',
+      presentation_revision: 4,
+    })
+    expect(typeof first.client_request_id).toBe('string')
+    expect(first.client_request_id).not.toBe('')
+
+    // A 409 is a refusal, not a new click: the same click keeps its id.
+    fireEvent.click(screen.getByRole('button', { name: /^Proceed now/ }))
+    await waitFor(() => expect(answerBodies()).toHaveLength(2))
+    expect(answerBodies()[1].client_request_id).toBe(first.client_request_id)
+
+    // A lost response is retried by the same user click: same id again.
+    fireEvent.click(screen.getByRole('button', { name: /^Proceed now/ }))
+    await waitFor(() => expect(answerBodies()).toHaveLength(3))
+    expect(answerBodies()[2].client_request_id).toBe(first.client_request_id)
+
+    // A successor presentation is a different question and a different click.
+    act(() => {
+      useAppStore.setState({ currentSession: decisionSession(5) })
+    })
+    fireEvent.click(screen.getByRole('button', { name: /^Proceed now/ }))
+    await waitFor(() => expect(answerBodies()).toHaveLength(4))
+    const successor = answerBodies()[3]
+    expect(successor.presentation_revision).toBe(5)
+    expect(successor.client_request_id).not.toBe(first.client_request_id)
+  })
+
+  it('sends one stable click id for the free-text submit too', async () => {
+    const session = decisionSession()
+    useAppStore.setState({ currentSession: session })
+    sessionMocks.apiFetch
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockRejectedValueOnce(new ApiError(409, 'stale_presentation', 'stale'))
+      .mockResolvedValue({ success: true, data: { status: 'answered' } })
+    const { result } = renderHook(() => useAnalysisPanelGateActions(hookOptions(session)))
+
+    await act(async () => {
+      await expect(result.current.submitEscalationAnswer({ text: 'use paired samples' }))
+        .rejects.toThrow('network down')
+    })
+    await act(async () => {
+      await expect(result.current.submitEscalationAnswer({ text: 'use paired samples' }))
+        .rejects.toThrow(/stale|conflict|409/i)
+    })
+    const [failed, refused] = answerBodies()
+    expect(failed.text).toBe('use paired samples')
+    expect(typeof failed.client_request_id).toBe('string')
+    expect(refused.client_request_id).toBe(failed.client_request_id)
+
+    await act(async () => {
+      await result.current.submitEscalationAnswer({ text: 'drop the outliers' })
+    })
+    const answered = answerBodies()[2]
+    expect(answered.text).toBe('drop the outliers')
+    expect(answered.client_request_id).not.toBe(failed.client_request_id)
+  })
+
+  it('keeps the native plan click body and reuses its id for a retry of the same edit', async () => {
+    const base = makeSession()
+    const session = makeSession({
+      status: 'waiting_plan_review',
+      planFormat: 'text',
+      escalations: [],
+      gateProtocol: {
+        ...base.gateProtocol!, gate: 'plan_review', presentationRevision: 3,
+        planId: 'plan-9', ready: true,
+      },
+    })
+    useAppStore.setState({ currentSession: session })
+    sessionMocks.apiFetch
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValue({ success: true, data: {} })
+    const { result } = renderHook(() => useAnalysisPanelGateActions(hookOptions(session)))
+
+    await act(async () => {
+      await expect(result.current.handlePlanModify('tighten QC'))
+        .rejects.toThrow('network down')
+    })
+    await act(async () => {
+      await result.current.handlePlanModify('tighten QC')
+    })
+    await act(async () => {
+      await result.current.handlePlanModify('different edit')
+    })
+    const bodies = sessionMocks.apiFetch.mock.calls
+      .filter(([path]) => String(path) === '/session/session-1/plan-review')
+      .map(([, init]) => JSON.parse(String(init?.body ?? '{}')))
+    expect(bodies).toHaveLength(3)
+    expect(bodies[0]).toMatchObject({
+      action: 'modify', user_input: 'tighten QC', origin: 'user',
+      gate_instance_id: 'gate-1', presentation_revision: 3, plan_id: 'plan-9',
+    })
+    expect(typeof bodies[0].client_request_id).toBe('string')
+    expect(bodies[1].client_request_id).toBe(bodies[0].client_request_id)
+    expect(bodies[2].client_request_id).not.toBe(bodies[0].client_request_id)
+  })
 })

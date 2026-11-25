@@ -24,6 +24,7 @@ from backend.services.session_store import async_save_session, list_saved_sessio
 from backend.state import (
     sessions, workflows, state_lock, initializing_sessions,
     session_access_times, last_save_times,
+    session_has_live_gate_consumer,
 )
 from backend.utils.auth import (
     require_session_ownership, require_session_read_ownership,
@@ -321,6 +322,12 @@ async def load_session(session_id: str, request: Request):
     return state.to_api_dict(
         strip_message_base64=_strip_message_base64,
         include_messages=False,
+        # T5 §8.1: the load response is one of the two authoritative front
+        # doors for ``resume_required``.  Omitting ``live`` made a cold page
+        # wait for a consumer that would never start.  A consumer that is
+        # still registered for this session is reported as live; everything
+        # else (including a stale helper workflow object) is a cold read.
+        live=session_has_live_gate_consumer(session_id),
     )
 
 

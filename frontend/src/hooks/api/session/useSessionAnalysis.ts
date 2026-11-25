@@ -25,6 +25,20 @@ export interface PauseOutcome {
   reason: string | null
 }
 
+/**
+ * Outcome of one Resume/continue request.  ``stale_session`` means the
+ * response arrived after a newer authoritative state (for example a Pause
+ * response that was already on screen), so nothing was written back.
+ * ``retry_required`` is surfaced to the page so it can keep the manual
+ * "continue processing" affordance visible when an automatic resume could
+ * not start a consumer.
+ */
+export interface ResumeOutcome {
+  applied: boolean
+  reason: string | null
+  retryRequired?: boolean
+}
+
 export function useSessionAnalysis(store: SessionAnalysisStore) {
   const startAnalysis = useCallback(async () => {
     if (!store.currentSession) throw new Error('No active session')
@@ -133,40 +147,61 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
     return { applied: true, reason }
   }, [store.currentSession, store.updateSession])
 
-  const continueRound = useCallback(async (expected?: ResumeExpectation) => {
+  const continueRound = useCallback(async (expected?: ResumeExpectation): Promise<ResumeOutcome> => {
     const session = useAppStore.getState().currentSession
     if (!session) throw new Error('No active session')
     const ownerKey = chatOwnerKey(session.id, session.restoreBranchId)
+    // T5 §8.3.3: remember the version the request observed.  Every write-back
+    // below is ordered against this and against the version the server
+    // returned, so a late response can never overwrite newer authority.
+    const requestStateVersion = useAppStore.getState().stateVersion
     const response = await apiFetch<any>(`/session/${session.id}/resume`, {
       method: 'POST',
       ...(expected
         ? { body: JSON.stringify(resumeRequestBody(expected)) }
         : {}),
     })
-    // A delayed response must not project the previous session's runtime
-    // refusal onto a session selected while the request was in flight.
     const activeSession = useAppStore.getState().currentSession
     if (
       !activeSession
       || activeSession.id !== session.id
       || chatOwnerKey(activeSession.id, activeSession.restoreBranchId) !== ownerKey
-    ) return
-    if (response?.data?.runtime_unavailable) {
-      // The backend deliberately answers this refusal without reconnecting.
-      // Hydrate the durable warning immediately so the existing banner and
-      // Re-run action remain visible even when the user does not reload.
-      const data = response.data
-      useAppStore.getState().hydrateRuntimeRestoreFromSession({
-        runtime_restore_status: data.runtime_restore_status ?? 'unavailable',
-        runtime_restore_warning: data.runtime_restore_warning
-          ?? (response.message
-            || 'The saved runtime is unavailable. Re-run the analysis from the input data.'),
-      })
-      return
-    }
+    ) return { applied: false, reason: 'stale_session' }
+
     const data = response?.data && typeof response.data === 'object'
       ? response.data as Record<string, unknown>
       : {}
+    const currentVersion = useAppStore.getState().stateVersion
+    const responseVersion = typeof data.state_version === 'number'
+      ? data.state_version
+      : null
+    if ((responseVersion ?? requestStateVersion) < currentVersion) {
+      // A Pause (or another Resume) with a newer authoritative version is
+      // already on screen.  Do not apply this older status to the page
+      // (T5-05/T5-06).
+      return { applied: false, reason: 'stale_session' }
+    }
+    const acknowledgeVersion = () => {
+      if (responseVersion !== null) {
+        useAppStore.getState().setStateVersion(responseVersion)
+      }
+    }
+
+    if (data.runtime_unavailable) {
+      // The backend deliberately answers this refusal without reconnecting.
+      // Hydrate the durable warning immediately so the existing banner and
+      // Re-run action remain visible even when the user does not reload.
+      acknowledgeVersion()
+      useAppStore.getState().hydrateRuntimeRestoreFromSession({
+        runtime_restore_status:
+          (data.runtime_restore_status as string | undefined) ?? 'unavailable',
+        runtime_restore_warning:
+          (data.runtime_restore_warning as string | undefined)
+          ?? (response.message
+            || 'The saved runtime is unavailable. Re-run the analysis from the input data.'),
+      })
+      return { applied: true, reason: 'runtime_unavailable' }
+    }
     // ``/resume`` reports the real persisted status for every branch that
     // keeps a gate waiting. Apply it locally instead of assuming RUNNING.
     const serverStatus = typeof data.status === 'string'
@@ -183,13 +218,20 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
         useAppStore.getState().updateSession({ status: serverStatus })
       }
     }
-    if (response?.success === false) return
+    if (response?.success === false) {
+      acknowledgeVersion()
+      return {
+        applied: false,
+        reason: typeof data.reason === 'string' ? data.reason : null,
+      }
+    }
     if (data.needs_decision) {
+      acknowledgeVersion()
       if (data.needs_reconnect) {
         const { wsConnect } = useAppStore.getState()
         if (wsConnect) setTimeout(() => wsConnect(), 100)
       }
-      return
+      return { applied: true, reason: 'needs_decision' }
     }
     if (data.answer_state === 'answer_received' || data.resume_required) {
       // The resume request reached the server but the receipt is still
@@ -240,7 +282,14 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
         }
       }
       applyServerStatus()
-      return
+      acknowledgeVersion()
+      return {
+        applied: true,
+        reason: data.answer_state === 'supplementary_pending'
+          ? 'supplementary_pending'
+          : 'answer_received',
+        retryRequired: true,
+      }
     }
     if (
       Object.prototype.hasOwnProperty.call(data, 'resume_required')
@@ -249,22 +298,27 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
       // Cold resume of a displayed native gate: the workflow starts but the
       // gate stays waiting for the user's answer. Keep that real status.
       applyServerStatus()
-      return
+      acknowledgeVersion()
+      return { applied: true, reason: null }
     }
     if (serverStatus && serverStatus !== 'running') {
       applyServerStatus()
-      return
+      acknowledgeVersion()
+      return { applied: true, reason: null }
     }
     const activeStatus = useAppStore.getState().currentSession?.status
     if (activeStatus === 'waiting_plan_review') {
       // Generic resume never approves or skips a plan gate (M7).
-      return
+      acknowledgeVersion()
+      return { applied: true, reason: 'waiting_plan_review' }
     }
     useAppStore.getState().updateSession({ status: 'running', pauseWarning: null })
+    acknowledgeVersion()
     if (data.needs_reconnect) {
       const { wsConnect } = useAppStore.getState()
       if (wsConnect) setTimeout(() => wsConnect(), 100)
     }
+    return { applied: true, reason: null }
   }, [])
   const resumeAnalysis = continueRound
 

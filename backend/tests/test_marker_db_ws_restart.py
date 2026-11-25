@@ -41,7 +41,7 @@ async def test_reconnect_resends_marker_db_as_llm_failure():
     ws = _FakeWebSocket()
     st = _make_state()
 
-    await _resend_wait_input_state_sync(ws, st, "sess-marker-db")
+    await _resend_wait_input_state_sync(ws, st, "sess-marker-db", live=False)
 
     assert len(ws.sent) == 1
     msg = ws.sent[0]

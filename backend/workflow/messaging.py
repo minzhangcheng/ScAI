@@ -154,7 +154,7 @@ class MessagingMixin:
                     "llm_failure_info": analysis_state.llm_failure_info,
                     "agent_disabled_info": analysis_state.agent_disabled_info,
                     "species_input_info": analysis_state.species_input_info,
-                    "gate_protocol": analysis_state.public_gate_protocol(),
+                    "gate_protocol": analysis_state.public_gate_protocol(live=True),
                     "round_loop_public": analysis_state.public_loop_projection(),
                     "plan_read_only": analysis_state.public_loop_projection().get(
                         "read_only"

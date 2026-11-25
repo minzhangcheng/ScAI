@@ -9,7 +9,7 @@ import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => {
-  const state: Record<string, unknown> = {
+  const state: any = {
     stateVersion: 0,
     currentSession: null,
     wsConnect: undefined,

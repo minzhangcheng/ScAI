@@ -63,7 +63,12 @@ async def _handle_existing_or_held_connection(
 
             # Re-emit pending HITL state_sync so the frontend can reopen the
             # LlmTimeoutDialog / disabled-agent dialog after a page reload.
-            await _resend_wait_input_state_sync(connection_ref, state, session_id)
+            # This is an observer of an already-running workflow: the answer
+            # receiver is live, so ``resume_required`` must be false.
+            await _resend_wait_input_state_sync(
+                connection_ref, state, session_id,
+                live=session_has_live_gate_consumer(session_id),
+            )
 
         # Wait for workflow to complete AND restore to finish
         try:
@@ -155,7 +160,12 @@ async def _handle_existing_or_held_connection(
         logger.info(f"[{session_id}] HITL-hold: status={state.status.value}, waiting for user action")
         await _discard_captured_initializing()
         try:
-            await _resend_wait_input_state_sync(connection_ref, state, session_id)
+            # HITL-hold owns no consumer until the user acts.  This front door
+            # must report a cold gate truthfully, otherwise a pending receipt
+            # would wait for a workflow that this connection will not start.
+            await _resend_wait_input_state_sync(
+                connection_ref, state, session_id, live=False,
+            )
             # Hold connection until user action triggers close
             while True:
                 try:
@@ -273,8 +283,9 @@ async def _run_owned_analysis_connection(
 
     # Notify frontend about restored snapshot state (if any).
     # Must happen before the workflow is started so the UI can show
-    # a restore banner / dialog before analysis begins.
-    await _send_restore_state_sync(connection_ref, state, session_id)
+    # a restore banner / dialog before analysis begins.  This connection is
+    # about to own the live consumer, so a received answer needs no Resume.
+    await _send_restore_state_sync(connection_ref, state, session_id, live=True)
 
     _write_state_if_current = make_workflow_state_callback(
         session_id, lambda: workflow, _sess_lock,

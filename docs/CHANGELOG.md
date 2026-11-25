@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.84` — Projects the current consumer and replays structured clicks by
+  identity.
+
 - `0.65.83` — Finishes the retired supplementary request and exposes its
   exact consumer.
 
