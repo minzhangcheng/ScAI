@@ -395,6 +395,7 @@ async def test_soft_judgement_timer_applies_only_its_recommended_action(monkeypa
         return True
 
     monkeypatch.setattr(text_plan_batch, "persist_review_state", persist)
+    state.escalations.append(row)
     await text_plan_batch._wait_for_batch_answer(
         SimpleNamespace(), state, row, pending,
     )

@@ -19,6 +19,7 @@ class LoopEntry:
     phase: LoopPhase
     preserve_round: bool
     user_summary_requested: bool
+    summary_requested: bool
     execution_review_continuation: Optional[ReviewContinuation]
     continuation_action: str
     continuation_consumed: bool
@@ -71,6 +72,7 @@ def resolve_loop_entry(
     del workflow_state
     loop = analysis_state.round_loop
     user_summary_requested = bool(loop.user_summary_requested)
+    summary_requested = bool(loop.summary_requested)
     continuation = loop.execution_review_continuation
     continuation_action = str(continuation.action if continuation else "")
     pending_continuation_resume = bool(
@@ -79,7 +81,7 @@ def resolve_loop_entry(
         and continuation_action in {
             "continue_workflow", "stage2_planning", "end_analysis",
         }
-        and not user_summary_requested
+        and not summary_requested
     )
     pending_execution_review = loop.pending_execution_review
     pending_review = (
@@ -104,13 +106,13 @@ def resolve_loop_entry(
         and str(pending_revision.kind or "")
         == _derived_kind(analysis_state, str(pending_revision.budget_scope or ""))
         and pending_revision.runtime_resume_available is not False
-        and not user_summary_requested
+        and not summary_requested
     )
     pending_request_changes = bool(
         pending_execution_review is not None
         and stored_action == "request_changes"
         and not pending_continuation_resume
-        and not user_summary_requested
+        and not summary_requested
         and not pending_revision_matches
     )
     # A stored review decision is reviewable without its original runtime; a
@@ -122,14 +124,14 @@ def resolve_loop_entry(
         and stored_action in {"", "review_failed", "close_review"}
         and not pending_continuation_resume
         and str(pending_execution_review.plan_id or "") == current_plan_id
-        and not user_summary_requested
+        and not summary_requested
         and not pending_revision_matches
     )
     round_stop = loop.round_stop_recommendation
     round_stop_resume = bool(
         round_stop is not None
         and not round_stop.consumed
-        and not user_summary_requested
+        and not summary_requested
         and _round_result_for_stop(analysis_state, round_stop)
     )
 
@@ -171,7 +173,7 @@ def resolve_loop_entry(
 
     preserve_round = bool(
         preserve_round_on_initialize
-        or user_summary_requested
+        or summary_requested
         or round_stop_resume
         or pending_continuation_resume
         or pending_revision_matches
@@ -186,7 +188,7 @@ def resolve_loop_entry(
         or active_dispatch_seen
     )
 
-    if user_summary_requested or round_stop_resume:
+    if summary_requested or round_stop_resume:
         phase: LoopPhase = "stopped"
     elif pending_request_changes:
         phase = "discussing"
@@ -205,6 +207,7 @@ def resolve_loop_entry(
         phase=phase,
         preserve_round=preserve_round,
         user_summary_requested=user_summary_requested,
+        summary_requested=summary_requested,
         execution_review_continuation=continuation,
         continuation_action=continuation_action,
         continuation_consumed=bool(continuation.consumed if continuation else False),
@@ -231,7 +234,7 @@ def loop_entry_target(entry: LoopEntry) -> Optional[str]:
     one pure place so initialize and the graph router cannot disagree about the
     precedence table in §6.2.
     """
-    if entry.user_summary_requested:
+    if entry.summary_requested:
         return "generate_final_report"
     if entry.round_stop_recommendation is not None:
         return "wait_for_user_input"

@@ -68,6 +68,10 @@ from backend.services.working_memory.design import (
     aggregate_design_observations,
     design_observation_trigger,
 )
+from backend.workflow.gate_protocol import (
+    pause_in_progress,
+    wait_until_resumed,
+)
 from backend.workflow.helpers import cache_invalidate, cache_store
 from backend.workflow.synthesis_parts.support import build_provisional_round_result
 from backend.utils.llm_client import UpstreamExhaustedError
@@ -293,6 +297,50 @@ async def publish_promoted_question(
         await send_sync(state, "gate_protocol_ready", persist=False)
 
 
+def _bounded_review_diagnostics(value: Any) -> Dict[str, Any]:
+    """Keep the durable diagnostic compact while preserving its meaning."""
+    if not isinstance(value, dict):
+        return {}
+    bounded: Dict[str, Any] = {}
+    disabled = value.get("recommended_disabled")
+    if isinstance(disabled, bool):
+        bounded["recommended_disabled"] = disabled
+    raw = value.get("question_options_filtered")
+    if isinstance(raw, list):
+        items: List[Dict[str, Any]] = []
+        for item in raw:
+            if len(items) >= 8:
+                break
+            if not isinstance(item, dict):
+                continue
+            try:
+                index = int(item.get("index") or 0)
+            except (TypeError, ValueError):
+                index = 0
+            entry: Dict[str, Any] = {
+                "index": index,
+                "reason": str(item.get("reason") or "")[:80],
+            }
+            label = str(item.get("label") or "")[:80]
+            if label:
+                entry["label"] = label
+            items.append(entry)
+        if items:
+            bounded["question_options_filtered"] = items
+        omitted = len(raw) - len(items)
+        if omitted > 0:
+            bounded["question_options_omitted"] = omitted
+    try:
+        omitted = int(value.get("question_options_omitted") or 0)
+    except (TypeError, ValueError):
+        omitted = 0
+    if omitted > 0:
+        bounded["question_options_omitted"] = (
+            int(bounded.get("question_options_omitted") or 0) + omitted
+        )
+    return bounded
+
+
 def append_batch_review(
     state: Any,
     *,
@@ -317,6 +365,10 @@ def append_batch_review(
         if existing.id == action_id:
             if accepted_design and not existing.accepted_design:
                 existing.accepted_design = dict(accepted_design)
+            if not existing.review_diagnostics:
+                existing.review_diagnostics = _bounded_review_diagnostics(
+                    review.get("review_diagnostics"),
+                )
             return existing
     mandate = pending.mandate_snapshot
     disposition = str(review.get("round_status_decision", {}).get("decided") or "")
@@ -395,6 +447,9 @@ def append_batch_review(
             else "completed"
         ),
         review_available=bool(review.get("review_available", True)),
+        review_diagnostics=_bounded_review_diagnostics(
+            review.get("review_diagnostics"),
+        ),
         origin=str(review.get("origin") or ("user" if actor == "user" else "co_pi")),
         lineage_id=_lineage(state),
     )
@@ -435,23 +490,27 @@ def _timer_batch_action(
 
     A timer may apply only the exact recommended judgement action.  It can
     never mint cohort consent, a budget extension, or an authority decision.
+    The recommendation is re-read from the durable question, so a saved row
+    whose index no longer identifies that action arms no timer.
     """
     if str(getattr(row, "category", "") or "") != "judgement":
         return None
-    recommended = getattr(row.question, "recommended", None)
-    if not isinstance(recommended, int) or not (
-        0 <= recommended < len(row.question.options)
-    ):
-        return None
-    action = dict(row.question.options[recommended].action or {})
-    if not action or action.get("accept_design") or action.get("extension_cycles"):
+    from backend.services.escalations import _batch_recommended_action
+
+    action = _batch_recommended_action(row.question)
+    if action is None:
         return None
     control = str(action.get("control_action") or action.get("action") or "")
     if control in {"continue", "close_with_limitations"}:
         control = "close_review"
-    if control in {"stop", "end_analysis"}:
+    elif control in {"stop", "end_analysis"}:
+        provided = str(action.get("continuation") or "")
+        if provided and provided != "end_analysis":
+            # The option contradicts its own terminal control.  A timer must
+            # not choose one interpretation on the user's behalf.
+            return None
         control = "close_review"
-        action["continuation"] = "end_analysis"
+        action = {**action, "continuation": "end_analysis"}
     plan = _stage_plan(state)
     stage = str(getattr(plan, "stage", "") or "")
     if control == "close_review":
@@ -532,6 +591,17 @@ def _resume_batch_wait(state: Any, row: Any) -> None:
     )
 
 
+def _live_batch_row(state: Any, row: Any) -> Any:
+    """Return the row currently in ``state`` by identity, never a stale copy."""
+    identity = str(getattr(row, "id", "") or "")
+    for item in getattr(state, "escalations", None) or []:
+        if item is row:
+            return item
+        if identity and str(getattr(item, "id", "") or "") == identity:
+            return item
+    return None
+
+
 async def _wait_for_batch_answer(
     self: Any,
     state: Any,
@@ -540,7 +610,7 @@ async def _wait_for_batch_answer(
 ) -> None:
     """Wait cooperatively for the answer route and honour soft judgement timers."""
     while row.status in {"queued", "open"}:
-        if state.round_loop.user_summary_requested:
+        if state.round_loop.summary_requested:
             return
         if row.status == "queued":
             transaction = StateTransaction(state)
@@ -567,42 +637,74 @@ async def _wait_for_batch_answer(
                 await publish_promoted_question(
                     self, state, promoted, transaction,
                 )
-            pause_event = getattr(self, "_pause_event", None)
-            if pause_event is not None and not pause_event.is_set():
-                await pause_event.wait()
+            if pause_in_progress(self, state):
+                await wait_until_resumed(self, state)
             else:
                 await asyncio.sleep(0.05)
             continue
         if row.status != "open":
             return
-        pause_event = getattr(self, "_pause_event", None)
-        if (
-            pause_event is not None
-            and not pause_event.is_set()
-            and getattr(row, "paused_remaining_seconds", None) is None
-        ):
-            await pause_event.wait()
+        # A Pause owns the row for its entire landing/rollback window, with or
+        # without a frozen remainder.  A frozen 0.0 means "expires the moment
+        # Resume is durable", never "may expire while paused".
+        if pause_in_progress(self, state):
+            await wait_until_resumed(self, state)
             if getattr(row, "paused_remaining_seconds", None) is not None:
                 rearm_paused_timer(row)
             continue
+        if (
+            getattr(row, "paused_remaining_seconds", None) is not None
+            and getattr(row, "deadline_at", None) is None
+        ):
+            # A hydrated row from an older build can reach this wait after its
+            # Resume without the lifecycle route's re-arm.  With no deadline
+            # the frozen value would never count down; re-arm it exactly once.
+            rearm_paused_timer(row)
         remaining = timer_remaining_seconds(row)
         if remaining is not None and remaining <= 0:
-            action = (
-                _timer_batch_action(state, pending, row)
-                if pending is not None else None
-            )
-            if action is None:
-                # A judgement option that cannot legally be applied disables
-                # its own timer; the durable question remains open for the user.
-                transaction = StateTransaction(state)
-                row.deadline_at = None
-                row.paused_remaining_seconds = None
-                await _commit_review_state(self, state, transaction, "The disabled batch-review timer could not be saved")
+            if pause_in_progress(self, state):
+                await wait_until_resumed(self, state)
                 continue
-            transaction = StateTransaction(state)
-            _mark_timer_answer(state, pending, row, action)
-            await _commit_review_state(self, state, transaction, "The batch-review timer answer could not be saved")
-            return
+            # The timer transition must not interleave with a Pause that is
+            # freezing this same row.  The session lock serializes the re-read,
+            # the mutation and the save (rollback restores the row in place);
+            # it is never held while waiting for Resume.
+            from backend.state import get_session_lock
+
+            async with get_session_lock(
+                str(getattr(state, "id", "") or "")
+            ):
+                if pause_in_progress(self, state):
+                    # The landing may have started while this task waited for
+                    # the lock; the pause owns the row and its frozen clock.
+                    continue
+                transaction = StateTransaction(state)
+                live = _live_batch_row(state, row)
+                if live is None:
+                    # Headless/test owners may pass a row that was never
+                    # enqueued; the row they handed us is then the only
+                    # authority available.
+                    live = row
+                if live.status != "open":
+                    return
+                action = (
+                    _timer_batch_action(state, pending, live)
+                    if pending is not None else None
+                )
+                if action is None:
+                    # A judgement option that cannot legally be applied
+                    # disables its own timer; the durable question remains
+                    # open for the user.
+                    live.deadline_at = None
+                    live.paused_remaining_seconds = None
+                    await _commit_review_state(self, state, transaction, "The disabled batch-review timer could not be saved")
+                    continue
+                if pause_in_progress(self, state):
+                    # The Pause landed after the expiry read; it owns the row.
+                    continue
+                _mark_timer_answer(state, pending, live, action)
+                await _commit_review_state(self, state, transaction, "The batch-review timer answer could not be saved")
+                return
         event = getattr(self, "_batch_review_event", None)
         if event is None:
             # Headless/test owners may have pre-answered the row before calling
@@ -687,7 +789,7 @@ async def ask_batch_review_question(
         await _wait_for_batch_answer(self, state, row, pending)
     finally:
         _resume_batch_wait(state, row)
-    if row.status == "withdrawn" or state.round_loop.user_summary_requested:
+    if row.status == "withdrawn" or state.round_loop.summary_requested:
         return {
             "control_action": "review_failed",
             "origin": "user",
@@ -782,6 +884,9 @@ def _user_answer_review(
         )[:2000],
         "review_available": True,
         "escalation_id": answer.get("escalation_id"),
+        "review_diagnostics": dict(
+            (pending.review or {}).get("review_diagnostics") or {}
+        ),
         "origin": actor,
         "round_status": answer.get("round_status"),
         "round_status_reason": answer.get("round_status_reason") or "",

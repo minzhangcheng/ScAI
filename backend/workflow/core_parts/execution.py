@@ -102,6 +102,11 @@ async def run(
     from backend.services.legacy_state_sanitizer import sanitize_legacy_state
 
     sanitize_legacy_state(initial_state, workflow_active=True)
+    from ..gate_protocol import clear_pause_markers
+
+    # Starting a run is a transition out of any paused generation; stale
+    # restart bookkeeping must not make the new run's gates look paused.
+    clear_pause_markers(initial_state, self)
     from backend.services.plan_format import ensure_plan_writable
 
     ensure_plan_writable(initial_state)
@@ -140,6 +145,9 @@ async def run(
             f"{terminal_status.value} "
             f"(current_round={initial_state.current_round})"
         )
+        from ..gate_protocol import clear_pause_markers
+
+        clear_pause_markers(initial_state, self)
         self._set_status(initial_state, terminal_status)
         self._consume_restore_resume_metadata(initial_state)
         return initial_state
@@ -442,6 +450,9 @@ def _superseded_report_result(
 async def _invoke_restore_entry(
     self, analysis_state: AnalysisState, thread_id: str,
 ) -> AnalysisState:
+    from ..gate_protocol import clear_pause_markers
+
+    clear_pause_markers(analysis_state, self)
     self._set_status(analysis_state, TaskStatus.RUNNING)
     self._current_analysis_state = analysis_state
     workflow_state = self._make_initial_workflow_state(
@@ -563,6 +574,9 @@ async def resume(
             f"{terminal_status.value} "
             f"(round={analysis_state.current_round})"
         )
+        from ..gate_protocol import clear_pause_markers
+
+        clear_pause_markers(analysis_state, self)
         self._set_status(analysis_state, terminal_status)
         self._consume_restore_resume_metadata(analysis_state)
         return analysis_state
@@ -650,6 +664,9 @@ async def resume(
             retry_state.sandbox_state.pop("failed_node", None)
             # Skip decisions belong to the current graph round, not session state.
             retry_state.sandbox_state.pop("skip_nodes", None)
+            from ..gate_protocol import clear_pause_markers
+
+            clear_pause_markers(retry_state, self)
             retry_state.status = TaskStatus.RUNNING
             # Rearm the existing checkpoint through the graph's registered
             # routing entry, retaining the round, plan, feedback and results.
@@ -690,6 +707,9 @@ async def resume(
             TaskStatus.FAILED,
         }
         if effective and effective.status not in terminal_statuses:
+            from ..gate_protocol import clear_pause_markers
+
+            clear_pause_markers(effective, self)
             self._set_status(effective, TaskStatus.COMPLETED)
             logger.info(
                 f"[{self.session_id}] Resume requested but graph already "
@@ -722,6 +742,10 @@ async def resume(
 
         # Resume from checkpoint
         logger.info(f"[{self.session_id}] Found saved state, resuming execution")
+        if analysis_state is not None:
+            from ..gate_protocol import clear_pause_markers
+
+            clear_pause_markers(analysis_state, self)
         _start_validated_resume_clock()
         try:
             final_state = await _ainvoke_durably(
@@ -741,6 +765,9 @@ async def resume(
                 self, config, analysis_state or state.values.get("analysis_state"),
             )
             if effective:
+                from ..gate_protocol import clear_pause_markers
+
+                clear_pause_markers(effective, self)
                 self._set_status(effective, TaskStatus.STOPPED)
                 effective.wait_input_reason = None
             return effective or analysis_state or state.values["analysis_state"]
@@ -764,6 +791,9 @@ async def resume(
             f"seeding exact next node {analysis_state.restore_resume_node} "
             f"(round={analysis_state.current_round})"
         )
+        from ..gate_protocol import clear_pause_markers
+
+        clear_pause_markers(analysis_state, self)
         self._set_status(analysis_state, TaskStatus.RUNNING)
         self._current_analysis_state = analysis_state
         workflow_state = self._make_initial_workflow_state(
@@ -787,6 +817,9 @@ async def resume(
             logger.warning(f"[{self.session_id}] Workflow terminated by user: {e}")
             effective = await _latest_failure_state(self, config, analysis_state)
             if effective:
+                from ..gate_protocol import clear_pause_markers
+
+                clear_pause_markers(effective, self)
                 self._set_status(effective, TaskStatus.STOPPED)
                 effective.wait_input_reason = None
             return effective

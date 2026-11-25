@@ -393,6 +393,23 @@ def signal_continue(self):
     """Signal the workflow to continue from wait_for_user_input"""
     self._continue_event.set()
 
+def begin_pause_landing(self):
+    """Mark a Pause as landing before the route freezes its clocks.
+
+    The marker is in-memory and is cleared only when the Pause has been saved
+    durably (the PAUSED status then owns the state) or when the route rolls
+    back.  It closes the window where the cooperative gate still looks set but
+    the freeze has already suspended the deadline.
+    """
+    self._pause_landing = True
+    transition = getattr(self, "_pause_transition_event", None)
+    if transition is None:
+        import asyncio
+
+        transition = asyncio.Event()
+        self._pause_transition_event = transition
+    transition.set()
+
 def signal_resume(self):
     """Release the cooperative pause gate so blocked nodes/agent loops can proceed."""
     self._pause_transition_event.clear()

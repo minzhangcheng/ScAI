@@ -9,10 +9,7 @@ a subprocess timeout so the busy loop cannot hang pytest.
 from __future__ import annotations
 
 import asyncio
-import os
-import subprocess
-import sys
-from pathlib import Path
+import multiprocessing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -25,7 +22,6 @@ from backend.services.gate_decisions import (
     gate_presentation_deadline,
     gate_presentation_remaining,
     publish_gate_presentation,
-    rearm_gate_presentation,
 )
 from backend.services.legacy_state_sanitizer import sanitize_legacy_state
 from backend.workflow.core import SingleCellAnalysisWorkflow
@@ -34,92 +30,54 @@ from backend.workflow.gate_protocol import (
     wait_for_gate_presentation_or_pause,
 )
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-# The child process is the existing busy loop: on the unfixed code the
-# coroutine never yields, so an in-process ``asyncio.wait_for`` could not
-# interrupt it.  Only an OS-level timeout is safe.
-_SIGNAL_WHILE_STALE_MARKER_CHILD = r"""
-import asyncio
-import sys
-from types import SimpleNamespace
-
-from backend.models.schemas import AnalysisState, TaskStatus
-from backend.services.gate_decisions import (
-    begin_gate_context, publish_gate_presentation,
-)
-from backend.workflow.gate_protocol import wait_for_gate_presentation_or_pause
-
-
-async def main():
-    state = AnalysisState(
-        user_id="owner",
-        current_round=1,
-        status=TaskStatus.WAITING_PLAN_REVIEW,
-        pre_pause_status=TaskStatus.WAITING_PLAN_REVIEW,
-    )
-    begin_gate_context(
-        state, "plan_review", round_number=1, stage="stage1", plan_id="p1",
-    )
-    publish_gate_presentation(
-        state, "plan_review", wait_seconds=60, plan_id="p1",
-    )
-    pause_event = asyncio.Event()
-    pause_event.set()
-    workflow = SimpleNamespace(
-        _pause_event=pause_event,
-        _pause_transition_event=asyncio.Event(),
-    )
-    gate_event = asyncio.Event()
-    ticks = {"n": 0}
-
-    async def ticker():
-        while True:
-            ticks["n"] += 1
-            await asyncio.sleep(0.01)
-
-    tick_task = asyncio.create_task(ticker())
-    waiter = asyncio.create_task(
-        wait_for_gate_presentation_or_pause(
-            workflow, gate_event, state, "plan_review",
-        )
-    )
-    await asyncio.sleep(0.2)
-    if waiter.done():
-        print("waiter returned before the signal:", waiter.result())
-        return 3
-    if ticks["n"] < 5:
-        print("event loop did not advance; ticks=", ticks["n"])
-        return 4
-    gate_event.set()
+def _run_with_watchdog(target, *args):
+    # A coroutine that continuously awaits an already-set event will also
+    # starve an in-process timeout. Give the parent an independent deadline.
+    child = multiprocessing.get_context("fork").Process(target=target, args=args)
+    child.start()
     try:
-        outcome = await asyncio.wait_for(waiter, timeout=2)
-    except asyncio.TimeoutError:
-        print("waiter did not observe the gate signal")
-        return 5
-    tick_task.cancel()
-    await asyncio.gather(tick_task, return_exceptions=True)
-    if outcome != "signaled":
-        print("unexpected outcome:", outcome)
-        return 6
-    print("ok", ticks["n"])
-    return 0
+        child.join(8)
+        assert not child.is_alive(), "the gate wait starved its event loop"
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(3)
+        child.close()
 
 
-sys.exit(asyncio.run(main()))
-"""
+async def _exercise_gate_wait(stale_marker):
+    from backend.workflow.gate_protocol import clear_pause_markers, wait_until_resumed
+
+    state = AnalysisState(user_id="owner", status=TaskStatus.WAITING_PLAN_REVIEW,
+                          pre_pause_status=TaskStatus.WAITING_PLAN_REVIEW)
+    publish_gate_presentation(state, "plan_review", plan_id="p1", wait_seconds=60)
+    workflow = _landing_workflow(state)
+    gate_event = asyncio.Event()
+    if stale_marker:
+        waiter = asyncio.create_task(wait_for_gate_presentation_or_pause(
+            workflow, gate_event, state, "plan_review",
+        ))
+    else:
+        workflow.begin_pause_landing()
+        waiter = asyncio.create_task(wait_until_resumed(workflow, state))
+
+    # If the waiter spins, none of these independent scheduled ticks run.
+    for _ in range(6):
+        await asyncio.sleep(0.02)
+        assert not waiter.done()
+    if stale_marker:
+        gate_event.set()
+        assert await asyncio.wait_for(waiter, timeout=2) == "signaled"
+    else:
+        clear_pause_markers(state, workflow)
+        workflow.signal_resume()
+        await asyncio.wait_for(waiter, timeout=2)
+        assert not pause_in_progress(workflow, state)
 
 
-def _run_child(script: str, *, timeout: float = 20.0) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=str(_REPO_ROOT),
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+def _gate_wait_child(stale_marker):
+    asyncio.run(_exercise_gate_wait(stale_marker))
 
 
 def test_pause_in_progress_uses_status_and_landing_only():
@@ -147,6 +105,8 @@ def test_pause_in_progress_uses_status_and_landing_only():
     )
     landing._pause_transition_event.set()
     assert pause_in_progress(landing, stale) is True
+    landing._pause_event.set()
+    assert pause_in_progress(landing, stale) is True
 
 
 def test_sanitize_legacy_state_clears_pre_pause_status_outside_paused():
@@ -172,19 +132,7 @@ def test_sanitize_legacy_state_clears_pre_pause_status_outside_paused():
 
 
 def test_stale_pause_marker_does_not_block_the_gate_wait_event_loop():
-    """R1-01: a leftover marker with ``_pause_event`` set must not spin."""
-    try:
-        result = _run_child(_SIGNAL_WHILE_STALE_MARKER_CHILD)
-    except subprocess.TimeoutExpired as exc:
-        pytest.fail(
-            "wait_for_gate_presentation_or_pause never yielded while a stale "
-            "pre_pause_status was present; the backend event loop is blocked. "
-            f"stdout={exc.stdout!r} stderr={exc.stderr!r}"
-        )
-    assert result.returncode == 0, (
-        f"child failed (rc={result.returncode})\n"
-        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-    )
+    _run_with_watchdog(_gate_wait_child, True)
 
 
 @pytest.mark.asyncio
@@ -237,50 +185,72 @@ async def test_run_analysis_clears_stale_pause_markers(monkeypatch, round_trip):
 
 
 @pytest.mark.asyncio
-async def test_wait_until_resumed_yields_while_the_pause_is_landing():
-    """R1-04 semantics: landing is a yielding wait, not a spin."""
-    from backend.workflow.gate_protocol import clear_pause_markers, wait_until_resumed
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_explicit_recover_does_not_leave_a_live_paused_waiter(monkeypatch, tmp_path, save_fails):
+    from backend.routes import lifecycle
+    from backend.routes.lifecycle_parts import run_resume
+    from backend.services.run_budget import park
 
-    state = AnalysisState(
-        user_id="owner",
-        current_round=1,
-        status=TaskStatus.WAITING_INPUT,
-        pre_pause_status=TaskStatus.WAITING_INPUT,
-    )
-    workflow = object.__new__(SingleCellAnalysisWorkflow)
-    workflow._pause_event = asyncio.Event()
-    workflow._pause_event.set()
-    workflow._pause_transition_event = asyncio.Event()
-    workflow.begin_pause_landing()
-    assert pause_in_progress(workflow, state) is True
+    run_resume.bind_facade(lifecycle)
+    state = _pause_state("r1-live-recover")
+    workflow = _landing_workflow(state)
+    state.pre_pause_status = state.status
+    state.status = TaskStatus.PAUSED
+    park(state, "pause", str(state.lifecycle_generation or 0))
+    persisted = tmp_path / "session.json"
+    persisted.write_text(state.model_dump_json())
+    workflow._pause_transition_event.set()
+    workflow._pause_event.clear()
+    workflows = {state.id: workflow}
+    writing, release = asyncio.Event(), asyncio.Event()
 
-    ticks = {"n": 0}
+    async def save(session_id, current, *, force):
+        assert force
+        writing.set()
+        await release.wait()
+        if save_fails:
+            raise OSError("recover write failed")
+        persisted.write_text(current.model_dump_json())
+        return True
 
-    async def ticker():
-        while True:
-            ticks["n"] += 1
-            await asyncio.sleep(0.01)
+    async def retire(session_id, **kwargs):
+        workflows.pop(session_id)
+        return True
 
-    tick_task = asyncio.create_task(ticker())
-    waiter = asyncio.create_task(wait_until_resumed(workflow, state))
+    monkeypatch.setattr(run_resume, "bindings", SimpleNamespace(
+        require_session_ownership=AsyncMock(return_value=state), workflows=workflows,
+        async_save_session=save, teardown_running_workflow=retire,
+        assert_recovery_clear=lambda *_args, **_kwargs: None,
+    ))
+    monkeypatch.setattr(run_resume, "is_forward_resume_blocked", lambda *_args, **_kwargs: False)
+    task = asyncio.create_task(run_resume._run_analysis_locked(state.id, state.user_id))
     try:
-        await asyncio.sleep(0.25)
-        assert not waiter.done(), "landing must keep the gate waiting"
-        assert ticks["n"] >= 10, "the wait must yield to the event loop"
-
-        # A Pause that fails is rolled back: the landing marker and the
-        # transition are cleared and the stale pause event is set.
-        clear_pause_markers(state, workflow)
-        workflow._pause_transition_event.clear()
-        workflow._pause_event.set()
-        await asyncio.wait_for(waiter, timeout=2)
-        assert pause_in_progress(workflow, state) is False
+        await asyncio.wait_for(writing.wait(), timeout=2)
+        if state.id in workflows:
+            assert not workflow._pause_event.is_set(), "Recover woke the waiter before the save"
     finally:
-        tick_task.cancel()
-        await asyncio.gather(tick_task, return_exceptions=True)
-        if not waiter.done():
-            waiter.cancel()
-            await asyncio.gather(waiter, return_exceptions=True)
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    if save_fails:
+        with pytest.raises((OSError, HTTPException)):
+            task.result()
+        assert state.status == TaskStatus.PAUSED
+        assert state.budget_usage.parked_reasons == AnalysisState.model_validate_json(
+            persisted.read_bytes()
+        ).budget_usage.parked_reasons
+        return
+    response = task.result()
+    assert response.success
+    if state.id in workflows:
+        assert not pause_in_progress(workflow, state)
+        assert workflow._pause_event.is_set()
+        reloaded = AnalysisState.model_validate_json(persisted.read_bytes())
+        assert reloaded.status == TaskStatus.WAITING_INPUT
+        assert not reloaded.budget_usage.parked_reasons
+
+
+def test_wait_until_resumed_yields_while_the_pause_is_landing():
+    _run_with_watchdog(_gate_wait_child, False)
 
 
 def _landing_workflow(state: AnalysisState) -> SingleCellAnalysisWorkflow:
@@ -324,25 +294,40 @@ def _pause_state(state_id: str) -> AnalysisState:
     begin_gate_context(
         state, "round_acceptance", round_number=1, stage="exploration",
     )
-    publish_gate_presentation(state, "round_acceptance", wait_seconds=0.2)
+    publish_gate_presentation(state, "round_acceptance", wait_seconds=1)
     return state
 
 
-@pytest.mark.asyncio
-async def test_pause_marks_the_landing_before_the_forced_save(monkeypatch):
+def test_pause_marks_the_landing_before_the_forced_save(tmp_path):
+    _run_with_watchdog(_pause_save_child, tmp_path)
+
+
+def _pause_save_child(tmp_path):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        asyncio.run(_exercise_pause_save(monkeypatch, tmp_path))
+
+
+async def _exercise_pause_save(monkeypatch, tmp_path):
     """R1-04: a slow Pause save must freeze the gate, not let it expire."""
     from backend.routes import lifecycle
     from backend.routes.lifecycle_parts import run_resume
+    from backend.workflow import gate_protocol
 
     run_resume.bind_facade(lifecycle)
     state = _pause_state("r1-h1-pause-landing")
     workflow = _landing_workflow(state)
+    workflow._send_state_sync = AsyncMock()
+    saved_session = tmp_path / "session.json"
     save_entered = asyncio.Event()
     release_save = asyncio.Event()
+    monkeypatch.setattr(gate_protocol, "PAUSE_WAIT_DIAGNOSTIC_SECONDS", 0.05)
+    monkeypatch.setattr(run_resume, "is_live_runtime_continuation_safe", lambda *_: True)
 
     async def slow_save(session_id, saved_state, *, force=False):
+        assert force
         save_entered.set()
         await release_save.wait()
+        saved_session.write_text(saved_state.model_dump_json())
         return True
 
     monkeypatch.setattr(
@@ -353,7 +338,19 @@ async def test_pause_marks_the_landing_before_the_forced_save(monkeypatch):
             workflows={state.id: workflow},
             _update_session_cache=AsyncMock(),
             async_save_session=slow_save,
+            assert_recovery_clear=lambda *_args, **_kwargs: None,
         ),
+    )
+    real_suspend = run_resume.suspend_gate_presentation
+
+    def checked_suspend(*args, **kwargs):
+        assert workflow.landing_calls == 1, (
+            "begin_pause_landing must run before the gate clock is frozen"
+        )
+        return real_suspend(*args, **kwargs)
+
+    monkeypatch.setattr(
+        run_resume, "suspend_gate_presentation", checked_suspend,
     )
 
     gate_event = asyncio.Event()
@@ -382,7 +379,7 @@ async def test_pause_marks_the_landing_before_the_forced_save(monkeypatch):
             )
             assert state.status == TaskStatus.PAUSED
             assert pause_in_progress(workflow, state) is True
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(1.05)
             assert not waiter.done(), (
                 "the gate deadline must not be consumed while the Pause is "
                 "landing"
@@ -390,8 +387,7 @@ async def test_pause_marks_the_landing_before_the_forced_save(monkeypatch):
             assert ticks["n"] >= 5
         finally:
             release_save.set()
-            if not pause_task.done():
-                await asyncio.gather(pause_task, return_exceptions=True)
+            await asyncio.gather(pause_task, return_exceptions=True)
 
         response = pause_task.result()
         assert response.success is True
@@ -400,9 +396,19 @@ async def test_pause_marks_the_landing_before_the_forced_save(monkeypatch):
 
         # Resume re-arms the same frozen remainder; only then may it expire,
         # and it expires exactly once.
-        assert rearm_gate_presentation(state, "round_acceptance") is True
-        state.status = TaskStatus.WAITING_INPUT
-        workflow.signal_resume()
+        save_entered.clear()
+        release_save.clear()
+        resume_task = asyncio.create_task(run_resume._resume_analysis_locked(state.id, "owner"))
+        try:
+            await asyncio.wait_for(save_entered.wait(), timeout=2)
+            await asyncio.sleep(1.05)
+            assert AnalysisState.model_validate_json(saved_session.read_bytes()).status == TaskStatus.PAUSED
+            assert not waiter.done()
+        finally:
+            release_save.set()
+            await asyncio.wait_for(resume_task, timeout=2)
+        assert resume_task.result().success
+        assert AnalysisState.model_validate_json(saved_session.read_bytes()).status == TaskStatus.WAITING_INPUT
         assert await asyncio.wait_for(waiter, timeout=2) == "timeout"
         assert waiter.done()
     finally:
@@ -459,8 +465,7 @@ async def test_pause_save_failure_rolls_back_the_landing_and_rearms_the_clock(
             assert workflow.landing_calls == 1
         finally:
             release_save.set()
-            if not pause_task.done():
-                await asyncio.gather(pause_task, return_exceptions=True)
+            await asyncio.gather(pause_task, return_exceptions=True)
 
         with pytest.raises(HTTPException) as error:
             pause_task.result()

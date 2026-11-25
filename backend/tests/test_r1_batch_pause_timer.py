@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -113,6 +114,56 @@ def _workflow(*, paused_landing: bool):
 
 async def _persist(owner, state):
     return True
+
+
+@pytest.mark.asyncio
+async def test_failed_timer_save_cannot_undo_concurrent_pause(monkeypatch, tmp_path):
+    from backend.routes import lifecycle
+    from backend.routes.lifecycle_parts import run_resume
+
+    state, row = _row()
+    state.escalations.append(row)
+    saving = asyncio.Event()
+    finish = asyncio.Event()
+    snapshot = tmp_path / "session.json"
+
+    async def failed_timer_write(owner, saved_state):
+        saving.set()
+        await finish.wait()
+        return False
+
+    async def save_pause(session_id, saved_state, *, force):
+        assert force
+        snapshot.write_text(saved_state.model_dump_json())
+        return True
+
+    run_resume.bind_facade(lifecycle)
+    monkeypatch.setattr(run_resume, "bindings", SimpleNamespace(
+        require_session_ownership=AsyncMock(return_value=state), workflows={},
+        validate_session_id=lambda _: None, _update_session_cache=AsyncMock(),
+        async_save_session=save_pause,
+    ))
+    monkeypatch.setattr(text_plan_batch, "persist_review_state", failed_timer_write)
+    timer = asyncio.create_task(text_plan_batch._wait_for_batch_answer(
+        _workflow(paused_landing=False), state, row, _pending(),
+    ))
+    await asyncio.wait_for(saving.wait(), timeout=2)
+    pause = asyncio.create_task(run_resume.pause_analysis(
+        state.id, SimpleNamespace(state=SimpleNamespace(user_id=state.user_id)),
+    ))
+    try:
+        await asyncio.sleep(0)
+    finally:
+        finish.set()
+    timer_outcome, response = await asyncio.wait_for(
+        asyncio.gather(timer, pause, return_exceptions=True), timeout=3,
+    )
+    assert isinstance(timer_outcome, RuntimeError)
+    assert response.success
+    reloaded = AnalysisState.model_validate_json(snapshot.read_bytes())
+    assert state.status == reloaded.status == TaskStatus.PAUSED
+    assert row.status == reloaded.escalations[0].status == "open"
+    assert row.paused_remaining_seconds == reloaded.escalations[0].paused_remaining_seconds == 0.0
 
 
 @pytest.mark.asyncio

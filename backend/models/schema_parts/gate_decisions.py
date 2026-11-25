@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 GateKind = Literal[
     "plan_review", "plan_revision", "annotation", "direction",
@@ -50,6 +50,19 @@ class EscalationQuestion(BaseModel):
     recommended: Optional[int] = None
     why_asking: str = Field(default="", max_length=2000)
     impact_if_wrong: str = Field(default="", max_length=2000)
+
+    @field_validator("recommended", mode="before")
+    @classmethod
+    def _recommendation_is_an_index(cls, value: Any) -> Any:
+        """A boolean (or any non-int) is not an option index.
+
+        Replayed/saved rows can carry ``true`` from a model that confused the
+        field with a consent flag; treating it as index 1 would let a timer
+        apply a different action than the one the question names.
+        """
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
 
 
 class GateDecision(BaseModel):

@@ -171,6 +171,10 @@ class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, Cal
         core_interventions.bind_facade(sys.modules[__name__])
         return core_interventions.signal_resume(self)
 
+    def begin_pause_landing(self):
+        core_interventions.bind_facade(sys.modules[__name__])
+        return core_interventions.begin_pause_landing(self)
+
     def get_snapshot_workflow_state(self) -> dict[str, Any]:
         core_interventions.bind_facade(sys.modules[__name__])
         return core_interventions.get_snapshot_workflow_state(self)

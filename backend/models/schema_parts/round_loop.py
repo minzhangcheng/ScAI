@@ -287,6 +287,11 @@ class BatchReview(BaseModel):
     accepted_design: Optional[Dict[str, Any]] = None
     review_status: Literal["completed", "failed", "technical_failure"] = "completed"
     review_available: bool = True
+    # Bounded record of why a model proposal was narrowed before it was shown
+    # (for example filtered escalation options that disabled its timer).  The
+    # default keeps older archives loadable; an absent diagnostic means none
+    # was recorded, never that everything was accepted.
+    review_diagnostics: Dict[str, Any] = Field(default_factory=dict)
     origin: str = "co_pi"
     lineage_id: str = "main"
     created_at: datetime = Field(
@@ -346,6 +351,10 @@ class RoundLoopState(BaseModel):
     pending_text_revision_dispatch: Optional[PendingDispatchIntent] = None
     round_stop_recommendation: Optional[RoundStopRecommendation] = None
     user_summary_requested: bool = False
+    # Actual owner of a durable Stop & Summarize.  The user's own request keeps
+    # user_summary_requested, while a recovered timer/co-PI Stop records its
+    # actor here so routing and cancellation never claim the user asked.
+    summary_request_origin: Optional[Literal["user", "co_pi", "timer"]] = None
     additional_execution_dispatches: List[DispatchRecord] = Field(default_factory=list)
     supplementary_charges: List[SupplementaryCharge] = Field(default_factory=list)
     budget_extensions: List[BudgetExtension] = Field(default_factory=list)
@@ -354,3 +363,8 @@ class RoundLoopState(BaseModel):
     )
     mid_batch_parks: List[MidBatchPark] = Field(default_factory=list)
     pending_mid_batch_park_id: Optional[str] = None
+
+    @property
+    def summary_requested(self) -> bool:
+        """Whether any actor asked for a Stop & Summarize."""
+        return bool(self.user_summary_requested or self.summary_request_origin)

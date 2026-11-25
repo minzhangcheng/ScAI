@@ -44,6 +44,41 @@ def _reset_pi_instructions_for_stage2(pi_instructions: Dict[str, Any]) -> Dict[s
     return cleared
 
 
+def stage2_continuation_updates(
+    round_result: Any,
+    pi_instructions: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Graph channels shared by every Stage 1 -> Stage 2 same-round entry.
+
+    The live gate answer and the restart repair both commit the same
+    transition, so they must publish exactly the same graph state.
+    """
+    planning_context = None
+    if round_result is not None:
+        summary = str(getattr(round_result, "pi_summary", "") or "")
+        planning_context = {
+            "stage1_summary": summary,
+            "stage1_findings": list(
+                getattr(round_result, "bioinformatics_findings", None) or []
+            ),
+            "stage1_steps_executed": 0,
+            "pi_review_assessment": summary[:4000],
+            "pi_selected_continuation": "stage2_planning",
+            "same_round": True,
+        }
+    return {
+        "planning_stage": "stage2",
+        "plan_approved": False,
+        "plan_revision_needed": False,
+        "plan_revision_resume": False,
+        "resume_stage2_same_round": True,
+        "pi_instructions": _reset_pi_instructions_for_stage2(
+            pi_instructions or {}
+        ),
+        "planning_context": planning_context,
+    }
+
+
 def _stable_code_hash(code: str) -> str:
     return hashlib.sha1(code.encode("utf-8")).hexdigest()
 

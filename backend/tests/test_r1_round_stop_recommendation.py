@@ -30,7 +30,7 @@ from backend.models.schemas import (
     TaskStatus,
 )
 from backend.services.gate_actions import apply_gate_action
-from backend.models.schema_parts.round_loop import ReviewContinuation
+from backend.models.schema_parts.round_loop import DispatchRecord, ReviewContinuation
 from backend.services.gate_decisions import (
     begin_gate_context,
     gate_context,
@@ -263,6 +263,31 @@ def test_routing_does_not_consume_the_round_stop_recommendation():
     assert state.model_dump(mode="json") == before
 
 
+def test_replaying_a_decision_leaves_a_later_recommendation_for_its_owner():
+    state = _state()
+    first = _recommend_round_stop(state)
+    begin_gate_context(state, "round_acceptance", round_number=state.current_round)
+    apply_gate_action(
+        state, "round_acceptance", {"action": "continue"},
+        actor="timer", decision_id="first-answer",
+    )
+    assert first.consumed
+
+    later = first.model_copy(update={
+        "review_id": "later-review", "dispatch_id": "later-dispatch", "consumed": False,
+    })
+    state.round_loop.round_stop_recommendation = later
+    state.round_results[-1].pi_stop_recommendation = {
+        "action": "end_analysis", "review_id": later.review_id, "dispatch_id": later.dispatch_id,
+    }
+    replay = apply_gate_action(
+        state, "round_acceptance", {"action": "continue"},
+        actor="timer", decision_id="first-answer",
+    )
+    assert replay.already_applied
+    assert not later.consumed
+
+
 class _Router(RoutingMixin):
     session_id = "r1-router"
     config = SimpleNamespace(max_rounds=8)
@@ -323,6 +348,40 @@ async def test_timer_continue_reaches_the_next_round_in_the_real_graph(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refuse_write", [False, True])
+async def test_first_saved_stage1_continue_already_owns_the_same_round_transition(tmp_path, refuse_write):
+    state = _state(wait_seconds=0, stage="stage1")
+    _recommend_round_stop(state, resume_stage="stage2")
+    workflow = _Workflow()
+    path = tmp_path / "first-decision.json"
+    original_plan = state.current_plan
+    graph = {"analysis_state": state, "round_result": state.round_results[0]}
+
+    async def save_first_decision(current, _change, **kwargs):
+        if kwargs.get("persist", True) and current.gate_decision_records and not path.exists():
+            assert kwargs.get("raise_on_save_error"), "a throttled callback cannot acknowledge this decision"
+            if refuse_write:
+                raise OSError("round transition write failed")
+            path.write_text(current.model_dump_json())
+
+    workflow._send_state_sync = save_first_decision
+    if refuse_write:
+        with pytest.raises((OSError, RuntimeError)):
+            await workflow._wait_for_user_input(graph)
+        assert not path.exists()
+        assert state.current_plan is original_plan
+        assert not state.round_loop.round_stop_recommendation.consumed
+        assert not state.gate_decision_records
+        assert not graph.get("resume_stage2_same_round")
+        return
+    await workflow._wait_for_user_input(graph)
+    saved = AnalysisState.model_validate_json(path.read_bytes())
+    assert saved.gate_decision_records[-1].actor == "timer"
+    assert saved.round_loop.round_stop_recommendation.consumed
+    assert saved.current_plan is None
+
+
+@pytest.mark.asyncio
 async def test_archived_unique_continue_reaches_the_next_round():
     """R1-07(a): a uniquely provable Continue is consumed, not re-presented."""
     state = _state()
@@ -343,12 +402,18 @@ async def test_archived_unique_continue_reaches_the_next_round():
 
 
 @pytest.mark.asyncio
-async def test_archived_unique_stop_enters_the_summary_not_a_new_round():
+@pytest.mark.parametrize("actor", ["user", "co_pi", "timer"])
+async def test_archived_unique_stop_enters_the_summary_not_a_new_round(actor):
     """R1-07(b): a uniquely provable Stop exits to the summary."""
     state = _state()
     stop = _recommend_round_stop(state)
-    _decision(state, action="stop")
+    _decision(state, action="stop", actor=actor)
     _batch_review(state, continuation="end_analysis")
+    foreign_dispatch = DispatchRecord(
+        dispatch_id="sibling-work", round_number=state.current_round, stage="full",
+        budget_scope="r2:full", plan_id="other-plan", plan_version="v1", lineage_id="sibling",
+    )
+    state.round_loop.additional_execution_dispatches.append(foreign_dispatch)
     workflow = _Workflow()
 
     returned = await workflow._initialize_round(
@@ -360,6 +425,11 @@ async def test_archived_unique_stop_enters_the_summary_not_a_new_round():
     assert len(state.gate_decision_records) == 1
     route = workflow._should_continue_after_init(returned)
     assert route in {"stop", "route_generate_final_report"}
+    assert foreign_dispatch.state == "dispatched"
+    if actor != "user":
+        assert not state.round_loop.user_summary_requested
+        continuation = state.round_loop.execution_review_continuation
+        assert continuation is None or continuation.origin != "user"
 
 
 @pytest.mark.asyncio
@@ -384,11 +454,41 @@ async def test_archived_stage1_continue_goes_to_same_round_stage2():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["stop", "continue"])
+async def test_archived_stage1_exit_survives_restart_after_repair_write(action, tmp_path):
+    state = _state(stage="stage1")
+    _recommend_round_stop(state, resume_stage="stage2")
+    _decision(state, action=action)
+    _batch_review(state, continuation="end_analysis")
+    saved_session = tmp_path / "session.json"
+    workflow = _Workflow()
+
+    async def save_repair(state, change_type, **kwargs):
+        if kwargs.get("raise_on_save_error"):
+            saved_session.write_text(state.model_dump_json())
+
+    workflow._send_state_sync = save_repair
+    await workflow._initialize_round({"analysis_state": state, "current_round": 2})
+    del state, workflow
+
+    reloaded = AnalysisState.model_validate_json(saved_session.read_bytes())
+    restarted = _Workflow()
+    result = await restarted._initialize_round({"analysis_state": reloaded, "current_round": 2})
+    assert reloaded.current_round == 2
+    assert len(reloaded.gate_decision_records) == 1
+    if action == "stop":
+        assert restarted._should_continue_after_init(result) in {"stop", "route_generate_final_report"}
+    else:
+        assert restarted._should_continue_after_init(result) == "route_planning_dialogue"
+        assert result.get("planning_stage") == "stage2" or result.get("resume_stage2_same_round")
+
+
 def _ambiguous_state(
-    reason: str, *, autonomy: str = "legacy",
+    reason: str, *, autonomy: str = "legacy", resume_stage: str | None = None,
 ) -> AnalysisState:
     state = _state(autonomy=autonomy, wait_seconds=0)
-    _recommend_round_stop(state)
+    _recommend_round_stop(state, resume_stage=resume_stage)
     if reason == "two_decisions":
         _decision(state, action="continue", decision_id="decision-1")
         _decision(
@@ -396,18 +496,32 @@ def _ambiguous_state(
             instance_id="round-gate-1",
         )
         _batch_review(state, continuation="end_analysis")
+    elif reason == "two_possible_instances":
+        # Both gates answered after this round result. Legacy records do not
+        # store which of those instances owned the recommendation.
+        _decision(state, action="continue", decision_id="decision-1", instance_id="first")
+        _decision(state, action="stop", decision_id="decision-2", instance_id="second")
+        _batch_review(state, continuation="end_analysis")
     elif reason == "missing_batch_review":
         _decision(state, action="continue", decision_id="decision-1")
     elif reason == "wrong_instance":
         unrelated = _decision(state, action="continue", decision_id="decision-1")
         unrelated.gate_instance_id = "another-gate"
         _batch_review(state, continuation="end_analysis")
+    elif reason == "unbound_decision":
+        _decision(state, action="continue", decision_id="decision-1")
+        context = gate_context(state, "round_acceptance")
+        context.update(record_ids=[], decision_ids={})
+        _batch_review(state, continuation="end_analysis")
     else:  # pragma: no cover - keeps the parametrization honest
         raise AssertionError(reason)
     return state
 
 
-_AMBIGUOUS = ("two_decisions", "missing_batch_review", "wrong_instance")
+_AMBIGUOUS = (
+    "two_decisions", "two_possible_instances", "missing_batch_review",
+    "wrong_instance", "unbound_decision",
+)
 
 
 async def _until(predicate, *, task=None, tries: int = 400) -> None:
@@ -416,6 +530,9 @@ async def _until(predicate, *, task=None, tries: int = 400) -> None:
             return
         if task is not None and task.done():
             await task
+            raise AssertionError(
+                "the workflow finished before the expected gate was published"
+            )
         await asyncio.sleep(0.005)
     raise AssertionError("condition was not reached")
 
@@ -426,6 +543,7 @@ async def test_ambiguous_archive_returns_to_a_fresh_legacy_wait(reason):
     """R1-07(c): no provable exit => a new recovery instance, manual wait."""
     state = _ambiguous_state(reason)
     stop = state.round_loop.round_stop_recommendation
+    previous_ids = [record.id for record in state.gate_decision_records]
     old_instance = gate_context(state, "round_acceptance").get("instance_id")
     workflow = _Workflow()
 
@@ -438,15 +556,15 @@ async def test_ambiguous_archive_returns_to_a_fresh_legacy_wait(reason):
     context = gate_context(state, "round_acceptance")
     assert context.get("recovery_requires_user") is True
     assert context.get("instance_id") != old_instance
+    assert context.get("terminal_recorded") is False
+    assert context.get("presentation_resolved") is False
     recovery_of = context.get("recovery_of")
     assert recovery_of
     assert str(old_instance) in str(recovery_of)
     assert "review-1" in str(recovery_of)
     assert context.get("decision_ids", {}).get("terminal") != "decision-1"
     assert state.current_round == 2
-    assert len(state.gate_decision_records) == (
-        2 if reason == "two_decisions" else 1
-    )
+    assert [record.id for record in state.gate_decision_records] == previous_ids
 
     task = asyncio.create_task(
         workflow._wait_for_user_input({"analysis_state": state})
@@ -481,6 +599,7 @@ async def test_ambiguous_archive_returns_to_a_fresh_legacy_wait(reason):
     record = state.gate_decision_records[-1]
     assert record.actor == "user"
     assert record.action["action"] == "continue"
+    assert record.id not in {"decision-1", "decision-2"}
     assert record.gate_instance_id == context["instance_id"]
     assert not gate_context(
         state, "round_acceptance",
@@ -508,6 +627,7 @@ async def test_recovery_instance_is_reused_after_restart(autonomy, tmp_path):
     context = gate_context(state, "round_acceptance")
     assert context.get("recovery_requires_user") is True
     instance_id = context.get("instance_id")
+    assert "recovery_requires_user" in saved_session.read_text()
 
     del context, state, workflow
     reloaded = AnalysisState.model_validate_json(saved_session.read_bytes())
@@ -524,13 +644,14 @@ async def test_recovery_instance_is_reused_after_restart(autonomy, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume_stage", [None, "stage2"])
 async def test_tiered_recovery_asks_a_hard_question_and_applies_one_answer(
-    monkeypatch,
+    monkeypatch, tmp_path, resume_stage,
 ):
     """R1-07(c): tiered never lets the co-PI decide an unprovable archive."""
     from backend.routes import interaction
 
-    state = _ambiguous_state("two_decisions", autonomy="tiered")
+    state = _ambiguous_state("two_decisions", autonomy="tiered", resume_stage=resume_stage)
     stop = state.round_loop.round_stop_recommendation
     old_records = len(state.gate_decision_records)
     workflow = _Workflow()
@@ -565,9 +686,12 @@ async def test_tiered_recovery_asks_a_hard_question_and_applies_one_answer(
 
         monkeypatch.setattr(interaction, "workflows", {state.id: workflow})
         monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
-        monkeypatch.setattr(
-            interaction, "async_save_session", AsyncMock(return_value=True),
-        )
+        path = tmp_path / "answer.json"
+        async def save_answer(session_id, model, *, force):
+            assert force
+            path.write_text(model.model_dump_json())
+            return True
+        monkeypatch.setattr(interaction, "async_save_session", save_answer)
         monkeypatch.setattr(interaction, "_send_gate_state_sync", AsyncMock())
         monkeypatch.setattr(interaction, "send_analysis_json", AsyncMock())
         monkeypatch.setattr(
@@ -578,7 +702,13 @@ async def test_tiered_recovery_asks_a_hard_question_and_applies_one_answer(
             state.id, state, row, action={"action": "continue"},
         )
         assert response.success is True
-        await asyncio.wait_for(task, timeout=2)
+        disk = AnalysisState.model_validate_json(path.read_text())
+        assert disk.gate_decision_records[-1].id == response.data["decision_id"]
+        assert disk.round_loop.round_stop_recommendation.consumed
+        graph = await asyncio.wait_for(task, timeout=2)
+        if resume_stage == "stage2":
+            assert disk.current_plan is None
+            assert graph["resume_stage2_same_round"] and graph["planning_stage"] == "stage2"
     finally:
         if not task.done():
             task.cancel()
@@ -588,6 +718,7 @@ async def test_tiered_recovery_asks_a_hard_question_and_applies_one_answer(
     record = state.gate_decision_records[-1]
     assert record.actor == "user"
     assert record.action["action"] == "continue"
+    assert record.id not in {"decision-1", "decision-2"}
     assert stop.consumed is True
     assert not gate_context(
         state, "round_acceptance",
