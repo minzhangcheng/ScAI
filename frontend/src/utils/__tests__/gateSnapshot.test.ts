@@ -141,3 +141,30 @@ describe('mergeGateSnapshotFromMessage', () => {
     expect(useAppStore.getState().currentSession?.gateProtocol?.instanceId).toBe('gate-0')
   })
 })
+
+describe('versioned plan presentations', () => {
+  it('keeps the visible revision when an older instance arrives late', () => {
+    const current = makeSession({ restoreBranchId: 'main' })
+    useAppStore.setState({ currentSession: current, stateVersion: 17, messages: [] })
+    mergeGateSnapshotFromMessage(message('plan_review', {
+      gate: 'plan_revision', lineage_id: 'main', state_version: 16,
+      gate_instance_id: 'obsolete-gate', presentation_revision: 20,
+      plan_id: 'obsolete-plan', plan: { id: 'obsolete-plan' }, wait_seconds: 30,
+    }))
+    expect(useAppStore.getState().currentSession?.gateProtocol).toEqual(current.gateProtocol)
+  })
+
+  it('uses the gate kind of a newer flat plan revision', () => {
+    useAppStore.setState({
+      currentSession: makeSession({ restoreBranchId: 'main' }), stateVersion: 17, messages: [],
+    })
+    mergeGateSnapshotFromMessage(message('plan_review', {
+      gate: 'plan_revision', lineage_id: 'main', state_version: 18,
+      gate_instance_id: 'new-gate', presentation_revision: 1,
+      plan_id: 'revised-plan', plan: { id: 'revised-plan' }, wait_seconds: -1,
+    }))
+    expect(useAppStore.getState().currentSession?.gateProtocol).toMatchObject({
+      gate: 'plan_revision', instanceId: 'new-gate', planId: 'revised-plan',
+    })
+  })
+})
