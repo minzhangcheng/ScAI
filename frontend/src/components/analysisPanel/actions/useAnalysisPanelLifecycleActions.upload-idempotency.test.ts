@@ -44,7 +44,14 @@ function options(overrides: Record<string, unknown> = {}) {
 }
 
 interface Recorded {
-  uploads: Array<{ url: string; clientUploadId: string; filename: string }>
+  uploads: Array<{
+    url: string
+    clientUploadId: string
+    filename: string
+    /** ``/upload/data`` declares the section; ``/upload/file`` has none. */
+    section: string
+    dataType: string
+  }>
   answers: Array<{ uploaded_files: Array<Record<string, unknown>> }>
 }
 
@@ -67,6 +74,8 @@ function mockServer(
         url,
         clientUploadId: String(form.get('client_upload_id') ?? ''),
         filename: file?.name ?? '',
+        section: form.get('section') == null ? '' : String(form.get('section')),
+        dataType: form.get('data_type') == null ? '' : String(form.get('data_type')),
       })
       uploadCalls += 1
       return Promise.resolve(uploadReply(file?.name ?? '', uploadCalls))
@@ -162,6 +171,9 @@ describe('attachment upload identity', () => {
   })
 
   it('sends the data id for inputs and the stored name for generic files', async () => {
+    // §7.3.1: the two endpoints define two different references.  A data file
+    // (analysis input) is referenced by the DataFile id the answer applies; a
+    // generic attachment never carries an id and uses the stored file name.
     const recorded = mockServer(
       (filename) => filename === 'notes.txt'
         ? jsonResponse({ data: { filename: 'notes-stored.txt' } })
@@ -183,7 +195,11 @@ describe('attachment upload identity', () => {
       '/api/session/session-upload/upload/data',
       '/api/session/session-upload/upload/file',
     ])
-    expect(recorded.answers[0].uploaded_files).toEqual([
+    // The data endpoint declares the section it belongs to; the generic one
+    // has no section at all.
+    expect(recorded.uploads[0].section).toBe('pathology')
+    expect(recorded.uploads[1].section).toBe('')
+    expect(recorded.answers[0].uploaded_files).toStrictEqual([
       { type: 'image', filename: 'slide.png', id: 'data-file-id' },
       { type: 'file', filename: 'notes-stored.txt' },
     ])

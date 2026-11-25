@@ -718,6 +718,10 @@ export interface RawGateProtocol {
   /** ``answer_received`` while a durable answer waits for its consumer. */
   answer_state?: string | null
   /** True when the saved answer has no live workflow to apply it. */
+  resume_reason?: string | null
+  resume_target?: { kind: string; request_id: string } | null
+  supplementary_request_id?: string | null
+  supplementary_phase?: string | null
   resume_required?: boolean
   client_request_id?: string | null
   /** Canonical receipt projection carried by the public gate protocol. */

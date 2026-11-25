@@ -110,14 +110,33 @@ describe('manual-input attachment uploads', () => {
     expect(lifecycle.addMessage).not.toHaveBeenCalled()
   })
 
-  it('closes immediately for skip and restores the dialog if continuation fails', async () => {
+  it('closes immediately for skip and restores the dialog if the answer is refused', async () => {
+    // §7.1.1: the skip click is one `/human-input` answer carrying the identity
+    // of the displayed presentation.  It is never a `/resume`.
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      requests.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body ?? '{}')),
+      })
+      return Promise.resolve(jsonResponse({ detail: 'continue rejected' }, 500))
+    }))
     const lifecycle = options({
       language: 'zh',
-
+      currentSession: {
+        ...currentSession,
+        gateProtocol: {
+          gate: 'round_acceptance',
+          instanceId: 'gate-r',
+          mode: 'legacy',
+          ready: true,
+          questionRevision: 1,
+          presentationRevision: 4,
+        },
+      },
     })
     const { result } = renderHook(() => useAnalysisPanelLifecycleActions(lifecycle))
 
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ detail: 'continue rejected' }, 503)))
     await act(async () => {
       await result.current.handleDialogSkip()
     })
@@ -127,6 +146,40 @@ describe('manual-input attachment uploads', () => {
       type: 'error',
       content: expect.stringContaining('continue rejected'),
     }))
+    // One request, one endpoint, and it is the answer — not a resume.
+    expect(requests).toHaveLength(1)
+    expect(requests[0].url).toContain('/session/session-one/human-input')
+    expect(requests[0].body).toMatchObject({
+      message: '',
+      origin: 'user',
+      gate_instance_id: 'gate-r',
+      presentation_revision: 4,
+    })
+    expect(typeof requests[0].body.client_request_id).toBe('string')
+    expect(lifecycle.resumeAnalysis).not.toHaveBeenCalled()
+    expect(lifecycle.continueRound).not.toHaveBeenCalled()
+  })
+
+  it('keeps the skip click stable while the display identity is unchanged', async () => {
+    // A retried click after a lost response reuses its client_request_id so the
+    // durable receipt replays instead of recording a second answer.
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      requests.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body ?? '{}')),
+      })
+      return Promise.resolve(jsonResponse({ detail: 'network hiccup' }, 503))
+    }))
+    const lifecycle = options()
+    const { result } = renderHook(() => useAnalysisPanelLifecycleActions(lifecycle))
+
+    await act(async () => { await result.current.handleDialogSkip() })
+    await act(async () => { await result.current.handleDialogSkip() })
+
+    expect(requests).toHaveLength(2)
+    expect(requests[1].body.client_request_id).toBe(requests[0].body.client_request_id)
+    expect(lifecycle.resumeAnalysis).not.toHaveBeenCalled()
   })
 
   it('keeps the stop dialog open and reports a stop failure', async () => {

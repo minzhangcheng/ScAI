@@ -155,96 +155,78 @@ async def test_direction_no_wait_marks_timer_but_writes_no_continue():
     assert state.user_chosen_direction == PI_DECIDE_SIGNAL
 
 
+async def _exercise_supplementary_clicks(ids):
+    from backend.tests.test_t4_supplementary_retirement import _request, _retire
+
+    state = _state()
+    pending = deque(ids)
+    executed = []
+
+    class Workflow(_Harness):
+        async def _send_state_sync(self, st, change_type, **kwargs):
+            self.sent.append((st.status, change_type))
+            if change_type != "waiting_input":
+                return
+            ctx = gate_context(st, "round_acceptance")
+            if not ctx.get("presentation_revision") or ctx.get("terminal_recorded"):
+                return
+            if pending:
+                rid = pending.popleft()
+                _request(st, rid, request_text="same request")
+                _retire(st, rid)
+                self._supplementary_queue.append((rid, "round"))
+            else:
+                record_round_click(st)
+            self._continue_event.set()
+
+        async def _run_supplementary_analysis(self, gs, rid, target):
+            executed.append(rid)
+            state.sandbox_state["supplementary_requests_v1"][rid]["status"] = "settled"
+
+    workflow = Workflow()
+    await asyncio.wait_for(workflow._wait_for_user_input({"analysis_state": state}), 2)
+    return state, workflow, executed
+
+
 @pytest.mark.asyncio
 async def test_two_identical_supplementary_requests_then_separate_continue():
-    workflow = _Harness()
-    state = _state()
-    workflow._supplementary_queue = deque([
-        ("same request", "round"),
-        ("same request", "round"),
-    ])
-    workflow._continue_event.set()
-    await workflow._wait_for_user_input({"analysis_state": state})
-    actions = [record.action for record in state.gate_decision_records]
-    assert actions == [
-        {"action": "supplementary"},
-        {"action": "supplementary"},
+    state, workflow, executed = await _exercise_supplementary_clicks(["supp_a", "supp_b"])
+    assert executed == ["supp_a", "supp_b"]
+    assert [row.action for row in state.gate_decision_records] == [
+        {"action": "supplementary"}, {"action": "supplementary"},
         {"action": "continue", "has_input": False},
     ]
-    assert len({r.id for r in state.gate_decision_records}) == 3
+    assert len({row.id for row in state.gate_decision_records}) == 3
 
 
 @pytest.mark.asyncio
 async def test_durable_supplementary_request_replay_keeps_one_record():
-    workflow = _Harness()
-    state = _state()
-    state.sandbox_state = {
-        "supplementary_requests_v1": {
-            "supp_a": {"request_id": "supp_a", "target": "round"},
-        },
-    }
-    workflow._supplementary_queue = deque([("supp_a", "round")])
-    workflow._continue_event.set()
-    await workflow._wait_for_user_input({"analysis_state": state})
-    supplementary = [
-        record for record in state.gate_decision_records
-        if record.action == {"action": "supplementary"}
-    ]
-    assert len(supplementary) == 1
+    from backend.services.supplementary_authority import supplementary_execution_authority
 
-    # Same durable request is re-enqueued after a crash/restore: the audit id
-    # is retained even though the terminal continue was already recorded.
-    workflow._continue_event.set()
-    workflow._supplementary_queue.append(("supp_a", "round"))
-    await workflow._wait_for_user_input({"analysis_state": state})
-    supplementary = [
-        record for record in state.gate_decision_records
-        if record.action == {"action": "supplementary"}
-    ]
-    assert len(supplementary) == 1
-    assert len([r for r in state.gate_decision_records
-                if r.action.get("action") == "continue"]) == 1
+    state, workflow, executed = await _exercise_supplementary_clicks(["supp_a"])
+    assert executed == ["supp_a"]
+    # Replaying the old queue entry against the finished display cannot execute
+    # or audit the request a second time.
+    verdict = supplementary_execution_authority(
+        state, "round_acceptance", gate_context(state, "round_acceptance"), "supp_a",
+    )
+    assert not verdict.accepted
+    assert [r.action["action"] for r in state.gate_decision_records] == ["supplementary", "continue"]
 
 
 @pytest.mark.asyncio
-async def test_distinct_durable_requests_with_identical_text_record_twice():
-    workflow = _Harness()
-    state = _state()
-    state.sandbox_state = {
-        "supplementary_requests_v1": {
-            "supp_a": {"request_id": "supp_a", "target": "round"},
-            "supp_b": {"request_id": "supp_b", "target": "round"},
-        },
-    }
-    workflow._supplementary_queue = deque([
-        ("supp_a", "round"), ("supp_b", "round"),
-    ])
-    workflow._continue_event.set()
-    await workflow._wait_for_user_input({"analysis_state": state})
-    supplementary = [
-        record for record in state.gate_decision_records
-        if record.action == {"action": "supplementary"}
-    ]
-    assert len(supplementary) == 2
-    assert len({record.id for record in supplementary}) == 2
+async def test_unadmitted_legacy_queue_text_never_executes_or_continues_the_gate():
+    from backend.workflow.synthesis_parts.phases import _decide_round_wake, ROUND_WAKE_REWAIT
 
-
-@pytest.mark.asyncio
-async def test_legacy_raw_text_supplementary_requests_remain_distinct():
-    workflow = _Harness()
-    state = _state()
-    workflow._supplementary_queue = deque([
-        ("same raw text", "round"),
-        ("same raw text", "round"),
-    ])
-    workflow._continue_event.set()
-    await workflow._wait_for_user_input({"analysis_state": state})
-    supplementary = [
-        record for record in state.gate_decision_records
-        if record.action == {"action": "supplementary"}
-    ]
-    assert len(supplementary) == 2
-    assert len({record.id for record in supplementary}) == 2
+    workflow, state = _Harness(), _state()
+    begin_gate_context(state, "round_acceptance", round_number=2, stage="round")
+    from backend.services.gate_decisions import publish_gate_presentation
+    ctx = publish_gate_presentation(state, "round_acceptance", wait_seconds=-1)
+    workflow._supplementary_queue.extend([("same raw text", "round"), ("same raw text", "round")])
+    outcome = await _decide_round_wake(workflow, {"analysis_state": state}, state,
+        waited=(ctx["instance_id"], ctx["presentation_revision"]), outcome="signaled")
+    assert outcome == ROUND_WAKE_REWAIT
+    assert not workflow.supplementary_targets and not state.gate_decision_records
 
 
 @pytest.mark.asyncio

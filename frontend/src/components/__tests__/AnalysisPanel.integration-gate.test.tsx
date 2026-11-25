@@ -111,14 +111,40 @@ describe('AnalysisPanel integration gate lifecycle', () => {
     })
   })
 
-  it('restores the ordinary feedback dialog and Continue action after stale gate history replay', async () => {
+  it('answers the ordinary feedback Continue through /human-input with the displayed identity', async () => {
     useAppStore.setState({
-      currentSession: { ...makeSession('waiting_input', 'innovation'), gateProtocol: {
-        gate: 'round_acceptance', instanceId: 'round-nine', mode: 'legacy', ready: true,
-        questionRevision: 1, presentationRevision: 2,
-      } },
+      currentSession: makeSession('waiting_input', 'innovation'),
       messages: [integrationGateMessage, innovationWaitingSummary],
       roundWaitSeconds: -1,
+    })
+    // Give the dialog a published presentation so the click must carry it.
+    useAppStore.getState().updateSession({
+      gateProtocol: {
+        gate: 'round_acceptance',
+        instanceId: 'gate-r',
+        mode: 'legacy',
+        ready: true,
+        questionRevision: 1,
+        presentationRevision: 2,
+      },
+    })
+    sessionMocks.apiFetch.mockImplementation((path: string) => {
+      if (path === '/session/session-1/human-input') {
+        return Promise.resolve({
+          success: true,
+          data: {
+            answer_state: 'answer_received',
+            resume_required: true,
+            gate: 'round_acceptance',
+            gate_instance_id: 'gate-r',
+            presentation_revision: 2,
+            client_request_id: 'receipt-r',
+            lineage_id: 'main',
+            state_version: 8,
+          },
+        })
+      }
+      return Promise.resolve(undefined)
     })
 
     render(<AnalysisPanel />)
@@ -128,15 +154,41 @@ describe('AnalysisPanel integration gate lifecycle', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /^Continue$/i }))
 
+    // §7.1.1: the click is one empty-text answer, never a bare /resume.
     await waitFor(() => {
-      const request = sessionMocks.apiFetch.mock.calls.find(([url]) => url.endsWith('/human-input'))
-      expect(request).toBeDefined()
-      expect(JSON.parse(request![1].body)).toMatchObject({
-        origin: 'user', message: '', client_request_id: 'test-id',
-        gate_instance_id: 'round-nine', presentation_revision: 2,
-      })
-      expect(sessionMocks.continueRound).not.toHaveBeenCalled()
+      expect(
+        sessionMocks.apiFetch.mock.calls.filter(
+          ([path]) => path === '/session/session-1/human-input',
+        ),
+      ).toHaveLength(1)
     })
+    const [inputCall] = sessionMocks.apiFetch.mock.calls.filter(
+      ([path]) => path === '/session/session-1/human-input',
+    )
+    const body = JSON.parse(String(inputCall[1].body))
+    expect(body).toMatchObject({
+      message: '',
+      origin: 'user',
+      target_agent: 'pi',
+      gate_instance_id: 'gate-r',
+      presentation_revision: 2,
+    })
+    expect(typeof body.client_request_id).toBe('string')
+    expect(body.client_request_id).not.toBe('')
+
+    // The next visual is the server's own receipt projection: the page says
+    // the answer is received and starts its one consumer for that receipt.
+    expect(await screen.findByText(/Answer received; continuing/i)).toBeInTheDocument()
+    await waitFor(() => {
+      expect(sessionMocks.resumeAnalysis).toHaveBeenCalledTimes(1)
+    })
+    expect(sessionMocks.resumeAnalysis).toHaveBeenCalledWith(expect.objectContaining({
+      client_request_id: 'receipt-r',
+      gate: 'round_acceptance',
+      gate_instance_id: 'gate-r',
+      presentation_revision: 2,
+    }))
+    expect(sessionMocks.continueRound).not.toHaveBeenCalled()
   })
 
   it('reconnects when the waiting badge has no locally recoverable gate payload', () => {

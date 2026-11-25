@@ -1,3 +1,4 @@
+import type { ResumeOutcome } from '../../../hooks/api/session/useSessionAnalysis'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { useAppStore, type Session } from '../../../stores/appStore'
@@ -11,7 +12,7 @@ import {
 
 interface GateAnswerResumeOptions {
   currentSession: Session | null
-  resumeAnalysis: (expected?: ResumeExpectation) => Promise<void>
+  resumeAnalysis: (expected?: ResumeExpectation) => Promise<void | ResumeOutcome>
 }
 
 /**
@@ -21,7 +22,7 @@ interface GateAnswerResumeOptions {
  * empty set and still performs the one resume the durable receipt needs.
  * Selecting no session resets the memory.
  */
-const resumeAttempts = new Map<string, Promise<void>>()
+const resumeAttempts = new Map<string, Promise<void | ResumeOutcome>>()
 useAppStore.subscribe(state => {
   if (!state.currentSession) resumeAttempts.clear()
 })
@@ -51,29 +52,18 @@ interface ResumeWork {
  * one. The identity is (gate, instance, revision, reason, target id), so the
  * same request never starts twice, while a different one still does.
  */
-function supplementaryResumeWork(protocol: any): ResumeWork | null {
-  if (!protocol || protocol.resumeRequired !== true) return null
-  const target = protocol.resumeTarget
-  if (!target || target.kind !== 'supplementary') return null
-  const requestId = typeof target.request_id === 'string' ? target.request_id : ''
-  const reason = typeof protocol.resumeReason === 'string' ? protocol.resumeReason : ''
-  if (!requestId || !reason.startsWith('supplementary_')) return null
-  const gate = protocol.gate ?? null
-  const instanceId = protocol.instanceId ?? protocol.instance_id ?? null
-  const revision = protocol.presentationRevision
-    ?? protocol.presentation_revision ?? null
+function supplementaryResumeWork(session: Session | null): ResumeWork | null {
+  const protocol = session?.gateProtocol
+  const id = protocol?.supplementaryRequestId
+  if (!session || !protocol?.resumeRequired || !id || !protocol.resumeReason?.startsWith('supplementary_')) return null
   return {
-    key: [
-      'supplementary', gate ?? '', instanceId ?? '', revision ?? '',
-      reason, requestId,
-    ].join('|'),
+    key: JSON.stringify([session.id, session.restoreBranchId, protocol.lineageId, protocol.gate,
+      protocol.instanceId, protocol.presentationRevision, id]),
     expectation: {
-      gate: gate ?? undefined,
-      gateInstanceId: instanceId ?? undefined,
-      presentationRevision: revision ?? null,
-      supplementaryRequestId: requestId,
-      lineageId: protocol.lineageId ?? protocol.lineage_id ?? undefined,
-    } as unknown as ResumeExpectation,
+      origin: 'user', gate: protocol.gate ?? undefined, gate_instance_id: protocol.instanceId ?? undefined,
+      presentation_revision: protocol.presentationRevision ?? undefined, lineage_id: protocol.lineageId ?? undefined,
+      supplementary_request_id: id,
+    },
   }
 }
 
@@ -92,9 +82,9 @@ export function useGateAnswerResume({
 }: GateAnswerResumeOptions): GateAnswerResumeState {
   // The protocol may also carry the supplementary resume projection (§7.2.4);
   // it is read defensively so an older payload simply projects nothing.
-  const protocol: any = currentSession?.gateProtocol
+  const protocol = currentSession?.gateProtocol
   const receipt = answerReceiptFromProtocol(protocol)
-  const supplementary = supplementaryResumeWork(protocol)
+  const supplementary = supplementaryResumeWork(currentSession)
   const receiptWork: ResumeWork | null = receipt && receipt.resumeRequired
     ? { key: receiptKey(currentSession, receipt), expectation: resumeExpectation(receipt) }
     : null
@@ -116,7 +106,7 @@ export function useGateAnswerResume({
   const start = useCallback((targetKey: string, target: ResumeWork, retry = false) => {
     const sessionAtStart = useAppStore.getState().currentSession
     if (!sessionAtStart) return
-    if (sessionAtStart.status === 'running' || sessionAtStart.status === 'paused') return
+    if (sessionAtStart.status === 'paused' || (sessionAtStart.status === 'running' && !target.expectation.supplementary_request_id)) return
     const startOwner = chatOwnerKey(
       sessionAtStart.id, sessionAtStart.restoreBranchId,
     )
@@ -127,12 +117,13 @@ export function useGateAnswerResume({
       || Promise.resolve().then(() => resume(target.expectation))
     resumeAttempts.set(targetKey, attempt)
     void attempt
-      .then(() => {
+      .then(outcome => {
         const active = useAppStore.getState().currentSession
         if (
           chatOwnerKey(active?.id, active?.restoreBranchId) !== startOwner
           || ownerRef.current !== startOwner
         ) return
+        if (outcome?.retryRequired) setFailedKey(targetKey)
         setPendingKey(previous => (previous === targetKey ? null : previous))
       })
       .catch(() => {
@@ -154,7 +145,7 @@ export function useGateAnswerResume({
     // A live workflow consumes its own work; only work with no consumer needs
     // this page to start one.
     if (attemptedKeyRef.current === key) return
-    if (currentSession?.status === 'running' || currentSession?.status === 'paused') return
+    if (currentSession?.status === 'paused' || (currentSession?.status === 'running' && !work.expectation.supplementary_request_id)) return
     attemptedKeyRef.current = key
     start(key, work)
   }, [key, ownerKey, currentSession?.status, work, start])
@@ -167,7 +158,7 @@ export function useGateAnswerResume({
   }, [start])
 
   return {
-    answerReceived: Boolean(receipt) || Boolean(supplementary),
+    answerReceived: Boolean(receipt) || Boolean(protocol?.supplementaryRequestId),
     answerResumePending: Boolean(key && pendingKey === key),
     answerResumeFailed: Boolean(key && failedKey === key),
     answerResumeAttempted: Boolean(key && attemptedKeyRef.current === key),
