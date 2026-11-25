@@ -206,6 +206,10 @@ async def _commit_legacy_continue(workflow, state, decision_gate, *, actor, reso
                 analysis_state, state, already_applied=result.already_applied,
             )
         workflow._set_status(analysis_state, TaskStatus.RUNNING)
+        _consume_redrive_intent(
+            analysis_state, "round_acceptance", "legacy_continue:round_acceptance",
+            kinds={"cold_answer_redrive"},
+        )
         await workflow._send_state_sync(analysis_state, change, raise_on_save_error=True)
     except BaseException as exc:
         if not durable_state_commit_confirmed(exc):
@@ -1591,7 +1595,21 @@ async def _nonlegacy_wait_gate(
                     candidate, "consumed", candidate.result_summary or {},
                 )
                 changed = True
-        if changed:
+        consumed_intent = None
+        if changed or (
+            context.get("terminal_recorded")
+            or context.get("presentation_resolved")
+        ):
+            # §6.5.2 (cold_answer_redrive): the gate applying/consuming the
+            # recorded decision is the handoff.  It shares the save below.
+            from backend.services.restart_intent import consume_restart_intent
+
+            consumed_intent = consume_restart_intent(
+                analysis_state,
+                consumed_by=f"gate_decision_consumed:{gate_kind}",
+                kinds={"cold_answer_redrive", "cold_gate_consumer"},
+            )
+        if changed or consumed_intent is not None:
             try:
                 await self._send_state_sync(analysis_state, "gate_decision_consumed", raise_on_save_error=True)
             except BaseException as exc:
@@ -1696,6 +1714,11 @@ async def _nonlegacy_wait_gate(
                 record_resolution(
                     timed_out_row, "consumed",
                     timed_out_row.result_summary or {},
+                )
+                _consume_redrive_intent(
+                    analysis_state, gate_kind,
+                    f"gate_timer:{gate_kind}",
+                    kinds={"cold_answer_redrive"},
                 )
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 await self._send_state_sync(
@@ -2104,6 +2127,11 @@ async def _nonlegacy_wait_gate(
                 record_resolution(
                     row, "consumed", row.result_summary or {},
                 )
+                _consume_redrive_intent(
+                    analysis_state, gate_kind,
+                    f"gate_timer:{gate_kind}",
+                    kinds={"cold_answer_redrive"},
+                )
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 await self._send_state_sync(
                     analysis_state, "gate_timer_decided",
@@ -2196,6 +2224,11 @@ async def _nonlegacy_wait_gate(
             try:
                 if row.status == "answered":
                     record_resolution(row, "consumed", row.result_summary)
+                    _consume_redrive_intent(
+                        analysis_state, gate_kind,
+                        f"gate_decision_consumed:{gate_kind}",
+                        kinds={"cold_answer_redrive"},
+                    )
                 _apply_stage1_same_round_continue(
                     analysis_state, state,
                     action=str((row.answer or {}).get("action") or ""),
@@ -2209,6 +2242,20 @@ async def _nonlegacy_wait_gate(
                 analysis_state, state, decision_gate,
             )
         continue
+
+
+def _consume_redrive_intent(
+    analysis_state, gate_kind: str, consumer: str,
+    kinds=("cold_answer_redrive", "cold_gate_consumer"),
+) -> None:
+    """Consume the cold gate owner in the decision's own commit (§6.5.2)."""
+    from backend.services.restart_intent import consume_restart_intent
+
+    consume_restart_intent(
+        analysis_state,
+        consumed_by=consumer,
+        kinds=set(kinds),
+    )
 
 
 def _nonlegacy_wait_result(analysis_state, state, decision_gate):
@@ -2390,6 +2437,20 @@ async def _consume_pending_round_answer(
                 result.record.id if result.record
                 else answer.get("decision_id")
             ),
+        )
+        # §6.5.2 (cold_gate_consumer): the gate applying the exact receipt is
+        # the handoff, in this same save.  A suspended intent allows nobody to
+        # reach here (pending_answer_may_apply refused it above).
+        from backend.services.restart_intent import consume_restart_intent
+
+        consume_restart_intent(
+            analysis_state,
+            consumed_by=(
+                "gate_receipt:round_acceptance:"
+                + str(answer.get("client_request_id")
+                      or answer.get("decision_id") or "")
+            ),
+            kinds={"cold_gate_consumer"},
         )
         # The accepted decision retires this display; a later runtime recovery
         # can also use WAITING_INPUT and must not inherit its confirmation.

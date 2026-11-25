@@ -392,6 +392,7 @@ async def _commit_intent_resume(session_id, state, *, already_active: bool):
     from backend.services.run_budget import resume as resume_budget
 
     transaction = StateTransaction(state)
+    committed_cancel = None
     try:
         if not already_active and not resume_restart_intent(state):
             return None
@@ -404,9 +405,12 @@ async def _commit_intent_resume(session_id, state, *, already_active: bool):
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.pre_pause_status = None
         await state.increment_version()
-        saved = await bindings.async_save_session(session_id, state, force=True)
-        if saved is not True:
-            raise OSError("Resume save refused")
+        try:
+            await require_session_write(bindings.async_save_session(session_id, state, force=True))
+        except asyncio.CancelledError as exc:
+            if not durable_state_commit_confirmed(exc):
+                raise
+            committed_cancel = exc
     except BaseException as exc:
         transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
@@ -430,6 +434,8 @@ async def _commit_intent_resume(session_id, state, *, already_active: bool):
             await result
     else:
         await notify_reconnect(session_id)
+    if committed_cancel is not None:
+        raise committed_cancel
     return APIResponse(
         success=True,
         message="Analysis resumed",
@@ -460,6 +466,7 @@ async def _commit_cold_gate_consumer_resume(
     from backend.services.run_budget import resume as resume_budget
 
     transaction = StateTransaction(state)
+    committed_cancel = None
     try:
         mark_pending_answer_resume(state, gate)
         _enter_gate_on_cold_resume(state)
@@ -487,9 +494,12 @@ async def _commit_cold_gate_consumer_resume(
             supplementary_request_id=supplementary_request_id,
             source="explicit_resume",
         )
-        saved = await bindings.async_save_session(session_id, state, force=True)
-        if saved is not True:
-            raise OSError("Resume save refused")
+        try:
+            await require_session_write(bindings.async_save_session(session_id, state, force=True))
+        except asyncio.CancelledError as exc:
+            if not durable_state_commit_confirmed(exc):
+                raise
+            committed_cancel = exc
     except BaseException as exc:
         transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
@@ -503,6 +513,8 @@ async def _commit_cold_gate_consumer_resume(
     await bindings._update_session_cache(session_id, state)
     _clear_pause_markers(state, clear_pre_pause_status=False)
     await notify_reconnect(session_id)
+    if committed_cancel is not None:
+        raise committed_cancel
     return APIResponse(
         success=True,
         message="Analysis resumed",
