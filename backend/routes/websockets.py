@@ -24,6 +24,7 @@ from backend.state import (
     detailed_report_tasks,
     sessions as _sessions,
     get_session_lock,
+    session_has_live_gate_consumer,
 )
 
 from backend.utils.auth import (
@@ -86,13 +87,17 @@ def should_resume_workflow(state) -> bool:
     websocket_state_sync.bind_facade(sys.modules[__name__])
     return websocket_state_sync.should_resume_workflow(state)
 
-async def _send_restore_state_sync(websocket, state, session_id: str) -> None:
+async def _send_restore_state_sync(websocket, state, session_id: str, *, live: bool) -> None:
     websocket_state_sync.bind_facade(sys.modules[__name__])
-    return await websocket_state_sync._send_restore_state_sync(websocket, state, session_id)
+    return await websocket_state_sync._send_restore_state_sync(
+        websocket, state, session_id, live=live,
+    )
 
-async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> None:
+async def _resend_wait_input_state_sync(websocket, state, session_id: str, *, live: bool) -> None:
     websocket_state_sync.bind_facade(sys.modules[__name__])
-    return await websocket_state_sync._resend_wait_input_state_sync(websocket, state, session_id)
+    return await websocket_state_sync._resend_wait_input_state_sync(
+        websocket, state, session_id, live=live,
+    )
 
 def _preserve_realtime_stream(prev, new) -> None:
     websocket_state_sync.bind_facade(sys.modules[__name__])

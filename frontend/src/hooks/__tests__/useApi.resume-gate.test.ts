@@ -83,7 +83,7 @@ describe('resume refused by the backend', () => {
     )
 
     const { result } = renderHook(() => useSession())
-    let pending!: Promise<void>
+    let pending!: ReturnType<typeof result.current.resumeAnalysis>
     await act(async () => {
       pending = result.current.continueRound()
       useAppStore.setState({

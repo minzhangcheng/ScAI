@@ -33,6 +33,51 @@ interface UseGatePresentationPrepareOptions {
   needsContent: boolean
 }
 
+/**
+ * The durable work a page still has to re-read from the server even though no
+ * dialog is open.
+ *
+ * A received-but-unapplied answer and a retired supplementary request are both
+ * owned by the server: only it knows whether a live consumer exists, so the
+ * page must not guess ``resume_required`` from its own copy.  The key names
+ * that owner - session, branch, gate identity (instance/revision/plan) and the
+ * retired supplementary request - so the read-only refresh runs once per
+ * owner/revision instead of on every render or store update (§8.1.3).
+ */
+function receiptRefreshKey(session: Session | null): string {
+  const protocol = session?.gateProtocol
+  if (!session || !protocol) return ''
+  const answerReceived = isAnswerReceived(protocol)
+  const supplementaryRetired = Boolean(
+    protocol.resumeRequired
+    && (
+      protocol.supplementaryRequestId
+      || protocol.resumeReason?.startsWith('supplementary_')
+    ),
+  )
+  if (!answerReceived && !supplementaryRetired) return ''
+  return [
+    session.id,
+    session.restoreBranchId ?? 'main',
+    presentationIdentityKey(presentationIdentityFromProtocol(protocol)),
+    protocol.supplementaryRequestId ?? '',
+  ].join(':')
+}
+
+/**
+ * Fields that make a prepare response authoritative for the receipt
+ * projection.  A response that carries none of them (a live presentation with
+ * no durable work, or a session that is no longer waiting) must never clear
+ * the receipt the page already has.
+ */
+function carriesReceiptProjection(data: Record<string, unknown>): boolean {
+  if (data.pending_answer && typeof data.pending_answer === 'object') return true
+  return [
+    'answer_state', 'resume_required', 'client_request_id',
+    'supplementary_request_id', 'resume_reason',
+  ].some(key => Object.prototype.hasOwnProperty.call(data, key))
+}
+
 export interface GatePresentationPrepareState {
   status: GatePresentationPrepareStatus
   prepared: PreparedGatePresentation | null
@@ -244,6 +289,86 @@ export function useGatePresentationPrepare({
     }
   }, [scheduleRetry])
   runRef.current = run
+
+  const receiptKey = receiptRefreshKey(session)
+  const receiptRefreshedRef = useRef<Set<string>>(new Set())
+
+  /**
+   * Re-read the server's receipt projection for durable work that has no open
+   * dialog.
+   *
+   * A page reload can land after the answer (or the supplementary request that
+   * retired the display) reached disk while a live consumer is still attached.
+   * Only the server knows that, and it deliberately never republishes such a
+   * presentation: this is one read-only prepare, not a new revision.
+   */
+  const refreshReceipt = useCallback(async () => {
+    const currentSession = sessionRef.current
+    if (!currentSession) return
+    const ownerKey = chatOwnerKey(
+      currentSession.id, currentSession.restoreBranchId,
+    )
+    try {
+      const response = await apiFetch<any>(
+        `/session/${currentSession.id}/gate-presentation/prepare`,
+        { method: 'POST' },
+      )
+      const active = useAppStore.getState().currentSession
+      if (
+        !active
+        || active.id !== currentSession.id
+        || chatOwnerKey(active.id, active.restoreBranchId) !== ownerKey
+      ) return
+      const data = response?.data
+      if (!data || typeof data !== 'object') return
+      // A response without any receipt field says nothing about the receipt;
+      // adopting it would silently drop the durable answer the page shows.
+      if (!carriesReceiptProjection(data)) return
+      const store = useAppStore.getState()
+      const current = active.gateProtocol ?? null
+      const nextProtocol = protocolFromPrepareResponse(data, current)
+      if (!nextProtocol) return
+      // Only fields the server actually reported may change. A prepare
+      // response that omits (say) the supplementary owner must not erase the
+      // projection the page is already showing.
+      const source = data as Record<string, unknown>
+      const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(
+        source, key,
+      )
+      const pending = source.pending_answer
+      const merged = { ...nextProtocol }
+      if (current) {
+        if (!hasOwn('answer_state')) merged.answerState = current.answerState ?? null
+        if (!hasOwn('resume_required')) merged.resumeRequired = current.resumeRequired
+        if (!hasOwn('resume_reason')) merged.resumeReason = current.resumeReason ?? null
+        if (
+          !hasOwn('supplementary_request_id')
+          && !(source.resume_target && typeof source.resume_target === 'object')
+        ) merged.supplementaryRequestId = current.supplementaryRequestId ?? null
+        if (
+          !hasOwn('client_request_id')
+          && !(pending && typeof pending === 'object')
+        ) merged.clientRequestId = current.clientRequestId ?? null
+      }
+      store.updateSession({ gateProtocol: merged })
+      const version = typeof data.state_version === 'number'
+        ? data.state_version
+        : null
+      if (version != null) {
+        store.setStateVersion(Math.max(store.stateVersion, version))
+      }
+    } catch {
+      // Nothing was read back; the receipt and the manual "continue
+      // processing" affordance stay exactly as they were.
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!receiptKey) return
+    if (receiptRefreshedRef.current.has(receiptKey)) return
+    receiptRefreshedRef.current.add(receiptKey)
+    void refreshReceipt()
+  }, [receiptKey, refreshReceipt])
 
   useEffect(() => {
     clearTimer()

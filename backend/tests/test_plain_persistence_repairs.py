@@ -208,7 +208,11 @@ async def test_http_resume_uses_intact_live_kernel_after_failed_save(monkeypatch
     assert response.success
     assert not (response.data or {}).get("runtime_unavailable")
     assert state.runtime_restore_status == "complete"
-    (owner.signal_resume if status == "paused" else owner.signal_continue).assert_called_once()
+    if status == "paused":
+        owner.signal_resume.assert_called_once()
+    else:
+        assert response.data["needs_decision"]
+        owner.signal_continue.assert_not_called()
 
 
 @pytest.mark.asyncio

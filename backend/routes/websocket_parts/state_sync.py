@@ -119,7 +119,9 @@ def should_resume_workflow(state) -> bool:
         TaskStatus.PAUSED, TaskStatus.WAITING_INPUT, TaskStatus.WAITING_ANNOTATION
     )
 
-async def _send_restore_state_sync(websocket, state, session_id: str) -> None:
+async def _send_restore_state_sync(
+    websocket, state, session_id: str, *, live: bool,
+) -> None:
     """Emit a state_sync after a restored session connects.
 
     Communicates the restore kind and branch identity to the frontend so it
@@ -143,7 +145,7 @@ async def _send_restore_state_sync(websocket, state, session_id: str) -> None:
         "restore_branch_id": branch_id,
         "restore_branch_label": getattr(state, "restore_branch_label", None) or "",
         "gate_protocol": (
-            state.public_gate_protocol()
+            state.public_gate_protocol(live=live)
             if hasattr(state, "public_gate_protocol") else {}
         ),
         "gate_decision_records": [
@@ -183,7 +185,9 @@ async def _send_restore_state_sync(websocket, state, session_id: str) -> None:
     except Exception:
         logger.warning(f"[{session_id}] Failed to send restore state_sync", exc_info=True)
 
-async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> None:
+async def _resend_wait_input_state_sync(
+    websocket, state, session_id: str, *, live: bool,
+) -> None:
     """Re-emit state_sync for pending HITL gates after a reconnect.
 
     The LlmTimeoutDialog and disabled-agent dialog are driven exclusively by
@@ -202,7 +206,7 @@ async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> No
         "gene_species_mismatch",
     )
     protocol = (
-        state.public_gate_protocol()
+        state.public_gate_protocol(live=live)
         if hasattr(state, "public_gate_protocol") else {}
     )
     open_row = next(
@@ -212,7 +216,8 @@ async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> No
         ),
         None,
     )
-    if reason not in _HITL_RESEND_REASONS and not protocol.get("ready"):
+    if (reason not in _HITL_RESEND_REASONS and not protocol.get("ready")
+            and protocol.get("answer_state") != "answer_received" and not protocol.get("resume_required")):
         return
     change_type = (
         "llm_failure" if reason == "marker_db_missing" else reason

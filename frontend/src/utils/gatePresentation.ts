@@ -113,6 +113,12 @@ export interface ResumeExpectation {
   plan_id?: string
   lineage_id?: string
   state_version?: number
+  /**
+   * The supplementary request a cold page must start (§7.2.4).  A retired
+   * display's request is its own resume target, so the automatic Resume has to
+   * name it or the server cannot tell it from an unanswered gate.
+   */
+  supplementary_request_id?: string
   origin: 'user'
 }
 
@@ -137,6 +143,9 @@ export function resumeRequestBody(
   if (expectation.lineage_id) body.lineage_id = expectation.lineage_id
   if (expectation.client_request_id) {
     body.client_request_id = expectation.client_request_id
+  }
+  if (expectation.supplementary_request_id) {
+    body.supplementary_request_id = expectation.supplementary_request_id
   }
   return body
 }
@@ -220,7 +229,7 @@ export function isAnswerReceived(
   protocol: GateProtocol | null | undefined,
 ): boolean {
   return protocol?.answerState === 'answer_received'
-    || Boolean(protocol?.resumeRequired)
+    || Boolean(protocol?.resumeRequired && !protocol.supplementaryRequestId)
 }
 
 export function answerReceiptFromProtocol(
