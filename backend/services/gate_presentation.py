@@ -30,6 +30,16 @@ def _open_nonlegacy_row(state: Any, gate: str):
     return escalation_for_gate(state, gate, context.get("instance_id"))
 
 
+def plan_question_trigger(row) -> Optional[Dict[str, str]]:
+    if not row.hard_trigger and row.category not in ("hard", "authority"):
+        return None
+    summary = row.result_summary or {}
+    return {
+        "code": str(row.hard_trigger or row.category),
+        "detail": str(summary.get("trigger_detail") or "")[:1800],
+    }
+
+
 def plan_gate_presentation_spec(
     state: Any, gate: str,
 ) -> Tuple[int, bool, str, Optional[Dict[str, Any]], str, Optional[int]]:
@@ -38,20 +48,11 @@ def plan_gate_presentation_spec(
     plan_id = str(getattr(plan, "id", "") or "")
     row = _open_nonlegacy_row(state, gate)
     if row is not None:
-        hard = bool(
-            getattr(row, "category", "") in ("hard", "authority")
-            or getattr(row, "hard_trigger", None)
-        )
-        reason = str(
-            getattr(row, "hard_trigger", "")
-            or getattr(row, "category", "")
-            or ""
-        )
-        trigger = {"code": reason, "detail": ""} if hard else None
+        trigger = plan_question_trigger(row)
         return (
             -1,
-            hard,
-            reason,
+            bool(trigger),
+            str(row.hard_trigger or row.category or ""),
             trigger,
             plan_id or str(getattr(row, "plan_id", "") or ""),
             row.question_revision,
@@ -185,13 +186,15 @@ def prepare_stopped_gate(
     )
 
 
-def sample_conflict_hints(state: Any) -> list[Dict[str, Any]]:
+def sample_conflict_hints(state: Any, gate: str) -> list[Dict[str, Any]]:
     """Legacy sample-count conflicts shown next to the plan gate.
 
     A hint is advisory: it names the group, modality, detected count and the
     declared count so the user can judge the plan instead of the gate silently
     accepting or rejecting it.
     """
+    if gate not in {"plan_review", "plan_revision"} or effective_gate_mode(state, gate) != "legacy":
+        return []
     groups = {
         str(getattr(group, "id", "") or ""): group
         for group in (getattr(state, "treatment_groups", None) or [])
@@ -248,8 +251,8 @@ def presentation_material(state: Any, gate: str) -> Dict[str, Any]:
         "plan": plan_payload,
         "plan_body": str(getattr(plan, "body", "") or ""),
         "trigger_code": str(context.get("trigger_code") or ""),
-        "trigger_detail": str(context.get("trigger_detail") or ""),
-        "sample_conflicts": sample_conflict_hints(state),
+        "trigger_detail": str(context.get("trigger_detail") or "")[:1800],
+        "sample_conflicts": sample_conflict_hints(state, gate),
         "wait_seconds": context.get("wait_seconds"),
         "hard_wait": bool(
             context.get("hard_wait")

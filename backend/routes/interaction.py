@@ -53,6 +53,7 @@ from backend.services.session_store import (
     pause_and_restart_ws as _pause_and_restart_ws_impl,
 )
 from backend.state import (
+    get_receipt_lock,
     state_lock as _state_lock,
     workflows,
     get_session_lock,
@@ -85,6 +86,7 @@ from backend.services.gate_decisions import (
 )
 from backend.services.gate_presentation import prepare_stopped_gate
 from backend.services.gate_receipts import (
+    ANSWER_APPLIED,
     ANSWER_RECEIVED,
     ANSWER_WITHDRAWN,
     CONFLICT as RECEIPT_CONFLICT,
@@ -98,6 +100,7 @@ from backend.services.gate_receipts import (
     lineage_id as receipt_lineage_id,
     lookup_answer_receipt,
     pending_answer as pending_gate_answer,
+    pending_answer_for_escalation,
     pending_answer_summary,
     pending_gate,
     record_pending_answer,
@@ -190,6 +193,11 @@ def _signal_gate_answer(session_id: str, state, gate: str, action: dict, workflo
             )
         return
     if gate in {"plan_review", "plan_revision"}:
+        if pending_answer_for_escalation(state, gate, row.id):
+            event = getattr(workflow, "_plan_review_event", None)
+            if isinstance(event, asyncio.Event):
+                event.set()
+                return
         workflow.signal_plan_review(
             str(action.get("action") or "skip"),
             str(action.get("user_input") or ""),
@@ -345,10 +353,12 @@ def _plan_presentation_error(state, gate: str, body, *, live: bool = True) -> st
         ):
             return "countdown_before_deadline"
     if hard_wait:
-        if getattr(body, "action", None) == "skip":
-            return "hard_wait_skip_not_allowed"
-        if not getattr(body, "hard_wait_confirmed", False):
-            return "hard_wait_confirmation_required"
+        error = _plan_hard_wait_error(
+            getattr(body, "action", None),
+            hard_wait_confirmed=getattr(body, "hard_wait_confirmed", False),
+        )
+        if error:
+            return error
     if (
         not live
         and context.get("presentation_revision") is not None
@@ -362,6 +372,37 @@ _NATIVE_GATE_KINDS = frozenset(
     {"annotation", "direction", "integration", "round_acceptance"}
 )
 _PLAN_GATE_KINDS = frozenset({"plan_review", "plan_revision"})
+
+
+def _plan_hard_wait_error(action, *, hard_wait_confirmed) -> str:
+    """Why a hard plan answer still needs the user's explicit confirmation.
+
+    Only an approval carries the trigger acknowledgement.  Asking for a
+    modification is not an approval, so it stays available while the hard-wait
+    box is unchecked (R5 §8.2); a skip is never allowed at a hard wait.
+    """
+    kind = action.get("action") if isinstance(action, dict) else action
+    if kind == "skip":
+        return "hard_wait_skip_not_allowed"
+    if kind == "modify":
+        return ""
+    if not hard_wait_confirmed:
+        return "hard_wait_confirmation_required"
+    return ""
+
+
+def _plan_gate_hard_wait(state, row) -> bool:
+    """Whether this plan escalation is a hard, explicit-approval gate."""
+    gate = str(getattr(row, "gate", "") or "")
+    if gate not in _PLAN_GATE_KINDS:
+        return False
+    context = gate_context(state, gate) or {}
+    return bool(
+        context.get("hard_wait")
+        or context.get("requires_explicit_user")
+        or getattr(row, "category", "") in ("hard", "authority")
+        or getattr(row, "hard_trigger", None)
+    )
 
 
 def _native_gate_answer_error(
@@ -445,18 +486,24 @@ def _native_gate_answer_error(
 
 def _native_gate_identity_error(
     state, row, *, origin, expected_gate_instance_id,
-    presentation_revision=None,
+    presentation_revision=None, include_plan_gates=False,
 ) -> str:
-    """Identity-only check for native-gate free-text and subcontext answers.
+    """Identity-only check for free-text and subcontext answers.
 
     Free text and the special subcontext flows keep their own action
-    semantics, but a row that belongs to a native gate with a live
+    semantics, but a row that belongs to a structured gate with a live
     presentation still has to prove it answers the presentation the user saw.
-    Rows outside the native gates, or without a gate presentation, keep the
+    Plan gates use the same contract as the native four gates (R5 §8.2), so
+    free text is rejected before interpretation when its display identity is
+    stale.  Rows outside those gates, or without a gate presentation, keep the
     legacy behaviour.
     """
     gate = str(getattr(row, "gate", "") or "")
-    if gate not in _NATIVE_GATE_KINDS:
+    checked_gates = (
+        _NATIVE_GATE_KINDS | _PLAN_GATE_KINDS
+        if include_plan_gates else _NATIVE_GATE_KINDS
+    )
+    if gate not in checked_gates:
         return ""
     context = gate_context(state, gate)
     if not context:
@@ -549,22 +596,19 @@ def _plan_escalation_answer_error(state, row, body, *, live: bool) -> str:
         index = int(body.option_index)
         if 0 <= index < len(options):
             action = dict(options[index].action or {})
-    hard = bool(
-        context.get("hard_wait")
-        or context.get("requires_explicit_user")
-        or getattr(row, "category", "") in ("hard", "authority")
-        or getattr(row, "hard_trigger", None)
-    )
+    hard = _plan_gate_hard_wait(state, row)
     if origin == "client_countdown":
         # Only the per-gate review loop owns a plan countdown, and it records
         # the timer itself.  A browser countdown must never approve or skip a
         # plan through this route.
         return "countdown_not_allowed_for_plan_escalation"
     if hard:
-        if isinstance(action, dict) and action.get("action") == "skip":
-            return "hard_wait_skip_not_allowed"
-        if not getattr(body, "hard_wait_confirmed", False):
-            return "hard_wait_confirmation_required"
+        error = _plan_hard_wait_error(
+            action,
+            hard_wait_confirmed=getattr(body, "hard_wait_confirmed", False),
+        )
+        if error:
+            return error
     if (
         not live
         and context.get("presentation_revision") is not None
@@ -1213,6 +1257,8 @@ async def _answer_escalation_locked(
     human_history_entry: dict | None = None,
     human_notification: dict | None = None,
     origin: str | None = None,
+    hard_wait_confirmed: bool = False,
+    client_request_id: str | None = None,
 ):
     _ensure_writable(state)
     if row.publication_pending:
@@ -1269,7 +1315,18 @@ async def _answer_escalation_locked(
                 session_id, state, row, action,
                 coordinator={"workflow": workflow},
                 digest_override=intent_digest,
+                client_request_id=client_request_id,
                 origin=origin,
+                hard_wait_confirmed=hard_wait_confirmed,
+            )
+            # An escalation-backed plan answer lives on its row and on the
+            # generic receipt at the same time.  The receipt is the durable
+            # "received" view this response and the protocol report, while the
+            # row remains the audit/consumption view.
+            received_receipt = (
+                pending_answer_for_escalation(state, row.gate, row.id)
+                if str(getattr(row, "gate", "") or "") in _PLAN_GATE_KINDS
+                else None
             )
             if not already_answered and retained_review_id:
                 from backend.services.independent_review import (
@@ -1322,6 +1379,20 @@ async def _answer_escalation_locked(
                     decision_id=str(summary.get("decision_id") or ""),
                 )
             if already_answered:
+                if received_receipt is not None:
+                    # A retried click replays the durable "received" result;
+                    # the gate's consumer still owns application.
+                    await _send_gate_state_sync(
+                        session_id, state, "plan_review_received",
+                    )
+                    return APIResponse(
+                        success=True,
+                        message="Answer already received",
+                        data=_receipt_response_data(
+                            state, row.gate, received_receipt,
+                            live=workflow is not None,
+                        ),
+                    )
                 await _send_gate_state_sync(
                     session_id, state, "gate_answer_idempotent",
                 )
@@ -1338,7 +1409,7 @@ async def _answer_escalation_locked(
                 row.answer = {**dict(row.answer or {}), **answer_extra}
                 if "last_free_text_digest" in answer_extra:
                     row.last_free_text_digest = answer_extra["last_free_text_digest"]
-            promoted = promote_next_queued_escalation(state)
+            promoted = (promote_next_queued_escalation(state) if received_receipt is None else None)
             if promoted is not None:
                 # The successor's open state, captured deadline and ready
                 # projection belong to this same forced save as the answer
@@ -1348,15 +1419,20 @@ async def _answer_escalation_locked(
                 )
 
                 prepare_promoted_question(state, promoted, transaction)
-            if workflow is None and not (
+            received_only = received_receipt is not None
+            if received_only:
+                # A received plan answer keeps the waiting presentation: the
+                # gate's own consumer applies it and owns the transition that
+                # follows.  Only a cold edit is waiting for a Resume instead.
+                await state.increment_version()
+            elif workflow is None and not (
                 row.gate == "integration" and action.get("action") == "finalize"
             ):
                 # Commit the complete cold continuation in the answer write.
                 state.status = TaskStatus.PAUSED
-            if workflow is not None:
-                await mark_gate_action_received(state)
-            else:
                 await state.increment_version()
+            else:
+                await mark_gate_action_received(state)
             await _update_session_cache(session_id, state)
             try:
                 saved = await async_save_session(session_id, state, force=True)
@@ -1370,7 +1446,11 @@ async def _answer_escalation_locked(
             # would roll back the in-memory state (and overwrite the cache with
             # the old snapshot) even though the answer is already on disk.
             saved = True
-            await _send_gate_state_sync(session_id, state, "gate_answer_applied")
+            await _send_gate_state_sync(
+                session_id, state,
+                "plan_review_received" if received_only
+                else "gate_answer_applied",
+            )
             if human_notification is not None:
                 await send_analysis_json(session_id, {
                     "type": "human_input_received",
@@ -1393,6 +1473,19 @@ async def _answer_escalation_locked(
                 )
             else:
                 await close_analysis_websocket(session_id, code=4000)
+            if received_only:
+                return APIResponse(
+                    success=True,
+                    message=(
+                        "Answer received; the plan gate will apply it."
+                        if workflow is not None
+                        else "Answer received; resume the session to apply it."
+                    ),
+                    data=_receipt_response_data(
+                        state, row.gate, received_receipt,
+                        live=workflow is not None,
+                    ),
+                )
             return APIResponse(success=True, message="Answer applied", data=summary)
         except BaseException:
             if not saved:
@@ -1553,6 +1646,8 @@ async def _apply_structured_answer(
     text: str = "",
     digest_override: str | None = None,
     origin: str | None = None,
+    hard_wait_confirmed: bool = False,
+    client_request_id: str | None = None,
 ) -> dict:
     gate = row.gate
     if gate not in _WAIT_STATUS_BY_GATE:
@@ -1620,8 +1715,6 @@ async def _apply_structured_answer(
 
     if action.get("action") == "supplementary" and workflow is None:
         raise HTTPException(409, "resume the session before supplementary analysis")
-    if gate in {"plan_review", "plan_revision"} and action.get("action") == "modify" and workflow is None:
-        raise HTTPException(409, "modify requires an active workflow")
 
     if (
         action.get("action") == "let_pi_decide"
@@ -1667,12 +1760,21 @@ async def _apply_structured_answer(
         mark_gate_protocol_ready(state, gate, ready=False)
         return row.result_summary
 
-    if gate in {"plan_review", "plan_revision"} and workflow is not None:
+    if gate in _PLAN_GATE_KINDS and (
+        workflow is not None or action.get("action") == "modify"
+    ):
+        # A plan answer is first only a durable receipt: the row and the
+        # receipt are two views of the same decision, and the gate's own
+        # consumer applies it.  A live gate always has that consumer; a cold
+        # edit has no interpreter yet, so it is retained for the next Resume.
+        # A cold explicit approval keeps the synchronous commit below, because
+        # there is nothing to reconnect in order to approve it.
         decision_id = (
             None
             if action.get("action") == "modify"
             else gate_decision_id(state, gate, "terminal")
         )
+        question_summary = dict(row.result_summary or {})
         context["answer_escalation_id"] = row.id
         row.decision_id = decision_id
         row.answer = dict(action)
@@ -1688,6 +1790,37 @@ async def _apply_structured_answer(
             "action": dict(action), "supplementary_request_id": None,
             "record": None,
         }
+        # Use the same receipt identity as the native plan-review route, so
+        # either surface may replay the other's durable click.
+        plan_id = str(context.get("presentation_plan_id") or context.get("plan_id") or "")
+        receipt_digest = receipt_answer_digest(
+            text=str(action.get("user_input") or ""),
+            action=dict(action),
+            extra={
+                "origin": origin, "plan_id": plan_id,
+                "hard_wait_confirmed": bool(hard_wait_confirmed),
+            },
+        )
+        try:
+            record_pending_answer(
+                state,
+                gate,
+                instance_id=row.gate_instance_id,
+                presentation_revision=context.get("presentation_revision"),
+                digest=receipt_digest,
+                text=str(action.get("user_input") or ""),
+                action=dict(action),
+                actor=actor,
+                client_request_id=client_request_id,
+                decision_id=decision_id,
+                extra={
+                    "origin": origin, "plan_id": plan_id,
+                    "hard_wait_confirmed": bool(hard_wait_confirmed),
+                    "escalation_id": row.id, "question_summary": question_summary,
+                },
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc) or "answer_pending") from exc
         mark_gate_protocol_ready(state, gate, ready=False)
         return row.result_summary
 
@@ -1908,7 +2041,6 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
     and keeps one lock order with the state-sync callback (which takes the
     session lock).
     """
-    from backend.state import get_receipt_lock
 
     async with get_receipt_lock(session_id):
         return await _send_human_input_locked(session_id, request, body)
@@ -2222,7 +2354,6 @@ async def withdraw_human_input(
     Serialized with receipt acceptance, application and expiry by the shared
     per-session receipt lock (acquired before the session lock).
     """
-    from backend.state import get_receipt_lock
 
     async with get_receipt_lock(session_id):
         return await _withdraw_human_input_locked(session_id, request, body)
@@ -2265,6 +2396,7 @@ async def _withdraw_human_input_locked(
             data = _receipt_response_data(
                 state, gate, receipt, live=live,
             )
+            data["gate_protocol"] = state.public_gate_protocol()
             if context:
                 data["gate_instance_id"] = context.get("instance_id")
                 data["presentation_revision"] = context.get(
@@ -2290,6 +2422,45 @@ async def _withdraw_human_input_locked(
                 )
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from exc
+            if gate in _PLAN_GATE_KINDS:
+                extra = withdrawn.get("extra")
+                extra = extra if isinstance(extra, dict) else {}
+                linked_id = str(extra.get("escalation_id") or "")
+                linked_row = next(
+                    (
+                        item for item in state.escalations
+                        if linked_id and str(item.id) == linked_id
+                        and str(item.gate or "") == gate
+                    ),
+                    None,
+                )
+                if (
+                    linked_row is not None
+                    and linked_row.status == "answered"
+                    and linked_row.resolution_phase != "consumed"
+                ):
+                    # The row is the durable question this receipt answered.
+                    # Withdrawing only the answer reopens that same question
+                    # for the fresh revision published below; the next click
+                    # is linked to the new display, never to the withdrawn one.
+                    linked_row.status = "open"
+                    linked_row.answer = {}
+                    linked_row.answer_digest = None
+                    linked_row.answered_by = None
+                    linked_row.answered_at = None
+                    linked_row.decision_id = None
+                    linked_row.resolution_phase = None
+                    linked_row.result_summary = dict(extra.get("question_summary") or {})
+                    linked_row.question_revision += 1
+                    if linked_row.timeout_seconds is not None and linked_row.timeout_seconds >= 0:
+                        linked_row.deadline_at = datetime.now(timezone.utc) + timedelta(seconds=linked_row.timeout_seconds)
+                    else:
+                        linked_row.deadline_at = None
+                    linked_row.paused_remaining_seconds = None
+                    mark_gate_protocol_ready(
+                        state, gate, ready=True, escalation_id=linked_row.id,
+                        question_revision=linked_row.question_revision,
+                    )
             state.human_messages.append({
                 "timestamp": datetime.now().isoformat(),
                 "message": withdrawn.get("text") or "",
@@ -2374,6 +2545,13 @@ async def _withdraw_human_input_locked(
         data = _receipt_response_data(
             state, gate, withdrawn, live=live,
         )
+        if gate in _PLAN_GATE_KINDS:
+            data["gate_protocol"] = state.public_gate_protocol(live=live)
+            await _send_gate_state_sync(session_id, state, "plan_answer_withdrawn")
+            workflow = workflows.get(session_id)
+            event = getattr(workflow, "_plan_review_event", None)
+            if live and event is not None:
+                event.set()
         current = gate_context(state, gate)
         if current:
             data["gate_instance_id"] = current.get("instance_id")
@@ -3206,7 +3384,6 @@ async def prepare_gate_presentation_route(session_id: str, request: Request):
     Reads the durable receipt state, so it takes the same per-session receipt
     lock (before the session lock) as acceptance/withdrawal/application.
     """
-    from backend.state import get_receipt_lock
 
     async with get_receipt_lock(session_id):
         return await _prepare_gate_presentation_locked(session_id, request)
@@ -3373,66 +3550,423 @@ async def _prepare_gate_presentation_locked(
         )
 
 
+def _plan_answer_extra(body):
+    """Fields of one plan click that are part of its durable identity."""
+    return {
+        "origin": getattr(body, "origin", None),
+        "hard_wait_confirmed": bool(
+            getattr(body, "hard_wait_confirmed", False)
+        ),
+        # The plan the click was displayed for is part of the answer: the same
+        # request id sent for a different plan is a conflict, not a replay.
+        "plan_id": str(getattr(body, "plan_id", None) or ""),
+    }
+
+
+def _plan_review_receipt_digest(body, action_payload, receipt_text):
+    return receipt_answer_digest(
+        text=receipt_text,
+        action=dict(action_payload),
+        extra=_plan_answer_extra(body),
+    )
+
+
+def _record_plan_review_answer(
+    state, gate, body, *, digest, receipt_text, action_payload, actor,
+    decision_id=None,
+):
+    """Queue the click's durable receipt, including who/what confirmed it."""
+    extra = _plan_answer_extra(body)
+    answer = record_pending_answer(
+        state,
+        gate,
+        instance_id=getattr(body, "gate_instance_id", None),
+        presentation_revision=getattr(
+            body, "presentation_revision", None,
+        ),
+        digest=digest,
+        text=receipt_text,
+        action=action_payload,
+        actor=actor,
+        client_request_id=getattr(body, "client_request_id", None),
+        decision_id=decision_id,
+        extra=extra,
+    )
+    answer["origin"] = extra["origin"]
+    answer["hard_wait_confirmed"] = extra["hard_wait_confirmed"]
+    return answer
+
+
+def _plan_gate_for_answer(state) -> str:
+    """The plan gate this click addresses, preferring the active instance.
+
+    ``_current_plan_gate`` only recognises ``plan_revision`` while the session
+    is still waiting.  A retry after the worker moved on must still find the
+    revision presentation it was bound to, so the active pointer wins whenever
+    it names a plan gate.
+    """
+    gate, context = active_gate_context(state)
+    if gate in _PLAN_GATE_KINDS and context:
+        return gate
+    return _current_plan_gate(state)
+
+
+def _plan_answer_plan_error(state, gate, body) -> str:
+    """Reject a click that names a different plan than the presentation.
+
+    A request naming an older instance is the native row's replay to verify
+    against its own durable answer; only the live instance is compared here.
+    """
+    supplied = str(getattr(body, "plan_id", None) or "")
+    if not supplied:
+        return ""
+    context = gate_context(state, gate)
+    target = str(getattr(body, "gate_instance_id", None) or "")
+    if target and str(context.get("instance_id") or "") != target:
+        return ""
+    expected = str(
+        context.get("presentation_plan_id") or context.get("plan_id") or ""
+    )
+    if expected and supplied != expected:
+        return "stale_presentation_plan"
+    return ""
+
+
+def _plan_gate_row(state, gate, body):
+    """The escalation row this click addresses, answered replays included.
+
+    The request's displayed instance is authoritative.  Without one, only the
+    active presentation of that gate is eligible; a historical row from an
+    unrelated instance must never be replayed or answered.
+    """
+    target = str(getattr(body, "gate_instance_id", None) or "")
+    if not target:
+        active, context = active_gate_context(state)
+        if active == gate and context:
+            target = str(context.get("instance_id") or "")
+    if not target:
+        return _nonlegacy_open_row(state, gate)
+    for row in reversed(getattr(state, "escalations", None) or []):
+        if row.gate != gate or row.status == "withdrawn":
+            continue
+        if str(row.gate_instance_id or "") != target:
+            continue
+        if row.status in {"open", "answered", "timed_out"}:
+            return row
+    return None
+
+
+def _answered_plan_row(state, body):
+    """An answered native row for exactly this request, if any."""
+    if not str(getattr(body, "gate_instance_id", None) or ""):
+        gate = _plan_gate_for_answer(state)
+        row = _plan_gate_row(state, gate, body)
+        if row is not None and row.status == "answered":
+            return gate, row
+        return gate, None
+    for gate in ("plan_review", "plan_revision"):
+        row = _plan_gate_row(state, gate, body)
+        if row is not None and row.status == "answered":
+            return gate, row
+    return _plan_gate_for_answer(state), None
+
+
+def _plan_review_receipt_lookup(state, *, body, digest):
+    """Find a receipt for this click on either plan presentation gate.
+
+    A retried click must replay after the worker, a later presentation or a
+    withdrawal moved the session on, so both plan gates are checked.  Without a
+    client request id the receipt store still requires an exact
+    session/lineage/presentation match; an empty id is never a wildcard.  A
+    conflict from the other gate is accepted only for the same
+    ``client_request_id``: an unrelated historical instance on the other gate
+    must not block a distinct action on the current presentation.
+    """
+    current = _plan_gate_for_answer(state)
+    other = "plan_revision" if current == "plan_review" else "plan_review"
+    fallback = None
+    for gate in (current, other):
+        lookup = lookup_answer_receipt(
+            state,
+            gate,
+            instance_id=getattr(body, "gate_instance_id", None),
+            presentation_revision=getattr(
+                body, "presentation_revision", None,
+            ),
+            digest=digest,
+            client_request_id=getattr(body, "client_request_id", None),
+        )
+        if lookup.action == RECEIPT_REPLAY:
+            return gate, lookup
+        if lookup.action == RECEIPT_CONFLICT and (
+            gate == current or lookup.code == "client_request_id_conflict"
+        ):
+            return gate, lookup
+        if fallback is None:
+            fallback = (gate, lookup)
+    return fallback
+
+
+def _plan_review_receipt_status(receipt) -> str:
+    """The plain HTTP outcome of one plan receipt.
+
+    ``received`` says the answer is durable (and, for a modify, may already
+    have been applied as revision feedback).  ``approved`` is reserved for an
+    applied approve/skip; a withdrawn answer is never reported as approved.
+    """
+    if str(receipt.get("state") or "") != ANSWER_APPLIED:
+        return "received"
+    result = receipt.get("result")
+    result = result if isinstance(result, dict) else {}
+    action = receipt.get("action")
+    action = action if isinstance(action, dict) else {}
+    if result.get("applied") is False:
+        return "received"
+    if result.get("outcome") == "proceed":
+        return "approved"
+    kind = str(result.get("action") or action.get("action") or "")
+    return "approved" if kind in {"approve", "skip"} else "received"
+
+
+def _plan_review_response_data(
+    state, gate, receipt, *, live, continuation_started=False,
+):
+    data = _receipt_response_data(
+        state, gate, receipt, live=live,
+        continuation_started=continuation_started,
+    )
+    data["status"] = _plan_review_receipt_status(receipt)
+    return data
+
+
+async def _fail_plan_review_transition(session_id, state, transaction, exc):
+    """Roll back one plan transition and preserve its real error class."""
+    transaction.rollback()
+    await _update_session_cache(session_id, state)
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, ValueError):
+        # The receipt store's constraint errors (e.g. answer_pending) are
+        # conflicts the client can resolve, not a persistence failure.
+        raise HTTPException(409, str(exc)) from exc
+    logger.exception("[%s] Could not persist the plan review answer", session_id)
+    raise HTTPException(
+        status_code=503,
+        detail="Plan review could not be durably received",
+    ) from exc
+
+
+async def _save_plan_review_transition(session_id, state, transaction):
+    """Force the one durable save a plan receipt or decision needs."""
+    try:
+        await state.increment_version()
+        saved = await async_save_session(session_id, state, force=True)
+        if saved is False:
+            raise OSError("session state save was refused")
+    except asyncio.CancelledError:
+        transaction.rollback()
+        raise
+    except BaseException as exc:
+        await _fail_plan_review_transition(
+            session_id, state, transaction, exc,
+        )
+    await _update_session_cache(session_id, state)
+
+
+async def _commit_plan_review_receipt(
+    session_id, state, gate, body, *, digest, receipt_text,
+    action_payload, actor, decision_id=None, decision_id_factory=None,
+):
+    """Record the click and make it durable before any consumer is woken."""
+    transaction = StateTransaction(state)
+    try:
+        if decision_id is None and decision_id_factory is not None:
+            decision_id = decision_id_factory()
+        answer = _record_plan_review_answer(
+            state, gate, body,
+            digest=digest,
+            receipt_text=receipt_text,
+            action_payload=action_payload,
+            actor=actor,
+            decision_id=decision_id,
+        )
+    except asyncio.CancelledError:
+        transaction.rollback()
+        raise
+    except BaseException as exc:
+        await _fail_plan_review_transition(
+            session_id, state, transaction, exc,
+        )
+    await _save_plan_review_transition(session_id, state, transaction)
+    return answer
+
+
+def _arm_cold_plan_restart(state) -> None:
+    """Persist where a reconnect resumes a synchronously applied answer.
+
+    The approval, its audited decision and its dispatch intent are committed
+    before the socket is reconnected.  PAUSED plus the exact graph-node target
+    is the restart boundary that lets a reconnect consume the dispatched plan
+    once if the process dies before ``_pause_and_restart_ws`` runs.  Without a
+    dispatch intent no graph owner is named; PAUSED still keeps the session
+    from being mistaken for a live gate.
+    """
+    state.status = TaskStatus.PAUSED
+    state.pre_pause_status = None
+    loop = getattr(state, "round_loop", None)
+    if getattr(loop, "pending_text_revision_dispatch", None) is None:
+        return
+    state.restore_resume_kind = "graph_node"
+    state.restore_resume_node = "bioinformatics_analysis"
+    state.restore_resume_gate = None
+
+
 @router.post("/{session_id}/plan-review")
 async def submit_plan_review(session_id: str, request: Request, body: PlanReviewRequest):
     """Submit user's review decision for an analysis plan."""
+    from backend.services.gate_receipts import mark_answer_applied
+
     user_id = getattr(request.state, "user_id", "")
-    # P1-9: serialize plan-state mutation with other mutators on this session.
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
-        state = await require_session_ownership(session_id=session_id, user_id=user_id)
-        _ensure_writable(state)
-
-        action = body.action
-        user_input = _UNSAFE_PATTERN.sub('', body.user_input) if body.user_input else ""
-        # A browser countdown only reproduces the frozen default action; the
-        # resulting decision belongs to the server timer, not to the user.
-        countdown = body.origin == "client_countdown"
-        actor = "timer" if countdown else "user"
-
-        if state.status != TaskStatus.WAITING_PLAN_REVIEW:
-            raise HTTPException(
-                status_code=409,
-                detail="Session is not waiting for plan review",
+    # The per-session receipt lock is acquired before the session lock: receipt
+    # acceptance, the gate consumer and withdrawal share it, and the state-sync
+    # callback uses the same order.  No pending answer is held outside it.
+    async with get_receipt_lock(session_id):
+        # P1-9: serialize plan-state mutation with other mutators on this session.
+        sess_lock = get_session_lock(session_id)
+        async with sess_lock:
+            state = await require_session_ownership(
+                session_id=session_id, user_id=user_id,
             )
-
-        plan_gate = _current_plan_gate(state)
-        presentation_error = _plan_presentation_error(
-            state, plan_gate, body,
-            live=session_id in workflows,
-        )
-        if presentation_error:
-            raise HTTPException(
-                status_code=409,
-                detail=presentation_error,
-            )
-        if effective_gate_mode(state, plan_gate) != "legacy":
-            row = _nonlegacy_open_row(state, plan_gate)
-            if row is None:
-                raise HTTPException(409, "no open plan escalation")
+            action = body.action
+            user_input = _UNSAFE_PATTERN.sub('', body.user_input) if body.user_input else ""
+            # A browser countdown only reproduces the frozen default action; the
+            # resulting decision belongs to the server timer, not to the user.
+            countdown = body.origin == "client_countdown"
+            actor = "timer" if countdown else "user"
+            receipt_text = user_input if action == "modify" else ""
             action_payload = {"action": action}
             if action == "modify":
                 action_payload["user_input"] = user_input
-            return await _answer_escalation_locked(
-                session_id, state, row, action=action_payload,
-                origin=body.origin,
+            digest = _plan_review_receipt_digest(
+                body, action_payload, receipt_text,
             )
 
-        async with _state_lock:
-            workflow = workflows.get(session_id)
-        if not workflow:
-            if state.status == TaskStatus.WAITING_PLAN_REVIEW:
-                if action == "modify":
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Cannot modify plan without an active workflow. Resume the session first.",
+            # Idempotency and same-display conflicts are answered before any
+            # status, writability or terminal check: a lost response must still
+            # return its original result after the session moved on, and a
+            # second different answer may not overwrite the first.
+            plan_gate, lookup = _plan_review_receipt_lookup(
+                state, body=body, digest=digest,
+            )
+            if lookup is not None and lookup.action == RECEIPT_REPLAY:
+                async with _state_lock:
+                    replay_live = workflow_consumer_is_active(
+                        workflows.get(session_id)
                     )
-                if action in ("approve", "skip"):
-                    if state.current_plan is None:
-                        raise HTTPException(
-                            status_code=404,
-                            detail="No plan available to approve. Resume the session first.",
-                        )
+                return APIResponse(
+                    success=True,
+                    message="Plan review already received",
+                    data=_plan_review_response_data(
+                        state, plan_gate, lookup.receipt or {},
+                        live=replay_live,
+                    ),
+                )
+            if lookup is not None and lookup.action == RECEIPT_CONFLICT:
+                raise HTTPException(409, lookup.code)
+
+            _ensure_writable(state)
+
+            plan_gate = _plan_gate_for_answer(state)
+            async with _state_lock:
+                workflow = workflows.get(session_id)
+            consumer_live = workflow_consumer_is_active(workflow)
+            if not consumer_live:
+                workflow = None
+
+            # A native escalation row is its own durable authority.  An
+            # answered row replays before the status check because the worker
+            # may already have moved the session on after a lost response.
+            replay_gate, replay_row = _answered_plan_row(state, body)
+            if (
+                replay_row is not None
+                and effective_gate_mode(state, replay_gate) != "legacy"
+            ):
+                plan_error = _plan_answer_plan_error(
+                    state, replay_gate, body,
+                )
+                if plan_error:
+                    raise HTTPException(409, plan_error)
+                action_payload = {"action": action}
+                if action == "modify":
+                    action_payload["user_input"] = user_input
+                return await _answer_escalation_locked(
+                    session_id, state, replay_row, action=action_payload,
+                    origin=body.origin, client_request_id=body.client_request_id,
+                    hard_wait_confirmed=body.hard_wait_confirmed,
+                )
+
+            if state.status != TaskStatus.WAITING_PLAN_REVIEW:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Session is not waiting for plan review",
+                )
+
+            presentation_error = _plan_presentation_error(
+                state, plan_gate, body, live=consumer_live,
+            )
+            if presentation_error:
+                raise HTTPException(
+                    status_code=409,
+                    detail=presentation_error,
+                )
+            plan_error = _plan_answer_plan_error(state, plan_gate, body)
+            if plan_error:
+                raise HTTPException(status_code=409, detail=plan_error)
+            if effective_gate_mode(state, plan_gate) != "legacy":
+                row = _plan_gate_row(state, plan_gate, body)
+                if row is None:
+                    raise HTTPException(409, "no open plan escalation")
+                action_payload = {"action": action}
+                if action == "modify":
+                    action_payload["user_input"] = user_input
+                # The durable escalation row is the authority for a nonlegacy
+                # plan gate: the shared structured path already force-saves
+                # the complete answer and its intent, so no second pending
+                # receipt may be queued for a worker to apply again.
+                return await _answer_escalation_locked(
+                    session_id, state, row, action=action_payload,
+                    origin=body.origin, client_request_id=body.client_request_id,
+                    hard_wait_confirmed=body.hard_wait_confirmed,
+                )
+
+            if not workflow:
+                if action == "modify":
+                    # A cold modify has no workflow to interpret it yet.  The
+                    # receipt is durable and the session stays at the gate
+                    # until a Resume starts the consumer.
+                    answer = await _commit_plan_review_receipt(
+                        session_id, state, plan_gate, body,
+                        digest=digest,
+                        receipt_text=receipt_text,
+                        action_payload=action_payload,
+                        actor=actor,
+                    )
+                    return APIResponse(
+                        success=True,
+                        message="Plan revision request received",
+                        data=_plan_review_response_data(
+                            state, plan_gate, answer, live=False,
+                        ),
+                    )
+
+                if state.current_plan is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            "No plan available to approve. "
+                            "Resume the session first."
+                        ),
+                    )
                 if not gate_context(state, plan_gate):
                     begin_gate_context(
                         state,
@@ -3445,82 +3979,172 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                             getattr(state.current_plan, "id", "") or ""
                         ),
                     )
-                decision_id = gate_decision_id(
-                    state, plan_gate, "timer" if countdown else "terminal",
-                )
-                if (
-                    action in ("approve", "skip")
-                    and str(getattr(state, "plan_format", "structured")) == "text"
-                    and state.current_plan is not None
-                ):
-                    from backend.services.gate_decisions import (
-                        effective_gate_mandate,
+                # A cold explicit approve/skip applies synchronously: the
+                # receipt, the audited decision, the plan approval and the
+                # dispatch intent are one forced, rollbackable commit.  Only
+                # after it reaches disk may the cold owner be paused/restarted.
+                transaction = StateTransaction(state)
+                try:
+                    decision_id = gate_decision_id(
+                        state, plan_gate,
+                        "timer" if countdown else "terminal",
                     )
-                    from backend.services.plan_approval import (
-                        PlanCohortTriggerError,
-                        complete_text_plan_approval,
+                    answer = _record_plan_review_answer(
+                        state, plan_gate, body,
+                        digest=digest,
+                        receipt_text=receipt_text,
+                        action_payload=action_payload,
+                        actor=actor,
+                        decision_id=decision_id,
                     )
+                    if (
+                        str(
+                            getattr(state, "plan_format", "structured")
+                        ) == "text"
+                        and state.current_plan is not None
+                    ):
+                        from backend.services.gate_decisions import (
+                            effective_gate_mandate,
+                        )
+                        from backend.services.plan_approval import (
+                            PlanCohortTriggerError,
+                            complete_text_plan_approval,
+                        )
 
-                    context = gate_context(state, plan_gate)
-                    mandate = effective_gate_mandate(state, plan_gate)
+                        context = gate_context(state, plan_gate)
+                        mandate = effective_gate_mandate(state, plan_gate)
+                        try:
+                            prepare_plan_approval(
+                                state, state.current_plan,
+                            )
+                            complete_text_plan_approval(
+                                state,
+                                state.current_plan,
+                                actor=actor,
+                                decision_id=decision_id,
+                                mandate=mandate,
+                                planning_stage=str(
+                                    context.get("stage")
+                                    or getattr(
+                                        state.current_plan, "stage", "",
+                                    )
+                                    or "full"
+                                ),
+                                escalation_id=(
+                                    getattr(
+                                        escalation_for_gate(
+                                            state, plan_gate,
+                                        ),
+                                        "id", None,
+                                    )
+                                ),
+                            )
+                        except PlanCohortTriggerError as exc:
+                            raise HTTPException(
+                                422,
+                                {
+                                    "message": str(exc),
+                                    "trigger": exc.trigger,
+                                },
+                            ) from exc
+                        except PlanPreparationError as exc:
+                            raise HTTPException(422, str(exc)) from exc
                     try:
-                        prepare_plan_approval(state, state.current_plan)
-                        complete_text_plan_approval(
+                        apply_gate_action(
                             state,
-                            state.current_plan,
+                            plan_gate,
+                            {"action": action},
                             actor=actor,
                             decision_id=decision_id,
-                            mandate=mandate,
-                            planning_stage=str(
-                                context.get("stage")
-                                or getattr(state.current_plan, "stage", "")
-                                or "full"
-                            ),
-                            escalation_id=(
-                                getattr(
-                                    escalation_for_gate(
-                                        state, plan_gate,
-                                    ),
-                                    "id", None,
-                                )
+                            effective_context=gate_context(
+                                state, plan_gate,
                             ),
                         )
-                    except PlanCohortTriggerError as exc:
-                        raise HTTPException(
-                            422,
-                            {"message": str(exc), "trigger": exc.trigger},
-                        ) from exc
-                    except PlanPreparationError as exc:
+                    except GateActionError as exc:
                         raise HTTPException(422, str(exc)) from exc
-                apply_gate_action(
-                    state,
-                    plan_gate,
-                    {"action": action},
-                    actor=actor,
-                    decision_id=decision_id,
-                    effective_context=gate_context(state, plan_gate),
+                    receipt = mark_answer_applied(
+                        state,
+                        plan_gate,
+                        answer,
+                        decision_id=decision_id,
+                        result={
+                            "action": action,
+                            "plan_id": str(
+                                getattr(state.current_plan, "id", "") or ""
+                            ),
+                        },
+                    )
+                    # The reconnect boundary belongs to the same commit as
+                    # the approval and its dispatch intent.  If this process
+                    # dies before the socket is restarted, the reconnect
+                    # resumes the dispatched plan exactly once.
+                    _arm_cold_plan_restart(state)
+                except asyncio.CancelledError:
+                    transaction.rollback()
+                    raise
+                except BaseException as exc:
+                    await _fail_plan_review_transition(
+                        session_id, state, transaction, exc,
+                    )
+                await _save_plan_review_transition(
+                    session_id, state, transaction,
                 )
-                await async_save_session(session_id, state)
                 await _pause_and_restart_ws(session_id, state)
-                return APIResponse(success=True, message="Plan review recorded, restarting")
-            raise HTTPException(status_code=404, detail="Session not found")
+                return APIResponse(
+                    success=True,
+                    message="Plan review applied",
+                    data=_plan_review_response_data(
+                        state, plan_gate, receipt, live=False,
+                    ),
+                )
 
-        if countdown:
-            accepted = workflow.signal_plan_review(
-                action, user_input, origin="client_countdown",
+            # The live answer is first only a durable receipt: the session
+            # stays waiting and the gate's own consumer applies it.  The
+            # workflow is woken after, and only after, that save.
+            answer = await _commit_plan_review_receipt(
+                session_id, state, plan_gate, body,
+                digest=digest,
+                receipt_text=receipt_text,
+                action_payload=action_payload,
+                actor=actor,
+                decision_id_factory=(
+                    None if action == "modify"
+                    else lambda: gate_decision_id(
+                        state, plan_gate,
+                        "timer" if countdown else "terminal",
+                    )
+                ),
             )
-        else:
-            accepted = workflow.signal_plan_review(action, user_input)
-        if accepted is False:
-            raise HTTPException(
-                status_code=409,
-                detail="A plan review action has already been accepted",
+
+            plan_event = getattr(workflow, "_plan_review_event", None)
+            if isinstance(plan_event, asyncio.Event):
+                plan_event.set()
+                accepted = True
+            elif countdown:
+                accepted = workflow.signal_plan_review(
+                    action, user_input, origin="client_countdown",
+                )
+            else:
+                accepted = workflow.signal_plan_review(action, user_input)
+            if accepted is False:
+                # The receipt is already durable and is the answer of record;
+                # a stale in-memory action slot cannot revoke it.  The gate
+                # consumer applies the receipt against this presentation.
+                logger.info(
+                    "[%s] Plan receipt persisted while the workflow already "
+                    "held a plan review action", session_id,
+                )
+            await send_gate_action_received(
+                session_id, state, "plan_review_received",
             )
-        await mark_gate_action_received(state)
-        await send_gate_action_received(
-            session_id, state, "plan_review_received",
-        )
-    return APIResponse(success=True, message=f"Plan review action '{action}' received")
+            return APIResponse(
+                success=True,
+                message=f"Plan review action '{action}' received",
+                data=_plan_review_response_data(
+                    state, plan_gate, answer, live=True,
+                    continuation_started=bool(accepted),
+                ),
+            )
 
 
 @router.post("/{session_id}/species-input")
@@ -3561,7 +4185,7 @@ async def answer_escalation(
     validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
     if body.text is None:
-        async with get_session_lock(session_id):
+        async with get_receipt_lock(session_id), get_session_lock(session_id):
             state = await require_session_ownership(
                 session_id=session_id, user_id=user_id,
             )
@@ -3646,6 +4270,8 @@ async def answer_escalation(
                 session_id, state, row,
                 option_index=body.option_index, action=body.action,
                 origin=body.origin,
+                hard_wait_confirmed=bool(body.hard_wait_confirmed),
+                client_request_id=body.client_request_id,
             )
     text = " ".join(str(body.text or "").split())
     if not text:
@@ -3653,7 +4279,7 @@ async def answer_escalation(
     if body.option_index is not None or body.action is not None:
         raise HTTPException(422, "choose one answer form")
     text_digest = answer_digest(text)
-    async with get_session_lock(session_id):
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(
             session_id=session_id, user_id=user_id,
         )
@@ -3673,6 +4299,9 @@ async def answer_escalation(
                 origin=body.origin,
                 expected_gate_instance_id=body.expected_gate_instance_id,
                 presentation_revision=body.presentation_revision,
+                # Plan gates follow the same identity-first rule as the native
+                # gates: stale text is rejected before the model interprets it.
+                include_plan_gates=True,
             )
             if identity_error:
                 raise HTTPException(409, identity_error)
@@ -3751,7 +4380,7 @@ async def answer_escalation(
             finally:
                 await cold_client.close()
 
-    async with get_session_lock(session_id):
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(
             session_id=session_id, user_id=user_id,
         )
@@ -4199,6 +4828,18 @@ async def answer_escalation(
             action = None
             followup = None
 
+        if (
+            action is not None
+            and action.get("action") == "approve"
+            and _plan_gate_hard_wait(state, row)
+        ):
+            # D3/R5 §8.2: free text may ask for a change or a clarification,
+            # but a hard plan can only be approved by the user's explicit
+            # choice on the displayed option, with the hard-wait confirmation.
+            # Refuse before touching the row so the same trigger, question and
+            # feedback stay on screen.
+            raise HTTPException(409, "hard_wait_confirmation_required")
+
         if action is None:
             if row.free_text_followup_count >= 1:
                 raise HTTPException(
@@ -4242,6 +4883,7 @@ async def answer_escalation(
             session_id, state, row,
             action=action,
             origin=body.origin,
+            client_request_id=body.client_request_id,
             answer_extra={
                 "text": text,
                 "interpreted_by": "co_pi",

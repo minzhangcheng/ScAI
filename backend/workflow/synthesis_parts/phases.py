@@ -35,7 +35,7 @@ from backend.services.escalations import (
     record_resolution, rearm_paused_timer, timer_action_for_gate, utcnow,
 )
 from backend.workflow.gate_protocol import (
-    call_gate_model, decision_gate_context, early_stop_trigger,
+    call_gate_model, decision_gate_context, early_stop_trigger, pending_answer_may_apply,
     escalation_for_decision, predecision_trigger,
     publish_gate_question, publish_native_presentation,
     republish_gate_question, send_decision_notice,
@@ -2286,30 +2286,6 @@ async def _commit_stage1_same_round_continue(self, state) -> None:
         raise
 
 
-def _pending_answer_may_apply(workflow, analysis_state, answer) -> bool:
-    """Whether the gate may consume its durable answer right now.
-
-    A live Pause owns the gate: its receipt stays pending until a durable
-    Resume.  A cold rebuild is likewise parked on PAUSED; only the Resume that
-    stored ``resume_requested_at`` on this receipt may authorize its consumer.
-    """
-    from backend.workflow.gate_protocol import pause_in_progress
-
-    if not pause_in_progress(workflow, analysis_state):
-        return True
-    if not answer.get("resume_requested_at"):
-        return False
-    from backend.models.schemas import TaskStatus
-
-    event = getattr(workflow, "_pause_event", None)
-    return bool(
-        getattr(analysis_state, "status", None) == TaskStatus.PAUSED
-        and not getattr(workflow, "_pause_landing", False)
-        and event is not None
-        and event.is_set()
-    )
-
-
 async def _consume_pending_round_answer(
     workflow, state, analysis_state, *, context, decision_gate, _locked=False,
 ) -> bool:
@@ -2374,7 +2350,7 @@ async def _consume_pending_round_answer(
         answer, analysis_state, "round_acceptance", context,
     ):
         return False
-    if not _pending_answer_may_apply(workflow, analysis_state, answer):
+    if not pending_answer_may_apply(workflow, analysis_state, answer):
         return False
 
     transaction = StateTransaction(state)
@@ -2681,7 +2657,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             answer_scope_matches(
                 pending_now, analysis_state, "round_acceptance", context,
             )
-            and not _pending_answer_may_apply(
+            and not pending_answer_may_apply(
                 self, analysis_state, pending_now,
             )
         ):

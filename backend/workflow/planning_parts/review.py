@@ -1,8 +1,10 @@
 """Plan approval, review gate, and dialogue presentation helpers."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import uuid
+from typing import Optional
 from ...services.gate_decisions import (
     bind_gate_mandate,
     ensure_gate_context,
@@ -32,12 +34,12 @@ from ...services.escalations import (
     promote_next_queued_escalation, timer_remaining_seconds, utcnow,
 )
 from ..gate_protocol import (
-    call_gate_model, decision_gate_context, early_stop_trigger,
+    attach_trigger_context, call_gate_model, decision_gate_context, early_stop_trigger, gate_presentation_identity,
     escalation_for_decision, predecision_trigger, publish_gate_question,
     publish_native_presentation, republish_gate_question,
     send_decision_notice, wait_for_escalation_or_pause,
     wait_for_gate_presentation_or_pause, pause_in_progress,
-    wait_until_resumed,
+    wait_until_resumed, pending_answer_may_apply,
 )
 from ..helpers import WorkflowTerminatedError
 
@@ -227,10 +229,19 @@ def _record_plan_gate_decision(analysis_state, *, applied: bool, gate=None):
 async def _approve_plan(
     self, state: WorkflowState, plan, analysis_state, action: str,
     *, allow_legacy_approved: bool = False, escalation=None,
+    receipt_answer: Optional[dict] = None,
+    receipt_result: Optional[dict] = None,
 ) -> bool:
     gate = _plan_gate_name(analysis_state, plan, state)
     durable = effective_gate_mode(analysis_state, gate) != "legacy"
-    transaction = StateTransaction(state) if durable else None
+    # Legacy (text) approvals must also roll back atomically when the durable
+    # commit fails: a failed save may never expose a half-applied approval or
+    # a fresh revision that masks the retained receipt.
+    text_plan = str(getattr(analysis_state, "plan_format", "structured")) == "text"
+    # A durable receipt must never be half-applied, even on a structured
+    # legacy plan whose gate policy itself is legacy.
+    transactional = durable or text_plan or receipt_answer is not None
+    transaction = StateTransaction([state, analysis_state]) if transactional else None
     try:
         context = gate_context(analysis_state, gate)
         if durable and context.get("terminal_recorded") and plan.status == "approved":
@@ -245,6 +256,8 @@ async def _approve_plan(
         return await _approve_plan_impl(
             self, state, plan, analysis_state, action,
             allow_legacy_approved=allow_legacy_approved, escalation=escalation,
+            receipt_answer=receipt_answer,
+            receipt_result=receipt_result,
         )
     except BaseException:
         if transaction is not None:
@@ -260,11 +273,41 @@ async def _approve_plan_impl(
     *,
     allow_legacy_approved: bool = False,
     escalation=None,
+    receipt_answer: Optional[dict] = None,
+    receipt_result: Optional[dict] = None,
 ) -> bool:
     """Mark plan as approved and notify frontend."""
     gate = _plan_gate_name(analysis_state, plan, state)
     context = gate_context(analysis_state, gate)
     durable = effective_gate_mode(analysis_state, gate) != "legacy"
+    # Text plans carry the user's durable answer.  Their approval transaction
+    # must be atomic even when the gate policy itself is legacy: a refused save
+    # may not expose a half-applied approval or consume the receipt.
+    text_plan = str(getattr(analysis_state, "plan_format", "structured")) == "text"
+    commit_durable = durable or text_plan
+    record_id = None
+    async def save_rejection(change: str) -> None:
+        record = _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
+        self._set_status(analysis_state, TaskStatus.RUNNING)
+        if receipt_answer is None:
+            await self._send_state_sync(
+                analysis_state, change,
+                **({"raise_on_save_error": True} if commit_durable else {}),
+            )
+            return
+        from ...services.gate_receipts import mark_answer_applied
+        result = {
+            "action": (receipt_result or {}).get("action"), "applied": False,
+            "outcome": "revise", "guidance": state.get("user_plan_feedback"),
+        }
+        mark_answer_applied(
+            analysis_state, gate, receipt_answer,
+            decision_id=getattr(record, "id", None), result=result,
+        )
+        if escalation is not None:
+            record_resolution(escalation, "consumed", {**(escalation.result_summary or {}), **result})
+        await _save_plan_answer(self, analysis_state, change)
+
     try:
         prepare_plan_approval(
             analysis_state, plan,
@@ -277,20 +320,15 @@ async def _approve_plan_impl(
             "Host technical validation requires a corrected Innovation scope "
             f"declaration: {detail}"
         )
-        if not durable:
+        if not commit_durable:
             await self._send_message(
                 "error",
                 "This Innovation plan was not approved because its structured foundation "
                 f"references are invalid: {detail}. The planner will make one bounded correction.",
                 AgentType.PI,
             )
-        self._set_status(analysis_state, TaskStatus.RUNNING)
-        _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
-        await self._send_state_sync(
-            analysis_state, "plan_scope_validation_failed",
-            **({"raise_on_save_error": True} if durable else {}),
-        )
-        if durable:
+        await save_rejection("plan_scope_validation_failed")
+        if commit_durable:
             await self._send_message(
                 "error",
                 "This Innovation plan was not approved because its structured foundation "
@@ -319,7 +357,7 @@ async def _approve_plan_impl(
                     actor=actor,
                 )
             except GateActionError:
-                if durable:
+                if commit_durable:
                     raise
                 state["plan_approved"] = False
                 _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
@@ -348,12 +386,7 @@ async def _approve_plan_impl(
         except PlanCohortTriggerError as exc:
             state["plan_approved"] = False
             state["user_plan_feedback"] = str(exc)
-            self._set_status(analysis_state, TaskStatus.RUNNING)
-            _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
-            await self._send_state_sync(
-                analysis_state, "plan_cohort_trigger",
-                **({"raise_on_save_error": True} if durable else {}),
-            )
+            await save_rejection("plan_cohort_trigger")
             return False
         except PlanPreparationError as exc:
             detail = str(exc)[:1200]
@@ -361,12 +394,7 @@ async def _approve_plan_impl(
             state["user_plan_feedback"] = (
                 "The plan's cohort declaration is invalid: " + detail
             )
-            self._set_status(analysis_state, TaskStatus.RUNNING)
-            _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
-            await self._send_state_sync(
-                analysis_state, "plan_scope_validation_failed",
-                **({"raise_on_save_error": True} if durable else {}),
-            )
+            await save_rejection("plan_scope_validation_failed")
             return False
     if actor in ("user", "co_pi", "timer"):
         record_action = (
@@ -391,7 +419,7 @@ async def _approve_plan_impl(
                 escalation=escalation,
             )
         except GateActionError:
-            if durable:
+            if commit_durable:
                 raise
             state["plan_approved"] = False
             _record_plan_gate_decision(analysis_state, applied=False, gate=gate)
@@ -422,11 +450,30 @@ async def _approve_plan_impl(
             "record": record.model_dump(mode="json") if record else None,
         })
         mark_gate_protocol_ready(analysis_state, gate, ready=False)
+    if receipt_answer is not None:
+        # The receipt, the approval effects and the audited decision share the
+        # save below.  On a refused save the outer transaction restores the
+        # pending answer, so the node (or a cold owner) retries it unchanged.
+        from ...services.gate_receipts import mark_answer_applied
+
+        mark_answer_applied(
+            analysis_state,
+            gate,
+            receipt_answer,
+            decision_id=record_id or receipt_answer.get("decision_id"),
+            result=dict(receipt_result or {}),
+        )
+        context.pop("hard_wait", None)
+        context.pop("hard_wait_reason", None)
+        context.pop("requires_explicit_user", None)
     self._set_status(analysis_state, TaskStatus.RUNNING)
-    await self._send_state_sync(
-        analysis_state, "plan_approved",
-        **({"raise_on_save_error": True} if durable else {}),
-    )
+    if receipt_answer is not None:
+        await _save_plan_answer(self, analysis_state, "plan_approved")
+    else:
+        await self._send_state_sync(
+            analysis_state, "plan_approved",
+            **({"raise_on_save_error": True} if commit_durable else {}),
+        )
     await self._send_message("plan_approved", {
         "plan_id": plan.id,
         "action": action,
@@ -437,12 +484,631 @@ async def _approve_plan_impl(
         state["plan_revision_needed"] = False
     return True
 
+def _pending_plan_action(answer):
+    """The plan action carried by a durable answer receipt."""
+    raw = answer.get("action") if isinstance(answer, dict) else None
+    if isinstance(raw, dict):
+        data = dict(raw)
+    elif isinstance(raw, str) and raw:
+        data = {"action": raw}
+    else:
+        data = {}
+    return str(data.get("action") or ""), data
+
+
+def _plan_pending_answer(analysis_state, gate: str, plan):
+    """The durable answer a plan gate may apply right now, if any."""
+    from ...services.gate_receipts import answer_scope_matches, pending_answer
+
+    answer = pending_answer(analysis_state, gate)
+    if answer is None:
+        return None
+    context = gate_context(analysis_state, gate)
+    if context.get("terminal_recorded") or context.get("stop_recorded"):
+        return None
+    answer_plan = str(answer.get("plan_id") or "")
+    current_plan = str(getattr(plan, "id", "") or "")
+    if answer_plan and current_plan and answer_plan != current_plan:
+        # A receipt for another plan version is not authority for this one.
+        return None
+    if not answer_scope_matches(answer, analysis_state, gate, context):
+        return None
+    return answer
+
+
+def _plan_context_hard_wait(context) -> bool:
+    """Whether the displayed plan presentation demands explicit approval."""
+    if not isinstance(context, dict):
+        return False
+    return bool(
+        context.get("hard_wait") or context.get("requires_explicit_user")
+    )
+
+
+def _pending_plan_answer_allowed(answer, action: str, context) -> bool:
+    """A hard presentation still requires the explicit trigger confirmation."""
+    hard = _plan_context_hard_wait(context)
+    if not hard:
+        return True
+    extra = answer.get("extra") if isinstance(answer.get("extra"), dict) else {}
+    confirmed = bool(extra.get("hard_wait_confirmed")) or bool(
+        answer.get("hard_wait_confirmed")
+    )
+    if action == "skip":
+        return False
+    if action == "approve":
+        return confirmed and answer.get("actor") == "user"
+    return True
+
+
+def _plan_answer_actor(answer) -> str:
+    actor = str(answer.get("actor") or "user")
+    return actor if actor in ("user", "co_pi", "timer") else "user"
+
+
+def _plan_context_revision(context) -> int:
+    try:
+        return int(context.get("presentation_revision") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _plan_receipt_identity(answer) -> tuple:
+    """Everything that must still be true when an interpretation is applied."""
+    return (
+        str(answer.get("gate") or ""),
+        str(answer.get("instance_id") or ""),
+        _plan_context_revision(answer),
+        str(answer.get("plan_id") or ""),
+        str(answer.get("client_request_id") or ""),
+        str(answer.get("digest") or ""),
+    )
+
+
+def _plan_feedback_outcome(pi_judgment, *, user_input: str, hard: bool) -> dict:
+    """One interpretation of a modify request shared by every plan path.
+
+    On a hard gate an interpreted ``proceed_to_execution`` is a clarification,
+    never an approval: only the user's explicitly confirmed click may approve
+    the plan (R5 §8.2).
+    """
+    if pi_judgment is None:
+        return {
+            "action": "modify", "outcome": "skipped",
+            "user_input": user_input,
+        }
+    action = str(pi_judgment.get("action") or "")
+    if action == "proceed_to_execution":
+        if hard:
+            return {
+                "action": "modify", "outcome": "clarify",
+                "clarification_question": str(
+                    pi_judgment.get("clarification_question") or ""
+                ),
+                "user_input": user_input,
+            }
+        return {"action": "modify", "outcome": "proceed"}
+    if action == "clarify_with_user":
+        return {
+            "action": "modify", "outcome": "clarify",
+            "clarification_question": str(
+                pi_judgment.get("clarification_question") or ""
+            ),
+            "user_input": user_input,
+        }
+    return {
+        "action": "modify", "outcome": "revise",
+        "guidance": str(
+            pi_judgment.get("guidance_for_bioinfo") or user_input
+        ),
+    }
+
+
+async def _interpret_plan_feedback(self, analysis_state, plan, user_input: str):
+    """Run the PI's modify interpretation with the shared LLM-failure loop."""
+    while True:
+        try:
+            return await self.pi_agent.process_user_plan_feedback(
+                user_input=user_input, current_plan=plan,
+            )
+        except UpstreamExhaustedError as exc:
+            resolution = await self._wait_for_llm_intervention(
+                exc, "user_review_gate", analysis_state,
+            )
+            if resolution == LlmFailureAction.RETRY:
+                continue
+            if resolution == LlmFailureAction.TERMINATE:
+                raise WorkflowTerminatedError(
+                    "User terminated plan feedback processing"
+                ) from exc
+            return None
+
+
+def _plan_receipt_save_failure(exc: BaseException) -> bool:
+    """Whether a failed apply is a refused save that leaves the receipt pending."""
+    from ..helpers import WorkflowSupersededError
+
+    if isinstance(exc, (WorkflowSupersededError, WorkflowTerminatedError)):
+        return False
+    if isinstance(exc, (OSError, TimeoutError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        text = str(exc).lower()
+        return any(
+            marker in text
+            for marker in (
+                "persist", "save", "acknowledg", "refused", "callback",
+                "could not be saved", "could not save",
+            )
+        )
+    return False
+
+
+async def _commit_plan_modify_outcome(
+    self, state, analysis_state, gate: str, result: dict, *,
+    receipt_answer: Optional[dict] = None,
+    previous_feedback=None,
+    escalation=None,
+) -> None:
+    """Commit one interpretation and its receipt in a single forced save."""
+    from ...services.gate_receipts import mark_answer_applied
+
+    transaction = StateTransaction(state)
+    try:
+        mark_gate_context(
+            analysis_state, gate, presentation_resolved=True,
+        )
+        if receipt_answer is not None:
+            mark_answer_applied(
+                analysis_state, gate, receipt_answer,
+                decision_id=receipt_answer.get("decision_id"),
+                result=dict(result),
+            )
+        if escalation is not None:
+            # The row requested this receipt; consuming it here keeps the two
+            # views of the same decision in one durable result.
+            record_resolution(escalation, "consumed", dict(result))
+        outcome = str(result.get("outcome") or "")
+        if outcome == "revise":
+            state["user_plan_feedback"] = result.get("guidance")
+            state["plan_approved"] = False
+            if state.get("plan_revision_needed"):
+                state["plan_revision_resume"] = True
+                state["plan_revision_needed"] = False
+            # RUNNING is written by the same save that consumed the answer;
+            # no earlier save may claim the gate left its waiting state.
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+        elif outcome == "clarify":
+            # Keep the user's own words while the same gate is shown again as
+            # a fresh revision; the follow-up question must not erase them.
+            state["user_plan_feedback"] = (
+                result.get("user_input") or previous_feedback
+            )
+            state["plan_approved"] = False
+        else:  # skipped
+            state["user_plan_feedback"] = (
+                result.get("user_input") or previous_feedback
+            )
+            state["plan_approved"] = False
+        await _save_plan_answer(self, analysis_state, "plan_modify_result")
+    except BaseException:
+        transaction.rollback()
+        raise
+
+
+async def _wait_for_plan_receipt_retry(self, analysis_state, gate: str) -> None:
+    """Wait for Resume, withdrawal or Stop without running a countdown."""
+    if pause_in_progress(self, analysis_state):
+        await wait_until_resumed(self, analysis_state)
+        return
+    if gate_context(analysis_state, gate).get("stop_recorded"):
+        return
+    await self._plan_review_event.wait()
+    self._plan_review_event.clear()
+
+
+async def _process_plan_wake_action(
+    self, state, plan, analysis_state, gate: str, action: dict, *,
+    injected_by_timer: bool, hard_wait: bool, allow_legacy_approved: bool, presentation: dict,
+) -> str:
+    """Apply one legacy in-memory signal or the server timer under the lock.
+
+    The receipt lock makes the answer-vs-timer decision atomic even when no
+    receipt existed at the first read.  A receipt that committed meanwhile
+    always wins; the in-memory signal is then only a wake-up.  Model
+    interpretation runs outside the lock and its result is revalidated against
+    the exact presentation before any effect is written.
+    """
+    from backend.state import get_receipt_lock, sessions
+
+    lock_id = str(
+        getattr(self, "session_id", "")
+        or getattr(analysis_state, "id", "")
+        or ""
+    )
+    async with get_receipt_lock(lock_id):
+        owner = sessions.get(str(getattr(analysis_state, "id", "") or ""))
+        if owner is not None and owner is not analysis_state:
+            return ""
+        if _plan_pending_answer(analysis_state, gate, plan) is not None:
+            return ""
+        context = gate_context(analysis_state, gate)
+        if context.get("stop_recorded") or context.get("terminal_recorded"):
+            if context.get("stop_recorded"):
+                state["plan_approved"] = False
+                state["should_continue"] = False
+                state["human_stop_requested"] = True
+            return "terminal"
+        if (pause_in_progress(self, analysis_state)
+                or presentation.get("gate_instance_id") != context.get("instance_id")
+                or presentation.get("presentation_revision") != context.get("presentation_revision")):
+            return ""
+        action_type = str(action.get("action") or "")
+        user_input = str(action.get("user_input") or "")
+        if action_type == "summarize":
+            state["plan_approved"] = False
+            state["should_continue"] = False
+            state["human_stop_requested"] = True
+            return "terminal"
+        hard_now = bool(hard_wait) or _plan_context_hard_wait(context)
+        if action_type == "skip" and hard_now:
+            logger.warning(
+                "[%s] Ignoring skip while %s is a hard wait",
+                self.session_id, gate,
+            )
+            if injected_by_timer:
+                # A persisted zero clock must never decide a hard gate.  Retire
+                # the expired display so the loop publishes a hard wait again.
+                mark_gate_context(
+                    analysis_state, gate, presentation_resolved=True,
+                )
+                return "refresh"
+            return ""
+        if action_type == "approve" and hard_now:
+            # A bare in-memory approval carries no explicit confirmation.
+            logger.warning(
+                "[%s] Ignoring unconfirmed approval while %s is a hard wait",
+                self.session_id, gate,
+            )
+            return ""
+        if action_type in ("approve", "skip"):
+            countdown_origin = (
+                str(action.get("origin") or "") == "client_countdown"
+            )
+            mark_gate_context(
+                analysis_state, gate,
+                presentation_resolved=True,
+                pending_actor=(
+                    "timer"
+                    if (injected_by_timer or countdown_origin)
+                    else "user"
+                ),
+                pending_action={"action": action_type},
+            )
+            try:
+                await self._approve_plan(
+                    state, plan, analysis_state,
+                    "approved" if action_type == "approve" else "skipped",
+                    **({"allow_legacy_approved": True} if allow_legacy_approved else {}),
+                )
+            except BaseException as exc:
+                if not _plan_receipt_save_failure(exc):
+                    raise
+                await _notify_plan_receipt_retry(self, gate, exc)
+                return "retry"
+            return "terminal"
+        if action_type != "modify" or not user_input:
+            return ""
+        identity = (
+            str(context.get("instance_id") or ""),
+            _plan_context_revision(context),
+        )
+        previous_feedback = state.get("user_plan_feedback")
+        # The interpreter and the intervention dialog still see the user's
+        # words, but nothing durable is written until the answer is applied.
+        state["user_plan_feedback"] = user_input
+        hard = hard_now
+
+    pi_judgment = await _interpret_plan_feedback(
+        self, analysis_state, plan, user_input,
+    )
+
+    async with get_receipt_lock(lock_id):
+        owner = sessions.get(str(getattr(analysis_state, "id", "") or ""))
+        if owner is not None and owner is not analysis_state:
+            state["user_plan_feedback"] = previous_feedback
+            return ""
+        if _plan_pending_answer(analysis_state, gate, plan) is not None:
+            # A durable answer committed while the model ran; discard the
+            # in-memory interpretation instead of overwriting the receipt.
+            state["user_plan_feedback"] = previous_feedback
+            return ""
+        context_now = gate_context(analysis_state, gate)
+        if identity != (
+            str(context_now.get("instance_id") or ""),
+            _plan_context_revision(context_now),
+        ):
+            state["user_plan_feedback"] = previous_feedback
+            return ""
+        if context_now.get("stop_recorded") or context_now.get("terminal_recorded"):
+            state["user_plan_feedback"] = previous_feedback
+            if context_now.get("stop_recorded"):
+                state["plan_approved"] = False
+                state["should_continue"] = False
+                state["human_stop_requested"] = True
+            return "terminal"
+        result = _plan_feedback_outcome(
+            pi_judgment, user_input=user_input, hard=hard,
+        )
+        if result["outcome"] == "proceed":
+            state["user_plan_feedback"] = None
+            mark_gate_context(
+                analysis_state, gate,
+                presentation_resolved=True,
+                pending_actor="user",
+                pending_action={"action": "modify", "outcome": "proceed"},
+            )
+            try:
+                await self._approve_plan(
+                    state, plan, analysis_state,
+                    "approved_after_clarification",
+                    **({"allow_legacy_approved": True} if allow_legacy_approved else {}),
+                )
+            except BaseException as exc:
+                state["user_plan_feedback"] = previous_feedback
+                if not _plan_receipt_save_failure(exc):
+                    raise
+                await _notify_plan_receipt_retry(self, gate, exc)
+                return "retry"
+            return "terminal"
+        try:
+            await _commit_plan_modify_outcome(
+                self, state, analysis_state, gate, result,
+                previous_feedback=previous_feedback,
+            )
+        except BaseException as exc:
+            if not _plan_receipt_save_failure(exc):
+                raise
+            await _notify_plan_receipt_retry(self, gate, exc)
+            return "retry"
+
+    outcome = str(result.get("outcome") or "")
+    if outcome == "clarify":
+        await self._send_message(
+            "status",
+            result.get("clarification_question") or "Could you clarify?",
+            AgentType.PI,
+        )
+    if outcome in ("clarify", "skipped"):
+        return "clarify"
+    return "revise"
+
+
+async def _notify_plan_receipt_retry(self, gate: str, exc: BaseException) -> None:
+    """A refused apply keeps the answer pending; tell the user how to retry."""
+    logger.error(
+        "[%s] The %s answer could not be committed: %s",
+        self.session_id, gate, exc, exc_info=True,
+    )
+    await self._send_message(
+        "error",
+        "Your plan answer is saved but could not be applied. The session is "
+        "still waiting at the plan review; retry the same answer, or withdraw "
+        "it before choosing a different one.",
+        AgentType.PI,
+    )
+
+
+class _PlanAnswerSaveError(RuntimeError):
+    """The previously accepted receipt remains on disk."""
+
+
+async def _save_plan_answer(workflow, analysis_state, change):
+    from ..helpers import WorkflowSupersededError
+    # Opening the next question belongs to the commit that applied this answer.
+    from ...services.escalations import promote_next_queued_escalation
+    from ..agent_nodes.text_plan_batch import prepare_promoted_question
+    promoted = promote_next_queued_escalation(analysis_state)
+    if promoted is not None:
+        prepare_promoted_question(analysis_state, promoted)
+    try:
+        await workflow._send_state_sync(analysis_state, change, raise_on_save_error=True)
+    except (WorkflowSupersededError, WorkflowTerminatedError):
+        raise
+    except Exception as exc:
+        raise _PlanAnswerSaveError("Could not save the plan decision") from exc
+
+
+async def _consume_pending_plan_answer(self, state, plan, analysis_state, gate, **kwargs):
+    """Keep the existing gate parked until an explicit retry, withdrawal or Stop.
+
+    A refused save is not a workflow failure: the receipt is still pending, the
+    gate stays waiting, and only the same original answer can be retried.  The
+    wait releases every lock so Pause, Resume, Stop and withdrawal remain
+    serviceable.
+    """
+    previous_feedback = state.get("user_plan_feedback")
+    while True:
+        try:
+            return await _apply_pending_plan_answer(
+                self, state, plan, analysis_state, gate, **kwargs,
+            )
+        except _PlanAnswerSaveError as exc:
+            self._plan_review_event.clear()
+            self._plan_review_action = None
+            state["user_plan_feedback"] = previous_feedback
+            await _notify_plan_receipt_retry(self, gate, exc)
+            if _plan_pending_answer(analysis_state, gate, plan) is None:
+                return ""
+            await _wait_for_plan_receipt_retry(self, analysis_state, gate)
+            context = gate_context(analysis_state, gate)
+            if context.get("stop_recorded"):
+                state.update(
+                    plan_approved=False, should_continue=False,
+                    human_stop_requested=True,
+                )
+                return "terminal"
+            previous_feedback = state.get("user_plan_feedback")
+
+
+async def _apply_pending_plan_answer(
+    self, state, plan, analysis_state, gate: str, *,
+    allow_legacy_approved: bool = False,
+    escalation=None,
+) -> str:
+    """Apply one durable plan-gate receipt in the node's own save.
+
+    Everything happens under the per-session receipt lock shared with receipt
+    acceptance and withdrawal: the canonical owner and the current
+    presentation are rechecked there, so a receipt committed by the HTTP route
+    is either fully applied here or stays pending for a retry.  Returns
+    ``""`` when there is no applicable receipt, ``terminal``/``revise`` when
+    the caller must leave the gate, and ``clarify`` when the gate is re-shown.
+
+    ``escalation`` is the durable row that requested this receipt.  Its
+    consumption and audited result join the same save as the receipt and the
+    approval effects, so the row and the receipt can never disagree about
+    whether the answer was applied.
+    """
+    from backend.state import get_receipt_lock, sessions
+
+    if _plan_pending_answer(analysis_state, gate, plan) is None:
+        return ""
+    lock_id = str(
+        getattr(self, "session_id", "")
+        or getattr(analysis_state, "id", "")
+        or ""
+    )
+    async with get_receipt_lock(lock_id):
+        owner = sessions.get(str(getattr(analysis_state, "id", "") or ""))
+        if owner is not None and owner is not analysis_state:
+            # A canonical owner exists elsewhere; let that copy consume it.
+            return ""
+        answer = _plan_pending_answer(analysis_state, gate, plan)
+        if answer is None:
+            return ""
+        action, action_data = _pending_plan_action(answer)
+        actor = _plan_answer_actor(answer)
+        context = gate_context(analysis_state, gate)
+        if not _pending_plan_answer_allowed(answer, action, context):
+            # Not valid authority for this display (hard skip, unconfirmed
+            # hard approval, foreign actor).  Keep it pending: only a
+            # withdrawal or a fresh answer may change it.
+            return "retry"
+        if not pending_answer_may_apply(self, analysis_state, answer):
+            return "retry"
+        if action in ("approve", "skip"):
+            mark_gate_context(
+                analysis_state, gate,
+                pending_actor=actor,
+                pending_action={"action": action},
+            )
+            await self._approve_plan(
+                state, plan, analysis_state,
+                "approved" if action == "approve" else "skipped",
+                allow_legacy_approved=allow_legacy_approved,
+                escalation=escalation,
+                receipt_answer=answer,
+                receipt_result={"action": action},
+            )
+            # A validation refusal also leaves the gate through its own saved
+            # transition; a refused save raises and keeps the receipt pending.
+            return "terminal"
+        if action != "modify":
+            return "retry"
+        user_input = str(
+            action_data.get("user_input") or answer.get("text") or ""
+        )
+        if not user_input.strip():
+            return "retry"
+        identity = _plan_receipt_identity(answer)
+        hard = _plan_context_hard_wait(context)
+        previous_feedback = state.get("user_plan_feedback")
+        # The interpreter and the intervention dialog still see the user's
+        # words, but nothing durable is written until the answer is applied.
+        state["user_plan_feedback"] = user_input
+
+    # A model may take minutes or need intervention. Leave the receipt on
+    # disk and release its lock so Stop, Pause, Resume and withdrawal can
+    # take effect.
+    pi_judgment = await _interpret_plan_feedback(
+        self, analysis_state, plan, user_input,
+    )
+
+    async with get_receipt_lock(lock_id):
+        owner = sessions.get(str(getattr(analysis_state, "id", "") or ""))
+        if owner is not None and owner is not analysis_state:
+            state["user_plan_feedback"] = previous_feedback
+            return ""
+        current = _plan_pending_answer(analysis_state, gate, plan)
+        if current is None or _plan_receipt_identity(current) != identity:
+            # Withdrawn, retired by a newer presentation, or replaced by a
+            # newer answer: never write this stale interpretation over it.
+            state["user_plan_feedback"] = previous_feedback
+            return ""
+        context_now = gate_context(analysis_state, gate)
+        if context_now.get("stop_recorded") or context_now.get("terminal_recorded"):
+            state["user_plan_feedback"] = previous_feedback
+            if context_now.get("stop_recorded"):
+                state.update(
+                    plan_approved=False, should_continue=False,
+                    human_stop_requested=True,
+                )
+            return "terminal"
+        if not pending_answer_may_apply(self, analysis_state, current):
+            state["user_plan_feedback"] = previous_feedback
+            return "retry"
+
+        result = _plan_feedback_outcome(
+            pi_judgment, user_input=user_input, hard=hard,
+        )
+        if result["outcome"] == "proceed":
+            state["user_plan_feedback"] = None
+            mark_gate_context(
+                analysis_state, gate,
+                presentation_resolved=True,
+                pending_actor=actor,
+                pending_action={"action": "modify", "outcome": "proceed"},
+            )
+            await self._approve_plan(
+                state, plan, analysis_state,
+                "approved_after_clarification",
+                allow_legacy_approved=allow_legacy_approved,
+                escalation=escalation,
+                receipt_answer=current,
+                receipt_result={"action": "modify", "outcome": "proceed"},
+            )
+            return "terminal"
+
+        await _commit_plan_modify_outcome(
+            self, state, analysis_state, gate, result,
+            receipt_answer=current,
+            previous_feedback=previous_feedback,
+            escalation=escalation,
+        )
+
+    outcome = str(result.get("outcome") or "")
+    if outcome == "clarify":
+        await self._send_message(
+            "status",
+            result.get("clarification_question")
+            or "Could you clarify?",
+            AgentType.PI,
+        )
+    if outcome in ("clarify", "skipped"):
+        return "clarify"
+    return "revise"
+
+
 async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
     """Present the analysis plan to the user for review and approval.
 
     Blocks until the user responds (approve/skip/modify).
     For modification requests, loops back to planning_dialogue.
     """
+    from ..gate_recovery import bind_cold_gate_state
+
+    state = bind_cold_gate_state(self, state, "user_review_gate")
     analysis_state = state["analysis_state"]
     plan = analysis_state.current_plan
     gate = _plan_gate_name(analysis_state, plan, state)
@@ -543,15 +1209,15 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             allow_legacy_approved=allow_legacy_approved,
         )
 
-    async def approve_reviewed_plan(action: str) -> None:
-        kwargs = (
-            {"allow_legacy_approved": True}
-            if allow_legacy_approved
-            else {}
-        )
-        await self._approve_plan(
-            state, plan, analysis_state, action, **kwargs
-        )
+    # A durable HTTP answer is the authority for this presentation.  Apply it
+    # before publishing or waiting, so expiry and a later signal can never
+    # decide in its place, and the user is not asked the same question twice.
+    consumed = await _consume_pending_plan_answer(
+        self, state, plan, analysis_state, gate,
+        allow_legacy_approved=allow_legacy_approved,
+    )
+    if consumed in ("terminal", "revise"):
+        return state
 
     # Wipe any action/event left behind by a previous gate invocation in the
     # same workflow (e.g. stage1's approve still sitting in the slot when
@@ -573,49 +1239,54 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         plan_id=str(getattr(plan, "id", "") or ""),
         fresh_on_terminal=True,
     )
-    while True:
-        # Set plan status and notify frontend
-        plan.status = "user_reviewing"
+    from backend.state import get_receipt_lock
 
-        # Start the server-owned clock before the user can see the gate.  The
-        # deadline is persisted, so a reload or a pause/resume never restarts
-        # it and the client never decides how long the user may take.
-        hard_trigger = _legacy_plan_hard_wait(analysis_state, gate, plan)
-        hard_wait = bool(hard_trigger)
-        wait_seconds = (
-            -1 if hard_wait else resolve_plan_review_wait(analysis_state)
+    receipt_lock_id = str(
+        getattr(self, "session_id", "")
+        or getattr(analysis_state, "id", "")
+        or ""
+    )
+    while True:
+        consumed = await _consume_pending_plan_answer(
+            self, state, plan, analysis_state, gate,
+            allow_legacy_approved=allow_legacy_approved,
         )
-        # Publish, then force-persist, then announce.  The client must never
-        # receive a plan_review message whose deadline could be lost by a
-        # crash before the throttled sync: a failed save rolls the published
-        # identity back and raises, so no message is sent.
-        previous_status = analysis_state.status
-        previous_waiting_started_at = getattr(
-            analysis_state, "waiting_input_started_at", None,
-        )
-        previous_gate_context = copy.deepcopy(
-            analysis_state.pending_gate_context or {}
-        )
-        self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
-        try:
-            presentation = await publish_native_presentation(
-                self,
-                analysis_state,
-                gate,
-                wait_seconds=wait_seconds,
-                plan_id=str(getattr(plan, "id", "") or ""),
-                hard_wait=hard_wait,
-                hard_wait_reason=str(hard_trigger.get("code") or ""),
-                trigger=hard_trigger or None,
-                change_type=gate,
-            )
-        except BaseException:
-            analysis_state.pending_gate_context = previous_gate_context
-            analysis_state.status = previous_status
-            analysis_state.waiting_input_started_at = (
-                previous_waiting_started_at
-            )
-            raise
+        if consumed in ("terminal", "revise"):
+            return state
+        if consumed == "paused":
+            await wait_until_resumed(self, analysis_state)
+            continue
+        if consumed == "retry":
+            # An answer is pending but cannot be applied yet.  No timer may
+            # decide in its place; wait for a retry signal, Resume or Stop.
+            await _wait_for_plan_receipt_retry(self, analysis_state, gate)
+            continue
+        if pause_in_progress(self, analysis_state):
+            await wait_until_resumed(self, analysis_state)
+            continue
+        async with get_receipt_lock(receipt_lock_id):
+            if pause_in_progress(self, analysis_state) or _plan_pending_answer(analysis_state, gate, plan) is not None:
+                continue
+            context_now = gate_context(analysis_state, gate)
+            if context_now.get("stop_recorded"):
+                _apply_summary_stop()
+                return state
+            hard_trigger = _legacy_plan_hard_wait(analysis_state, gate, plan)
+            hard_wait = bool(hard_trigger) or _plan_context_hard_wait(context_now)
+            hard_reason = str(hard_trigger.get("code") or context_now.get("hard_wait_reason") or "")
+            wait_seconds = -1 if hard_wait else resolve_plan_review_wait(analysis_state)
+            transaction = StateTransaction(analysis_state)
+            try:
+                plan.status = "user_reviewing"
+                self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
+                presentation = await publish_native_presentation(
+                    self, analysis_state, gate, wait_seconds=wait_seconds, plan_id=str(plan.id),
+                    hard_wait=hard_wait, hard_wait_reason=hard_reason, trigger=hard_trigger or None,
+                    change_type=gate,
+                )
+            except BaseException:
+                transaction.rollback()
+                raise
         await self._send_message("plan_review", {
             "plan": plan.model_dump(mode="json"),
             "dialogue_html": dialogue_html,
@@ -624,23 +1295,19 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             "stage": state.get("planning_stage", "full"),
             **presentation,
             "hard_wait": hard_wait,
-            "hard_wait_reason": str(hard_trigger.get("code") or ""),
+            "hard_wait_reason": hard_reason,
             "requires_explicit_user": hard_wait,
-            "trigger_detail": str(hard_trigger.get("detail") or ""),
         }, AgentType.PI)
 
-        # Block and wait for user (with 1-hour timeout to prevent permanent hang)
-        # Save and reset action before clearing event to close race window
-        # where signal_plan_review arrives between clarify continue and event.clear()
-        #
-        # TOCTOU note: The clear() → None → wait() sequence (lines below) is safe
-        # in asyncio because lines 589-591 are synchronous (no `await`), so no
-        # other coroutine can interleave between event.clear() and event.wait().
-        # The only yield point is the `await` in wait_for() on the line after.
+        # Wait for a signal, the persisted deadline, or Pause.  No receipt
+        # lock is held here: it is only crossed to decide what the wake means,
+        # so Pause, Resume, Stop, withdrawal and the model stay serviceable.
         prev_action = self._plan_review_action
         self._plan_review_event.clear()
         self._plan_review_action = None
         injected_by_timer = False
+        if _plan_pending_answer(analysis_state, gate, plan) is not None:
+            continue
         if not prev_action:
             from ...services.run_budget import (
                 park as budget_park, resume as budget_resume,
@@ -675,9 +1342,12 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 # Auto-skip on timeout regardless of auto_approve_plans,
                 # since the user chose a finite wait via round_wait_seconds
                 # or plan_review_wait_seconds — same semantics as round-wait.
+                # The receipt lock below still decides whether a durable
+                # answer or a hard gate owns this presentation instead.
                 injected_by_timer = True
-                self._plan_review_action = {"action": "skip", "user_input": ""}
-            action = self._plan_review_action or {}
+                action = {"action": "skip", "user_input": ""}
+            else:
+                action = self._plan_review_action or {}
         else:
             logger.info(f"[{self.session_id}] Plan review action already received, skipping wait")
             action = prev_action
@@ -686,116 +1356,22 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         # path) or the next gate invocation starts from a clean state.
         self._plan_review_action = None
         self._plan_review_event.clear()
-        # This presentation has been answered.  A clarify loop that re-shows
-        # the gate must publish a fresh revision with its own full window,
-        # never reuse the clock the user just answered.
-        mark_gate_context(
-            analysis_state, gate, presentation_resolved=True,
+        result = await _process_plan_wake_action(
+            self, state, plan, analysis_state, gate, action,
+            injected_by_timer=injected_by_timer, presentation=presentation,
+            hard_wait=hard_wait,
+            allow_legacy_approved=allow_legacy_approved,
         )
-
-        action_type = action.get("action", "skip")
-        user_input = action.get("user_input", "")
-        # A browser countdown that fired the frozen default action is the
-        # server timer deciding, not the user.
-        countdown_origin = (
-            str(action.get("origin") or "") == "client_countdown"
-        )
-
-        if action_type == "skip" and hard_wait:
-            # A hard wait cannot be answered by a countdown or by skipping the
-            # decision; the only exits are approve/modify/Stop & Summarize.
-            logger.warning(
-                f"[{self.session_id}] Ignoring skip while {gate} is a hard wait"
-            )
+        if result in ("terminal", "revise"):
+            return state
+        if result == "retry":
+            await _wait_for_plan_receipt_retry(self, analysis_state, gate)
             continue
-
-        if action_type == "summarize" or gate_context(
-            analysis_state, gate,
-        ).get("stop_recorded"):
-            _apply_summary_stop()
-            break
-
-        if action_type == "approve":
-            mark_gate_context(
-                analysis_state,
-                gate,
-                pending_actor="user",
-                pending_action={"action": "approve"},
-            )
-            await approve_reviewed_plan("approved")
-            break
-
-        elif action_type == "skip":
-            mark_gate_context(
-                analysis_state,
-                gate,
-                pending_actor=(
-                    "timer" if (injected_by_timer or countdown_origin) else "user"
-                ),
-                pending_action={"action": "skip"},
-            )
-            await approve_reviewed_plan("skipped")
-            break
-
-        elif action_type == "modify" and user_input:
-            # User wants modifications → PI judges intent
-            state["user_plan_feedback"] = user_input
-            self._set_status(analysis_state, TaskStatus.RUNNING)
-            await self._send_state_sync(
-                analysis_state,
-                "plan_feedback_processing",
-            )
-            while True:
-                try:
-                    pi_judgment = await self.pi_agent.process_user_plan_feedback(
-                        user_input=user_input,
-                        current_plan=plan,
-                    )
-                    break
-                except UpstreamExhaustedError as exc:
-                    resolution = await self._wait_for_llm_intervention(
-                        exc, "user_review_gate", analysis_state,
-                    )
-                    if resolution == LlmFailureAction.RETRY:
-                        continue
-                    if resolution == LlmFailureAction.TERMINATE:
-                        raise WorkflowTerminatedError("User terminated plan feedback processing") from exc
-                    # Preserve the pending change and let the user review again.
-                    pi_judgment = None
-                    break
-            if pi_judgment is None:
-                continue
-
-            if pi_judgment["action"] == "proceed_to_execution":
-                state["user_plan_feedback"] = None
-                mark_gate_context(
-                    analysis_state,
-                    gate,
-                    pending_actor="user",
-                    pending_action={
-                        "action": "modify",
-                        "outcome": "proceed",
-                    },
-                )
-                await approve_reviewed_plan("approved_after_clarification")
-                break
-
-            elif pi_judgment["action"] == "clarify_with_user":
-                # PI needs to clarify — notify user and wait again
-                await self._send_message("status",
-                    pi_judgment.get("clarification_question", "Could you clarify?"),
-                    AgentType.PI)
-                continue  # Re-show the review gate
-
-            else:  # revise_with_bioinfo
-                # PI will incorporate user feedback into plan revision
-                guidance = pi_judgment.get("guidance_for_bioinfo", user_input)
-                state["user_plan_feedback"] = guidance
-                state["plan_approved"] = False
-                if state.get("plan_revision_needed"):
-                    state["plan_revision_resume"] = True
-                    state["plan_revision_needed"] = False
-                break
+        # A durable receipt committed while waiting (the next iteration
+        # applies it), a withdrawn/stale wake-up (discarded), an expired hard
+        # clock (retired for a fresh hard wait) or a clarification all return
+        # here to republish/wait from the top of the loop.
+        continue
 
     return state
 
@@ -904,24 +1480,9 @@ async def _nonlegacy_plan_review_gate(
                 except BaseException:
                     processing.rollback()
                     raise
-                pi_judgment = None
-                while True:
-                    try:
-                        pi_judgment = await self.pi_agent.process_user_plan_feedback(
-                            user_input=user_input, current_plan=plan,
-                        )
-                        break
-                    except UpstreamExhaustedError as exc:
-                        resolution = await self._wait_for_llm_intervention(
-                            exc, "user_review_gate", analysis_state,
-                        )
-                        if resolution == LlmFailureAction.RETRY:
-                            continue
-                        if resolution == LlmFailureAction.TERMINATE:
-                            raise WorkflowTerminatedError(
-                                "User terminated plan feedback processing"
-                            ) from exc
-                        break
+                pi_judgment = await _interpret_plan_feedback(
+                    self, analysis_state, plan, user_input,
+                )
                 context_now = gate_context(analysis_state, gate)
                 if (
                     analysis_state.status == TaskStatus.PAUSED
@@ -936,28 +1497,10 @@ async def _nonlegacy_plan_review_gate(
                         state["should_continue"] = False
                     return "terminal"
                 transaction = StateTransaction(analysis_state)
-                if pi_judgment is None:
-                    stored = {
-                        "action": "modify", "outcome": "skipped",
-                    }
-                elif pi_judgment["action"] == "proceed_to_execution":
-                    stored = {
-                        "action": "modify", "outcome": "proceed",
-                    }
-                elif pi_judgment["action"] == "clarify_with_user":
-                    stored = {
-                        "action": "modify", "outcome": "clarify",
-                        "clarification_question": pi_judgment.get(
-                            "clarification_question", "",
-                        ),
-                    }
-                else:
-                    stored = {
-                        "action": "modify", "outcome": "revise",
-                        "guidance": pi_judgment.get(
-                            "guidance_for_bioinfo", user_input,
-                        ),
-                    }
+                stored = _plan_feedback_outcome(
+                    pi_judgment, user_input=user_input,
+                    hard=_plan_context_hard_wait(context_now),
+                )
                 row.result_summary = dict(stored)
                 row.resolution_phase = "applied"
                 try:
@@ -1040,6 +1583,23 @@ async def _nonlegacy_plan_review_gate(
                     raise
             return "revise"
         return "wait"
+
+    async def consume(row) -> str:
+        # A row answered through the escalation surface also carries the
+        # generic plan receipt.  The native consumer applies both views in the
+        # same durable result; rows persisted by an older build (received
+        # before receipts existed) keep the row-only path.
+        from ...services.gate_receipts import pending_answer_for_escalation
+
+        if pending_answer_for_escalation(
+            analysis_state, gate, getattr(row, "id", None),
+        ) is not None:
+            return await _consume_pending_plan_answer(
+                self, state, plan, analysis_state, gate,
+                allow_legacy_approved=allow_legacy_approved,
+                escalation=row,
+            )
+        return await consume_answer(row)
 
     # Recovery before any new question.
     async def recover_timed_out(row) -> bool:
@@ -1138,7 +1698,7 @@ async def _nonlegacy_plan_review_gate(
                 row = candidate
                 break
     if row is not None and row.status == "answered":
-        outcome = await consume_answer(row)
+        outcome = await consume(row)
         if outcome in ("terminal", "revise"):
             return state
     elif row is not None and row.status == "timed_out":
@@ -1156,6 +1716,36 @@ async def _nonlegacy_plan_review_gate(
         row = escalation_for_gate(
             analysis_state, gate, context.get("instance_id"),
         )
+        pending = _plan_pending_answer(analysis_state, gate, plan)
+        if pending is not None:
+            # A durable answer owns this presentation.  Apply it before any
+            # new question can be published over the display it answered.
+            escalation_row = row
+            if escalation_row is None:
+                extra = pending.get("extra")
+                extra = extra if isinstance(extra, dict) else {}
+                linked_id = str(extra.get("escalation_id") or "")
+                escalation_row = next(
+                    (
+                        item for item in reversed(analysis_state.escalations)
+                        if linked_id and str(item.id) == linked_id
+                    ),
+                    None,
+                )
+            consumed = await _consume_pending_plan_answer(
+                self, state, plan, analysis_state, gate,
+                allow_legacy_approved=allow_legacy_approved,
+                escalation=escalation_row,
+            )
+            if consumed in ("terminal", "revise"):
+                return state
+            if consumed == "paused":
+                await wait_until_resumed(self, analysis_state)
+            elif consumed == "retry":
+                await _wait_for_plan_receipt_retry(
+                    self, analysis_state, gate,
+                )
+            continue
         mode = effective_gate_mode(analysis_state, gate)
         if row is None:
             gate_ctx = decision_gate_context(analysis_state, gate)
@@ -1234,6 +1824,7 @@ async def _nonlegacy_plan_review_gate(
                     analysis_state, gate, gate_ctx, decision,
                     hard_trigger=trigger, reason="plan_review_policy",
                 )
+                attach_trigger_context(analysis_state, row, trigger)
                 row = enqueue_escalation(analysis_state, row)
                 mark_gate_context(
                     analysis_state, gate,
@@ -1259,6 +1850,7 @@ async def _nonlegacy_plan_review_gate(
                 "stage": state.get("planning_stage", "full"),
                 "wait_seconds": -1,
                 "escalation": row.model_dump(mode="json"),
+                **gate_presentation_identity(analysis_state, gate, wait_seconds=-1),
                 "gate_protocol": analysis_state.public_gate_protocol(),
             }, AgentType.PI)
 
@@ -1380,7 +1972,7 @@ async def _nonlegacy_plan_review_gate(
         if row is None:
             continue
         if row.status == "answered":
-            result = await consume_answer(row)
+            result = await consume(row)
             if result == "terminal":
                 return state
             if result == "revise":

@@ -37,6 +37,7 @@ from backend.services.research_mandate import (
     early_stop_detail,
     evaluate_predecision_triggers,
 )
+from backend.services.gate_presentation import plan_question_trigger, sample_conflict_hints
 from backend.utils.llm_client import UpstreamExhaustedError
 
 logger = logging.getLogger(__name__)
@@ -449,10 +450,7 @@ async def publish_gate_question(
         # cold-side republish (``plan_gate_presentation_spec``) rebuilds the
         # exact same ``presentation_prepared_key`` and keeps the frozen
         # deadline instead of restarting the clock (A03/A13).
-        hard = bool(
-            getattr(row, "category", "") in ("hard", "authority")
-            or getattr(row, "hard_trigger", None)
-        )
+        trigger = plan_question_trigger(row)
         reason = str(
             getattr(row, "hard_trigger", "")
             or getattr(row, "category", "")
@@ -466,9 +464,9 @@ async def publish_gate_question(
                 str(context.get("plan_id") or "")
                 or str(getattr(row, "plan_id", "") or "")
             ),
-            hard_wait=hard,
+            hard_wait=bool(trigger),
             hard_wait_reason=reason,
-            trigger={"code": reason, "detail": ""} if hard else None,
+            trigger=trigger,
             question_revision=row.question_revision,
         )
     with row.publishing():
@@ -515,7 +513,8 @@ def gate_presentation_identity(
         "hard_wait": bool(context.get("hard_wait")),
         "hard_wait_reason": str(context.get("hard_wait_reason") or ""),
         "trigger_code": str(context.get("trigger_code") or ""),
-        "trigger_detail": str(context.get("trigger_detail") or ""),
+        "trigger_detail": str(context.get("trigger_detail") or "")[:1800],
+        "sample_conflicts": sample_conflict_hints(state, gate),
         "timing_source": str(context.get("timing_source") or ""),
         "state_version": int(getattr(state, "state_version", 0) or 0),
         "lineage_id": str(getattr(state, "restore_branch_id", None) or "main"),
@@ -825,6 +824,26 @@ def pause_in_progress(workflow, state: AnalysisState) -> bool:
         getattr(state, "status", None) == TaskStatus.PAUSED
         or getattr(workflow, "_pause_landing", False)
         or (transition is not None and transition.is_set())
+    )
+
+
+def pending_answer_may_apply(workflow, analysis_state, answer) -> bool:
+    """Whether the gate may consume its durable answer right now.
+
+    A live Pause owns the gate: its receipt stays pending until a durable
+    Resume.  A cold rebuild is likewise parked on PAUSED; only the Resume that
+    stored ``resume_requested_at`` on this receipt may authorize its consumer.
+    """
+    if not pause_in_progress(workflow, analysis_state):
+        return True
+    if not answer.get("resume_requested_at"):
+        return False
+    event = getattr(workflow, "_pause_event", None)
+    return bool(
+        getattr(analysis_state, "status", None) == TaskStatus.PAUSED
+        and not getattr(workflow, "_pause_landing", False)
+        and event is not None
+        and event.is_set()
     )
 
 

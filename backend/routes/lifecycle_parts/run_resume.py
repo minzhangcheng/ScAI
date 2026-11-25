@@ -39,6 +39,8 @@ from backend.services.escalations import (
     withdraw_escalations,
 )
 
+_PLAN_GATE_KINDS = frozenset({"plan_review", "plan_revision"})
+
 
 def _clear_pause_markers(state, workflow=None, *, clear_pre_pause_status=True):
     """Clear pause bookkeeping without importing the workflow package early."""
@@ -555,6 +557,12 @@ def _enter_gate_on_cold_resume(state) -> None:
         state.restore_resume_kind = "graph_node"
         state.restore_resume_node = "wait_for_user_input"
         state.restore_resume_gate = None
+    elif gate in _PLAN_GATE_KINDS:
+        # The plan gate re-reads the durable receipt itself; routing to the
+        # round wait or a fresh initialize would decide in its place.
+        state.restore_resume_kind = "graph_node"
+        state.restore_resume_node = "user_review_gate"
+        state.restore_resume_gate = None
     elif gate == "annotation":
         state.restore_resume_kind = "graph_node"
         state.restore_resume_node = "bioinformatics_analysis"
@@ -593,8 +601,37 @@ async def _persist_cold_rebuild_and_reconnect(
     await close_analysis_websocket(session_id, code=4000)
 
 
-async def _signal_pending_answer(workflow, gate: str) -> None:
-    """Wake the live owner; applying the receipt stays the gate's job."""
+async def _signal_pending_answer(workflow, gate: str, answer=None) -> None:
+    """Wake the live owner; applying the receipt stays the gate's job.
+
+    A plan gate is woken through its wait event only.  Calling
+    ``signal_plan_review`` here would put a second, in-memory action in the
+    slot and could outrun the durable receipt (and, with no action to supply,
+    fabricate a skip).  The gate re-reads ``pending_answer`` after waking.
+    """
+    if gate in _PLAN_GATE_KINDS:
+        event = getattr(workflow, "_plan_review_event", None)
+        if event is not None:
+            event.set()
+            return
+        # Lightweight owners expose only the signal API.  Replay the durable
+        # answer, never an invented one.
+        signal = getattr(workflow, "signal_plan_review", None)
+        if callable(signal) and isinstance(answer, dict):
+            payload = answer.get("action")
+            data = (
+                dict(payload) if isinstance(payload, dict)
+                else {"action": str(payload or "")}
+            )
+            action = str(data.get("action") or "")
+            if action:
+                result = signal(
+                    action,
+                    str(data.get("user_input") or answer.get("text") or ""),
+                )
+                if inspect.isawaitable(result):
+                    await result
+        return
     name = (
         "signal_annotation_confirmed"
         if gate == "annotation" else "signal_continue"
@@ -973,9 +1010,16 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
             data={"needs_reconnect": False, "status": state.status.value},
         )
 
+    from backend.services.gate_receipts import answer_scope_matches, pending_answer
+    gate, context = _active_native_gate(state)
+    pending_plan = (
+        gate in _PLAN_GATE_KINDS
+        and answer_scope_matches(pending_answer(state, gate), state, gate, context)
+        and state.current_plan is not None and str(state.current_plan.id) == context.get("plan_id")
+    )
     if state.status != TaskStatus.PAUSED and (
         open_escalation(state) is not None
-        or _unresolved_nonlegacy_gate(state)
+        or (_unresolved_nonlegacy_gate(state) and not pending_plan)
     ):
         return APIResponse(
             success=True,
@@ -1124,7 +1168,9 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
             message="Re-analysis started",
             data={"needs_reconnect": True}
         )
-    elif state.status in {TaskStatus.WAITING_INPUT, TaskStatus.WAITING_ANNOTATION}:
+    elif state.status in {TaskStatus.WAITING_INPUT, TaskStatus.WAITING_ANNOTATION} or (
+        state.status == TaskStatus.WAITING_PLAN_REVIEW and pending_plan
+    ):
         from backend.services.gate_receipts import (
             answer_scope_matches, mark_pending_answer_resume, pending_answer,
         )
@@ -1165,7 +1211,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                 session_id, state, transaction=transaction,
             )
         elif pending:
-            await _signal_pending_answer(workflow, gate)
+            await _signal_pending_answer(workflow, gate, pending)
         return APIResponse(
             success=True,
             message="Answer received; continuing" if pending else "Waiting for the gate decision",
@@ -1224,8 +1270,12 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         if not workflow_consumer_is_active(workflow):
             workflow = None
         gate, context = _active_native_gate(state)
+        pending = pending_answer(state, gate) if gate else None
+        receipt_valid = bool(
+            gate and answer_scope_matches(pending, state, gate, context)
+        )
         receipt_gate = None
-        if workflow is None and gate and answer_scope_matches(pending_answer(state, gate), state, gate, context):
+        if workflow is None and receipt_valid:
             receipt_gate = gate
             target = TaskStatus.PAUSED  # A reconnect starts the exact gate consumer.
         await _commit_pause_exit(session_id, state, target, workflow, receipt_gate=receipt_gate)
@@ -1245,6 +1295,11 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                         "[%s] Failed to publish the re-armed gate clock",
                         session_id,
                     )
+            if receipt_valid:
+                # The user already submitted this durable answer before the
+                # Pause.  Resume authorizes its consumer; it does not answer
+                # any gate that has no receipt.
+                await _signal_pending_answer(workflow, gate, pending)
             # P0-5: do NOT auto-signal HITL gates on generic resume. The user
             # asked to unpause; they must still submit an explicit action via
             # /choose-direction, /confirm-annotation, or /plan-review to
@@ -1292,9 +1347,8 @@ async def stop_analysis(session_id: str, request: Request, req: StopAnalysisRequ
     """Stop a running analysis - either immediately or with summary report"""
     bindings.validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
-    # P1-9: serialize with concurrent pause/resume/llm-failure mutators.
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
+    from backend.state import get_receipt_lock
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         return await _stop_analysis_locked(session_id, user_id, req)
 
 def _consume_round_stop_recommendation(state) -> None:
@@ -1483,8 +1537,8 @@ async def _summarize_stop(session_id, state):
             signal_fn=lambda w: w.signal_annotation_confirmed())
         return APIResponse(success=True, message="Generating report...")
     elif state.status == TaskStatus.WAITING_PLAN_REVIEW:
-        # Workflow is blocked at _plan_review_event.wait()
-        # Unblock it by skipping the review and finishing the round
+        # A Stop that precedes application retires the pending answer in the
+        # same save as the Stop decision.
         if state.original_max_rounds is None:
             state.original_max_rounds = state.max_rounds
         state.max_rounds = state.current_round
@@ -1498,6 +1552,15 @@ async def _summarize_stop(session_id, state):
             )
             else "plan_review"
         )
+        from backend.services.gate_receipts import pending_answer, withdraw_pending_answer
+
+        answer = pending_answer(state, plan_gate)
+        if answer is not None:
+            withdraw_pending_answer(
+                state, plan_gate, instance_id=answer["instance_id"],
+                presentation_revision=answer["presentation_revision"],
+                client_request_id=answer.get("client_request_id"), reason="stop_and_summarize",
+            )
         _record_stop_decision(
             state,
             plan_gate,

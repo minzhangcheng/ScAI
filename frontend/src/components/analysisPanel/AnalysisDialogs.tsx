@@ -236,6 +236,14 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           round={planDialogData.round || currentSession.currentRound || 1}
           stage={planDialogData.stage || 'full'}
           countdownSeconds={planCountdown}
+          triggerCode={planDialogData.trigger_code ?? gateProtocol?.triggerCode}
+          triggerDetail={planDialogData.trigger_detail ?? gateProtocol?.triggerDetail}
+          sampleConflicts={planDialogData.sample_conflicts ?? gateProtocol?.sampleConflicts}
+          onRetryAnswer={controller.retryAnswerResume}
+          onWithdrawAnswer={controller.withdrawPlanAnswer}
+          onPause={controller.handlePause}
+          onResume={controller.handleResume}
+          onStopSummarize={() => handleStop('summarize')}
           onApprove={confirmed => handlePlanApprove(confirmed, effectivePlanIdentity)}
           onSkip={origin => handlePlanSkip(origin, effectivePlanIdentity)}
           onModify={(input, confirmed) => (

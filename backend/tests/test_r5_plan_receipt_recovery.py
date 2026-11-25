@@ -12,7 +12,10 @@ from backend.routes.websocket_parts import analysis_connection
 from backend.services import session_store
 from backend.services.gate_decisions import begin_gate_context, bind_gate_mandate, publish_gate_presentation
 from backend.tests.test_gate_presentation_prepare import _state
-from backend.tests.test_phase1_cold_gate_recovery import _compile, _workflow
+from backend.tests.test_phase1_cold_gate_recovery import _workflow
+from backend.workflow.state import WorkflowState
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, StateGraph
 
 
 @pytest.mark.asyncio
@@ -78,11 +81,27 @@ async def test_cold_modify_recovers_and_routes_the_users_feedback(monkeypatch, t
             await save(current.id, current, force=True)
 
     workflow._send_state_sync = sync
-    seen = []
-    _compile(workflow, workflow._user_review_gate, "user_review_gate", "planning_dialogue", seen)
-    await asyncio.wait_for(workflow.resume(state.id, state), 3)
+    workflow._require_core_agent = AsyncMock(return_value=None)
+    draft = state.current_plan.model_copy(update={"id": "modified-plan", "body": text, "status": "draft"})
+    workflow.bioinformatics_agent = SimpleNamespace(revise_plan_incrementally=AsyncMock(return_value=draft))
+    workflow.pi_agent.review_bioinfo_plan.return_value = {"decision": "approved", "feedback": "Paired design retained"}
+    graph = StateGraph(WorkflowState)
+    graph.add_node("restore_entry", lambda values: {})
+    graph.add_node("user_review_gate", workflow._user_review_gate)
+    graph.add_node("planning_dialogue", workflow._planning_dialogue)
+    graph.set_entry_point("restore_entry")
+    graph.add_conditional_edges("restore_entry", workflow._route_from_restore_entry,
+                                {"route_user_review_gate": "user_review_gate", "hold": END})
+    graph.add_conditional_edges("user_review_gate", workflow._after_review,
+                                {"revise": "planning_dialogue", "approved": END, "abort": END, "failed": END})
+    graph.add_edge("planning_dialogue", END)
+    workflow.compiled_graph = graph.compile(checkpointer=MemorySaver())
+    result = await asyncio.wait_for(workflow.resume(state.id, state), 3)
     workflow.pi_agent.process_user_plan_feedback.assert_awaited_once()
-    assert len(seen) == 1 and seen[0]["user_plan_feedback"] == text and not seen[0]["plan_approved"]
+    revision = workflow.bioinformatics_agent.revise_plan_incrementally
+    revision.assert_awaited_once()
+    assert text in revision.await_args.kwargs["pi_feedback"]
+    assert result.current_plan.id == "modified-plan" and result.current_plan.body == text
     restored = AnalysisState.model_validate_json(disk.read_bytes())
     assert not restored.pending_gate_context[gate].get("pending_answer")
     assert restored.current_plan.status != "approved" and restored.round_loop.pending_text_revision_dispatch is None

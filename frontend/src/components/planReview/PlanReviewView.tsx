@@ -18,9 +18,9 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
     hasCountdown, hardWait, hardWaitConfirmed, phaseLabel, plan, round, setHardWaitConfirmed,
     setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t, timerDisplay,
     timerUrgent, toggleStep, userInput, escalation, actionReadiness,
-    contentLoading, timingSource,
+    contentLoading, timingSource, paused, triggerCode, triggerDetail, sampleConflicts, onRetryAnswer, onWithdrawAnswer, onPause, onResume, onStopSummarize,
   } = controller
-  const actionsReady = actionReadiness === 'ready'
+  const actionsReady = actionReadiness === 'ready' && !paused
   if (!plan) return null
   if (contentLoading) {
     return (
@@ -82,11 +82,18 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
                   }`}>
                     {timerDisplay}
                   </span>
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
-                    {t('planReviewSessionPauseHint')}
-                  </span>
                 </div>
               </>
+            )}
+            {(paused ? onResume : onPause) && (
+              <button type="button" onClick={paused ? onResume : onPause} className="px-3 py-1.5 text-sm">
+                {paused ? t('resume') : t('pause')}
+              </button>
+            )}
+            {onStopSummarize && (
+              <button type="button" onClick={onStopSummarize} className="px-3 py-1.5 text-sm text-red-700">
+                {t('planReviewStopSummarize')}
+              </button>
             )}
             <button
               onClick={handleDownloadDialogue}
@@ -117,6 +124,12 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
               : actionReadiness === 'received'
                 ? t('gateAnswerReceived')
                 : t('gatePresentationPreparing')}
+            {actionReadiness === 'received' && !paused && (
+              <div className="mt-2 flex gap-4">
+                {onRetryAnswer && <button type="button" onClick={onRetryAnswer}>{t('gateAnswerResumeManual')}</button>}
+                {onWithdrawAnswer && <button type="button" onClick={onWithdrawAnswer}>{t('planReviewWithdrawAnswer')}</button>}
+              </div>
+            )}
           </div>
         )}
         {hardWait && (
@@ -126,6 +139,8 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
               <div className="space-y-2 text-sm text-amber-900 dark:text-amber-200">
                 <p className="font-medium">{t('planReviewHardWaitTitle')}</p>
                 <p>{t('planReviewHardWaitBody')}</p>
+                {triggerCode && <p>{triggerCode}</p>}
+                {triggerDetail && <p className="whitespace-pre-wrap">{triggerDetail}</p>}
                 <label className="flex items-start gap-2">
                   <input
                     type="checkbox"
@@ -140,6 +155,19 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
           </div>
         )}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
+          {Boolean(sampleConflicts?.length) && (
+            <aside className="rounded border border-blue-200 p-3 text-sm">
+              <p className="font-medium">{t('planReviewSampleAdvisory')}</p>
+              <ul className="list-disc pl-5">
+                {sampleConflicts?.map((item, index) => (
+                  <li key={index}>{t('planReviewSampleCounts', {
+                    group: String(item.group || item.group_id || ''), modality: String(item.modality || ''),
+                    detected: String(item.detected_count ?? ''), declared: String(item.declared_count ?? ''),
+                  })}</li>
+                ))}
+              </ul>
+            </aside>
+          )}
           {hasTextBody && (
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
               <h3 className="text-sm font-medium text-gray-900 dark:text-gray-100 mb-2">
@@ -317,7 +345,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
                 </button>
                 <button
                   onClick={handleSubmitModify}
-                  disabled={submitting || !userInput.trim() || !actionsReady || (hardWait && !hardWaitConfirmed)}
+                  disabled={submitting || !userInput.trim() || !actionsReady}
                   className="px-4 py-1.5 text-sm bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                 >
                   {submitting ? t('planReviewSubmitting') : t('planReviewSubmitFeedback')}
