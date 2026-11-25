@@ -71,3 +71,41 @@ async def test_binding_rechecks_the_planning_map_content_across_reload(replace_g
     )
     assert recorded.labels_verified is True
     assert recorded.labels_source_changed is replace_group
+
+
+@pytest.mark.asyncio
+async def test_pi_switches_the_source_between_drafting_and_binding():
+    from backend.models.schemas import AdataLiveBindingRecord, AdataSourceSelection, AnalysisPlan
+    from backend.services.plan_versions import bind_cohort_declaration
+    from backend.tests.test_phase2_plan_lifecycle import _design_map, _design_state
+
+    state = _design_state()
+    state.design_maps.append(_design_map(object_name="paired", labels=["P01"], verified=True))
+    state.adata_live_bindings.append(AdataLiveBindingRecord(
+        binding_id="binding-paired", name="paired", anchor_name="anchor_paired",
+        mode_created="live_binding", adata_lineage_id="lineage-paired", preparation_id="prep-paired",
+    ))
+    agent = _PlanAgent()
+    agent.sandbox = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(
+        error=None, output=MARKER + json.dumps(_payload(objects=[_object(name="adata"), _object(name="paired")])),
+    )))
+    agent._call_text_plan_json = AsyncMock(return_value={
+        "body": "# Source selection\n\nInspect the input and compare the retained samples.",
+        "cohort_declaration": {"scope": "full"},
+    })
+    plan = await BioinformaticsAgent._generate_text_analysis_plan(
+        agent, state, pi_tasks=[], overview="", phase="exploration", planning_stage="stage1",
+        previous_results={}, existing_plan=None,
+    )
+    prompt = agent._call_text_plan_json.await_args.args[0]
+    assert "Ctrl_1" in prompt and "P01" not in prompt
+    plan = AnalysisPlan.model_validate_json(plan.model_dump_json())
+    plan.adata_source = AdataSourceSelection(mode="live_binding", live_binding_id="binding-paired")
+    with pytest.raises(ValueError, match="unknown sample"):
+        bind_cohort_declaration(state, plan, {"scope": "subset", "excluded_samples": ["Ctrl_1"]},
+                                actor="user", decision_id="reviewed")
+    record = bind_cohort_declaration(state, plan, {"scope": "subset", "excluded_samples": ["P01"]},
+                                     actor="user", decision_id="reviewed")
+    assert record.labels_verified is True and record.labels_source_changed is True
+    projection, = state._bounded_cohort_projection()
+    assert projection["labels_verified"] is True and projection["labels_source_changed"] is True
