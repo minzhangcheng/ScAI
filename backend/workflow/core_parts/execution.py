@@ -489,7 +489,17 @@ async def generate_report(
         await self.compiled_graph.aupdate_state(config, entry_state, as_node="restore_entry")
         state = await _ainvoke_durably(self.compiled_graph, None, config)
         logger.info(f"[{self.session_id}] Report generation completed")
-        return state["analysis_state"]
+        final = state["analysis_state"]
+        # §6.5.2 (cold_report): the handoff completes on the save that published
+        # the report -- registering the generation record is not enough.
+        if getattr(final, "status", None) == TaskStatus.COMPLETED:
+            from backend.services.restart_intent import consume_restart_intent
+
+            consume_restart_intent(
+                final, kinds={"cold_report"},
+                consumed_by="report_publication", clear_paused=False,
+            )
+        return final
     except WorkflowSupersededError as e:
         return self._superseded_report_result(initial_state, e)
     except WorkflowTerminatedError:
@@ -803,8 +813,61 @@ async def resume(
         analysis_state = retry_state
 
     if analysis_state is not None and not retry_request:
-        from ..gate_recovery import needs_cold_gate_owner, resume_cold_gate_owner
+        from backend.services.restart_intent import (
+            active_restart_intent, reconcile_restart_intent_handoff,
+        )
+        from ..gate_recovery import (
+            needs_cold_gate_owner, resume_cold_gate_owner,
+            resume_cold_restart_intent,
+        )
 
+        # §6.4.1, first: PAUSED without a valid intent is a *user* pause (or a
+        # suspended cold intent).  Nobody runs the graph; the caller holds the
+        # connection and only an explicit Resume may change that.
+        if (
+            analysis_state.status == TaskStatus.PAUSED
+            and active_restart_intent(analysis_state) is None
+        ):
+            logger.info(
+                f"[{self.session_id}] Resume requested while the session is "
+                "paused without a restart intent; holding without running the "
+                "graph"
+            )
+            return analysis_state
+
+        # Session load preserves an unanswered species prompt while parked. Explicit
+        # Resume commits RUNNING; its saved prompt identifies the interrupted node.
+        species_prompt = analysis_state.species_input_info or {}
+        if (analysis_state.status == TaskStatus.RUNNING and species_prompt.get("prompt_id")
+                and species_prompt.get("round") == analysis_state.current_round
+                and not active_restart_intent(analysis_state)):
+            node = {"pi_inference": "pi_planning", "gene_validation": "bioinformatics_analysis"}.get(
+                species_prompt.get("source")
+            )
+            if node:
+                from ..gate_recovery import _resume_bound_graph_owner
+                seed = dict(state.values) if state and state.values else self._make_initial_workflow_state(
+                    analysis_state, current_round=analysis_state.current_round,
+                )
+                seed["analysis_state"] = analysis_state
+                seed.pop("messages", None)
+                return await _resume_bound_graph_owner(self, analysis_state, seed, config, node)
+
+        # §6.5.4: repair an intent whose target already committed.  A repaired
+        # (or already consumed) intent is not authority; the ordinary checkpoint
+        # path below then re-enters the target, which reuses its own record.
+        reconcile_restart_intent_handoff(analysis_state)
+
+        # An armed intent with a target node seeds that node directly, whatever
+        # the checkpoint says (END, parked gate, or no checkpoint at all).
+        seeded = await resume_cold_restart_intent(
+            self, analysis_state, state, config,
+        )
+        if seeded is not None:
+            return seeded
+
+        # An intent without a target node leaves the entry to the gate's cold
+        # recovery router, authorized by the intent (§6.4.1).
         if needs_cold_gate_owner(analysis_state, state):
             return await resume_cold_gate_owner(self, analysis_state, state, config)
 
@@ -820,6 +883,16 @@ async def resume(
             TaskStatus.FAILED,
         }
         if effective and effective.status not in terminal_statuses:
+            from backend.services.restart_intent import active_restart_intent
+
+            if active_restart_intent(analysis_state) is not None:
+                # A cold intent still owns the continuation; an END checkpoint
+                # must not be turned into COMPLETED under it (§6.6/T3-02).
+                logger.info(
+                    f"[{self.session_id}] Resume requested at an END checkpoint "
+                    "with an armed restart intent; holding the intent"
+                )
+                return analysis_state
             from ..gate_protocol import clear_pause_markers
 
             clear_pause_markers(effective, self)

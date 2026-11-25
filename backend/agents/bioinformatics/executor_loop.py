@@ -1788,6 +1788,7 @@ async def prepare_loop_context(
         pending_tool_calls: list | None = None,
         executed_tool_calls: list | None = None,
         pending_annotation: dict | None = None,
+        pending_species_validation: dict | None = None,
     ) -> None:
         """Persist the executor transcript independently of planning history.
 
@@ -1815,6 +1816,7 @@ async def prepare_loop_context(
             pending_annotation = dict(
                 loop_context.pending_reply.get("annotation") or {}
             ) or None
+            pending_species_validation = loop_context.pending_reply.get("species_validation")
         checkpoint_data = executor_checkpoint.build_checkpoint_payload(
             step_name=step_name,
             state=state,
@@ -1866,6 +1868,7 @@ async def prepare_loop_context(
             pending_tool_calls=pending_tool_calls,
             executed_tool_calls=executed_tool_calls,
             pending_annotation=pending_annotation,
+            pending_species_validation=pending_species_validation,
         )
         checkpoint_data["completed"] = bool(completed)
         await checkpoint_mgr.save(checkpoint_data)
@@ -2218,6 +2221,16 @@ async def _resume_pending_reply(context) -> LoopExit:
 
     pending = dict(getattr(context, "pending_reply", None) or {})
     calls = list(pending.get("calls") or [])
+    species = pending.get("species_validation")
+    if species:
+        # A placeholder records an open call. Replace it only with this call's real result.
+        from .executor_checkpoint import SPECIES_VALIDATION_RESUME_NOTE
+        context.messages[:] = [
+            row for row in context.messages
+            if not (row.get("role") == "tool" and row.get("tool_call_id") == species["tool_call_id"]
+                    and row.get("content") == SPECIES_VALIDATION_RESUME_NOTE)
+        ]
+        context.agent._restored_species_validation = species
     annotation = pending.get("annotation")
     if annotation:
         # ``complete_restored_annotation`` reads the pending reply from the

@@ -489,6 +489,16 @@ async def _approve_plan_impl(
     if state.get("plan_revision_needed"):
         state["plan_revision_resume"] = True
         state["plan_revision_needed"] = False
+    # §6.5.2: the gate that applied the cold answer/decision consumes its intent
+    # in the same save as the approval (a refused save rolls it back with the
+    # rest of the transaction).
+    from ...services.restart_intent import consume_restart_intent
+
+    consume_restart_intent(
+        analysis_state,
+        consumed_by=f"plan_decision:{record_id or gate}",
+        kinds={"cold_answer_redrive", "cold_gate_consumer"},
+    )
     if receipt_answer is not None:
         await _save_plan_answer(self, analysis_state, "plan_approved")
     else:
@@ -711,11 +721,18 @@ async def _commit_plan_modify_outcome(
                 result.get("user_input") or previous_feedback
             )
             state["plan_approved"] = False
+        # §6.5.2 (cold_answer_redrive / cold_gate_consumer): applying the
+        # receipt is the handoff, in this same save.
+        from ...services.restart_intent import consume_restart_intent
+
+        consume_restart_intent(
+            analysis_state, consumed_by=f"plan_modify:{gate}",
+            kinds={"cold_answer_redrive", "cold_gate_consumer"},
+        )
         await _save_plan_answer(self, analysis_state, "plan_modify_result")
     except BaseException as exc:
         transaction.rollback(exc)
         raise
-
 
 async def _wait_for_plan_receipt_retry(self, analysis_state, gate: str) -> None:
     """Wait for Resume, withdrawal or Stop without running a countdown."""
@@ -1124,6 +1141,97 @@ async def _apply_pending_plan_answer(
     return "revise"
 
 
+async def _ensure_plan_recovery_instance(
+    self, state, analysis_state, plan, gate: str,
+) -> bool:
+    """Open (or reuse) the explicit plan-recovery gate instance (§6.5.6).
+
+    Runs *before* the gate's terminal-record snapshots: a session whose legacy
+    cold approval could not be proven must not read the old ``plan.status`` and
+    return as though the user had already decided.  The new instance:
+
+    * carries a new instance id, its own recovery decision id, ``recovery_of``
+      pointing at the old instance and the quarantined dispatch intents;
+    * ``requires_explicit_user`` and a forced hard trigger, so it never runs on
+      a countdown, a legacy wait of 0, or an inherited approval;
+    * is consumed (the ``cold_plan_review`` intent) in the same save that opens
+      it, and a later restart reuses it instead of opening a second one.
+    """
+    from ...services.gate_decisions import begin_gate_context
+    from ...services.restart_intent import (
+        active_restart_intent, consume_restart_intent, quarantined_dispatch_ids,
+    )
+
+    intent = active_restart_intent(analysis_state)
+    if intent is None or intent.kind != "cold_plan_review":
+        return False
+    existing = gate_context(analysis_state, gate)
+    if (
+        str(existing.get("restart_recovery_intent_id") or "") == str(intent.id)
+        and existing.get("instance_id")
+    ):
+        # A second restart shows the same recovery instance.
+        state["plan_approved"] = False
+        return True
+
+    transaction = StateTransaction([state, analysis_state])
+    try:
+        previous_instance = str(existing.get("instance_id") or "")
+        begin_gate_context(
+            analysis_state,
+            gate,
+            round_number=analysis_state.current_round,
+            stage=str(state.get("planning_stage", "full") or "full"),
+            plan_id=str(getattr(plan, "id", "") or ""),
+        )
+        context = gate_context(analysis_state, gate)
+        context["recovery_of"] = previous_instance or None
+        context["restart_recovery_intent_id"] = str(intent.id)
+        context["recovery_quarantined_dispatch_ids"] = quarantined_dispatch_ids(
+            analysis_state
+        )
+        # Explicit user decision only: no timer, no inherited approval, no co-PI.
+        context["requires_explicit_user"] = True
+        context["hard_wait"] = True
+        context["hard_wait_reason"] = "recovered_cold_approval"
+        context["co_pi_may_answer"] = False
+        context["allow_legacy_approved"] = False
+        context["forced_hard_trigger"] = {
+            "code": "recovered_cold_approval",
+            "detail": (
+                "This plan was reopened because its cold approval could not be "
+                "proven from the committed decision records; it needs an "
+                "explicit user decision."
+            ),
+            "all_details": [],
+        }
+        bind_gate_mandate(analysis_state, gate)
+        mark_gate_context(
+            analysis_state, gate,
+            decision_id=gate_decision_id(analysis_state, gate, "recovery"),
+            slot="recovery",
+        )
+        state["plan_approved"] = False
+        state["should_continue"] = True
+        state["human_stop_requested"] = False
+        state["failed_node"] = None
+        self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
+        analysis_state.waiting_input_started_at = utcnow()
+        consume_restart_intent(
+            analysis_state,
+            consumed_by=f"plan_recovery:{context.get('instance_id') or ''}",
+            kinds={"cold_plan_review"},
+            clear_paused=False,
+        )
+        await self._send_state_sync(
+            analysis_state, "plan_recovery_opened", raise_on_save_error=True,
+        )
+    except BaseException as exc:
+        transaction.rollback(exc)
+        raise
+    return True
+
+
 async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
     """Present the analysis plan to the user for review and approval.
 
@@ -1169,6 +1277,13 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         str(getattr(plan, "status", "")) == "approved"
         and getattr(plan, "scope_contract_version", None) is None
     )
+
+    if await _ensure_plan_recovery_instance(
+        self, state, analysis_state, plan, gate,
+    ):
+        # §6.5.6: a recovery instance never inherits the old approval and is
+        # never decided by anything but an explicit user action.
+        allow_legacy_approved = False
 
     def _apply_summary_stop() -> None:
         """Leave the plan unapproved and route to the report exit."""
@@ -1797,8 +1912,18 @@ async def _nonlegacy_plan_review_gate(
                     state["human_stop_requested"] = True
                 return state
             auto_applied = False
+            # §6.5.6: a reopened cold approval is decided by the user only, so a
+            # tiered co-PI may not answer it on their behalf.
+            recovery_user_only = bool(
+                current_context.get("recovery_of")
+                and (
+                    current_context.get("requires_explicit_user")
+                    or current_context.get("co_pi_may_answer") is False
+                )
+            )
             if (
                 mode == "tiered"
+                and not recovery_user_only
                 and trigger is None
                 and decision is not None
                 and decision.outcome == "decide"

@@ -104,7 +104,7 @@ def test_wall_clock_interruption_stays_visible_only_on_its_own_gate():
 async def test_interrupted_legacy_round_waits_for_a_user_even_at_zero_seconds():
     import asyncio
     from backend.services.gate_decisions import gate_context
-    from backend.tests.test_gate_decisions_round import _Harness, _state as round_state
+    from backend.tests.test_gate_decisions_round import _Harness, _state as round_state, record_round_click
 
     workflow = _Harness()
     state = round_state(round_wait_seconds=0)
@@ -120,6 +120,7 @@ async def test_interrupted_legacy_round_waits_for_a_user_even_at_zero_seconds():
         assert not task.done() and not state.gate_decision_records
         assert gate_context(state, gate)["wait_seconds"] == -1
         state.pending_human_input = "Continue with the existing evidence"
+        record_round_click(state)
         workflow._continue_event.set()
         await asyncio.wait_for(task, 2)
         assert [row.actor for row in state.gate_decision_records] == ["user"]

@@ -1,0 +1,892 @@
+"""The cold-restart intent: one writer, one consumer, one durable authority.
+
+Spec: PLAN.md §6.1-§6.6 (T3).  A *cold decision* is an answer, approval, skip or
+completion that arrives while no workflow consumes it.  Round 2 recorded such a
+decision and then tried to describe the continuation with the snapshot restore
+fields (``restore_resume_kind`` / ``restore_resume_node``).  Those fields are
+now only for real snapshots, and a cold decision instead leaves exactly one
+:class:`~backend.models.schemas.RestartIntent` behind, in the very save that
+commits the decision.
+
+Rules this module owns:
+
+* **One writer per cold decision.**  Only the caller that commits the decision
+  arms the intent (§6.2.1).  ``notify_reconnect`` never writes state.
+* **PAUSED has two meanings** (§3.5).  A PAUSED session with a valid intent is
+  *technical*: exactly the consumer the intent names may advance, and it leaves
+  PAUSED at its first commit.  A PAUSED session without one is *user paused*:
+  nobody may advance.
+* **A suspended intent authorizes nothing.**  Pause suspends; an explicit Resume
+  lifts the suspension in the same save it returns (§6.3).
+* **The handoff is exact-once across two writes** (§6.5): the session JSON and
+  the LangGraph checkpoint are independent, so the intent also records what a
+  completed handoff looks like.  ``reconcile_restart_intent_handoff`` repairs an
+  intent whose target already committed before the consumption write landed.
+
+Nothing here performs I/O, takes a lock, or saves: every helper is a pure state
+mutation so the caller can put it inside its own ``StateTransaction``.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from backend.models.schemas import RestartIntent, TaskStatus
+
+logger = logging.getLogger(__name__)
+
+RESTART_INTENT_KINDS = frozenset({
+    "cold_plan_decision",
+    "cold_plan_review",
+    "cold_gate_consumer",
+    "cold_answer_redrive",
+    "cold_report",
+})
+
+#: The binding fields §6.1 names.  ``arm_restart_intent`` accepts exactly these
+#: keyword names (plus ``source`` / ``lifecycle_generation`` / ``created_at``).
+BINDING_FIELDS: Tuple[str, ...] = (
+    "target_node",
+    "gate",
+    "instance_id",
+    "presentation_revision",
+    "lineage_id",
+    "decision_id",
+    "dispatch_intent_id",
+    "receipt_client_request_id",
+    "supplementary_request_id",
+)
+ARM_EXTRA_FIELDS: Tuple[str, ...] = ("source", "lifecycle_generation", "created_at")
+
+#: The kinds whose target is a gate consumer rather than a graph node.
+GATE_CONSUMER_KINDS = frozenset({"cold_gate_consumer", "cold_answer_redrive"})
+
+_PLAN_GATES = ("plan_review", "plan_revision")
+
+#: ``connection_start_action`` results (§6.4.2).
+START_HOLD = "hold"
+START_REPORT_ONLY = "report_only"
+START_RESUME = "resume"
+START_RUN = "run"
+
+#: ``restart_authorization`` results.
+AUTH_NONE = "none"
+AUTH_GRANTED = "granted"
+AUTH_HOLD = "hold"
+
+
+class RestartIntentOwnerError(RuntimeError):
+    """The in-memory state is no longer the canonical owner of the session."""
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _state_id(state: Any) -> str:
+    return str(getattr(state, "id", "") or getattr(state, "session_id", "") or "")
+
+
+def _current_lineage(state: Any) -> str:
+    from backend.services.lineage_visibility import current_lineage_id
+    return current_lineage_id(state)
+
+
+def owner_is_current(state: Any) -> bool:
+    """Whether ``state`` is still the canonical owner installed for its id.
+
+    Authority helpers verify this before mutating a persisted record: a stale
+    workflow copy must never arm, suspend or consume an intent for a session the
+    process already replaced (restore, delete or a newer generation).
+    """
+    sid = _state_id(state)
+    if not sid:
+        return False
+    from backend.state import sessions
+    current = sessions.get(sid)
+    return current is None or current is state
+
+
+def restart_intent_of(state: Any) -> Optional[RestartIntent]:
+    """The stored intent, typed, whether or not it is still authority."""
+    raw = getattr(state, "restart_intent", None)
+    if isinstance(raw, RestartIntent):
+        return raw
+    if isinstance(raw, dict):
+        try:
+            parsed = RestartIntent.model_validate(raw)
+        except Exception:  # noqa: BLE001 - an unparseable intent is no intent
+            logger.warning(
+                "Session %s: unparseable restart intent ignored", _state_id(state),
+            )
+            return None
+        # Keep the typed object on the state so a later mutation of it is the
+        # mutation the caller saves.
+        try:
+            state.restart_intent = parsed
+        except Exception:  # noqa: BLE001 - a frozen/mock state stays read-only
+            pass
+        return parsed
+    return None
+
+
+def _generation_matches(state: Any, intent: RestartIntent) -> bool:
+    try:
+        return int(intent.lifecycle_generation or 0) == int(
+            getattr(state, "lifecycle_generation", 0) or 0
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _lineage_matches(state: Any, intent: RestartIntent) -> bool:
+    recorded = str(intent.lineage_id or "").strip()
+    if not recorded:
+        return True
+    return recorded == _current_lineage(state)
+
+
+def active_restart_intent(state: Any) -> Optional[RestartIntent]:
+    """The intent that authorizes work *right now*, or ``None`` (§3.5).
+
+    Rejects a suspended intent, a consumed intent, one written by another
+    lifecycle generation and one written for another branch.  A rejected intent
+    is not authority; callers only need to know whether one exists at all if
+    they want to distinguish "user paused" from "authority was replaced" (use
+    :func:`restart_authorization` for that).
+    """
+    intent = restart_intent_of(state)
+    if intent is None:
+        return None
+    if intent.kind not in RESTART_INTENT_KINDS:
+        return None
+    if intent.suspended or intent.suspended_at is not None:
+        return None
+    if intent.consumed_at is not None or intent.consumed_by:
+        return None
+    if not _generation_matches(state, intent):
+        return None
+    if not _lineage_matches(state, intent):
+        return None
+    return intent
+
+
+def _binding_snapshot(intent: RestartIntent) -> Tuple[Any, ...]:
+    """Everything that makes two intents the *same effective ownership*."""
+    return (
+        intent.kind,
+        str(intent.target_node or ""),
+        str(intent.target_status or ""),
+        str(intent.gate or ""),
+        str(intent.instance_id or ""),
+        "" if intent.presentation_revision is None
+        else str(intent.presentation_revision),
+        str(intent.lineage_id or ""),
+        int(intent.lifecycle_generation or 0),
+        str(intent.decision_id or ""),
+        str(intent.dispatch_intent_id or ""),
+        str(intent.receipt_client_request_id or ""),
+        str(intent.supplementary_request_id or ""),
+    )
+
+
+async def arm_restart_intent(
+    state: Any,
+    kind: str,
+    *,
+    target_status: TaskStatus = TaskStatus.PAUSED,
+    **fields: Any,
+) -> RestartIntent:
+    """Write the typed intent and its status in the caller's decision save.
+
+    The caller owns the ``StateTransaction`` and the single forced save of the
+    cold decision; this helper mutates ``state`` (intent + status + version) and
+    nothing else.  Binding kwargs are exactly the §6.1 field names.
+
+    Idempotent for the same effective ownership: a retry of the same cold
+    decision returns the already-armed intent instead of minting a second one,
+    and a *suspended* intent stays suspended (a duplicate late write must never
+    silently re-authorize work the user paused).
+    """
+    if kind not in RESTART_INTENT_KINDS:
+        raise ValueError(f"Unknown restart intent kind {kind!r}")
+    unknown = set(fields) - set(BINDING_FIELDS) - set(ARM_EXTRA_FIELDS)
+    if unknown:
+        raise TypeError(
+            "arm_restart_intent received unknown field(s): "
+            + ", ".join(sorted(unknown))
+        )
+    if not owner_is_current(state):
+        raise RestartIntentOwnerError(
+            "The session owner changed before the cold decision was written"
+        )
+
+    # ``cold_report`` is the one kind whose status is not PAUSED (§6.1): report
+    # generation only accepts Stop, never Pause, so it cannot be suspended.
+    if kind == "cold_report":
+        target_status = TaskStatus.GENERATING_REPORT
+
+    lineage = str(fields.get("lineage_id") or "") or _current_lineage(state)
+    if not state.lifecycle_generation:
+        from backend.services.session_lifecycle import assert_generation_writable
+        assert_generation_writable(state.id, state)
+    generation = fields.get("lifecycle_generation")
+    if generation is None:
+        generation = int(getattr(state, "lifecycle_generation", 0) or 0)
+    candidate = RestartIntent(
+        kind=kind,
+        target_status=target_status,
+        target_node=fields.get("target_node"),
+        gate=fields.get("gate"),
+        instance_id=fields.get("instance_id"),
+        presentation_revision=fields.get("presentation_revision"),
+        lineage_id=lineage,
+        decision_id=fields.get("decision_id"),
+        dispatch_intent_id=fields.get("dispatch_intent_id"),
+        receipt_client_request_id=fields.get("receipt_client_request_id"),
+        supplementary_request_id=fields.get("supplementary_request_id"),
+        lifecycle_generation=int(generation),
+        source=str(fields.get("source") or ""),
+        created_at=fields.get("created_at") or _utcnow(),
+    )
+
+    existing = restart_intent_of(state)
+    if (
+        existing is not None
+        and existing.consumed_at is None
+        and not existing.consumed_by
+        and _binding_snapshot(existing) == _binding_snapshot(candidate)
+    ):
+        if existing.suspended:
+            # A Pause still owns authority over this binding.
+            return existing
+        if getattr(state, "status", None) != target_status:
+            state.status = target_status
+            await state.increment_version()
+        return existing
+
+    state.restart_intent = candidate
+    state.status = target_status
+    await state.increment_version()
+    return candidate
+
+
+def _revoke_receipt_authorization(state: Any) -> None:
+    """A Pause revokes any receipt grant in the same projection it persists."""
+    from backend.services.gate_receipts import clear_resume_authorization
+    clear_resume_authorization(state)
+
+
+def suspend_restart_intent(state: Any) -> bool:
+    """Suspend the armed intent for a final Pause transaction (§6.3).
+
+    Synchronous and version-free: the Pause caller writes the status, the frozen
+    clocks and this suspension in one save.  Returns True when the suspension
+    was newly written.  A ``cold_report`` intent cannot be suspended (report
+    generation accepts Stop only), and a consumed intent has nothing to guard.
+    """
+    intent = restart_intent_of(state)
+    if intent is None or intent.consumed_at is not None:
+        return False
+    if intent.kind == "cold_report":
+        return False
+    if intent.suspended:
+        return False
+    if not owner_is_current(state):
+        return False
+    intent.suspended = True
+    intent.suspended_at = _utcnow()
+    intent.suspended_by = "user"
+    intent.revision = int(intent.revision or 0) + 1
+    _revoke_receipt_authorization(state)
+    return True
+
+
+def resume_restart_intent(state: Any) -> bool:
+    """Lift a Pause's suspension in the explicit Resume save (§6.3).
+
+    Synchronous and version-free: the Resume caller saves and increments the
+    version itself.  Returns True when a suspension was actually lifted; the
+    caller still reports ``needs_reconnect`` for a cold session either way.
+    """
+    intent = restart_intent_of(state)
+    if intent is None or intent.consumed_at is not None:
+        return False
+    if not intent.suspended:
+        return False
+    if not owner_is_current(state):
+        return False
+    intent.suspended = False
+    intent.suspended_at = None
+    intent.suspended_by = None
+    intent.revision = int(intent.revision or 0) + 1
+    return True
+
+
+def intent_is_suspended(state: Any) -> bool:
+    """Whether an unconsumed intent exists and a Pause currently holds it.
+
+    Distinguishes "wait for the Resume" from "the authority was replaced":
+    only a suspension can be lifted, so only a suspension is worth waiting on.
+    """
+    intent = restart_intent_of(state)
+    return bool(
+        intent is not None
+        and intent.consumed_at is None
+        and not intent.consumed_by
+        and intent.suspended
+    )
+
+
+def restart_authorization(
+    state: Any,
+    *,
+    kind: Optional[str] = None,
+    gate: Optional[str] = None,
+    instance_id: Optional[str] = None,
+) -> str:
+    """``"none"`` | ``"granted"`` | ``"hold"`` for the consumer asking.
+
+    ``"hold"`` means an intent exists but is not authority (suspended, or bound
+    to a replaced lifecycle/lineage): the consumer must stop at its commit
+    point and wait for the durable Resume (§6.5.3), never commit on the strength
+    of the old intent.
+    """
+    intent = restart_intent_of(state)
+    if intent is None:
+        return AUTH_NONE
+    if intent.consumed_at is not None or intent.consumed_by:
+        return AUTH_NONE
+    active = active_restart_intent(state)
+    if active is None:
+        return AUTH_HOLD
+    if kind is not None:
+        wanted = {kind} if isinstance(kind, str) else set(kind)
+        if active.kind not in wanted:
+            return AUTH_NONE
+    if gate is not None and active.gate and str(active.gate) != str(gate):
+        return AUTH_NONE
+    if (
+        instance_id is not None
+        and active.instance_id
+        and str(active.instance_id) != str(instance_id)
+    ):
+        return AUTH_NONE
+    return AUTH_GRANTED
+
+
+def intent_names_receipt(state: Any, answer: Any) -> bool:
+    """Whether the active intent names exactly this received receipt."""
+    active = active_restart_intent(state)
+    if active is None or active.kind != "cold_gate_consumer":
+        return False
+    if not isinstance(answer, dict):
+        return False
+    if active.gate and str(active.gate) != str(answer.get("gate") or ""):
+        return False
+    if active.instance_id and str(active.instance_id) != str(
+        answer.get("instance_id") or ""
+    ):
+        return False
+    if active.presentation_revision is not None and str(
+        active.presentation_revision
+    ) != str(answer.get("presentation_revision")):
+        return False
+    if active.receipt_client_request_id and str(
+        active.receipt_client_request_id
+    ) != str(answer.get("client_request_id") or ""):
+        return False
+    return _lineage_matches(state, active)
+
+
+def consume_restart_intent(
+    state: Any,
+    *,
+    consumed_by: str,
+    kinds: Optional[Iterable[str]] = None,
+    intent_id: Optional[str] = None,
+    clear_paused: bool = True,
+) -> Optional[RestartIntent]:
+    """Mark the intent consumed in the target's *first* commit save (§6.5.2).
+
+    Returns the consumed intent, or ``None`` when this state holds no matching
+    active intent.  Consumption is authority-free: a suspended intent is not
+    consumed (the consumer waits for the resume instead), and a superseded
+    owner never writes.
+    """
+    intent = restart_intent_of(state)
+    if intent is None or intent.consumed_at is not None:
+        return None
+    if kinds is not None:
+        wanted = {kinds} if isinstance(kinds, str) else set(kinds)
+        if intent.kind not in wanted:
+            return None
+    if intent_id and str(intent.id) != str(intent_id):
+        return None
+    if intent.suspended:
+        return None
+    if not _generation_matches(state, intent) or not _lineage_matches(state, intent):
+        return None
+    if not owner_is_current(state):
+        return None
+    intent.consumed_at = _utcnow()
+    intent.consumed_by = str(consumed_by or intent.kind)
+    intent.revision = int(intent.revision or 0) + 1
+    if (
+        clear_paused
+        and intent.target_status == TaskStatus.PAUSED
+        and getattr(state, "status", None) == TaskStatus.PAUSED
+    ):
+        # The intent is what kept this session PAUSED; its consumer's commit is
+        # the transition out of it (§3.5).
+        state.status = TaskStatus.RUNNING
+    return intent
+
+
+def revert_restart_intent_consumption(intent: Optional[RestartIntent]) -> None:
+    """Undo a consumption whose surrounding save was refused."""
+    if intent is None:
+        return
+    intent.consumed_at = None
+    intent.consumed_by = None
+    intent.revision = int(intent.revision or 0) + 1
+
+
+def _receipt_applied(state: Any, intent: RestartIntent) -> bool:
+    from backend.services.gate_receipts import (
+        ANSWER_APPLIED, answer_receipts,
+    )
+
+    gate = str(intent.gate or "")
+    if not gate:
+        return False
+    for receipt in answer_receipts(state, gate):
+        if str(receipt.get("state") or "") != ANSWER_APPLIED:
+            continue
+        if intent.receipt_client_request_id and str(
+            receipt.get("client_request_id") or ""
+        ) != str(intent.receipt_client_request_id):
+            continue
+        if intent.instance_id and str(receipt.get("instance_id") or "") != str(
+            intent.instance_id
+        ):
+            continue
+        return True
+    return False
+
+
+def _supplementary_finished(state: Any, request_id: str) -> bool:
+    try:
+        from backend.services.supplementary_budget import (
+            is_terminal_supplementary_status,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    requests = (getattr(state, "sandbox_state", None) or {}).get(
+        "supplementary_requests_v1"
+    )
+    if not isinstance(requests, dict):
+        return False
+    record = requests.get(str(request_id))
+    if not isinstance(record, dict):
+        return False
+    return bool(is_terminal_supplementary_status(record.get("status")))
+
+
+def _run_budget_row(state: Any) -> Any:
+    try:
+        from backend.services.run_budget_gate import run_budget_row
+
+        return run_budget_row(state)
+    except Exception:  # noqa: BLE001 - absence of the gate module is not failure
+        return None
+
+
+def handoff_result(state: Any, intent: RestartIntent) -> Optional[str]:
+    """The durable evidence that this intent already handed its work over.
+
+    §6.5.4 decides restarts from the session JSON, never from the checkpoint, so
+    every kind names the exact record its target writes on commit.
+    """
+    if intent.kind == "cold_plan_decision":
+        dispatch_id = str(intent.dispatch_intent_id or "")
+        if dispatch_id:
+            from backend.services.execution_cycles import find_dispatch
+
+            record = find_dispatch(state, dispatch_id)
+            if record is not None:
+                return str(record.dispatch_id)
+            row = _run_budget_row(state)
+            if row is not None:
+                summary = dict(getattr(row, "result_summary", None) or {})
+                if str(summary.get("intent_dispatch_id") or "") == dispatch_id:
+                    return f"run_budget:{getattr(row, 'id', '')}"
+        return None
+    if intent.kind == "cold_plan_review":
+        from backend.services.gate_decisions import gate_context
+
+        for gate in _PLAN_GATES:
+            context = gate_context(state, gate)
+            if str(context.get("restart_recovery_intent_id") or "") == intent.id:
+                return f"plan_recovery:{context.get('instance_id') or ''}"
+        return None
+    if intent.kind == "cold_gate_consumer":
+        if intent.receipt_client_request_id and _receipt_applied(state, intent):
+            return f"receipt:{intent.receipt_client_request_id}"
+        if intent.supplementary_request_id and _supplementary_finished(
+            state, intent.supplementary_request_id,
+        ):
+            return f"supplementary:{intent.supplementary_request_id}"
+        return None
+    if intent.kind == "cold_answer_redrive":
+        decision_id = str(intent.decision_id or "")
+        if decision_id and any(
+            str(getattr(record, "id", "")) == decision_id
+            for record in (getattr(state, "gate_decision_records", None) or [])
+        ):
+            return f"decision:{decision_id}"
+        return None
+    if intent.kind == "cold_report":
+        if getattr(state, "status", None) == TaskStatus.COMPLETED:
+            return "report_publication"
+        return None
+    return None
+
+
+def reconcile_restart_intent_handoff(state: Any) -> bool:
+    """Repair an intent whose target already committed (§6.5.4).
+
+    Returns True when the intent is (now) consumed, which tells ``resume()`` to
+    take the ordinary checkpoint path instead of re-seeding.  The target node
+    then re-enters and reuses the dispatch/budget question/decision it already
+    wrote, by its recorded id.
+    """
+    intent = restart_intent_of(state)
+    if intent is None:
+        return False
+    if intent.consumed_at is not None:
+        return True
+    if not owner_is_current(state):
+        return False
+    evidence = handoff_result(state, intent)
+    if evidence is None:
+        return False
+    intent.consumed_at = _utcnow()
+    intent.consumed_by = evidence
+    intent.revision = int(intent.revision or 0) + 1
+    return True
+
+
+def _plan_action_name(action: Any) -> str:
+    if isinstance(action, dict):
+        return str(action.get("action") or "").strip().lower()
+    return str(action or "").strip().lower()
+
+
+_APPROVE_ACTIONS = frozenset({
+    "approve", "approved", "proceed", "approved_after_clarification",
+})
+_SKIP_ACTIONS = frozenset({"skip", "skipped"})
+_STOP_ACTIONS = frozenset({
+    "stop", "stop_and_summarize", "summarize", "abort",
+})
+
+
+PLAN_REVIEW_TARGETS = {
+    "approved": "bioinformatics_analysis",
+    "approved_stage2": "bioinformatics_analysis",
+    "approved_revision": "bioinformatics_analysis",
+    "revise": "planning_dialogue",
+    "abort": "generate_final_report",
+}
+
+
+def plan_decision_successor(state: Any, action: Any) -> Optional[str]:
+    """The node the live plan gate routes to after the *committed* decision.
+
+    Shared by the live gate and the cold router (§6.6.1) so the two can never
+    disagree about where an approval or a skip goes.  ``None`` means the
+    successor cannot be computed from the committed state; the caller must
+    refuse the cold decision (409 ``resume_required_for_cold_decision``) instead
+    of guessing a node.
+
+    * A stop/summarize decision leaves the gate on its report exit.
+    * An approval is an execution decision only when the plan is committed as
+      approved *and* the pending dispatch intent it approved is the current
+      plan's; that successor is ``bioinformatics_analysis``.
+    * A skip keeps the live gate's route (the "approved" edge, since the gate
+      leaves ``plan_approved`` true and the dispatch boundary decides what may
+      run), which is also ``bioinformatics_analysis``.
+    """
+    name = _plan_action_name(action)
+    if name in _STOP_ACTIONS:
+        return PLAN_REVIEW_TARGETS["abort"]
+    plan = getattr(state, "current_plan", None)
+    if plan is None:
+        return None
+    loop = getattr(state, "round_loop", None)
+    pending = getattr(loop, "pending_text_revision_dispatch", None)
+    pending_matches_plan = bool(
+        pending is not None
+        and str(getattr(pending, "plan_id", "") or "") == str(getattr(plan, "id", "") or "")
+    )
+    if name in _APPROVE_ACTIONS:
+        if str(getattr(plan, "status", "") or "") != "approved":
+            return None
+        if not pending_matches_plan:
+            return None
+        return PLAN_REVIEW_TARGETS["approved"]
+    if name in _SKIP_ACTIONS:
+        if pending_matches_plan or str(getattr(plan, "status", "") or "") in {
+            "approved", "skipped",
+        }:
+            return PLAN_REVIEW_TARGETS["approved"]
+        return None
+    return None
+
+
+def _hitl_hold(state: Any) -> bool:
+    """The existing HITL-hold branch, expressed for the shared decision."""
+    from backend.services.gate_decisions import (
+        active_gate_context, effective_gate_mode,
+    )
+
+    gate, context = active_gate_context(state)
+    nonlegacy_parked = bool(
+        gate
+        and context
+        and not context.get("terminal_recorded")
+        and not context.get("stop_recorded")
+    )
+    if nonlegacy_parked:
+        nonlegacy_parked = effective_gate_mode(state, gate) != "legacy"
+    return bool(
+        getattr(state, "status", None)
+        in (TaskStatus.WAITING_ANNOTATION, TaskStatus.WAITING_INPUT)
+        and not nonlegacy_parked
+    )
+
+
+def connection_start_action(state: Any, *, config: Any = None) -> str:
+    """What a *new connection* must do for this session (§6.4.2).
+
+    One helper for the WebSocket handler and the headless runner, in this order:
+
+    1. a valid, unsuspended intent: ``cold_report`` → ``report_only``,
+       everything else → ``resume``.  The status is deliberately ignored: a
+       save between arming and consuming must not strand the intent.
+    2. PAUSED → ``hold``: nobody runs (user pause, or a suspended intent).
+    3. the existing logic: report-only, HITL-hold, resume, run.
+    """
+    intent = active_restart_intent(state)
+    if intent is not None:
+        return START_REPORT_ONLY if intent.kind == "cold_report" else START_RESUME
+    if getattr(state, "status", None) == TaskStatus.PAUSED:
+        return START_HOLD
+    from backend.routes.websockets import (
+        _in_integration_loop,
+        _needs_report_only,
+        should_resume_workflow,
+    )
+
+    max_rounds = int(getattr(state, "max_rounds", 0) or 0)
+    if max_rounds <= 0 and config is not None:
+        max_rounds = int(getattr(config, "max_rounds", 0) or 0)
+    if max_rounds <= 0:
+        max_rounds = 1
+    if _needs_report_only(state, max_rounds, _in_integration_loop(state)):
+        return START_REPORT_ONLY
+    if _hitl_hold(state):
+        return START_HOLD
+    return START_RESUME if should_resume_workflow(state) else START_RUN
+
+
+# --------------------------------------------------------------------------
+# E8: migration of a pre-intent cold approval (94a101f9 shape)
+# --------------------------------------------------------------------------
+
+LEGACY_COLD_APPROVAL_REASON = "unproven_cold_approval"
+
+
+def legacy_cold_approval_pending(state: Any) -> Any:
+    """The old cold-approval shape, or ``None`` (§6.5.5).
+
+    Only the old restore fields, PAUSED, and an un-dispatched pending record —
+    and no intent: a session that already has one is not a legacy case.
+    """
+    if restart_intent_of(state) is not None:
+        return None
+    if getattr(state, "status", None) != TaskStatus.PAUSED:
+        return None
+    if str(getattr(state, "restore_resume_kind", None) or "") != "graph_node":
+        return None
+    if str(getattr(state, "restore_resume_node", None) or "") != "bioinformatics_analysis":
+        return None
+    return getattr(getattr(state, "round_loop", None), "pending_text_revision_dispatch", None)
+
+
+def _clear_legacy_restore_fields(state: Any) -> None:
+    state.restore_resume_kind = None
+    state.restore_resume_node = None
+    state.restore_resume_gate = None
+    state.restore_resume_phase = None
+    state.restore_resume_workflow_state = None
+
+
+def _proven_user_approval(state: Any, plan: Any) -> Optional[str]:
+    """The one applied user approval for this plan's current gate instance."""
+    from backend.services.gate_decisions import gate_context
+
+    plan_id = str(getattr(plan, "id", "") or "")
+    if not plan_id:
+        return None
+    for gate in _PLAN_GATES:
+        context = gate_context(state, gate)
+        if not context:
+            continue
+        if str(context.get("plan_id") or "") != plan_id:
+            continue
+        if not context.get("terminal_recorded"):
+            continue
+        instance_id = str(context.get("instance_id") or "")
+        if not instance_id:
+            continue
+        applied_id = str(
+            (context.get("decision_ids") or {}).get("terminal") or ""
+        )
+        matches = [
+            record
+            for record in (getattr(state, "gate_decision_records", None) or [])
+            if str(getattr(record, "id", "")) == applied_id
+            and str(getattr(record, "gate", "")) == gate
+            and str(getattr(record, "actor", "")) == "user"
+            and not getattr(record, "reversed_by", None)
+            and _plan_action_name(getattr(record, "action", None)) in _APPROVE_ACTIONS
+            and (
+                not getattr(record, "gate_instance_id", None)
+                or str(record.gate_instance_id) == instance_id
+            )
+        ]
+        if len(matches) == 1:
+            return str(matches[0].id)
+    return None
+
+
+async def migrate_legacy_cold_approval(state: Any) -> bool:
+    """Convert a pre-intent cold approval when the user explicitly resumes.
+
+    Decision E8 (§6.5.5): every branch clears the old ``restore_resume_*``
+    fields, and the caller saves once and notifies the reconnect once.  Returns
+    True when a branch applied.
+    """
+    pending = legacy_cold_approval_pending(state)
+    if pending is None:
+        return False
+    if not owner_is_current(state):
+        return False
+
+    legacy_dispatch_id = str(getattr(pending, "dispatch_id", "") or "")
+    plan = getattr(state, "current_plan", None)
+
+    # 1. The work already started: one dispatch record or one budget question
+    #    that names this exact old dispatch intent.
+    dispatch = None
+    if legacy_dispatch_id:
+        from backend.services.execution_cycles import find_dispatch
+
+        dispatch = find_dispatch(state, legacy_dispatch_id)
+    budget_row = _run_budget_row(state)
+    budget_matches = bool(
+        budget_row is not None
+        and legacy_dispatch_id
+        and str(
+            (getattr(budget_row, "result_summary", None) or {}).get(
+                "intent_dispatch_id"
+            ) or ""
+        )
+        == legacy_dispatch_id
+    )
+    if dispatch is not None or budget_matches:
+        _clear_legacy_restore_fields(state)
+        state.round_loop.pending_text_revision_dispatch = None
+        intent = await arm_restart_intent(
+            state,
+            "cold_plan_decision",
+            target_node="bioinformatics_analysis",
+            dispatch_intent_id=legacy_dispatch_id,
+            decision_id=None,
+            source="legacy_cold_approval_migration",
+        )
+        intent.consumed_at = _utcnow()
+        intent.consumed_by = (
+            str(dispatch.dispatch_id)
+            if dispatch is not None
+            else f"run_budget:{getattr(budget_row, 'id', '')}"
+        )
+        intent.revision = int(intent.revision or 0) + 1
+        return True
+
+    # 2. Approval is provable from the plan, the pending record and the one
+    #    applied user decision for this instance.
+    approval_id = _proven_user_approval(state, plan) if plan is not None else None
+    plan_matches_record = bool(
+        plan is not None
+        and str(getattr(plan, "status", "") or "") == "approved"
+        and str(getattr(plan, "id", "") or "")
+        == str(getattr(pending, "plan_id", "") or "")
+    )
+    if plan_matches_record and approval_id:
+        _clear_legacy_restore_fields(state)
+        await arm_restart_intent(
+            state,
+            "cold_plan_decision",
+            target_node="bioinformatics_analysis",
+            dispatch_intent_id=legacy_dispatch_id,
+            decision_id=approval_id,
+            source="legacy_cold_approval_migration",
+        )
+        return True
+
+    # 3. Nothing proves it: quarantine the old record and reopen the plan gate.
+    _clear_legacy_restore_fields(state)
+    state.quarantined_dispatch_intents = [
+        *(getattr(state, "quarantined_dispatch_intents", None) or []),
+        {
+            "dispatch_id": legacy_dispatch_id,
+            "plan_id": str(getattr(pending, "plan_id", "") or ""),
+            "stage": str(getattr(pending, "stage", "") or ""),
+            "budget_scope": str(getattr(pending, "budget_scope", "") or ""),
+            "reason": LEGACY_COLD_APPROVAL_REASON,
+            "quarantined_at": _utcnow().isoformat(),
+            "detail": (
+                "The legacy cold approval could not be proven from the "
+                "committed plan and decision records; it can never be "
+                "dispatched and the plan gate reopens for an explicit decision."
+            ),
+        },
+    ]
+    state.round_loop.pending_text_revision_dispatch = None
+    await arm_restart_intent(
+        state,
+        "cold_plan_review",
+        target_node="user_review_gate",
+        gate="plan_review",
+        lineage_id=_current_lineage(state),
+        source="legacy_cold_approval_migration",
+    )
+    return True
+
+
+def quarantined_dispatch_ids(state: Any) -> List[str]:
+    """Every old dispatch intent that may never be dispatched again."""
+    return [
+        str(row.get("dispatch_id") or "")
+        for row in (getattr(state, "quarantined_dispatch_intents", None) or [])
+        if isinstance(row, dict) and row.get("dispatch_id")
+    ]
+
+
+def dispatch_is_quarantined(state: Any, dispatch_id: Any) -> bool:
+    target = str(dispatch_id or "")
+    return bool(target and target in quarantined_dispatch_ids(state))

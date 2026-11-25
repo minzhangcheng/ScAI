@@ -466,11 +466,30 @@ def signal_batch_review_answer(self, escalation_id: str) -> bool:
     self._batch_review_event.set()
     return True
 
-def signal_species_input(self, user_input: str) -> bool:
-    """Signal that user has submitted species-related input."""
+def signal_species_input(
+    self,
+    user_input: str,
+    *,
+    action: str = "submit",
+    prompt_id: str | None = None,
+    client_request_id: str | None = None,
+) -> bool:
+    """Signal that the user answered the frozen species prompt.
+
+    ``action`` distinguishes an explicit submit from an explicit skip; the
+    latter never reaches the model.  ``prompt_id`` is part of the in-memory
+    acceptance check so a signal aimed at a retired presentation cannot wake
+    the current one.
+    """
     if self._species_event.is_set():
         return False
+    current = getattr(self, "_species_prompt_id", None)
+    if prompt_id and current and str(prompt_id) != str(current):
+        return False
     self._species_user_response = user_input
+    self._species_user_action = action if action in {"submit", "skip"} else "submit"
+    self._species_user_prompt_id = prompt_id
+    self._species_user_client_request_id = client_request_id
     self._species_event.set()
     return True
 

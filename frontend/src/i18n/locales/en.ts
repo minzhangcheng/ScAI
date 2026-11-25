@@ -502,6 +502,7 @@ export const en = {
     speciesGeneValidationTitle: 'Gene Name Validation',
     speciesInputPlaceholder: 'Enter species name, e.g., Homo sapiens, Mus musculus...',
     speciesGeneValidationPlaceholder: 'Enter correct species name, or type "keep" to continue...',
+    speciesInputSkip: 'Skip',
     waitingSpeciesInput: 'Waiting for species input...',
 
     // Exploration failed dialog (likely a data problem)

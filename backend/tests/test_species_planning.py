@@ -19,6 +19,8 @@ def _build_mixin(inference_result):
     inst.session_id = "s1"
     inst._species_event = asyncio.Event()
     inst._species_user_response = None
+    inst._species_user_action = "submit"
+    inst._species_prompt_id = None
     inst.pi_agent = SimpleNamespace(
         infer_species=AsyncMock(return_value=inference_result),
         infer_species_from_hint=AsyncMock(return_value=inference_result),
@@ -45,8 +47,72 @@ async def test_species_state_restored_on_cancellation(monkeypatch, round_wait):
         assert wait_seconds == -1
         raise asyncio.CancelledError()
     wstate = {"analysis_state": state}
+    monkeypatch.setattr(
+        "backend.workflow.planning_parts.pi.persist_species_prompt",
+        AsyncMock(return_value=None),
+    )
     with patch_facade("backend.workflow.planning", "wait_with_skip_time", _raise):
         with pytest.raises(asyncio.CancelledError):
             await PlanningMixin._pi_planning.__wrapped__(inst, wstate)
     assert state.species_input_info is None
     assert state.wait_input_reason is None
+
+
+@pytest.mark.asyncio
+async def test_restored_pi_prompt_reasks_without_reinference(monkeypatch):
+    """A frozen same-round prompt is re-published, not replaced by a new inference."""
+    inst = _build_mixin({"confidence": "low", "suggestions": ["Mus musculus"]})
+    state = AnalysisState(user_id="u", current_round=1)
+    state.status = TaskStatus.RUNNING
+    state.species_input_info = {
+        "prompt_id": "prompt-1",
+        "source": "pi_inference",
+        "suggestions": ["Mus musculus"],
+        "context": "original question",
+        "round": 1,
+        "attempt": 1,
+    }
+    seen = {}
+
+    async def _hold(event, wait_seconds, *a, **k):
+        seen.update(state.species_input_info or {})
+        return False
+
+    monkeypatch.setattr(
+        "backend.workflow.planning_parts.pi.persist_species_prompt",
+        AsyncMock(return_value=None),
+    )
+    with patch_facade("backend.workflow.planning", "wait_with_skip_time", _hold):
+        from backend.workflow.planning_parts.pi import start_pi_planning
+        await start_pi_planning(inst, {"analysis_state": state})
+
+    inst.pi_agent.infer_species.assert_not_awaited()
+    assert seen["prompt_id"] == "prompt-1"
+    assert seen["source"] == "pi_inference"
+    assert seen["context"] == "original question"
+    assert state.species == "Mus musculus"
+
+
+@pytest.mark.asyncio
+async def test_explicit_skip_uses_default_candidate_without_model(monkeypatch):
+    inst = _build_mixin({"confidence": "low", "suggestions": ["Mus musculus"]})
+    state = AnalysisState(user_id="u", current_round=1)
+    state.status = TaskStatus.RUNNING
+
+    async def _skip(event, wait_seconds, *a, **k):
+        assert state.species_input_info["source"] == "pi_inference"
+        inst._species_user_action = "skip"
+        inst._species_user_response = ""
+        return True
+
+    monkeypatch.setattr(
+        "backend.workflow.planning_parts.pi.persist_species_prompt",
+        AsyncMock(return_value=None),
+    )
+    with patch_facade("backend.workflow.planning", "wait_with_skip_time", _skip):
+        from backend.workflow.planning_parts.pi import start_pi_planning
+        await start_pi_planning(inst, {"analysis_state": state})
+
+    assert state.species == "Mus musculus"
+    assert state.species_resolved is True
+    inst.pi_agent.infer_species_from_hint.assert_not_awaited()

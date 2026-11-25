@@ -33,7 +33,7 @@ interface AnalysisDialogsProps {
 
 export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
   const {
-    annotationData, clearSpeciesInputState, currentSession, explorationFailedInfo,
+    annotationData, currentSession, explorationFailedInfo,
     explorationReportData, feedbackRoundData, finalizeFromIntegration,
     handleChooseDirections, handleConfirmAnnotations, handleDialogSend, handleDialogSkip,
     handleExplorationFailedContinue, handleExplorationFailedGoToData,
@@ -41,7 +41,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     handleLlmModifyAgent, handleLlmResumeAfterModify, handleLlmRetry,
     handleLlmReturnToSettings, handleLlmReturnToTimeout, handleLlmSkip, handleLlmTerminate,
     handlePlanApprove, handlePlanModify, handlePlanSkip,
-    handleSpeciesInput, handleStop, handleStopDialogCancel,
+    handleSpeciesInput, handleSpeciesSkip, handleStop, handleStopDialogCancel,
     handleSupplementaryAnalysis, integrationGateData, isCurrentIntegrationGate,
     isSupplementaryRunning, language, llmFailureInfo, llmModifySaved, llmWaitSeconds, maxRounds,
     roundWaitSeconds, setShowAnnotationDialog, setShowExplorationDialog,
@@ -49,7 +49,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     showAnnotationDialog, showExplorationDialog,
     showExplorationFailedDialog, showFeedbackDialog, showIntegrationGateDialog,
     showLlmTimeoutDialog, showPlanReviewDialog,
-    showSpeciesInputDialog, showStopDialog,
+    showSpeciesInputDialog, setShowSpeciesInputDialog, showStopDialog,
     speciesInputInfo, stopping, submitIntegrationDirections,
     t, timeRemaining,
   } = controller
@@ -409,9 +409,11 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
             : t('speciesGeneValidationPlaceholder')}
           language={language}
           countdownSeconds={-1}
-          resetKey={speciesInputInfo.source}
+          resetKey={`${speciesInputInfo.source}:${speciesInputInfo.prompt_id || speciesInputInfo.promptId || ''}`}
           onSubmit={handleSpeciesInput}
-          onClose={() => clearSpeciesInputState()}
+          onSkip={handleSpeciesSkip}
+          skipLabel={t('speciesInputSkip')}
+          onClose={() => setShowSpeciesInputDialog(false)}
         />
       )}
 

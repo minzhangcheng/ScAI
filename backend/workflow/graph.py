@@ -1,6 +1,7 @@
 """Graph construction mixin — builds the LangGraph StateGraph and compiles it."""
 import logging
 
+from backend.services.restart_intent import PLAN_REVIEW_TARGETS
 from .state import WorkflowState
 from langgraph.graph import StateGraph, END
 
@@ -110,17 +111,7 @@ class GraphMixin:
         self.graph.add_conditional_edges(
             "user_review_gate",
             self._after_review,
-            {
-                "approved": "bioinformatics_analysis",
-                "approved_stage2": "bioinformatics_analysis",
-                # approved_revision currently routes to the same node as approved.
-                # The distinct route name is preserved for future differentiation
-                # (e.g., skipping upstream agents after mid-execution revision).
-                "approved_revision": "bioinformatics_analysis",
-                "revise": "planning_dialogue",
-                "abort": "generate_final_report",
-                "failed": END,
-            }
+            {**PLAN_REVIEW_TARGETS, "failed": END}
         )
 
         # Sequential analysis: biochemistry -> pathology, then planning or direct to bioinformatics

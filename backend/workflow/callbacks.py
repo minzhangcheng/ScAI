@@ -1,5 +1,8 @@
 """Domain callbacks invoked by sub-agents (literature search, PI consult, figure review)."""
+import hashlib
+import json
 import logging
+import uuid
 from typing import Any, Dict, List, Optional
 
 from ..constants import PLAN_REVISION_NEEDED_TAG, NO_OUTPUT_TOKEN_CAP, StateSyncChangeType, WaitInputReason
@@ -14,6 +17,29 @@ from ..constants import LlmFailureAction
 from ..utils.llm_client import UpstreamExhaustedError
 
 logger = logging.getLogger(__name__)
+
+
+def _species_assessment_digest(assessment: Dict[str, Any]) -> str:
+    payload = json.dumps(assessment or {}, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _gene_validation_prompt_id(tool_call_id: str, assessment_digest: str) -> str:
+    seed = f"{tool_call_id}\0{assessment_digest}".encode("utf-8")
+    return "gv_" + hashlib.sha256(seed).hexdigest()[:32]
+
+
+def _pending_gene_validation_prompt(
+    analysis_state, *, prompt_id: str = "", tool_call_id: str = "",
+):
+    info = getattr(analysis_state, "species_input_info", None)
+    if not isinstance(info, dict) or info.get("source") != "gene_validation":
+        return None
+    if prompt_id and str(info.get("prompt_id") or "") != str(prompt_id):
+        return None
+    if tool_call_id and str(info.get("tool_call_id") or "") != str(tool_call_id):
+        return None
+    return dict(info)
 
 
 def _unavailable_figure_review(reason: str) -> Dict[str, Any]:
@@ -689,54 +715,108 @@ Approve if quality_score >= 7."""
         gene_names: List[str],
         species: str,
         assessment: Dict[str, Any],
+        *,
+        prompt_id: str = "",
+        tool_call_id: str = "",
+        assessment_digest: str = "",
     ) -> Dict[str, Any]:
-        """HITL callback for gene-species mismatch. Returns action dict."""
+        """HITL callback for gene-species mismatch. Returns action dict.
+
+        A restored checkpoint calls this with the same prompt id and tool call
+        id; the persisted, unanswered prompt is re-presented instead of
+        re-evaluating the genes or overwriting the original question.
+        """
         analysis_state = self._current_analysis_state
         if analysis_state is None:
             return {"action": "keep", "user_input": ""}
 
-        analysis_state.species_input_info = {
-            "source": "gene_validation",
-            "species": species,
-            "sample_genes": gene_names[:20],
-            "pi_assessment": assessment.get("reasoning", ""),
-            "likely_species": assessment.get("likely_species", ""),
-            "suggestions": [
-                f"Change species to {assessment.get('likely_species', 'unknown')}",
-                "Keep current species and continue",
-            ],
-        }
+        digest = str(assessment_digest or _species_assessment_digest(assessment))
+        existing = _pending_gene_validation_prompt(
+            analysis_state,
+            prompt_id=prompt_id,
+            tool_call_id=tool_call_id,
+        )
+        if existing is not None:
+            info = existing
+            prompt_id = str(info.get("prompt_id") or prompt_id)
+        else:
+            prompt_id = str(prompt_id or (
+                _gene_validation_prompt_id(tool_call_id, digest)
+                if tool_call_id else uuid.uuid4().hex
+            ))
+            info = {
+                "prompt_id": prompt_id,
+                "source": "gene_validation",
+                "species": species,
+                "sample_genes": list(gene_names[:20]),
+                "pi_assessment": assessment.get("reasoning", ""),
+                "assessment_summary": str(
+                    assessment.get("reasoning", "") or ""
+                )[:2000],
+                "assessment": dict(assessment),
+                "assessment_digest": digest,
+                "tool_call_id": str(tool_call_id or ""),
+                "likely_species": assessment.get("likely_species", ""),
+                "context": assessment.get("reasoning", ""),
+                "suggestions": [
+                    f"Change species to {assessment.get('likely_species', 'unknown')}",
+                    "Keep current species and continue",
+                ],
+                "round": int(
+                    getattr(analysis_state, "current_round", 0) or 0
+                ),
+                "attempt": 1,
+                "max_attempts": 1,
+            }
 
+        analysis_state.species_input_info = info
+        self._species_prompt_id = str(info.get("prompt_id") or "")
         original_status = analysis_state.status
         try:
-            self._species_event.clear()
-            self._species_user_response = None
-            analysis_state.wait_input_reason = WaitInputReason.GENE_SPECIES_MISMATCH.value
-            self._set_status(analysis_state, TaskStatus.WAITING_SPECIES_INPUT)
-            await self._send_state_sync(analysis_state, StateSyncChangeType.GENE_SPECIES_MISMATCH.value)
-
-            from ..services.run_budget import (
-                park as budget_park, resume as budget_resume,
-            )
-
-            species_wait_owner = (
-                f"validation:{int(getattr(analysis_state, 'current_round', 0) or 0)}"
-            )
-            budget_park(
-                analysis_state, "species_input", species_wait_owner,
-            )
-            try:
-                signaled = await wait_with_skip_time(
-                    self._species_event,
-                    -1,
-                    self.session_id,
-                    "gene_species_mismatch",
+            if info.get("answered"):
+                self._species_user_response = str(
+                    info.get("answer_input") or ""
                 )
-            finally:
-                budget_resume(
+                self._species_user_action = str(
+                    info.get("answer_action") or "submit"
+                )
+                signaled = True
+            else:
+                self._species_event.clear()
+                self._species_user_response = None
+                self._species_user_action = "submit"
+                analysis_state.wait_input_reason = WaitInputReason.GENE_SPECIES_MISMATCH.value
+                self._set_status(analysis_state, TaskStatus.WAITING_SPECIES_INPUT)
+                from .planning_parts.pi import persist_species_prompt
+
+                await persist_species_prompt(self.session_id, analysis_state)
+                await self._send_state_sync(
+                    analysis_state, StateSyncChangeType.GENE_SPECIES_MISMATCH.value,
+                )
+
+                from ..services.run_budget import (
+                    park as budget_park, resume as budget_resume,
+                )
+
+                species_wait_owner = (
+                    f"validation:{int(getattr(analysis_state, 'current_round', 0) or 0)}"
+                )
+                budget_park(
                     analysis_state, "species_input", species_wait_owner,
                 )
+                try:
+                    signaled = await wait_with_skip_time(
+                        self._species_event,
+                        -1,
+                        self.session_id,
+                        "gene_species_mismatch",
+                    )
+                finally:
+                    budget_resume(
+                        analysis_state, "species_input", species_wait_owner,
+                    )
 
+            info = dict(analysis_state.species_input_info or info)
             if not signaled:
                 analysis_state.species_input_info = None
                 analysis_state.wait_input_reason = None
@@ -744,7 +824,16 @@ Approve if quality_score >= 7."""
                 await self._send_state_sync(analysis_state, StateSyncChangeType.SPECIES_AUTO_SKIPPED.value)
                 return {"action": "keep", "user_input": ""}
 
-            user_input = self._species_user_response or ""
+            action_name = (
+                getattr(self, "_species_user_action", None)
+                or info.get("answer_action")
+                or "submit"
+            )
+            user_input = (
+                self._species_user_response
+                if self._species_user_response is not None
+                else info.get("answer_input", "")
+            ) or ""
             analysis_state.species_input_info = None
             analysis_state.wait_input_reason = None
             self._set_status(analysis_state, original_status)
@@ -752,6 +841,11 @@ Approve if quality_score >= 7."""
                 analysis_state,
                 "species_input_received",
             )
+
+            if action_name == "skip":
+                # Explicit skip is exactly the unanswered/auto-skip branch:
+                # keep the current species and do not ask the model.
+                return {"action": "keep", "user_input": ""}
 
             try:
                 action = await self.pi_agent.decide_species_action(user_input, species, assessment)

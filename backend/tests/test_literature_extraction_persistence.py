@@ -41,7 +41,8 @@ async def test_pause_cannot_overwrite_durable_extraction_checkpoint(monkeypatch)
         return sessions[sid]
 
     async def pause(session_id, analysis_state):
-        analysis_state.status = TaskStatus.PAUSED
+        # Runtime capture precedes the route-owned PAUSED commit.
+        assert analysis_state.status == TaskStatus.RUNNING
         return {"success": True}
 
     monkeypatch.setattr(lifecycle, "require_session_ownership", ownership)

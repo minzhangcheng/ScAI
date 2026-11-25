@@ -5,7 +5,7 @@ the FastAPI app module.
 """
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from backend.models.schemas import (
     DEFAULT_ROUND_WAIT_SECONDS,
@@ -209,6 +209,13 @@ class ResumeRequest(BaseModel):
     presentation_revision: Optional[int] = None
     lineage_id: Optional[str] = None
     client_request_id: Optional[str] = None
+    # The automatic-resume target.  An explicit Resume (the Resume button)
+    # carries neither this nor any expected identity; a request that names a
+    # target is an automatic resume and must match the presentation, receipt
+    # or supplementary request it observed.
+    target: Optional[str] = None
+    supplementary_request_id: Optional[str] = None
+    expected_supplementary_request_id: Optional[str] = None
     expected_gate: Optional[str] = None
     expected_gate_instance_id: Optional[str] = None
     expected_presentation_revision: Optional[int] = None
@@ -295,8 +302,32 @@ class PlanReviewRequest(BaseModel):
 
 
 class SpeciesInputRequest(BaseModel):
-    """Request body for species-related user input (inference or gene validation)."""
-    input: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    """One explicit answer to the frozen species prompt.
+
+    ``skip`` is a first-class decision, not an empty submission: it must not
+    carry text and is resolved by the workflow's documented defaults.  A
+    ``prompt_id`` binds the answer to the presentation the user actually saw,
+    and ``client_request_id`` makes a retried click replay instead of
+    answering the same prompt twice.
+    """
+    action: Literal["submit", "skip"] = "submit"
+    input: Optional[
+        Annotated[
+            str,
+            StringConstraints(strip_whitespace=True, max_length=1000),
+        ]
+    ] = None
+    prompt_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    client_request_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _validate_action_payload(self):
+        if self.action == "skip":
+            if self.input not in (None, ""):
+                raise ValueError("skip must not include species input text")
+        elif not self.input:
+            raise ValueError("submit requires non-empty species input")
+        return self
 
 
 class IndependentReviewerRequest(BaseModel):

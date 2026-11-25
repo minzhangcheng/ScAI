@@ -1,6 +1,7 @@
 """Dispatch identity, admission, cache identity and boundary helpers."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -18,6 +19,14 @@ from backend.services.execution_cycles import (
     find_dispatch,
     record_dispatch,
     update_dispatch,
+)
+from backend.services.restart_intent import (
+    active_restart_intent,
+    consume_restart_intent,
+    dispatch_is_quarantined,
+    intent_is_suspended,
+    restart_authorization,
+    revert_restart_intent_consumption,
 )
 
 logger = logging.getLogger(__name__)
@@ -115,6 +124,7 @@ def _intent_for_plan(
     planning_stage: str,
     *,
     mandate: Any = None,
+    dispatch_id: Optional[str] = None,
 ) -> PendingDispatchIntent:
     loop = analysis_state.round_loop
     intent = loop.pending_text_revision_dispatch
@@ -152,7 +162,7 @@ def _intent_for_plan(
     elif getattr(plan, "revision_of", None):
         review_id = f"plan_revision:{plan.id}"
     intent = PendingDispatchIntent(
-        dispatch_id=f"dispatch_{uuid.uuid4().hex}",
+        dispatch_id=dispatch_id or f"dispatch_{uuid.uuid4().hex}",
         plan_id=str(plan.id),
         plan_version=str(plan.id),
         stage=str(getattr(plan, "stage", "") or planning_stage or "full"),
@@ -220,6 +230,28 @@ def _started_terminal_dispatch_awaiting_review(
     return record if started else None
 
 
+async def _wait_for_restart_authority(workflow: Any, analysis_state: Any) -> None:
+    """Stop at the commit point while the cold dispatch intent is suspended.
+
+    §6.5.3: a user Pause after the graph was seeded suspends the intent.  The
+    node must not dispatch on the strength of the old intent; it waits for the
+    durable Resume that lifts the suspension, then re-reads the authorization.
+    An intent replaced by another lifecycle generation or branch is *not*
+    waited on -- it can never become authority again, so the caller parks.
+    """
+    while intent_is_suspended(analysis_state) and restart_authorization(
+        analysis_state, kind="cold_plan_decision",
+    ) == "hold":
+        event = getattr(workflow, "_pause_event", None)
+        if event is not None and not event.is_set():
+            try:
+                await asyncio.wait_for(event.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+            continue
+        await asyncio.sleep(0.1)
+
+
 async def _bind_bioinformatics_dispatch_boundary(
     self: Any,
     state: Dict[str, Any],
@@ -230,6 +262,31 @@ async def _bind_bioinformatics_dispatch_boundary(
     """Bind/reuse one durable dispatch before any executor work."""
     state["auto_revision_dispatch"] = False
     loop = analysis_state.round_loop
+
+    # T3 §6.5.3: this is the commit point of a cold plan decision.  The intent
+    # written by the cold route is the only authority to start execution; a
+    # Pause that landed after the graph was seeded suspends it and this node
+    # parks until a durable Resume, instead of dispatching on stale authority.
+    if restart_authorization(
+        analysis_state, kind="cold_plan_decision",
+    ) == "hold":
+        await _wait_for_restart_authority(self, analysis_state)
+        if restart_authorization(
+            analysis_state, kind="cold_plan_decision",
+        ) == "hold":
+            state["cold_restart_intent_blocked"] = True
+            state["unified_dispatch_blocked"] = True
+            state["dispatch_refusal_reason"] = (
+                "The cold restart authorization was suspended before dispatch; "
+                "no execution was started."
+            )
+            return {
+                "state": state,
+                "analysis_state": analysis_state,
+                "planning_stage": planning_stage,
+                "instruction": "",
+                "max_steps": 0,
+            }
 
     if loop.user_summary_requested:
         state["unified_dispatch_blocked"] = True
@@ -281,6 +338,10 @@ async def _bind_bioinformatics_dispatch_boundary(
                 state["bound_dispatch_id"] = str(existing.dispatch_id)
                 state["bound_dispatch_state"] = str(existing.state or "")
                 loop.pending_text_revision_dispatch = None
+                consume_restart_intent(
+                    analysis_state, consumed_by=str(existing.dispatch_id),
+                    kinds={"cold_plan_decision"},
+                )
                 return {
                     "state": state,
                     "analysis_state": analysis_state,
@@ -306,6 +367,12 @@ async def _bind_bioinformatics_dispatch_boundary(
         state["bound_dispatch_id"] = str(existing.dispatch_id)
         state["bound_dispatch_state"] = str(existing.state or "")
         loop.pending_text_revision_dispatch = None
+        # §6.5.2: binding the dispatch the cold decision named *is* the handoff,
+        # so the intent is consumed in this same save.
+        consume_restart_intent(
+            analysis_state, consumed_by=str(existing.dispatch_id),
+            kinds={"cold_plan_decision"},
+        )
         return None
 
     pending_review = loop.pending_execution_review
@@ -334,6 +401,10 @@ async def _bind_bioinformatics_dispatch_boundary(
         state["bound_dispatch_id"] = dispatch_id
         state["bound_dispatch_state"] = str(terminal_review.state or "")
         loop.pending_text_revision_dispatch = None
+        consume_restart_intent(
+            analysis_state, consumed_by=dispatch_id,
+            kinds={"cold_plan_decision"},
+        )
         if str(terminal_review.result_status or "") == "adata_source_error":
             # The AnnData source failed before a scientific batch started.
             # Do not replay it or fabricate a review, and never manufacture a
@@ -368,7 +439,55 @@ async def _bind_bioinformatics_dispatch_boundary(
             "resume_batch_review": True,
         }
 
-    intent = _intent_for_plan(analysis_state, plan, planning_stage)
+    # §6.5.2: the dispatch a cold plan decision binds must be the *exact*
+    # dispatch intent the decision named, never a newly minted one.
+    binding = active_restart_intent(analysis_state)
+    cold_dispatch_id = (
+        str(binding.dispatch_intent_id)
+        if binding is not None
+        and binding.kind == "cold_plan_decision"
+        and binding.dispatch_intent_id
+        else None
+    )
+    pending_id = str(
+        getattr(loop.pending_text_revision_dispatch, "dispatch_id", "") or ""
+    )
+    if dispatch_is_quarantined(
+        analysis_state, cold_dispatch_id or pending_id,
+    ):
+        # §6.5.5 case 3: an old approval that could not be proven is never
+        # dispatched, on this run or any later one.
+        loop.pending_text_revision_dispatch = None
+        state["unified_dispatch_blocked"] = True
+        state["dispatch_refusal_reason"] = (
+            "This dispatch intent was quarantined because its legacy cold "
+            "approval could not be proven; it can never be dispatched and the "
+            "plan gate must decide again."
+        )
+        return {
+            "state": state,
+            "analysis_state": analysis_state,
+            "planning_stage": planning_stage,
+            "instruction": "",
+            "max_steps": 0,
+        }
+    intent = _intent_for_plan(
+        analysis_state, plan, planning_stage, dispatch_id=cold_dispatch_id,
+    )
+    if cold_dispatch_id and str(intent.dispatch_id) != cold_dispatch_id:
+        loop.pending_text_revision_dispatch = None
+        state["unified_dispatch_blocked"] = True
+        state["dispatch_refusal_reason"] = (
+            "The cold restart dispatch intent no longer matches the pending "
+            "dispatch; no execution was started."
+        )
+        return {
+            "state": state,
+            "analysis_state": analysis_state,
+            "planning_stage": planning_stage,
+            "instruction": "",
+            "max_steps": 0,
+        }
     if find_dispatch(analysis_state, intent.dispatch_id) is None:
         from backend.services.execution_cycles import (
             validate_budget_scope_identity,
@@ -440,6 +559,12 @@ async def _bind_bioinformatics_dispatch_boundary(
         state["bound_dispatch_id"] = str(existing.dispatch_id)
         state["bound_dispatch_state"] = str(existing.state or "")
         loop.pending_text_revision_dispatch = None
+        # §6.5.2: binding the dispatch the cold decision named *is* the handoff,
+        # so the intent is consumed in this same save.
+        consume_restart_intent(
+            analysis_state, consumed_by=str(existing.dispatch_id),
+            kinds={"cold_plan_decision"},
+        )
         return None
 
     if intent.kind == "additional" and additional_cycles_remaining(
@@ -533,7 +658,23 @@ async def _bind_bioinformatics_dispatch_boundary(
                 for issue in run_budget_issues
             )
         )
+        # §6.5.2: persisting the budget question that names this exact dispatch
+        # intent is a completed handoff, so it is consumed in the same save.
+        budget_row = run_budget_row(analysis_state)
+        previous_status = analysis_state.status
+        consumed = consume_restart_intent(
+            analysis_state,
+            consumed_by=(
+                f"run_budget:{getattr(budget_row, 'id', '')}"
+                if budget_row is not None
+                else f"run_budget:{intent.dispatch_id}"
+            ),
+            kinds={"cold_plan_decision"},
+        )
         if not await persist_boundary_state():
+            revert_restart_intent_consumption(consumed)
+            if consumed is not None:
+                analysis_state.status = previous_status
             if run_budget_row(analysis_state) is not None:
                 analysis_state.escalations = [
                     item for item in analysis_state.escalations
@@ -579,7 +720,17 @@ async def _bind_bioinformatics_dispatch_boundary(
         }
     record.run_scope_id = getattr(plan, "bioinformatics_run_scope_id", None)
     record.handoff_run_key = f"handoff_dispatch_{record.dispatch_id}"
+    # §6.5.2: creating the DispatchRecord with the intent's own id is the
+    # handoff.  Consume in this save; a refused save restores the intent.
+    previous_status = analysis_state.status
+    consumed = consume_restart_intent(
+        analysis_state, consumed_by=record.dispatch_id,
+        kinds={"cold_plan_decision"},
+    )
     if not await persist_boundary_state():
+        revert_restart_intent_consumption(consumed)
+        if consumed is not None:
+            analysis_state.status = previous_status
         loop.additional_execution_dispatches = [
             item for item in loop.additional_execution_dispatches
             if item.dispatch_id != record.dispatch_id

@@ -31,7 +31,7 @@ async def test_plan_save_owns_the_http_acknowledgment(monkeypatch, tmp_path, liv
     monkeypatch.setattr(interaction, "require_session_ownership", AsyncMock(return_value=state))
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(interaction, "send_gate_action_received", AsyncMock())
-    monkeypatch.setattr(interaction, "_pause_and_restart_ws", restart)
+    monkeypatch.setattr(interaction, "notify_reconnect", restart)
     async def disk_save(_id, current, *, force=False):
         assert force, "approval and acceptance bypass save throttling"
         assert not signal.called and not restart.called
@@ -90,7 +90,7 @@ async def test_cold_approval_remains_retryable_after_crash_before_restart(monkey
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(interaction, "send_gate_action_received", AsyncMock())
     monkeypatch.setattr(interaction, "async_save_session", save)
-    monkeypatch.setattr(interaction, "_pause_and_restart_ws", disconnect)
+    monkeypatch.setattr(interaction, "notify_reconnect", disconnect)
     with pytest.raises(ProcessExit):
         await interaction.submit_plan_review(state.id, req, body)
     state = AnalysisState.model_validate_json(file.read_bytes())
@@ -99,7 +99,7 @@ async def test_cold_approval_remains_retryable_after_crash_before_restart(monkey
     intent_id = state.round_loop.pending_text_revision_dispatch.dispatch_id
     assert intent_id and state.gate_decision_records[0].gate_instance_id == body.gate_instance_id
     committed = state.model_dump(mode="json")
-    monkeypatch.setattr(interaction, "_pause_and_restart_ws", AsyncMock())
+    monkeypatch.setattr(interaction, "notify_reconnect", AsyncMock())
     assert (await interaction.submit_plan_review(state.id, req, body)).success
     assert state.model_dump(mode="json") == committed
     assert len(saves) == 1

@@ -167,9 +167,18 @@ def _pending_reply_from_checkpoint(checkpoint: dict, messages: list) -> dict | N
         annotation["tool_index"] = start
     elif pending[0]["name"] == "annotate_clusters":
         annotation = {"tool_call_id": pending[0]["id"], "tool_index": start}
+    from .executor_checkpoint import SPECIES_VALIDATION_RESUME_NOTE
+    species = checkpoint.get("pending_species_validation")
+    if species is not None:
+        if not isinstance(species, dict) or not (
+            pending[0]["name"] == "validate_species" and species.get("tool_call_id") == pending[0]["id"]
+            and species.get("tool_index") == start and species.get("prompt_id")
+            and species.get("assessment_digest") and isinstance(species.get("assessment"), dict)
+        ):
+            return None
     for offset, entry in enumerate(pending):
         content = answered.get(entry["id"])
-        if content is None:
+        if content is None or (offset == 0 and species and content == SPECIES_VALIDATION_RESUME_NOTE):
             continue
         if (
             offset == 0
@@ -183,6 +192,7 @@ def _pending_reply_from_checkpoint(checkpoint: dict, messages: list) -> dict | N
         "start_index": start,
         "assistant_index": assistant_index,
         "annotation": annotation,
+        "species_validation": species,
         "executed_calls": [
             {"id": normalized_calls[position][0], "index": position}
             for position in range(start)

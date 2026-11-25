@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { X, Send, Clock, MessageSquare } from 'lucide-react'
+import { X, Send, Clock, MessageSquare, SkipForward } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { useCountdownTimer } from '../hooks/useCountdownTimer'
 
@@ -12,6 +12,8 @@ interface TextInputDialogProps {
   countdownSeconds: number
   resetKey?: string
   onSubmit: (input: string) => Promise<void>
+  onSkip?: () => Promise<void>
+  skipLabel?: string
   onClose?: () => void
 }
 
@@ -23,6 +25,8 @@ export function TextInputDialog({
   language,
   countdownSeconds,
   onSubmit,
+  onSkip,
+  skipLabel,
   onClose,
   resetKey,
 }: TextInputDialogProps) {
@@ -57,6 +61,19 @@ export function TextInputDialog({
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       handleSubmit()
+    }
+  }
+
+  const handleSkip = async () => {
+    if (!onSkip || submitting) return
+    setSubmitting(true)
+    try {
+      await onSkip()
+      onClose?.()
+    } catch {
+      // The owner restores the dialog and surfaces the concrete API error.
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -120,6 +137,16 @@ export function TextInputDialog({
               <Send className="w-4 h-4" />
               {language === 'zh' ? '发送' : 'Send'}
             </button>
+            {onSkip && (
+              <button
+                onClick={handleSkip}
+                disabled={submitting}
+                className="px-4 py-2 border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1 text-sm"
+              >
+                <SkipForward className="w-4 h-4" />
+                {skipLabel || (language === 'zh' ? '跳过' : 'Skip')}
+              </button>
+            )}
           </div>
         </div>
       </div>
