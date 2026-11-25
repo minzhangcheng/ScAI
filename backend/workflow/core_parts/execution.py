@@ -93,6 +93,8 @@ def _restore_pause_gate_after_failed_attempt(self, snapshot: dict) -> None:
         transition.clear()
     if hasattr(self, "_pause_landing"):
         self._pause_landing = False
+    if hasattr(self, "_pause_landing_capture"):
+        self._pause_landing_capture = None
 
     pause_event = getattr(self, "_pause_event", None)
     if pause_event is not None:
@@ -957,22 +959,197 @@ async def resume(
     self._consume_restore_resume_metadata(analysis_state)
     return analysis_state
 
-async def pause(
+class PauseRuntimeLease:
+    """Runtime locks owned by one Pause across its final state commit.
+
+    Phase 3 of the Pause protocol takes the tail and turn locks, pairs the
+    executor checkpoint and saves the kernel.  The route must still hold those
+    locks while it re-reads the session, proves the same session object and
+    commits PAUSED plus the frozen clocks in one write.  This object is the
+    hand-off between those two phases: ``release(committed=False)`` undoes the
+    cooperative-gate clear as well, ``release(committed=True)`` leaves the
+    durable Pause in force.
+    """
+
+    def __init__(self, workflow, owners, gate_snapshot):
+        self._workflow = workflow
+        self._owners = list(owners)
+        self._gate_snapshot = gate_snapshot
+        self._released = False
+
+    def owned_locks(self):
+        return list(self._owners)
+
+    async def release(self, *, committed: bool) -> None:
+        if self._released:
+            return
+        self._released = True
+        for owner in reversed(self._owners):
+            owner.release()
+        if not committed:
+            _restore_pause_gate_after_failed_attempt(
+                self._workflow, self._gate_snapshot,
+            )
+
+
+def _clear_pause_gate_events(self) -> None:
+    """Block the cooperative gate and every HITL event before acquiring locks."""
+    self._pause_event.clear()
+    transition = getattr(self, "_pause_transition_event", None)
+    if transition is None:
+        transition = asyncio.Event()
+        self._pause_transition_event = transition
+    transition.set()
+    self._continue_event.clear()
+    self._annotation_event.clear()
+    self._plan_review_event.clear()
+    self._species_event.clear()
+    self._species_user_response = None
+
+
+async def _save_pause_runtime(self, analysis_state) -> dict:
+    """Pair the executor checkpoint and save the kernel while locks are owned.
+
+    Returns the runtime projection and whether persistence committed.  This
+    function deliberately does not set status, park the budget stopwatch or
+    freeze a gate clock: those belong to the final transaction, so a Pause that
+    never commits leaves no durable or in-memory Pause field behind.
+    """
+    annotation_checkpoint = getattr(
+        getattr(self, "bioinformatics_agent", None),
+        "pending_tool_checkpoint", None,
+    )
+    # The sandbox sync API writes projection fields onto the object it is
+    # handed.  Hand it a copy: the runtime phase must not mutate the shared
+    # AnalysisState before the route's final transaction.  The returned
+    # projection is applied by the caller before its rollback baseline.
+    runtime_state = analysis_state.model_copy(update={
+        "runtime_persistence": dict(analysis_state.runtime_persistence or {}),
+        "sandbox_state": dict(analysis_state.sandbox_state or {}),
+    })
+    runtime_persisted = True
+    annotation_pair_persisted = True
+    if self.sandbox and getattr(annotation_checkpoint, "tool_name", None) == "annotate_clusters":
+        from backend.agents.bioinformatics.executor_checkpoint import (
+            ANNOTATION_RESUME_NOTE,
+        )
+
+        try:
+            # Prepared before the dump, exactly as the decision-snapshot writer
+            # does: the pair captured with this generation is the executor
+            # position that generation belongs to.
+            await annotation_checkpoint.checkpoint_now(
+                "step_pause_annotation",
+                result_text=ANNOTATION_RESUME_NOTE,
+            )
+        except Exception:
+            annotation_pair_persisted = False
+            runtime_persisted = False
+            logger.warning(
+                "[%s] Pause could not pair the annotation transcript with "
+                "the runtime generation; keeping the previous committed "
+                "generation",
+                self.session_id,
+                exc_info=True,
+            )
+            try:
+                self.sandbox.sync_runtime_persistence_state(runtime_state)
+            except Exception:
+                logger.warning(
+                    "[%s] Could not synchronise runtime persistence after a "
+                    "failed annotation pair save",
+                    self.session_id,
+                    exc_info=True,
+                )
+
+    if self.sandbox:
+        if annotation_pair_persisted:
+            try:
+                # The pair is only captured by a commit, and a save at an
+                # unchanged revision would otherwise reuse the previous
+                # generation and leave the refreshed transcript behind.
+                force_pair_refresh = annotation_checkpoint is not None
+                had_force = hasattr(
+                    self.sandbox, "_force_generation_pair_refresh",
+                )
+                previous_force = getattr(
+                    self.sandbox, "_force_generation_pair_refresh", False,
+                )
+                if force_pair_refresh:
+                    self.sandbox._force_generation_pair_refresh = True
+                try:
+                    saved = await self.sandbox.save_session()
+                finally:
+                    if force_pair_refresh:
+                        if not had_force:
+                            delattr(
+                                self.sandbox,
+                                "_force_generation_pair_refresh",
+                            )
+                        else:
+                            self.sandbox._force_generation_pair_refresh = (
+                                previous_force
+                            )
+                persistence = self.sandbox.sync_runtime_persistence_state(
+                    runtime_state
+                )
+                if not saved or persistence.get("status") == "failed":
+                    raise RuntimeError(
+                        "runtime persistence did not commit a current generation"
+                    )
+            except Exception:
+                runtime_persisted = False
+                logger.warning(
+                    "[%s] Pause could not persist the runtime; keeping the "
+                    "previous committed generation",
+                    self.session_id,
+                    exc_info=True,
+                )
+                try:
+                    self.sandbox.sync_runtime_persistence_state(runtime_state)
+                except Exception:
+                    logger.warning(
+                        "[%s] Could not synchronise runtime persistence after a "
+                        "failed pause save",
+                        self.session_id,
+                        exc_info=True,
+                    )
+        # Independent of the dump (spec 5.1): a failed runtime save must not
+        # take the notebook with it.
+        try:
+            self.sandbox.notebook_state.save()
+        except Exception:
+            logger.warning(
+                "[%s] Notebook save failed while pausing",
+                self.session_id,
+                exc_info=True,
+            )
+        logger.info(f"[{self.session_id}] Sandbox pause persistence attempted")
+    return {
+        "runtime_persisted": runtime_persisted,
+        "annotation_pair_persisted": annotation_pair_persisted,
+        "runtime_persistence": dict(
+            getattr(runtime_state, "runtime_persistence", None) or {}
+        ),
+        "sandbox_state": dict(runtime_state.sandbox_state or {}),
+    }
+
+
+async def pause_runtime(
     self,
     thread_id: str,
     analysis_state: Optional[AnalysisState] = None,
+    *,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Pause the workflow and save sandbox state including Python session.
+    """Phase 3 of the Pause protocol: own the runtime locks and save the kernel.
 
-    Clears the cooperative pause gate FIRST so the bioinformatics agent's
-    autonomous loop and the @with_retry wrapper block at their next check,
-    then waits for any in-flight sandbox.execute to drain via the shared
-    _exec_lock (see LocalJupyterSandbox._init_exec_lock) before persisting state.
-
-    ``tail_lock`` and ``turn_lock`` share one monotonic deadline (30 seconds by
-    default, ``SCAI_PAUSE_LOCK_TIMEOUT_SECONDS``). The kernel dump runs after
-    both are owned and is deliberately not bounded by that deadline: a save
-    that is still making progress is allowed to finish.
+    Clears the cooperative gate first, then acquires ``tail_lock`` and
+    ``turn_lock`` under one shared monotonic deadline.  Neither lock is
+    released on success: the returned ``PauseRuntimeLease`` (``_lease``) holds
+    them until the caller commits the final Pause state or rolls back.  Only
+    the runtime projection is captured here; no status, clock or budget field
+    is written to ``AnalysisState``.
     """
     from backend.constants import (
         PAUSE_REASON_NOT_ACQUIRED,
@@ -981,79 +1158,51 @@ async def pause(
     )
 
     logger.info(f"[{self.session_id}] Pausing workflow for thread {thread_id}")
-    # Snapshot the cooperative gate before clearing it. A pause that never
-    # acquires both locks must restore this exact state; otherwise a failed
-    # request leaves RUNNING execution blocked on a cleared pause event.
     gate_snapshot = _pause_gate_snapshot(self)
-    # Block waiters before doing anything else — once cleared, the next time
-    # the agent loop or a node entry checks the event it will await here.
-    self._pause_event.clear()
-    transition = getattr(self, "_pause_transition_event", None)
-    if transition is None:
-        transition = asyncio.Event()
-        self._pause_transition_event = transition
-    transition.set()
-    # Also clear the HITL gate the workflow is actually blocked on, so
-    # resume() can re-set the correct one.  Without this, resume() only
-    # sets _pause_event but the workflow stays stuck on the HITL event.
-    self._continue_event.clear()
-    self._annotation_event.clear()
-    self._plan_review_event.clear()
-    self._species_event.clear()
-    self._species_user_response = None
+    _clear_pause_gate_events(self)
 
     config = {"configurable": {"thread_id": thread_id}}
-    state = await self.compiled_graph.aget_state(config)
+    try:
+        graph_state = await self.compiled_graph.aget_state(config)
+    except BaseException:
+        _restore_pause_gate_after_failed_attempt(self, gate_snapshot)
+        raise
 
-    if state and state.values:
-        analysis_state = analysis_state or state.values["analysis_state"]
+    if graph_state and graph_state.values:
+        analysis_state = analysis_state or graph_state.values["analysis_state"]
     if analysis_state is None:
         # Internal callers without an AnalysisState still receive the
         # cooperative-gate result. HTTP lifecycle callers always pass the
-        # authoritative object and therefore take the durable path below.
+        # authoritative object and therefore take the durable path.
         return {
             "success": True,
             "status": TaskStatus.PAUSED.value,
             "still_blocked": False,
             "reason": PAUSE_REASON_PAUSED,
+            "budget_park_generation": str(
+                getattr(self, "lifecycle_generation", 0) or 0
+            ),
         }
 
-    from backend.services.escalations import open_escalation, suspend_open_timer
-
-    timer_row = open_escalation(analysis_state)
-    timer_snapshot = (
-        (timer_row, timer_row.deadline_at, timer_row.paused_remaining_seconds)
-        if timer_row is not None
-        else None
-    )
-    suspend_open_timer(analysis_state)
-
-    # The tail lock covers workflow-owned review/follow-up work after the
-    # autonomous loop; the turn lock covers one autonomous LLM/tool turn.
-    # Acquire in that order so a nested figure-followup run can drain while its
-    # enclosing tail phase owns the first lock. Retry gates also drain while
-    # either phase is active, so neither phase can wait on the pause event while
-    # pause() is waiting for its lock.
-    tail_lock = getattr(self, "_pause_bioinformatics_tail_lock", None)
-    turn_lock = getattr(
-        getattr(self, "bioinformatics_agent", None), "_pause_turn_lock", None,
-    )
     timeout = _pause_lock_timeout_seconds()
-    deadline = asyncio.get_running_loop().time() + timeout
+    lock_deadline = (
+        float(deadline)
+        if deadline is not None
+        else asyncio.get_running_loop().time() + timeout
+    )
+    locks = (
+        getattr(self, "_pause_bioinformatics_tail_lock", None),
+        getattr(getattr(self, "bioinformatics_agent", None), "_pause_turn_lock", None),
+    )
     acquired = []
     try:
-        for lock in (tail_lock, turn_lock):
-            if lock is None:
-                continue
-            await _acquire_pause_lock(lock, deadline)
-            acquired.append(lock)
+        for lock in locks:
+            if lock is not None:
+                await _acquire_pause_lock(lock, lock_deadline)
+                acquired.append(lock)
     except asyncio.TimeoutError:
-        for lock in reversed(acquired):
-            lock.release()
-        if timer_snapshot is not None:
-            row, deadline_at, paused_remaining = timer_snapshot
-            row.deadline_at = deadline_at
-            row.paused_remaining_seconds = paused_remaining
+        for owner in reversed(acquired):
+            owner.release()
         _restore_pause_gate_after_failed_attempt(self, gate_snapshot)
         logger.warning(
             "[%s] Pause could not acquire the workflow locks within %.1fs; "
@@ -1067,161 +1216,80 @@ async def pause(
             "reason": PAUSE_REASON_NOT_ACQUIRED,
         }
     except BaseException:
-        for lock in reversed(acquired):
-            lock.release()
-        if timer_snapshot is not None:
-            row, deadline_at, paused_remaining = timer_snapshot
-            row.deadline_at = deadline_at
-            row.paused_remaining_seconds = paused_remaining
+        for owner in reversed(acquired):
+            owner.release()
         _restore_pause_gate_after_failed_attempt(self, gate_snapshot)
         raise
 
+    lease = PauseRuntimeLease(self, acquired, gate_snapshot)
     try:
-        # A supplementary turn can set RUNNING while the parent annotation
-        # still owns an outstanding tool and its reply.
-        annotation_checkpoint = getattr(
-            getattr(self, "bioinformatics_agent", None), "pending_tool_checkpoint", None,
-        )
+        runtime = await _save_pause_runtime(self, analysis_state)
+    except BaseException:
+        await lease.release(committed=False)
+        raise
 
-        # The first graph checkpoint may not exist yet.  The lifecycle state is
-        # nevertheless authoritative and must record the pause before success
-        # is exposed; otherwise the cleared cooperative gate leaves a durable
-        # RUNNING session that can never advance.
-        self._set_status(analysis_state, TaskStatus.PAUSED)
-        from backend.services.run_budget import park as budget_park
-
-        park_generation = str(
-            getattr(analysis_state, "lifecycle_generation", 0) or 0
-        )
-        budget_park(analysis_state, "pause", park_generation)
-
-        runtime_persisted = True
-        annotation_pair_persisted = True
-        if self.sandbox and getattr(annotation_checkpoint, "tool_name", None) == "annotate_clusters":
-            from backend.agents.bioinformatics.executor_checkpoint import (
-                ANNOTATION_RESUME_NOTE,
-            )
-
-            try:
-                # Prepared before the dump, exactly as the decision-snapshot
-                # writer does: the pair captured with this generation is the
-                # executor position that generation belongs to. A failure is
-                # reported as a degraded runtime instead of committing a dump
-                # whose transcript points at an older position.
-                await annotation_checkpoint.checkpoint_now(
-                    "step_pause_annotation",
-                    result_text=ANNOTATION_RESUME_NOTE,
-                )
-            except Exception:
-                annotation_pair_persisted = False
-                runtime_persisted = False
-                logger.warning(
-                    "[%s] Pause could not pair the annotation transcript with "
-                    "the runtime generation; keeping the previous committed "
-                    "generation",
-                    self.session_id,
-                    exc_info=True,
-                )
-                try:
-                    self.sandbox.sync_runtime_persistence_state(analysis_state)
-                except Exception:
-                    logger.warning(
-                        "[%s] Could not synchronise runtime persistence after a "
-                        "failed annotation pair save",
-                        self.session_id,
-                        exc_info=True,
-                    )
-
-        # Save sandbox state including Python session using dill. The Jupyter
-        # kernel is single-threaded, so this queues behind any in-flight
-        # execute() and captures a clean post-step snapshot. The lock deadline
-        # above does not cover this save.
-        if self.sandbox:
-            if annotation_pair_persisted:
-                try:
-                    # The pair is only captured by a commit, and a save at an
-                    # unchanged revision would otherwise reuse the previous
-                    # generation and leave the refreshed transcript behind.
-                    # This is the same refresh the decision-snapshot writer
-                    # asks for before it commits a capture.
-                    force_pair_refresh = annotation_checkpoint is not None
-                    had_force = hasattr(
-                        self.sandbox, "_force_generation_pair_refresh",
-                    )
-                    previous_force = getattr(
-                        self.sandbox, "_force_generation_pair_refresh", False,
-                    )
-                    if force_pair_refresh:
-                        self.sandbox._force_generation_pair_refresh = True
-                    try:
-                        saved = await self.sandbox.save_session()
-                    finally:
-                        if force_pair_refresh:
-                            if not had_force:
-                                delattr(
-                                    self.sandbox,
-                                    "_force_generation_pair_refresh",
-                                )
-                            else:
-                                self.sandbox._force_generation_pair_refresh = (
-                                    previous_force
-                                )
-                    persistence = self.sandbox.sync_runtime_persistence_state(
-                        analysis_state
-                    )
-                    if not saved or persistence.get("status") == "failed":
-                        raise RuntimeError(
-                            "runtime persistence did not commit a current generation"
-                        )
-                except Exception:
-                    runtime_persisted = False
-                    logger.warning(
-                        "[%s] Pause could not persist the runtime; keeping the "
-                        "previous committed generation",
-                        self.session_id,
-                        exc_info=True,
-                    )
-                    # The pause could not persist the runtime. The previous committed
-                    # generation stands, coherence reports the state as stale, and the
-                    # UI carries a persistent non-blocking warning (spec 5.1). Arming a
-                    # dialog and holding the pause is the gate this replaced.
-                    try:
-                        self.sandbox.sync_runtime_persistence_state(analysis_state)
-                    except Exception:
-                        logger.warning(
-                            "[%s] Could not synchronise runtime persistence after a "
-                            "failed pause save",
-                            self.session_id,
-                            exc_info=True,
-                        )
-            # Independent of the dump (spec 5.1): a failed runtime save must not
-            # take the notebook with it.
-            try:
-                self.sandbox.notebook_state.save()
-            except Exception:
-                logger.warning(
-                    "[%s] Notebook save failed while pausing",
-                    self.session_id,
-                    exc_info=True,
-                )
-            logger.info(f"[{self.session_id}] Sandbox pause persistence attempted")
-    finally:
-        # The save is complete (or failed) and the pause owns the state; the
-        # next lock holder may now proceed.
-        for lock in reversed(acquired):
-            lock.release()
-
-    logger.info(f"[{self.session_id}] Workflow paused successfully")
-    return {
+    park_generation = str(
+        getattr(analysis_state, "lifecycle_generation", 0) or 0
+    )
+    result = {
         "success": True,
         "status": analysis_state.status.value,
         "still_blocked": False,
         "reason": (
             PAUSE_REASON_PAUSED
-            if runtime_persisted
+            if runtime["runtime_persisted"]
             else PAUSE_REASON_RUNTIME_NOT_PERSISTED
         ),
-        # The route needs the exact key pause() used so a refused state save
-        # releases this park without touching another owner's park.
         "budget_park_generation": park_generation,
+        "runtime_persisted": runtime["runtime_persisted"],
+        "annotation_pair_persisted": runtime["annotation_pair_persisted"],
+        "runtime_persistence": runtime["runtime_persistence"],
+        "sandbox_state": runtime["sandbox_state"],
+        "_lease": lease,
     }
+    logger.info(f"[{self.session_id}] Workflow runtime paused successfully")
+    return result
+
+
+async def pause(
+    self,
+    thread_id: str,
+    analysis_state: Optional[AnalysisState] = None,
+) -> Dict[str, Any]:
+    """Pause the workflow and save sandbox state including Python session.
+
+    Compatibility entry point for direct/internal callers.  It is the old
+    one-call contract built on the two-phase runtime primitive: acquire the
+    runtime locks, save the kernel, then apply the in-memory PAUSED status and
+    budget park while the locks are still owned.  HTTP Pause uses
+    :meth:`pause_runtime` directly so its final state save happens between the
+    two phases, under the session lock, without holding it while waiting for
+    the runtime locks.
+    """
+    result = await self.pause_runtime(
+        thread_id, analysis_state, deadline=None,
+    )
+    lease = result.pop("_lease", None)
+    committed = bool(result.get("success", True))
+    try:
+        if not committed or analysis_state is None:
+            return result
+        if result.get("runtime_persistence") is not None:
+            analysis_state.runtime_persistence = dict(
+                result.get("runtime_persistence") or {}
+            )
+        if result.get("sandbox_state") is not None:
+            analysis_state.sandbox_state = dict(
+                result.get("sandbox_state") or {}
+            )
+        self._set_status(analysis_state, TaskStatus.PAUSED)
+        from backend.services.run_budget import park as budget_park
+
+        budget_park(
+            analysis_state, "pause", str(result.get("budget_park_generation") or ""),
+        )
+        result["status"] = TaskStatus.PAUSED.value
+        return result
+    finally:
+        if lease is not None:
+            await lease.release(committed=committed)

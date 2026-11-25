@@ -14,12 +14,13 @@ from backend.models.schema_parts.gate_decisions import EscalationQuestion
 from backend.models.schema_parts.mandate import ResearchMandate
 from backend.models.schema_parts.round_loop import MidBatchPark
 from backend.services.escalations import (
-    answer_digest, enqueue_escalation, rearm_paused_timer, record_resolution,
-    timer_remaining_seconds,
+    answer_digest, enqueue_escalation, open_escalation, rearm_paused_timer,
+    record_resolution, timer_remaining_seconds,
 )
 from backend.services.execution_cycles import update_dispatch
 from backend.services.research_mandate import classify_escalation
 from backend.services.state_transaction import StateTransaction
+from backend.workflow.gate_protocol import pause_in_progress, wait_until_resumed
 
 MID_BATCH_CONTINUE = "continue"
 MID_BATCH_STOP = "stop"
@@ -409,32 +410,98 @@ async def persist_mid_batch_park(
 
 
 async def _persist_mid_batch_mutation(
-    self: Any, state: Any, change, transaction: Any = None,
-) -> None:
-    """Apply one mid-batch UI/timer mutation atomically with its durable save."""
+    self: Any,
+    state: Any,
+    change,
+    *,
+    park_id: Optional[str] = None,
+    expected_question_revision: Optional[int] = None,
+    require_open: bool = True,
+    require_promotable: bool = False,
+    require_expired: bool = False,
+) -> bool:
+    """Apply one mid-batch UI/timer mutation atomically with its durable save.
+
+    The receipt lock is the same lock every answer route and the Pause route
+    hold.  Inside it the current owner, park and row are re-located and the
+    exact question revision and answer identity are re-checked before a
+    transaction is even created.  A stale timer therefore returns ``False``
+    without mutating, saving or rolling anything back; only the winner writes.
+
+    ``require_open=False`` is used only by promotion, where the row is still
+    queued; ``require_promotable`` additionally proves that this owner is the
+    one that may promote it.
+    """
     from .text_plan_batch import persist_review_state
 
-    from backend.state import get_session_lock, sessions
+    from backend.state import get_receipt_lock, sessions
 
-    if transaction is None:
+    session_id = str(state.id)
+    async with get_receipt_lock(session_id):
+        current = sessions.get(session_id)
+        if current is not None and current is not state:
+            raise RuntimeError("The mid-batch owner changed before mutation")
+        if pause_in_progress(self, state):
+            # Pause owns the park and its frozen clock.  Leave the lock without
+            # touching the state; the caller waits for the durable Resume.
+            return False
+        if (
+            bool(getattr(getattr(state, "round_loop", None), "user_summary_requested", False))
+            or getattr(state, "status", None) in {
+                TaskStatus.STOPPED, TaskStatus.COMPLETED, TaskStatus.FAILED,
+            }
+        ):
+            return False
+        park = pending_mid_batch_park(state)
+        if park is None or park.status != "pending":
+            return False
+        if park_id is not None and str(park.id) != str(park_id):
+            return False
+        row = _exact_parked_row(state, park)
+        if row is None:
+            return False
+        if require_promotable:
+            from backend.services.escalations import (
+                next_promotable_escalation,
+            )
+
+            if (
+                row.status != "queued"
+                or open_escalation(state) is not None
+                or next_promotable_escalation(state) is not row
+            ):
+                # Another owner already promoted or is now the queue head.
+                return False
+        elif require_open and row.status != "open":
+            return False
+        try:
+            row_revision = int(row.question_revision or 0)
+            park_revision = int(park.question_revision or 0)
+        except (TypeError, ValueError):
+            return False
+        if row_revision != park_revision:
+            return False
+        if (
+            expected_question_revision is not None
+            and row_revision != int(expected_question_revision)
+        ):
+            return False
+        if require_expired:
+            remaining = timer_remaining_seconds(row)
+            if remaining is None or remaining > 0:
+                return False
+        if park.answer_digest or row.answer_digest:
+            # A user answer (or an earlier timer) already owns this question.
+            return False
         transaction = StateTransaction(state)
-    try:
-        async with get_session_lock(str(state.id)):
-            current = sessions.get(str(state.id))
-            if current is not None and current is not state:
-                raise RuntimeError("The mid-batch owner changed before mutation")
-            if state.round_loop.user_summary_requested or state.status in {
-                TaskStatus.PAUSED, TaskStatus.STOPPED, TaskStatus.COMPLETED, TaskStatus.FAILED,
-            }:
-                raise RuntimeError("The mid-batch question is no longer active")
+        try:
             change()
             if not await persist_review_state(self, state):
                 raise RuntimeError("The mid-batch state could not be saved")
-    except BaseException:
-        # One rollback boundary owns every early exit, including an owner
-        # change before the mutation; the caller must not roll back again.
-        transaction.rollback()
-        raise
+        except BaseException as exc:
+            transaction.rollback(exc)
+            raise
+        return True
 
 
 async def _save_owner_state(state: Any, error_message: str) -> None:
@@ -640,15 +707,16 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
     ):
         # Cold-load acknowledgement: persist the ready projection before
         # exposing an answerable question at the same state version.
-        await _persist_mid_batch_mutation(
+        committed = await _persist_mid_batch_mutation(
             self, analysis_state,
             lambda: republish_mid_batch_readiness(analysis_state),
         )
-        send_sync = getattr(self, "_send_state_sync", None)
-        if callable(send_sync):
-            await send_sync(
-                analysis_state, "gate_protocol_ready", persist=False,
-            )
+        if committed:
+            send_sync = getattr(self, "_send_state_sync", None)
+            if callable(send_sync):
+                await send_sync(
+                    analysis_state, "gate_protocol_ready", persist=False,
+                )
     if row is not None:
         budget_park(analysis_state, "escalation", str(row.id))
         budget_park(
@@ -682,7 +750,8 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                 # A pure pre-check keeps an idle queue from snapshotting the
                 # session on every poll.  Only an actual promotion mutates and
                 # snapshots.
-                if next_promotable_escalation(analysis_state) is None:
+                promotable = next_promotable_escalation(analysis_state)
+                if promotable is None:
                     event = getattr(self, "_batch_review_event", None)
                     if event is not None:
                         try:
@@ -694,46 +763,50 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                     else:
                         await asyncio.sleep(0.5)
                     continue
-                transaction = StateTransaction(analysis_state)
-                promoted = promote_next_queued_escalation(analysis_state)
-                if promoted is None:
-                    transaction.rollback()
-                    await asyncio.sleep(0.5)
-                    continue
-                if promoted is row:
-                    def _publish_promoted():
-                        republish_mid_batch_readiness(analysis_state)
-                        analysis_state.status = TaskStatus.WAITING_INPUT
+                if promotable is not row:
+                    # The shared queue promoted a question owned by another gate
+                    # node or park; publish it durably before waiting on it.
+                    from .text_plan_batch import promote_next_queued_question
 
-                    with row.publishing():
-                        await _persist_mid_batch_mutation(
-                            self, analysis_state, _publish_promoted,
-                            transaction,
-                        )
-                    send_sync = getattr(self, "_send_state_sync", None)
-                    if callable(send_sync):
-                        await send_sync(
-                            analysis_state, "gate_protocol_ready",
-                            persist=False,
-                        )
+                    await promote_next_queued_question(self, analysis_state)
                     continue
-                # The shared queue promoted a question owned by another gate
-                # node or park; publish it durably before waiting on.
-                from .text_plan_batch import publish_promoted_question
+                observed_revision = int(row.question_revision or 0)
 
-                await publish_promoted_question(
-                    self, analysis_state, promoted, transaction,
-                )
+                def _publish_promoted():
+                    promoted = promote_next_queued_escalation(analysis_state)
+                    if promoted is not row:
+                        raise RuntimeError(
+                            "The mid-batch promotion owner changed"
+                        )
+                    republish_mid_batch_readiness(analysis_state)
+                    analysis_state.status = TaskStatus.WAITING_INPUT
+
+                with row.publishing():
+                    committed = await _persist_mid_batch_mutation(
+                        self, analysis_state, _publish_promoted,
+                        park_id=park.id,
+                        expected_question_revision=observed_revision,
+                        require_open=False,
+                        require_promotable=True,
+                    )
+                if not committed:
+                    # Another owner promoted first; re-read the queue/row.
+                    continue
+                send_sync = getattr(self, "_send_state_sync", None)
+                if callable(send_sync):
+                    await send_sync(
+                        analysis_state, "gate_protocol_ready",
+                        persist=False,
+                    )
                 continue
-            pause_event = getattr(self, "_pause_event", None)
-            if pause_event is not None and not pause_event.is_set():
-                await pause_event.wait()
+            if pause_in_progress(self, analysis_state):
+                await wait_until_resumed(self, analysis_state)
                 if row.paused_remaining_seconds is not None:
                     rearm_paused_timer(row)
                 continue
             remaining = timer_remaining_seconds(row)
             if remaining is not None and remaining <= 0:
-                from .text_plan_batch import persist_review_state
+                observed_revision = int(row.question_revision or 0)
 
                 if str(getattr(row, "category", "") or "") != "judgement":
                     def _disable_timer():
@@ -747,9 +820,13 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                             park.question_revision or 1
                         ) + 1
 
-                    await _persist_mid_batch_mutation(
+                    committed = await _persist_mid_batch_mutation(
                         self, analysis_state, _disable_timer,
+                        park_id=park.id,
+                        expected_question_revision=observed_revision, require_expired=True,
                     )
+                    if not committed:
+                        continue
                     send_sync = getattr(self, "_send_state_sync", None)
                     if callable(send_sync):
                         await send_sync(
@@ -767,9 +844,13 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                         row.deadline_at = None
                         row.paused_remaining_seconds = None
 
-                    await _persist_mid_batch_mutation(
+                    committed = await _persist_mid_batch_mutation(
                         self, analysis_state, _disable_invalid_timer,
+                        park_id=park.id,
+                        expected_question_revision=observed_revision, require_expired=True,
                     )
+                    if not committed:
+                        continue
                     send_sync = getattr(self, "_send_state_sync", None)
                     if callable(send_sync):
                         await send_sync(
@@ -798,9 +879,13 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                             park.question_revision or 1
                         ) + 1
 
-                    await _persist_mid_batch_mutation(
+                    committed = await _persist_mid_batch_mutation(
                         self, analysis_state, _disable_authority_timer,
+                        park_id=park.id,
+                        expected_question_revision=observed_revision, require_expired=True,
                     )
+                    if not committed:
+                        continue
                     send_sync = getattr(self, "_send_state_sync", None)
                     if callable(send_sync):
                         await send_sync(
@@ -839,9 +924,15 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                         "applied": False,
                     }
 
-                await _persist_mid_batch_mutation(
+                committed = await _persist_mid_batch_mutation(
                     self, analysis_state, _apply_timer_answer,
+                    park_id=park.id,
+                    expected_question_revision=observed_revision, require_expired=True,
                 )
+                if not committed:
+                    # A user answer or another timer won while this timer
+                    # waited for the receipt lock.  Do not overwrite it.
+                    continue
                 send_sync = getattr(self, "_send_state_sync", None)
                 if callable(send_sync):
                     await send_sync(

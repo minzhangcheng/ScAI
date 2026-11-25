@@ -29,8 +29,6 @@ from backend.services.gate_decisions import (
     mark_gate_context,
     record_gate_decision,
     rearm_gate_presentation,
-    restore_gate_presentation,
-    snapshot_gate_presentation,
     suspend_gate_presentation,
 )
 from backend.services.round_snapshots.gates import round_boundary_gate
@@ -365,68 +363,10 @@ async def pause_analysis(session_id: str, request: Request):
     from backend.state import get_receipt_lock
 
     async with get_receipt_lock(session_id):
-        # P1-9: serialize with concurrent resume/stop/llm-failure mutators.
-        sess_lock = get_session_lock(session_id)
-        async with sess_lock:
-            return await _pause_analysis_locked(session_id, user_id)
+        return await _pause_analysis_locked(session_id, user_id)
 
 
 logger = logging.getLogger(__name__)
-
-
-def _rollback_pause_freeze(
-    state,
-    *,
-    gate,
-    presentation_snapshot,
-    suspended_timer,
-    previous_status,
-    previous_pre_pause,
-    previous_waiting_input_started_at=None,
-    budget_park_generation=None,
-    remove_budget_park=True,
-) -> None:
-    """Put the clock fields, run clock and status back after a failed attempt."""
-    if gate and presentation_snapshot:
-        restore_gate_presentation(state, gate, presentation_snapshot)
-    if suspended_timer is not None:
-        row, deadline_at, paused_remaining = suspended_timer
-        row.deadline_at = deadline_at
-        row.paused_remaining_seconds = paused_remaining
-    # workflow.pause() parks the run clock under the lifecycle generation that
-    # was current when it parked. Release exactly that park; another owner's
-    # park (or work that drained while the locks were being acquired) must
-    # survive the rollback.
-    from backend.services.run_budget import resume as resume_budget
-
-    if remove_budget_park:
-        resume_budget(state, "pause", str(budget_park_generation))
-
-    state.status = previous_status
-    state.pre_pause_status = previous_pre_pause
-    # workflow.pause() sets PAUSED through _set_status(), which clears the
-    # wait clock. Putting the status back without its timestamp would restart
-    # the user's wait from now. A timestamp a genuinely new wait wrote during
-    # the attempt is newer evidence, so it is kept rather than overwritten.
-    if state.waiting_input_started_at is None:
-        state.waiting_input_started_at = previous_waiting_input_started_at
-
-
-def _restore_pause_gate(workflow, snapshot) -> None:
-    """Undo pause()'s cooperative-gate clear after a refused attempt.
-
-    pause() clears the pause event and every HITL event before it waits for
-    the locks. A rollback must put back the exact pre-attempt state: an answer
-    that was already pending in one of those events is still the user's answer
-    and must not be silently discarded.
-    """
-    if workflow is None or not snapshot:
-        return
-    from backend.workflow.core_parts.execution import (
-        _restore_pause_gate_after_failed_attempt,
-    )
-
-    _restore_pause_gate_after_failed_attempt(workflow, snapshot)
 
 
 def _paused_response(state):
@@ -647,174 +587,187 @@ async def _signal_pending_answer(workflow, gate: str, answer=None) -> None:
         await result
 
 
-async def _pause_analysis_locked(session_id: str, user_id: str):
-    state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+def _capture_pause_landing(state) -> dict:
+    """The immutable picture of the gate taken before the runtime wait.
 
-    # Idempotent: already paused → no-op success (rapid double-click safe).
-    if state.status == TaskStatus.PAUSED:
-        from backend.services.gate_receipts import pending_answer
-        gate, _ = _active_native_gate(state)
-        answer = pending_answer(state, gate) if gate else None
-        if answer and answer.get("resume_requested_at"):
-            # A cold Resume uses PAUSED while its consumer is starting. An
-            # explicit Pause during that window must revoke the startup grant.
-            transaction = StateTransaction(state)
-            answer.pop("resume_requested_at", None)
-            answer.pop("resume_requested_by", None)
-            state.pre_pause_status = {
-                "annotation": TaskStatus.WAITING_ANNOTATION,
-                "plan_review": TaskStatus.WAITING_PLAN_REVIEW,
-                "plan_revision": TaskStatus.WAITING_PLAN_REVIEW,
-            }.get(gate, TaskStatus.WAITING_INPUT)
-            try:
-                await state.increment_version()
-                if await bindings.async_save_session(session_id, state, force=True) is not True:
-                    raise OSError("Pause save refused")
-            except BaseException as exc:
-                transaction.rollback()
-                if isinstance(exc, Exception):
-                    raise HTTPException(503, detail={
-                        "reason": PAUSE_REASON_STATE_SAVE_FAILED,
-                        "message": "The Pause could not be saved.",
-                    }) from exc
-                raise
-        return _paused_response(state)
-
-    # Accept RUNNING and any WAITING_* state. Pausing while waiting for HITL
-    # input still snapshots sandbox and clears the cooperative gate so when
-    # the user later resumes from the gate, the agent loop also honors pause.
-    _pausable = {TaskStatus.RUNNING} | WAITING_HITL_STATUSES
-    if state.status not in _pausable:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Cannot pause from status '{state.status}'"
-        )
-
-    previous_status = state.status
-    previous_pre_pause = state.pre_pause_status
-    # pause() records PAUSED through the workflow's _set_status(), which clears
-    # this clock. Capture it before the attempt so a refused save can put the
-    # user's original wait back instead of silently restarting it.
-    previous_waiting_input_started_at = state.waiting_input_started_at
-    if state.status in WAITING_HITL_STATUSES:
-        state.pre_pause_status = state.status
-    else:
-        state.pre_pause_status = None
-
-    # Resolve the workflow and mark the landing synchronously *before* the
-    # freeze below.  Waiters must see the pause during the whole slow forced
-    # save, not only once workflow.pause() gets to set its transition event.
-    async with _state_lock:
-        workflow = bindings.workflows.get(session_id)
-    # Capture the cooperative gate before pause() clears it. A refused pause
-    # must restore the exact pre-attempt signals (including an answer already
-    # set on a HITL event) instead of leaving the workflow blocked on a
-    # cleared event while the session still says RUNNING.
-    from backend.workflow.core_parts.execution import _pause_gate_snapshot
-
-    pause_gate_snapshot = _pause_gate_snapshot(workflow) if workflow else {}
-    pre_pause_generation = str(
-        getattr(state, "lifecycle_generation", 0) or 0
+    Nothing here is written to ``AnalysisState``.  The capture lives in
+    workflow memory until the final commit decides whether the presentation
+    it describes is still the one the user was looking at.
+    """
+    from datetime import datetime, timezone
+    from backend.services.escalations import open_escalation, timer_remaining_seconds
+    from backend.services.gate_decisions import (
+        active_gate_context, gate_presentation_remaining,
     )
-    begin_landing = getattr(workflow, "begin_pause_landing", None)
-    if callable(begin_landing):
-        begin_landing()
 
+    gate, context = active_gate_context(state)
+    context = context or {}
+    row = open_escalation(state)
+    return {
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+        "status": state.status.value,
+        "gate": gate or None,
+        "gate_instance_id": (
+            str(context.get("instance_id") or "") or None
+        ),
+        "presentation_revision": context.get("presentation_revision"),
+        "presentation_remaining_seconds": (
+            gate_presentation_remaining(state, gate) if gate else None
+        ),
+        "escalation_id": str(getattr(row, "id", "") or "") or None,
+        "question_revision": (
+            int(getattr(row, "question_revision", 0) or 0)
+            if row is not None else None
+        ),
+        "row_remaining_seconds": (
+            timer_remaining_seconds(row) if row is not None else None
+        ),
+        "waiting_input_started_at": state.waiting_input_started_at,
+    }
+
+
+
+def _freeze_pause_clocks(state, capture):
     from backend.services.escalations import suspend_open_timer
 
-    gate, _presentation = active_gate_context(state)
-    presentation_snapshot = (
-        snapshot_gate_presentation(state, gate) if gate else {}
-    )
-    timer_row = open_escalation(state)
-    suspended_timer = (
-        (timer_row, timer_row.deadline_at, timer_row.paused_remaining_seconds)
-        if timer_row is not None
-        else None
-    )
-    suspend_open_timer(state)
-    if gate:
-        suspend_gate_presentation(state, gate)
-    result = {}
-    previous_warning = state.pause_warning
-    old_parks = set(getattr(state.budget_usage, "parked_reasons", {}))
-    # A Resume grant authorizes exactly that Resume's cold rebuild.  A later
-    # Pause must revoke it in the same durable save, or a freshly constructed
-    # workflow (whose pause event starts set) could consume the answer while
-    # the session is paused.
-    removed_resume_grants: list = []
+    gate, context = active_gate_context(state)
+    if gate and suspend_gate_presentation(state, gate):
+        if (gate, context.get("instance_id"), context.get("presentation_revision")) == (
+            capture["gate"], capture["gate_instance_id"], capture["presentation_revision"],
+        ) and capture["presentation_remaining_seconds"] is not None:
+            context["paused_remaining_seconds"] = capture["presentation_remaining_seconds"]
+    row = open_escalation(state)
+    if row is not None and row.deadline_at is not None:
+        suspend_open_timer(state)
+        if (str(row.id), row.question_revision) == (
+            capture["escalation_id"], capture["question_revision"],
+        ) and capture["row_remaining_seconds"] is not None:
+            row.paused_remaining_seconds = capture["row_remaining_seconds"]
 
-    async def rollback():
-        generation = result.get("budget_park_generation") or pre_pause_generation
-        _rollback_pause_freeze(
-            state, gate=gate, presentation_snapshot=presentation_snapshot,
-            suspended_timer=suspended_timer, previous_status=previous_status,
-            previous_pre_pause=previous_pre_pause,
-            previous_waiting_input_started_at=previous_waiting_input_started_at,
-            budget_park_generation=generation,
-            remove_budget_park=f"pause:{generation}" not in old_parks,
-        )
-        if removed_resume_grants:
-            from backend.services.gate_receipts import (
-                restore_resume_authorization,
-            )
 
-            restore_resume_authorization(removed_resume_grants)
-        state.pause_warning = previous_warning
-        _restore_pause_gate(workflow, pause_gate_snapshot)
-        _clear_pause_markers(state, workflow, clear_pre_pause_status=False)
-        await bindings._update_session_cache(session_id, state)
-
-    if workflow is not None:
+async def _already_paused(session_id, state):
+    from backend.services.gate_receipts import pending_answer
+    gate, _ = _active_native_gate(state)
+    answer = pending_answer(state, gate) if gate else None
+    if answer and answer.get("resume_requested_at"):
+        # A cold Resume uses PAUSED while its consumer is starting. An
+        # explicit Pause during that window must revoke the startup grant.
+        transaction = StateTransaction(state)
+        answer.pop("resume_requested_at", None)
+        answer.pop("resume_requested_by", None)
+        state.pre_pause_status = {
+            "annotation": TaskStatus.WAITING_ANNOTATION,
+            "plan_review": TaskStatus.WAITING_PLAN_REVIEW,
+            "plan_revision": TaskStatus.WAITING_PLAN_REVIEW,
+        }.get(gate, TaskStatus.WAITING_INPUT)
         try:
-            result = await workflow.pause(session_id, analysis_state=state)
-        except BaseException:
-            await rollback()
+            await state.increment_version()
+            if await bindings.async_save_session(session_id, state, force=True) is not True:
+                raise OSError("Pause save refused")
+        except BaseException as exc:
+            transaction.rollback(exc)
+            if isinstance(exc, Exception):
+                raise HTTPException(503, detail={
+                    "reason": PAUSE_REASON_STATE_SAVE_FAILED,
+                    "message": "The Pause could not be saved.",
+                }) from exc
             raise
-        if not result.get("success", True):
-            await rollback()
-            return APIResponse(
-                success=False,
-                message="Pause did not take effect. The analysis is still running. Try again shortly.",
-                data={
+    return _paused_response(state)
+
+
+async def _pause_analysis_locked(session_id: str, user_id: str):
+    """The caller serializes gate decisions; acquire the session lock only for state changes."""
+    from backend.services.gate_receipts import clear_resume_authorization
+    from backend.services.run_budget import park
+    from backend.services.state_transaction import durable_state_commit_confirmed
+    from backend.workflow.core_parts.execution import (
+        _pause_gate_snapshot, _restore_pause_gate_after_failed_attempt,
+    )
+    from backend.constants import PAUSE_REASON_PAUSED
+
+    lock = get_session_lock(session_id)
+    pausable = {TaskStatus.RUNNING} | WAITING_HITL_STATUSES
+    async with lock:
+        state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+        if state.status == TaskStatus.PAUSED:
+            return await _already_paused(session_id, state)
+        if state.status not in pausable:
+            raise HTTPException(400, f"Cannot pause from status '{state.status}'")
+        generation = state.lifecycle_generation
+        workflow = bindings.workflows.get(session_id)
+        capture = _capture_pause_landing(state)
+        events = _pause_gate_snapshot(workflow) if workflow is not None else {}
+        if workflow is not None and callable(getattr(workflow, "begin_pause_landing", None)):
+            workflow.begin_pause_landing(capture)
+
+    result = {}
+    lease = None
+    committed = False
+    try:
+        if workflow is not None:
+            runtime = getattr(workflow, "pause_runtime", None) or workflow.pause
+            result = await runtime(session_id, analysis_state=state)
+            lease = result.pop("_lease", None)
+            if not result.get("success", True):
+                return APIResponse(success=False, message="Pause did not take effect.", data={
                     "reason": result.get("reason") or PAUSE_REASON_NOT_ACQUIRED,
                     "status": state.status.value, "state_version": state.state_version,
                     "still_blocked": False,
-                },
-            )
+                })
 
-    state.status = TaskStatus.PAUSED
-    state.pause_warning = (
-        "runtime_not_persisted" if result.get("reason") == PAUSE_REASON_RUNTIME_NOT_PERSISTED else None
-    )
-    from backend.services.gate_receipts import clear_resume_authorization
+        async with lock:
+            current = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+            if (current is not state or current.lifecycle_generation != generation
+                    or bindings.workflows.get(session_id) is not workflow):
+                raise HTTPException(409, "Session owner changed during Pause")
+            if state.status not in pausable:
+                raise HTTPException(409, "Session left its pausable state")
 
-    removed_resume_grants = clear_resume_authorization(state)
-    # Give the browser the version of this transition. Other messages can
-    # arrive between its Pause request and the committed response.
-    previous_version = (state.state_version, state.last_sync_timestamp, state.updated_at)
-    await state.increment_version()
-    pause_version = state.state_version
-    try:
-        saved = await bindings.async_save_session(session_id, state, force=True)
-        if saved is not True:
-            raise OSError("session state save was refused")
-    except BaseException as exc:
-        if state.state_version == pause_version:
-            state.state_version, state.last_sync_timestamp, state.updated_at = previous_version
-        await rollback()
-        if not isinstance(exc, Exception):
-            raise
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "code": PAUSE_REASON_STATE_SAVE_FAILED, "reason": PAUSE_REASON_STATE_SAVE_FAILED,
-                "message": "Pause could not persist the frozen session state. The analysis can continue.",
-            },
-        ) from exc
-    _clear_pause_markers(state, workflow, clear_pre_pause_status=False)
-    await bindings._update_session_cache(session_id, state)
-    return _paused_response(state)
+            # The checkpoint is already committed by the kernel. Carry forward
+            # only its projection, preserving other gate changes made during landing.
+            if result.get("runtime_persistence"):
+                state.runtime_persistence = result["runtime_persistence"]
+                for key in ("runtime_persistence", "runtime_revision", "saved_runtime_revision",
+                            "runtime_instance_id", "adata_binding_registry_name"):
+                    if key in result.get("sandbox_state", {}):
+                        state.sandbox_state[key] = result["sandbox_state"][key]
+
+            transaction = StateTransaction(state)
+            try:
+                state.pre_pause_status = state.status if state.status in WAITING_HITL_STATUSES else None
+                _freeze_pause_clocks(state, capture)
+                state.status = TaskStatus.PAUSED
+                state.waiting_input_started_at = None
+                state.pause_warning = (
+                    "runtime_not_persisted"
+                    if result.get("reason", PAUSE_REASON_PAUSED) == PAUSE_REASON_RUNTIME_NOT_PERSISTED
+                    else None
+                )
+                park(state, "pause", str(generation or 0))
+                clear_resume_authorization(state)
+                await state.increment_version()
+                if await bindings.async_save_session(session_id, state, force=True) is not True:
+                    raise OSError("session state save was refused")
+                committed = True
+            except BaseException as exc:
+                committed = durable_state_commit_confirmed(exc)
+                transaction.rollback(exc)
+                await bindings._update_session_cache(session_id, state)
+                if not isinstance(exc, Exception):
+                    raise
+                raise HTTPException(500, detail={
+                    "code": PAUSE_REASON_STATE_SAVE_FAILED, "reason": PAUSE_REASON_STATE_SAVE_FAILED,
+                    "message": "Could not persist the paused session.",
+                }) from exc
+            await bindings._update_session_cache(session_id, state)
+            return _paused_response(state)
+    finally:
+        if lease is not None:
+            await lease.release(committed=committed)
+        if workflow is not None:
+            if not committed:
+                _restore_pause_gate_after_failed_attempt(workflow, events)
+            _clear_pause_markers(state, workflow, clear_pre_pause_status=False)
 
 
 async def resume_analysis(session_id: str, request: Request, body=None):

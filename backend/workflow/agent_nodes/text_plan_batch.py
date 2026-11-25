@@ -38,6 +38,7 @@ from backend.services.escalations import (
     build_batch_review_escalation,
     enqueue_escalation,
     open_escalation,
+    next_promotable_escalation,
     promote_next_queued_escalation,
     rearm_paused_timer,
     record_resolution,
@@ -679,7 +680,116 @@ def _live_batch_row(state: Any, row: Any) -> Any:
     return None
 
 
+async def _apply_batch_timer_expiry(
+    self: Any,
+    state: Any,
+    row: Any,
+    pending: Optional[PendingBatchReview],
+    observed_revision: int,
+) -> str:
+    """Commit at most one batch timer transition under the receipt lock.
+
+    The lock is the same one ``/escalations/{id}/answer`` and the Pause route
+    hold, so the re-read, the mutation and the forced save are one transaction
+    against every competing answer.  Returns ``"resolved"`` when this wait must
+    stop, and ``"wait"`` when the row changed or a Pause landed and the loop
+    must re-read.
+    """
+    from backend.state import get_receipt_lock
+
+    session_id = str(getattr(state, "id", "") or "")
+    async with get_receipt_lock(session_id):
+        from backend.state import sessions
+
+        current = sessions.get(session_id)
+        if current is not None and current is not state:
+            # A restored/replaced owner is the only authority now.  A stale
+            # graph copy must not write its timer decision over it.
+            return "resolved"
+        if pause_in_progress(self, state):
+            # Pause owns the row.  Leave the lock before waiting/re-arming.
+            return "wait"
+        live = _live_batch_row(state, row)
+        if live is None:
+            # Headless/test owners may pass a row that was never enqueued; the
+            # row they handed us is then the only authority available.
+            live = row
+        if live.status != "open":
+            # A user answer, withdrawal or another timer already decided this
+            # exact row.  Never overwrite it.
+            return "resolved"
+        if int(getattr(live, "question_revision", 0) or 0) != int(
+            observed_revision
+        ):
+            # The displayed question changed while this timer waited for the
+            # lock; the new revision owns its own answer window.
+            return "wait"
+        current_remaining = timer_remaining_seconds(live)
+        if current_remaining is None or current_remaining > 0:
+            # Another owner removed or re-armed the clock (for example Resume
+            # after the frozen remainder); the expiry decision is stale.
+            return "wait"
+        transaction = StateTransaction(state)
+        action = (
+            _timer_batch_action(state, pending, live)
+            if pending is not None else None
+        )
+        if action is None:
+            # A judgement option that cannot legally be applied disables its
+            # own timer; the durable question remains open for the user.
+            live.deadline_at = None
+            live.paused_remaining_seconds = None
+            await _commit_review_state(
+                self, state, transaction,
+                "The disabled batch-review timer could not be saved",
+            )
+            return "wait"
+        _mark_timer_answer(state, pending, live, action)
+        await _commit_review_state(
+            self, state, transaction,
+            "The batch-review timer answer could not be saved",
+        )
+        return "resolved"
+
+
+async def promote_next_queued_question(
+    self: Any,
+    state: Any,
+) -> Optional[Any]:
+    """Promote and durably publish one queued question under the receipt lock.
+
+    The side-effect-free ``next_promotable_escalation`` pre-check in the wait
+    loop stays outside the lock.  This function re-reads inside the lock, so
+    two owners that race to promote the same queue commit exactly once: the
+    loser sees the row already open and performs no write.
+    """
+    from backend.state import get_receipt_lock
+
+    session_id = str(getattr(state, "id", "") or "")
+    async with get_receipt_lock(session_id):
+        if pause_in_progress(self, state):
+            return None
+        if next_promotable_escalation(state) is None:
+            return None
+        transaction = StateTransaction(state)
+        promoted = promote_next_queued_escalation(state)
+        await publish_promoted_question(self, state, promoted, transaction)
+        return promoted
+
+
 async def _wait_for_batch_answer(
+    self: Any,
+    state: Any,
+    row: Any,
+    pending: Optional[PendingBatchReview] = None,
+) -> None:
+    from backend.workflow.tail_lock import release_tail_for_wait
+
+    async with release_tail_for_wait(self, state):
+        await _wait_for_batch_answer_unyielded(self, state, row, pending)
+
+
+async def _wait_for_batch_answer_unyielded(
     self: Any,
     state: Any,
     row: Any,
@@ -718,15 +828,15 @@ async def _wait_for_batch_answer(
                 if pause_in_progress(self, state):
                     await wait_until_resumed(self, state)
                 continue
-            transaction = StateTransaction(state)
-            promoted = promote_next_queued_escalation(state)
+            promoted = await promote_next_queued_question(self, state)
             if promoted is None:
-                # The pure pre-check raced with another owner; release the
-                # snapshot and retry after the fallback interval.
-                transaction.rollback()
-                await asyncio.sleep(0.5)
+                # Another owner promoted first or a Pause owns the queue;
+                # re-read the queue after the fallback interval.
+                if pause_in_progress(self, state):
+                    await wait_until_resumed(self, state)
+                else:
+                    await asyncio.sleep(0.5)
                 continue
-            await publish_promoted_question(self, state, promoted, transaction)
             if pause_in_progress(self, state):
                 await wait_until_resumed(self, state)
             continue
@@ -750,49 +860,13 @@ async def _wait_for_batch_answer(
             rearm_paused_timer(row)
         remaining = timer_remaining_seconds(row)
         if remaining is not None and remaining <= 0:
-            if pause_in_progress(self, state):
-                await wait_until_resumed(self, state)
-                continue
-            # The timer transition must not interleave with a Pause that is
-            # freezing this same row.  The session lock serializes the re-read,
-            # the mutation and the save (rollback restores the row in place);
-            # it is never held while waiting for Resume.
-            from backend.state import get_session_lock
-
-            async with get_session_lock(
-                str(getattr(state, "id", "") or "")
-            ):
-                if pause_in_progress(self, state):
-                    # The landing may have started while this task waited for
-                    # the lock; the pause owns the row and its frozen clock.
-                    continue
-                transaction = StateTransaction(state)
-                live = _live_batch_row(state, row)
-                if live is None:
-                    # Headless/test owners may pass a row that was never
-                    # enqueued; the row they handed us is then the only
-                    # authority available.
-                    live = row
-                if live.status != "open":
-                    return
-                action = (
-                    _timer_batch_action(state, pending, live)
-                    if pending is not None else None
-                )
-                if action is None:
-                    # A judgement option that cannot legally be applied
-                    # disables its own timer; the durable question remains
-                    # open for the user.
-                    live.deadline_at = None
-                    live.paused_remaining_seconds = None
-                    await _commit_review_state(self, state, transaction, "The disabled batch-review timer could not be saved")
-                    continue
-                if pause_in_progress(self, state):
-                    # The Pause landed after the expiry read; it owns the row.
-                    continue
-                _mark_timer_answer(state, pending, live, action)
-                await _commit_review_state(self, state, transaction, "The batch-review timer answer could not be saved")
+            observed_revision = int(getattr(row, "question_revision", 0) or 0)
+            outcome = await _apply_batch_timer_expiry(
+                self, state, row, pending, observed_revision,
+            )
+            if outcome == "resolved":
                 return
+            continue
         event = getattr(self, "_batch_review_event", None)
         if event is None:
             # Headless/test owners may have pre-answered the row before calling
@@ -1417,7 +1491,10 @@ async def _check_review_owner(self, state, pending):
         raise WorkflowTerminatedError("User stopped the batch review")
     pause = getattr(self, "_pause_event", None)
     if pause is not None and not pause.is_set():
-        await pause.wait()
+        from backend.workflow.tail_lock import release_tail_for_wait
+
+        async with release_tail_for_wait(self, state):
+            await pause.wait()
     from backend.state import sessions
 
     current = sessions.get(str(state.id))

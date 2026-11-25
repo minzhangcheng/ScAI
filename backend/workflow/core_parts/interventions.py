@@ -393,15 +393,23 @@ def signal_continue(self):
     """Signal the workflow to continue from wait_for_user_input"""
     self._continue_event.set()
 
-def begin_pause_landing(self):
-    """Mark a Pause as landing before the route freezes its clocks.
+def begin_pause_landing(self, capture=None):
+    """Mark a Pause as landing before any clock is frozen.
 
     The marker is in-memory and is cleared only when the Pause has been saved
     durably (the PAUSED status then owns the state) or when the route rolls
     back.  It closes the window where the cooperative gate still looks set but
     the freeze has already suspended the deadline.
+
+    ``capture`` is the Pause route's immutable picture of the gate it saw:
+    request time, gate/instance/presentation revision, the row id and question
+    revision, and the remaining times.  It lives only in workflow memory until
+    the final commit decides whether the same presentation is still current.
+    The parameter is optional so existing direct callers keep their no-argument
+    contract.
     """
     self._pause_landing = True
+    self._pause_landing_capture = dict(capture or {})
     transition = getattr(self, "_pause_transition_event", None)
     if transition is None:
         import asyncio
