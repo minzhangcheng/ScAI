@@ -81,7 +81,9 @@ def get_session_lock(session_id: str) -> asyncio.Lock:
     so the operation is atomic w.r.t. other coroutines on the same loop.
     """
     if session_id not in session_locks:
-        session_locks[session_id] = asyncio.Lock()
+        from backend.utils.lock_order import workflow_lock
+
+        session_locks[session_id] = workflow_lock("session")
     return session_locks[session_id]
 
 
@@ -93,7 +95,9 @@ def get_receipt_lock(session_id: str) -> asyncio.Lock:
     event loop, the same contract as :func:`get_session_lock`.
     """
     if session_id not in receipt_locks:
-        receipt_locks[session_id] = asyncio.Lock()
+        from backend.utils.lock_order import workflow_lock
+
+        receipt_locks[session_id] = workflow_lock("receipt")
     return receipt_locks[session_id]
 
 

@@ -198,6 +198,49 @@ async def _handle_existing_or_held_connection(
     return False
 
 
+def make_workflow_state_callback(session_id, current_workflow, session_lock):
+    """Build the guarded writer before the workflow receiving it is constructed."""
+    async def _write_state_if_current(
+        state: AnalysisState, *, set_paused=False, set_failed=False, force=False,
+    ) -> bool:
+        """Write state to cache and disk only if this workflow is still current.
+
+        Returns True if state was written, False if workflow was superseded.
+        If set_paused/set_failed is True, applies the status change inside the lock
+        before writing — ensuring no write happens if superseded.
+        """
+        async with session_lock:
+            workflow = current_workflow()
+            if workflows.get(session_id) is not workflow:
+                logger.info(f"[{session_id}] Workflow superseded, skipping stale write")
+                return False
+            prior_status = state.status
+            if set_paused and state.status == TaskStatus.RUNNING:
+                state.status = TaskStatus.PAUSED
+            if set_failed:
+                state.status = TaskStatus.FAILED
+            # Preserve the live realtime-message stream across state-object swaps
+            # (see message_callback and _preserve_realtime_stream).
+            bindings._preserve_realtime_stream(_sessions.get(session_id), state)
+            if force:
+                try:
+                    saved = await bindings._async_save_session(session_id, state, force=True)
+                except BaseException:
+                    state.status = prior_status
+                    raise
+                if saved is not True:
+                    state.status = prior_status
+                    return False
+                if workflows.get(session_id) is not workflow:
+                    return False
+            await bindings._update_session_cache(session_id, state)
+            if not force:
+                await bindings._async_save_session(session_id, state)
+            return True
+
+    return _write_state_if_current
+
+
 async def _run_owned_analysis_connection(
     websocket, session_id, state, config, connection_ref, *,
     _sess_lock, initializing_token, _discard_captured_initializing,
@@ -243,45 +286,9 @@ async def _run_owned_analysis_connection(
     # a restore banner / dialog before analysis begins.
     await _send_restore_state_sync(connection_ref, state, session_id)
 
-    # State callback to save after each round
-    # (_sess_lock acquired above for create-or-observe gate; reuse same handle)
-
-    async def _write_state_if_current(
-        state: AnalysisState, *, set_paused=False, set_failed=False, force=False,
-    ) -> bool:
-        """Write state to cache and disk only if this workflow is still current.
-
-        Returns True if state was written, False if workflow was superseded.
-        If set_paused/set_failed is True, applies the status change inside the lock
-        before writing — ensuring no write happens if superseded.
-        """
-        async with _sess_lock:
-            if workflows.get(session_id) is not workflow:
-                logger.info(f"[{session_id}] Workflow superseded, skipping stale write")
-                return False
-            prior_status = state.status
-            if set_paused and state.status == TaskStatus.RUNNING:
-                state.status = TaskStatus.PAUSED
-            if set_failed:
-                state.status = TaskStatus.FAILED
-            # Preserve the live realtime-message stream across state-object swaps
-            # (see message_callback and _preserve_realtime_stream).
-            bindings._preserve_realtime_stream(_sessions.get(session_id), state)
-            if force:
-                try:
-                    saved = await bindings._async_save_session(session_id, state, force=True)
-                except BaseException:
-                    state.status = prior_status
-                    raise
-                if saved is not True:
-                    state.status = prior_status
-                    return False
-                if workflows.get(session_id) is not workflow:
-                    return False
-            await bindings._update_session_cache(session_id, state)
-            if not force:
-                await bindings._async_save_session(session_id, state)
-            return True
+    _write_state_if_current = make_workflow_state_callback(
+        session_id, lambda: workflow, _sess_lock,
+    )
 
     async def state_callback(state: AnalysisState, *, force: bool = False):
         return await _write_state_if_current(state, force=force)
