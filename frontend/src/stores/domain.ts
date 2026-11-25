@@ -528,6 +528,8 @@ export interface CohortDeclarationSummary {
   subsetRule?: string | null
   mandateVersion?: number | null
   acceptedBy?: string | null
+  labelsVerified?: boolean | null
+  labelsSourceChanged?: boolean | null
   createdAt?: string
 }
 

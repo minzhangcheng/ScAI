@@ -4,7 +4,13 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from backend.models.schema_parts.cohort import CohortDeclaration
-from backend.services.cohort_design import declaration_signature, validate_declaration
+from backend.services.cohort_design import (
+    declaration_signature,
+    label_source_for_plan,
+    labels_basis_changed,
+    sample_label_universe,
+    validate_declaration,
+)
 
 
 class PlanVersionError(ValueError):
@@ -114,8 +120,22 @@ def bind_cohort_declaration(
         raise PlanVersionError("a plan must exist before its declaration can bind")
     if raw_declaration is None:
         raise PlanVersionError("a cohort declaration is required for every plan version")
-    payload = validate_declaration(state, plan, raw_declaration)
     existing = cohort_declaration_for_plan(state, plan)
+    replaying_accepted = bool(existing is not None and existing.accepted_by)
+    if replaying_accepted:
+        # An accepted declaration is frozen evidence.  Replay compares the
+        # incoming scientific content against it without re-checking historical
+        # sample names against today's maps, and never rewrites its label basis.
+        universe = {
+            "verified": None, "labels": None, "label_digest": None,
+            "maps": [], "conflicts": [], "source": {},
+        }
+    else:
+        # New or still-unaccepted drafts validate against today's selected source.
+        universe = sample_label_universe(state, label_source_for_plan(state, plan))
+    payload = validate_declaration(
+        state, plan, raw_declaration, universe=universe,
+    )
     prospective = {
         "scope": payload["scope"],
         "excluded_samples": payload["excluded_samples"],
@@ -128,6 +148,11 @@ def bind_cohort_declaration(
             raise PlanVersionError(
                 "a different cohort declaration already exists for this plan version"
             )
+        if replaying_accepted:
+            # The accepted declaration is immutable evidence; only restore its
+            # host link when a recovered plan lost it.
+            plan.cohort_declaration_id = existing.id
+            return existing
         if actor and not existing.accepted_by:
             existing.accepted_by = actor  # type: ignore[assignment]
             existing.accepted_decision_id = decision_id
@@ -136,6 +161,13 @@ def bind_cohort_declaration(
                 getattr(mandate, "version", 0) or 0
             ) or existing.mandate_version
             plan.cohort_declaration_id = existing.id
+        existing.labels_verified = universe.get("verified")
+        existing.labels_source_changed = labels_basis_changed(
+            getattr(plan, "cohort_label_snapshot", None), universe,
+        )
+        existing.label_source_maps = list(universe.get("maps") or [])
+        existing.label_universe_digest = universe.get("label_digest")
+        plan.cohort_declaration_id = existing.id
         return existing
     mandate_version = (
         int(getattr(mandate, "version", 0) or 0)
@@ -149,6 +181,12 @@ def bind_cohort_declaration(
         excluded_groups=payload["excluded_groups"],
         regrouping=payload["regrouping"],
         subset_rule=payload["subset_rule"],
+        labels_verified=universe.get("verified"),
+        labels_source_changed=labels_basis_changed(
+            getattr(plan, "cohort_label_snapshot", None), universe,
+        ),
+        label_source_maps=[dict(item) for item in universe.get("maps") or []],
+        label_universe_digest=universe.get("label_digest"),
         mandate_version=mandate_version,
         accepted_by=actor if actor in {"user", "co_pi", "timer"} else None,
         accepted_decision_id=decision_id,

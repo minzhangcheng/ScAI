@@ -206,6 +206,18 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
                       mandate v{cohortDeclaration.mandateVersion}
                     </p>
                   )}
+                  <p className="mt-1 text-slate-600 dark:text-slate-300">
+                    {cohortDeclaration.labelsVerified === true
+                      ? t('batchCohortLabelsVerified')
+                      : cohortDeclaration.labelsVerified === false
+                        ? t('batchCohortLabelsUnverified')
+                        : t('batchCohortLabelsUnknown')}
+                  </p>
+                  {cohortDeclaration.labelsSourceChanged === true && (
+                    <p className="mt-1 text-amber-700 dark:text-amber-400">
+                      {t('batchCohortLabelsSourceChanged')}
+                    </p>
+                  )}
                 </div>
               )}
             </div>

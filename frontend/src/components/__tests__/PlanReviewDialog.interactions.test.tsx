@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { PlanReviewDialog, type AnalysisPlan } from '../PlanReviewDialog'
 import { useAppStore } from '../../stores/appStore'
+import type { CohortDeclarationSummary } from '../../stores/domain'
 
 function plan(status = 'pending', stepStatus = 'pending'): AnalysisPlan {
   return {
@@ -123,6 +124,78 @@ describe('PlanReviewDialog interactions', () => {
     expect(screen.getAllByText(/Cohort declaration/).length).toBeGreaterThan(0)
     expect(screen.getByText(/excluded samples: s1/)).toBeInTheDocument()
     expect(screen.getByText(/mandate v3/)).toBeInTheDocument()
+  })
+
+  const cohortSummary: CohortDeclarationSummary = {
+    id: 'cohort-1',
+    planId: 'plan-1',
+    planVersion: 'plan-1',
+    scope: 'subset',
+    excludedSamples: ['s1'],
+    excludedGroups: [],
+    regrouping: null,
+    subsetRule: null,
+    mandateVersion: 3,
+    acceptedBy: 'user',
+  }
+
+  const labelsCopy = {
+    en: {
+      verified: 'Sample labels verified against the applicable verified label set',
+      unverified: 'Sample labels not verified: no verified label map for this data source',
+      unknown: 'Sample label verification unknown: the applicable label set is ambiguous or was not recorded',
+      sourceChanged: 'The data source or sample map changed after the plan was drafted.',
+    },
+    zh: {
+      verified: '样本标签已按适用的已验证标签集合核验',
+      unverified: '样本标签未核验：该数据来源没有已验证的标签映射',
+      unknown: '样本标签核验状态未知：适用的标签集合存在歧义或未被记录',
+      sourceChanged: '计划起草后，数据来源或样本映射发生了变化。',
+    },
+  } as const
+
+  describe.each(['en', 'zh'] as const)('cohort label verification (%s)', (language) => {
+    const copy = labelsCopy[language]
+    const dialog = (declaration: Partial<CohortDeclarationSummary>) => (
+      <PlanReviewDialog
+        {...baseProps}
+        plan={{ ...plan(), body: '# Canonical body' }}
+        cohortDeclaration={{ ...cohortSummary, ...declaration }}
+        countdownSeconds={0}
+      />
+    )
+
+    it('renders every tri-state without inferring a conclusion', () => {
+      useAppStore.setState({ language })
+      const { rerender } = render(dialog({ labelsVerified: true }))
+      expect(screen.getByText(copy.verified)).toBeInTheDocument()
+      expect(screen.queryByText(copy.sourceChanged)).not.toBeInTheDocument()
+
+      rerender(dialog({ labelsVerified: false }))
+      expect(screen.getByText(copy.unverified)).toBeInTheDocument()
+      expect(screen.queryByText(copy.verified)).not.toBeInTheDocument()
+
+      rerender(dialog({ labelsVerified: null }))
+      expect(screen.getByText(copy.unknown)).toBeInTheDocument()
+      expect(screen.queryByText(copy.unverified)).not.toBeInTheDocument()
+
+      rerender(dialog({ labelsVerified: undefined }))
+      expect(screen.getByText(copy.unknown)).toBeInTheDocument()
+    })
+
+    it('shows the source-changed notice only for an explicit true', () => {
+      useAppStore.setState({ language })
+      const { rerender } = render(
+        dialog({ labelsVerified: true, labelsSourceChanged: true }),
+      )
+      expect(screen.getByText(copy.sourceChanged)).toBeInTheDocument()
+
+      rerender(dialog({ labelsVerified: true, labelsSourceChanged: false }))
+      expect(screen.queryByText(copy.sourceChanged)).not.toBeInTheDocument()
+
+      rerender(dialog({ labelsVerified: true, labelsSourceChanged: null }))
+      expect(screen.queryByText(copy.sourceChanged)).not.toBeInTheDocument()
+    })
   })
 
   it('auto-skips when a fresh countdown expires', async () => {

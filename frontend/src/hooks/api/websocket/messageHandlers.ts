@@ -1,7 +1,7 @@
 import { transformRawMessage } from '../../../utils/messageTransform'
 import { useAppStore, Message, Session, AgentType, RoundResult } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
-import { transformRoundResults, transformEscalation, transformGateDecisionRecord, transformGateProtocol, transformBatchSummary, transformRoundLoopPublic, transformBatchReviewPublic, transformMidBatchPublic } from '../../../utils/transformLoadResponse'
+import { transformRoundResults, transformEscalation, transformGateDecisionRecord, transformGateProtocol, transformBatchSummary, transformRoundLoopPublic, transformBatchReviewPublic, transformMidBatchPublic, parseTriStateBoolean } from '../../../utils/transformLoadResponse'
 import { devLog } from '../../../utils/logger'
 import { resultIdentityKey } from '../../../utils/roundKey'
 import type { ChatMessage } from '../../../types'
@@ -303,6 +303,8 @@ function handleStateSync(data: any, context: MessageHandlerContext): void {
         subsetRule: (value.subset_rule as string | null | undefined) ?? null,
         mandateVersion: (value.mandate_version as number | null | undefined) ?? null,
         acceptedBy: (value.accepted_by as string | null | undefined) ?? null,
+        labelsVerified: parseTriStateBoolean(value.labels_verified),
+        labelsSourceChanged: parseTriStateBoolean(value.labels_source_changed),
         createdAt: value.created_at as string | undefined,
       }))
     }
