@@ -673,3 +673,39 @@ async def test_persisted_timed_out_recovery_needs_the_lock_and_no_deadline(
     ] == [("timer", "continue")]
     assert row.resolution_phase == "consumed"
     assert state.status == TaskStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_replaced_nonlegacy_instance_returns_to_the_current_question(monkeypatch):
+    from backend.services.gate_decisions import mark_gate_protocol_ready, publish_gate_presentation
+    from backend.workflow.synthesis_parts import phases
+
+    state, old = _nonlegacy_round_state("new-instance-during-wait")
+    _expire(old)
+    workflow = _NonlegacyHarness(state)
+    replacement_waiting = asyncio.Event()
+
+    async def change_display_then_wait(_workflow, event, current, row):
+        if row is old:
+            context = begin_gate_context(current, GATE_ROUND, round_number=2, stage="stage2")
+            publish_gate_presentation(current, GATE_ROUND, wait_seconds=-1)
+            new = row.model_copy(deep=True, update={
+                "id": "new-question", "gate_instance_id": context["instance_id"], "deadline_at": None,
+            })
+            current.escalations.append(new)
+            mark_gate_protocol_ready(current, GATE_ROUND, ready=True, escalation_id=new.id,
+                                     question_revision=new.question_revision, instance_id=new.gate_instance_id)
+            return "timeout"
+        assert row.id == "new-question"
+        replacement_waiting.set()
+        await event.wait()
+
+    monkeypatch.setattr(phases, "wait_for_escalation_or_pause", change_display_then_wait)
+    task = asyncio.create_task(_run_nonlegacy_gate(workflow, state))
+    try:
+        await asyncio.wait_for(replacement_waiting.wait(), 1)
+        assert not task.done() and not state.gate_decision_records
+        assert old.status == "open" and state.status == TaskStatus.WAITING_INPUT
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

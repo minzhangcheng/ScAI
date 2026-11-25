@@ -1566,13 +1566,23 @@ async def _free_text_receipt_replay(
             continue
         extra = receipt.get("extra") or {}
         recorded = receipt.get("free_text_digest") or extra.get("free_text_digest")
+        if not recorded and gate in _PLAN_GATE_KINDS:
+            # Older compact plan receipts can still prove this text and its
+            # approval flags through the original row and its action digest.
+            async with _state_lock:
+                live = workflow_consumer_is_active(workflows.get(session_id))
+            return _plan_row_replay(state, row, body, live=live, text_digest=text_digest)
+        recorded_row = receipt.get("escalation_id") or extra.get("escalation_id")
+        revision = receipt.get("question_revision", extra.get("question_revision"))
         if (
             recorded != text_digest
-            or (extra.get("escalation_id") and extra["escalation_id"] != row.id)
+            or (recorded_row and recorded_row != row.id)
             or (body.expected_gate_instance_id and receipt.get("instance_id") != body.expected_gate_instance_id)
             or (body.presentation_revision is not None and receipt.get("presentation_revision") != body.presentation_revision)
-            or bool(extra.get("hard_wait_confirmed")) != bool(body.hard_wait_confirmed)
-            or (extra.get("origin") or "user") != (body.origin or "user")
+            or (revision is not None and body.expected_question_revision is not None
+                and revision != body.expected_question_revision)
+            or bool(receipt.get("hard_wait_confirmed", extra.get("hard_wait_confirmed"))) != bool(body.hard_wait_confirmed)
+            or (receipt.get("origin") or extra.get("origin") or "user") != (body.origin or "user")
         ):
             raise HTTPException(409, "client_request_id_conflict")
         state_name = str(receipt.get("state") or "")
@@ -2216,6 +2226,7 @@ async def _apply_structured_answer(
                     "hard_wait_confirmed": bool(hard_wait_confirmed),
                     "escalation_id": row.id, "question_summary": question_summary,
                     "free_text_digest": free_text_digest,
+                    "question_revision": row.question_revision,
                 },
             )
         except ValueError as exc:
@@ -2635,6 +2646,7 @@ def _record_structured_applied_receipt(
                 "plan_id": plan_id,
                 "hard_wait_confirmed": bool(hard_wait_confirmed),
                 "escalation_id": str(getattr(row, "id", "") or ""),
+                "question_revision": getattr(row, "question_revision", None),
             },
         )
     except ValueError as exc:
@@ -3839,8 +3851,8 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
             if isinstance(item, dict)
         ],
         "let_pi_decide": bool(body.let_pi_decide),
-        "origin": body.origin,
-        "hard_wait_confirmed": bool(body.hard_wait_confirmed),
+        "origin": getattr(body, "origin", None),
+        "hard_wait_confirmed": bool(getattr(body, "hard_wait_confirmed", False)),
     })
     # One click, one result: replay the durable answer before everything else.
     # The same route serves the direction and integration displays, and applying
