@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.60` — Adds regression coverage for rechecking the PI-selected input
+  at approval.
+
 - `0.65.59` — Adds regression coverage for current kernel observations and
   verified source labels.
 
