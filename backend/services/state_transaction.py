@@ -79,6 +79,17 @@ class StateTransaction:
     def __init__(self, state: Any) -> None:
         self._state = state
         self._snapshot = _snapshot(state, {})
+        self._rolled_back = False
 
     def rollback(self) -> None:
+        """Restore the snapshot exactly once.
+
+        Nested owners (a publisher that detects a bad owner and its caller's
+        failure boundary) may both need to release the same transaction.  The
+        second release must not undo mutations made after the first restore,
+        and the durable boundary must remain the one that owns the snapshot.
+        """
+        if self._rolled_back:
+            return
+        self._rolled_back = True
         _restore(self._snapshot)

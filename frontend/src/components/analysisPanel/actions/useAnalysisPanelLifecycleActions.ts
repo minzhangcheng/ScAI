@@ -1,9 +1,15 @@
-import { useCallback } from 'react'
+import { useCallback, useRef } from 'react'
 
 import { apiFetch, generateId } from '../../../hooks/useApi'
+import { ApiError } from '../../../hooks/api/client'
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { translations } from '../../../i18n/translations'
 import { gatePresentationIdentity } from '../../../utils/escalations'
+import {
+  answerReceiptFromResponse, presentationIdentityFromProtocol,
+  samePresentationIdentity, type GatePresentationIdentity,
+  type ResumeExpectation,
+} from '../../../utils/gatePresentation'
 import {
   hardWaitRejectionCode, isStalePresentationError, refreshGatePresentation,
 } from '../../../utils/gateErrors'
@@ -134,7 +140,7 @@ interface LifecycleActionOptions {
   language: string
   isForwardResumeBlocked: () => boolean
   addMessage: ReturnType<typeof useAppStore.getState>['addMessage']
-  resumeAnalysis: () => Promise<void>
+  resumeAnalysis: (expected?: ResumeExpectation) => Promise<void>
   continueRound: () => Promise<void>
   pauseAnalysis: () => Promise<PauseOutcome | void>
   stopAnalysis: (action: 'immediate' | 'summarize') => Promise<void>
@@ -145,7 +151,33 @@ interface LifecycleActionOptions {
   setShowStopDialog: (show: boolean) => void
 }
 
+function roundAnswerDigest(
+  message: string,
+  files: UploadedFileWithAgent[],
+  clearQueue: boolean,
+): string {
+  // Identity of the *draft* the user wrote, not of the upload result: a retry
+  // after a lost response reuses the same client_request_id even though the
+  // attachment was uploaded again and received a new id.
+  return JSON.stringify([
+    message,
+    files.map(entry => [
+      entry.file.name,
+      entry.file.size,
+      entry.file.lastModified,
+      entry.targetAgent,
+      entry.groupId ?? '',
+      entry.sampleNumber ?? '',
+      entry.dataType ?? '',
+    ]),
+    clearQueue,
+  ])
+}
+
 export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions) {
+  // One client_request_id per distinct answer draft. A retry after a lost
+  // response reuses it; a new presentation (or an edited draft) gets a new id.
+  const roundSubmissionRef = useRef<{ digest: string; id: string } | null>(null)
   const activeOwner = () => {
     const session = useAppStore.getState().currentSession
     return chatOwnerKey(session?.id, session?.restoreBranchId)
@@ -195,10 +227,30 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
     message: string,
     files: UploadedFileWithAgent[],
     hardWaitConfirmed = false,
+    presentationIdentity?: GatePresentationIdentity | null,
   ) => {
     const session = options.currentSession
     const ownerKey = chatOwnerKey(session?.id, session?.restoreBranchId)
     if (!session || !ownerKey || activeOwner() !== ownerKey || blockForwardResume()) return
+    const protocolNow = useAppStore.getState().currentSession?.gateProtocol
+    if (
+      presentationIdentity
+      && (!protocolNow || !samePresentationIdentity(
+        presentationIdentity,
+        presentationIdentityFromProtocol(protocolNow),
+      ))
+    ) {
+      // The dialog rendered an older presentation. Keep the draft and make
+      // the user review the refreshed one instead of answering the new gate
+      // with text written against the old one.
+      options.setShowFeedbackDialog(true)
+      await reportGateAnswerError(
+        new ApiError(409, 'stale_presentation', 'stale presentation'),
+        options.language === 'zh' ? '发送反馈失败' : 'Failed to send input',
+        session.id,
+      )
+      return
+    }
     const uploadedData: Array<{ type: string; filename: string; id?: string }> = []
     const rejected: Array<{ name: string; reason: string }> = []
     for (const { file, targetAgent, groupId, sampleNumber, dataType } of files) {
@@ -239,6 +291,27 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       }
     }
     if (activeOwner() !== ownerKey) return
+    const identity = presentationIdentity ?? presentationIdentityFromProtocol(
+      session.gateProtocol,
+    )
+    const requestIdentity: Record<string, unknown> = presentationIdentity
+      ? {
+          origin: 'user',
+          ...(presentationIdentity.instanceId
+            ? { gate_instance_id: presentationIdentity.instanceId } : {}),
+          ...(presentationIdentity.presentationRevision != null
+            ? { presentation_revision: presentationIdentity.presentationRevision }
+            : {}),
+          ...(presentationIdentity.planId
+            ? { plan_id: presentationIdentity.planId } : {}),
+        }
+      : gatePresentationIdentity(session, 'round_acceptance')
+    const digest = roundAnswerDigest(message, files, false)
+    if (!roundSubmissionRef.current
+      || roundSubmissionRef.current.digest !== digest) {
+      roundSubmissionRef.current = { digest, id: generateId() }
+    }
+    const clientRequestId = roundSubmissionRef.current.id
     if (rejected.length > 0) {
       const detail = rejected.map(item => `- ${item.name}: ${item.reason}`).join('\n')
       options.addMessage({
@@ -260,22 +333,63 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
           message,
           uploaded_files: uploadedData,
           target_agent: 'pi',
-          ...gatePresentationIdentity(session, 'round_acceptance'),
+          ...requestIdentity,
+          client_request_id: clientRequestId,
           ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
         }),
       })
       inputAccepted = true
       if (activeOwner() !== ownerKey) return
       options.setShowFeedbackDialog(false)
-      const escalationAnswer = typeof response?.data?.escalation_id === 'string'
-      // An active workflow consumes this action directly. Only the cold
-      // fallback still needs /resume to recreate a workflow owner; a gate
-      // escalation answer is already durably acknowledged and must not be
-      // turned into a second generic resume.
-      if (
+      roundSubmissionRef.current = null
+      const responseData = response?.data
+      const escalationAnswer = typeof responseData?.escalation_id === 'string'
+      const receipt = answerReceiptFromResponse(
+        responseData && typeof responseData === 'object' ? responseData : null,
+        identity,
+        session,
+      )
+      if (receipt) {
+        // The answer is durably received but has no consumer yet. Project the
+        // receipt so the page shows the pending state and its resume hook can
+        // start the workflow exactly once for this identity.
+        const latest = useAppStore.getState().currentSession
+        if (chatOwnerKey(latest?.id, latest?.restoreBranchId) === ownerKey) {
+          const protocol = latest?.gateProtocol
+          useAppStore.getState().updateSession({
+            gateProtocol: {
+              ...(protocol ?? {
+                gate: receipt.gate,
+                instanceId: null,
+                mode: null,
+                ready: false,
+                questionRevision: null,
+              }),
+              gate: receipt.gate ?? protocol?.gate ?? null,
+              instanceId: receipt.instanceId ?? protocol?.instanceId ?? null,
+              presentationRevision:
+                receipt.presentationRevision
+                ?? protocol?.presentationRevision
+                ?? null,
+              planId: receipt.planId ?? protocol?.planId ?? null,
+              answerState: 'answer_received',
+              resumeRequired: receipt.resumeRequired,
+              clientRequestId: receipt.clientRequestId,
+              lineageId: receipt.lineageId ?? protocol?.lineageId ?? null,
+              stateVersion: receipt.stateVersion ?? protocol?.stateVersion ?? null,
+            },
+          })
+        }
+      } else if (
+        // An active workflow consumes this action directly. Only the cold
+        // fallback still needs /resume to recreate a workflow owner; a gate
+        // escalation answer is already durably acknowledged and must not be
+        // turned into a second generic resume.
         !escalationAnswer
-        && !response?.data?.continuation_started
-      ) await options.resumeAnalysis()
+        && !responseData?.continuation_started
+      ) {
+        await options.resumeAnalysis()
+      }
       if (activeOwner() === ownerKey && !options.wsConnected) {
         setTimeout(() => {
           if (activeOwner() === ownerKey) options.wsConnect?.()
@@ -283,6 +397,11 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       }
     } catch (error) {
       console.error('Failed to send input:', error)
+      if (isStalePresentationError(error)) {
+        // The next click answers a different presentation: give it a fresh
+        // request id. The draft itself stays in the still-open dialog.
+        roundSubmissionRef.current = null
+      }
       if (activeOwner() === ownerKey) {
         if (!inputAccepted) options.setShowFeedbackDialog(true)
         await reportGateAnswerError(

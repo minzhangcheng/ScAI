@@ -24,6 +24,43 @@ def test_no_owner_keeps_row_queued_without_starting_its_clock(entry):
     assert state.escalations[0].deadline_at is None
 
 
+def test_saved_batch_context_cannot_open_a_question_after_its_dispatch_finished():
+    from backend.services.escalations import batch_review_context_key, promote_next_queued_escalation
+
+    state = _state()
+    row = EscalationRequest(
+        id="former-row", context="batch_review", dispatch_id="former-dispatch", review_id="former-review",
+        question=_question(), status="queued", soft_timeout_seconds=10,
+    )
+    state.escalations = [row]
+    state.pending_gate_context[batch_review_context_key(row.dispatch_id, row.review_id)] = {
+        "dispatch_id": row.dispatch_id, "review_id": row.review_id, "escalation_id": row.id, "ready": False,
+    }
+    assert state.round_loop.pending_execution_review is None
+    assert promote_next_queued_escalation(state) is None
+    assert row.status == "queued" and row.deadline_at is None
+
+
+def test_first_publication_uses_the_full_window_and_duplicate_keeps_it(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from backend.services import escalations
+    from backend.services.gate_decisions import begin_gate_context
+
+    state = _state()
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(escalations, "utcnow", lambda: start)
+    owner = begin_gate_context(state, "annotation")
+    draft = EscalationRequest(
+        gate="annotation", gate_instance_id=owner["instance_id"], question=_question(),
+        deadline_at=start - timedelta(minutes=1), soft_timeout_seconds=30,
+    )
+    row = enqueue_escalation(state, draft)
+    assert row.status == "open" and row.deadline_at == start + timedelta(seconds=30)
+    original = row.deadline_at
+    start += timedelta(seconds=10)
+    assert enqueue_escalation(state, draft).deadline_at == original
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refuse", [False, True])
 async def test_answer_and_successor_are_committed_and_published_together(monkeypatch, tmp_path, refuse):

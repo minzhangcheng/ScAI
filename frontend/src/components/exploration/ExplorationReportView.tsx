@@ -7,6 +7,7 @@ import DirectionEvidence from '../analysis/DirectionEvidence'
 import { StageReviewReportDownload } from '../report/StageReviewReportDownload'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import type { ExplorationReportController } from './useExplorationReportController'
+import { GateTimingNotice } from '../GateTimingNotice'
 import { EscalationBanner } from '../escalation/EscalationBanner'
 import { HardWaitConfirm } from '../escalation/HardWaitConfirm'
 import { countdownSecondsFor } from '../../utils/escalations'
@@ -236,6 +237,7 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
             </button>
           </div>
         </div>
+        <GateTimingNotice gate="direction" />
         {escalation && (
           <div className="px-6 pt-4">
             <EscalationBanner
@@ -249,7 +251,9 @@ export function ExplorationReportView({ controller }: ExplorationReportViewProps
           <div className="mx-6 mt-4 rounded-lg border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200">
             {actionReadiness === 'failed'
               ? (isZh ? '无法准备本轮的展示身份，请刷新后重试。' : 'This presentation could not be prepared. Refresh to retry.')
-              : (isZh ? '正在准备本轮展示…' : 'Preparing this presentation…')}
+              : actionReadiness === 'received'
+                ? (isZh ? '答复已接收，正在处理…' : 'Answer received; continuing…')
+                : (isZh ? '正在准备本轮展示…' : 'Preparing this presentation…')}
           </div>
         )}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-5">

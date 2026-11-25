@@ -7,9 +7,14 @@ import type { Message, Session } from '../../stores/appStore'
 import { chatOwnerKey } from '../../utils/chatOwnership'
 import type { ExplorationReportData, PlanReviewData } from './types'
 import { escalationForGate, isNonLegacy, isPlanGate, planGateName } from '../../utils/escalations'
+import {
+  findCurrentPlanMessage, isAnswerReceived,
+} from '../../utils/gatePresentation'
+import { useAppStore } from '../../stores/appStore'
 
 function gateActionable(session: Session | null, gate: string): boolean {
   if (!session || !isNonLegacy(session)) return true
+  if (isAnswerReceived(session.gateProtocol)) return true
   const actualGate = isPlanGate(gate) ? planGateName(session) : gate
   return !!session.gateProtocol?.ready
     && session.gateProtocol.gate === actualGate
@@ -136,20 +141,25 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
 
   useEffect(() => {
     if (options.currentSession?.status !== 'waiting_plan_review') return
+    if (options.currentSession?.planFormat === 'structured') return
     if (!gateActionable(options.currentSession, 'plan_review')) return
-    let planMessage: Message | undefined
-    for (let index = options.messages.length - 1; index >= 0; index -= 1) {
-      if (options.messages[index].type === 'plan_review') {
-        planMessage = options.messages[index]
-        break
-      }
+    const current = findCurrentPlanMessage(
+      options.messages,
+      options.currentSession,
+      useAppStore.getState().stateVersion,
+    )
+    if (current && current.message.id !== options.lastPlanReviewMsgRef.current) {
+      options.lastPlanReviewMsgRef.current = current.message.id
+      options.setPlanReviewData(current.data as PlanReviewData)
     }
-    if (planMessage && planMessage.id !== options.lastPlanReviewMsgRef.current) {
-      options.lastPlanReviewMsgRef.current = planMessage.id
-      options.setPlanReviewData(planMessage.content as PlanReviewData)
-      if (!options.showPlanReviewDialog) options.setShowPlanReviewDialog(true)
-    }
-  }, [options.messages, options.currentSession?.status, options.showPlanReviewDialog, options.currentSession?.gateProtocol, options.currentSession?.escalations])
+    // A cold reload may have no message for the current presentation at all.
+    // The dialog still opens; it fetches the saved material via prepare.
+    if (!options.showPlanReviewDialog) options.setShowPlanReviewDialog(true)
+  }, [
+    options.messages, options.currentSession?.status, options.currentSession?.planFormat,
+    options.showPlanReviewDialog, options.currentSession?.gateProtocol,
+    options.currentSession?.escalations,
+  ])
 
   useEffect(() => {
     for (let index = options.messages.length - 1; index >= 0; index -= 1) {
@@ -228,6 +238,7 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
 
   useEffect(() => {
     if (!options.currentSession || !isNonLegacy(options.currentSession)) return
+    if (isAnswerReceived(options.currentSession.gateProtocol)) return
     if (options.currentSession.gateProtocol?.ready) return
     if (options.showFeedbackDialog) options.setShowFeedbackDialog(false)
     if (options.showAnnotationDialog) options.setShowAnnotationDialog(false)

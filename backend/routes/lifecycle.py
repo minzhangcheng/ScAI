@@ -19,7 +19,10 @@ from backend.config import get_session_states
 
 from backend.constants import WaitInputReason, SEMANTIC_WAIT_GATES
 
-from backend.models.api_requests import LlmFailureActionRequest, RetryNodeRequest, StopAnalysisRequest
+from backend.models.api_requests import (
+    LlmFailureActionRequest, ResumeRequest, RetryNodeRequest,
+    StopAnalysisRequest,
+)
 
 from backend.models.schemas import (
     APIResponse, TaskStatus,
@@ -107,14 +110,18 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     return await lifecycle_run_resume._pause_analysis_locked(session_id, user_id)
 
 @router.post('/{session_id}/resume')
-async def resume_analysis(session_id: str, request: Request):
+async def resume_analysis(
+    session_id: str, request: Request, body: ResumeRequest | None = None,
+):
     """Resume paused or completed analysis (for re-analysis)"""
     lifecycle_run_resume.bind_facade(sys.modules[__name__])
-    return await lifecycle_run_resume.resume_analysis(session_id, request)
+    return await lifecycle_run_resume.resume_analysis(session_id, request, body)
 
-async def _resume_analysis_locked(session_id: str, user_id: str):
+async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
     lifecycle_run_resume.bind_facade(sys.modules[__name__])
-    return await lifecycle_run_resume._resume_analysis_locked(session_id, user_id)
+    return await lifecycle_run_resume._resume_analysis_locked(
+        session_id, user_id, body,
+    )
 
 @router.post('/{session_id}/stop')
 async def stop_analysis(session_id: str, request: Request, req: StopAnalysisRequest):

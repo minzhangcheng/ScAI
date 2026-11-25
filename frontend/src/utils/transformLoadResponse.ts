@@ -25,6 +25,7 @@ import type {
   AgentTemperatures,
   AgentType,
   AgentVisionSettings,
+  GateTimingSource,
   IntegratedReportPublication,
 } from '../stores/appStore'
 import { resultIdentityKey } from './roundKey'
@@ -537,25 +538,57 @@ export function transformGateDecisionRecord(raw: RawGateDecisionRecord) {
   }
 }
 
+/** Only the two published D1 causes suppress the clock; everything else is an
+ * ordinary (possibly manual) wait with no extra explanation. */
+export function normalizeTimingSource(value: unknown): GateTimingSource | null {
+  return value === 'offline_expired' || value === 'unverifiable'
+    ? value
+    : null
+}
+
 export function transformGateProtocol(raw?: RawGateProtocol | null) {
   if (!raw) return undefined
+  // The canonical answer receipt is projected as ``pending_answer`` on the
+  // public protocol; it carries the identity of the presentation that was
+  // answered. Map it once here so load, state sync, prepare and the answer
+  // paths all produce the same protocol shape.
+  const pending = raw.pending_answer && typeof raw.pending_answer === 'object'
+    ? raw.pending_answer
+    : null
   return {
-    gate: raw.gate ?? null,
-    instanceId: raw.instance_id ?? null,
+    gate: raw.gate ?? pending?.gate ?? null,
+    instanceId: raw.instance_id ?? pending?.instance_id ?? null,
     mode: raw.mode ?? null,
     ready: !!raw.ready,
     questionRevision: raw.question_revision ?? null,
-    presentationRevision: raw.presentation_revision ?? null,
+    presentationRevision:
+      raw.presentation_revision ?? pending?.presentation_revision ?? null,
     planId: raw.plan_id ?? null,
     waitSeconds: raw.wait_seconds ?? null,
     deadlineAt: raw.deadline_at ?? null,
     remainingSeconds: raw.remaining_seconds ?? null,
+    timingSource: normalizeTimingSource(raw.timing_source),
     hardWait: !!raw.hard_wait,
     hardWaitReason: raw.hard_wait_reason ?? null,
     requiresExplicitUser: !!raw.requires_explicit_user,
     paused: !!raw.paused,
     presentationReady: !!raw.presentation_ready,
     originRequired: raw.origin_required !== false,
+    triggerCode: raw.trigger_code ?? null,
+    triggerDetail: raw.trigger_detail ?? null,
+    triggerInputDigest: raw.trigger_input_digest ?? null,
+    sampleConflicts: Array.isArray(raw.sample_conflicts)
+      ? raw.sample_conflicts
+      : null,
+    answerState: raw.answer_state
+      ?? (pending ? 'answer_received' : null),
+    resumeRequired: raw.resume_required !== undefined
+      ? !!raw.resume_required
+      : Boolean(pending),
+    clientRequestId:
+      raw.client_request_id ?? pending?.client_request_id ?? null,
+    lineageId: raw.lineage_id ?? pending?.lineage_id ?? null,
+    stateVersion: typeof raw.state_version === 'number' ? raw.state_version : null,
   }
 }
 

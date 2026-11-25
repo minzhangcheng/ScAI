@@ -128,9 +128,8 @@ def batch_review_row_for_pending(
 def republish_batch_review_readiness(state: AnalysisState) -> bool:
     """Restore the in-memory ready projection for an already-saved batch row.
 
-    Readiness is the acknowledgement of the pre-ready durable save, not a new
-    pending write.  A restart reloads the batch context with ``ready=False``;
-    this republishes the same exact row so the answer route and UI can see it.
+    Older checkpoints can contain an open row saved before acknowledgement.
+    Republish that row without giving it a new identity or clock.
     """
     pending = getattr(getattr(state, "round_loop", None), "pending_execution_review", None)
     row = batch_review_row_for_pending(state)
@@ -162,33 +161,305 @@ def _start_open_timer(row: EscalationRequest) -> None:
 
     The captured timeout is stored at creation; a queued row must not consume
     it, and an old queued row's stale absolute deadline is replaced by the full
-    captured window once, when it is first published.
+    captured window once, when it is first published.  A row without a captured
+    window must not retain an old deadline either.
     """
     timeout = row.soft_timeout_seconds
-    if timeout is None:
-        return
     row.paused_remaining_seconds = None
+    if timeout is None or timeout < 0:
+        row.deadline_at = None
+        return
     row.deadline_at = utcnow() + timedelta(seconds=max(0, int(timeout)))
+
+
+def _current_lineage(state: AnalysisState) -> str:
+    from backend.services.lineage_visibility import current_lineage_id
+
+    return str(current_lineage_id(state) or "main")
+
+
+def _lineage_matches(state: AnalysisState, value: Any) -> bool:
+    expected = str(value or "").strip()
+    if not expected:
+        return True
+    return expected == _current_lineage(state)
+
+
+def _mid_batch_park_for_row(state: AnalysisState, row: EscalationRequest):
+    """Return the currently pending park that owns this exact queued row.
+
+    A restored branch may still own the source lineage's exact pending park:
+    visibility is the same exact inherited round/binding check used for the
+    park's dispatch, never a blanket "any park from the source" rule.
+    """
+    from backend.services.lineage_visibility import record_visible_for_state
+
+    loop = getattr(state, "round_loop", None)
+    pending_id = str(
+        getattr(loop, "pending_mid_batch_park_id", "") or ""
+    )
+    if not pending_id:
+        return None
+    for park in getattr(loop, "mid_batch_parks", None) or []:
+        if str(getattr(park, "id", "") or "") != pending_id:
+            continue
+        if str(getattr(park, "escalation_id", "") or "") != str(row.id):
+            continue
+        if str(getattr(park, "status", "") or "") != "pending":
+            continue
+        if (
+            str(getattr(row, "dispatch_id", "") or "")
+            and str(getattr(park, "dispatch_id", "") or "")
+            and str(row.dispatch_id) != str(park.dispatch_id)
+        ):
+            continue
+        try:
+            if not record_visible_for_state(park, state):
+                continue
+        except (TypeError, ValueError):
+            continue
+        return park
+    return None
+
+
+def _batch_review_owner_ready(
+    state: AnalysisState, row: EscalationRequest, contexts: Dict[str, Any],
+) -> bool:
+    """The saved batch context is only current with its execution review.
+
+    ``pending_execution_review`` is the real owner of a batch question; the
+    context dict can survive a finished dispatch and must not open a question
+    nobody will consume.  Duplicate historical rows for the same review are
+    also not owners: the last row is the one the review loop waits on.
+    """
+    pending = getattr(
+        getattr(state, "round_loop", None),
+        "pending_execution_review",
+        None,
+    )
+    if pending is None:
+        return False
+    if (
+        str(row.dispatch_id or "") != str(pending.dispatch_id or "")
+        or str(row.review_id or "") != str(pending.review_id or "")
+    ):
+        return False
+    try:
+        pending_round = int(pending.round_number)
+    except (TypeError, ValueError):
+        return False
+    current_round = int(getattr(state, "current_round", 0) or 0)
+    if pending_round and pending_round != current_round:
+        return False
+    owner = batch_review_row_for_pending(state)
+    if owner is not None and str(owner.id) != str(row.id):
+        # A review asks successive model, budget, design and readiness
+        # questions. Its last settled row only owns the previous stage.
+        if owner.status in {"queued", "open"} or any(
+            previous.id == row.id for previous in state.escalations
+        ):
+            return False
+    batch_context = contexts.get(
+        batch_review_context_key(
+            str(row.dispatch_id or ""), str(row.review_id or ""),
+        )
+    )
+    if not isinstance(batch_context, dict):
+        return False
+    expected = str(batch_context.get("instance_id") or "")
+    if (
+        expected
+        and str(row.gate_instance_id or "")
+        and expected != str(row.gate_instance_id)
+    ):
+        return False
+    if (
+        batch_context.get("terminal_recorded")
+        or batch_context.get("stop_recorded")
+    ):
+        return False
+    return True
+
+
+def _run_budget_owner_ready(
+    state: AnalysisState, row: EscalationRequest, summary: Dict[str, Any],
+) -> bool:
+    """Promote a run-budget row only while its real gate owner is current."""
+    admission = summary.get("admission_identity") or {}
+    if not isinstance(admission, dict) or not admission:
+        return False
+    if not _lineage_matches(state, admission.get("origin_lineage_id")):
+        return False
+    if admission.get("round_number") is not None:
+        try:
+            round_number = int(admission.get("round_number"))
+        except (TypeError, ValueError):
+            return False
+        current = int(getattr(state, "current_round", 0) or 0)
+        if round_number not in {current, current + 1}:
+            return False
+    from backend.services.run_budget_gate import run_budget_row
+
+    try:
+        owner = run_budget_row(state)
+    except (TypeError, ValueError):
+        return False
+    if owner is not None and str(owner.id) != str(row.id):
+        return False
+    # The answer and consume paths reject a question whose captured policy,
+    # plan or scope changed.  Non-promotable stale material must not acquire a
+    # fresh visible clock while it waits for a decision that can never apply.
+    digest = str(summary.get("policy_digest") or "")
+    if digest:
+        from backend.services.run_budget import budget_policy_digest
+
+        if digest != budget_policy_digest(state.research_mandate):
+            return False
+    plan_id = str(summary.get("plan_id") or "")
+    current_plan = getattr(state, "current_plan", None)
+    if plan_id and plan_id != str(getattr(current_plan, "id", "") or ""):
+        return False
+    return True
+
+
+def _integration_conclusion_owner_ready(
+    state: AnalysisState, row: EscalationRequest, summary: Dict[str, Any],
+) -> bool:
+    """Only the gate recovery owner may open a conclusion-readiness row."""
+    if not row.gate:
+        return False
+    if not summary.get("fingerprint"):
+        return False
+    if not _lineage_matches(state, summary.get("lineage_id")):
+        return False
+    try:
+        row_round = int(summary.get("round_number", row.round_number) or 0)
+    except (TypeError, ValueError):
+        return False
+    if row_round != int(getattr(state, "current_round", 0) or 0):
+        return False
+    from backend.workflow.gate_recovery import (
+        pending_integration_conclusion_owner,
+    )
+
+    try:
+        owner = pending_integration_conclusion_owner(state)
+    except (TypeError, ValueError):
+        owner = None
+    if owner is not None:
+        return str(owner[0].id) == str(row.id)
+    # No verified committed result/readiness owner exists yet.  Only the row
+    # being created may open; an existing queued row waits for the recovery
+    # owner to become verifiable instead of exposing an unapplyable question.
+    return not any(
+        item is row or str(getattr(item, "id", "") or "") == str(row.id)
+        for item in (getattr(state, "escalations", None) or [])
+    )
+
+
+def _gate_row_owner_ready(
+    state: AnalysisState, row: EscalationRequest, gate_ctx: Dict[str, Any],
+) -> bool:
+    """A normal gate row is current only for this instance, round and stage."""
+    if str(gate_ctx.get("instance_id") or "") != str(
+        row.gate_instance_id or ""
+    ):
+        return False
+    if gate_ctx.get("terminal_recorded") or gate_ctx.get("stop_recorded"):
+        return False
+    context_round = gate_ctx.get("round_number")
+    if context_round is not None:
+        try:
+            expected_round = int(context_round)
+        except (TypeError, ValueError):
+            return False
+        if int(row.round_number or 0) and int(row.round_number) != expected_round:
+            return False
+    context_stage = str(gate_ctx.get("stage") or "")
+    row_stage = str(row.stage or "")
+    if context_stage and row_stage and context_stage != row_stage:
+        return False
+    summary = row.result_summary or {}
+    lineage = str(summary.get("lineage_id") or "")
+    if lineage and not _lineage_matches(state, lineage):
+        return False
+    return True
+
+
+def _row_owner_ready(
+    state: AnalysisState, row: EscalationRequest,
+) -> bool:
+    """Whether this row's captured owner is still current and publishable.
+
+    Opening a question and starting its clock is legal only when the exact
+    owner that captured it can still present and consume the answer.  A queued
+    row whose owner vanished stays queued without a deadline instead of leaking
+    an unanswerable open question.
+    """
+    context = str(row.context or "")
+    if context == "mid_batch":
+        return _mid_batch_park_for_row(state, row) is not None
+    summary = row.result_summary or {}
+    subcontext = str(summary.get("subcontext") or "")
+    if context == "gate" and subcontext in {
+        "run_budget", "integration_conclusion_readiness",
+    }:
+        if subcontext == "run_budget":
+            return _run_budget_owner_ready(state, row, summary)
+        return _integration_conclusion_owner_ready(state, row, summary)
+    contexts = getattr(state, "pending_gate_context", None)
+    if not isinstance(contexts, dict):
+        return False
+    if context == "batch_review":
+        return _batch_review_owner_ready(state, row, contexts)
+    if context != "gate" or not row.gate:
+        return False
+    gate_ctx = contexts.get(row.gate)
+    if not isinstance(gate_ctx, dict):
+        return False
+    return _gate_row_owner_ready(state, row, gate_ctx)
 
 
 def enqueue_escalation(
     state: AnalysisState, escalation: EscalationRequest,
 ) -> EscalationRequest:
+    """Add one question, opening it only when no ownerless question leaks.
+
+    A new or duplicate row becomes open (and starts its captured clock) only
+    when no other question is open and its exact owner is still current.  A
+    duplicate enqueue must not restart an already open question's timer.
+    """
     identity = _row_identity(escalation)
     for row in getattr(state, "escalations", None) or []:
         if (
             _row_identity(row) == identity
             and row.status in {"open", "queued"}
         ):
-            if open_escalation(state) is None:
+            if (
+                row.status == "queued"
+                and open_escalation(state) is None
+                and _row_owner_ready(state, row)
+            ):
                 row.status = "open"
                 _start_open_timer(row)
+            elif row.status == "queued":
+                # A duplicate enqueue never publishes a queued row whose
+                # owner is not current, and a queued row never carries a
+                # countdown that a later promotion would have to repair.
+                row.deadline_at = None
+                row.paused_remaining_seconds = None
             return row
-    escalation.status = "queued" if open_escalation(state) else "open"
-    if escalation.status == "queued":
+    can_open = (
+        open_escalation(state) is None
+        and _row_owner_ready(state, escalation)
+    )
+    escalation.status = "open" if can_open else "queued"
+    if not can_open:
         escalation.deadline_at = None
         escalation.paused_remaining_seconds = None
-    elif escalation.deadline_at is None:
+    else:
+        # A detached draft may already carry the builder's estimated deadline.
+        # Only publication opens the answer window for this new row.
         _start_open_timer(escalation)
     state.escalations.append(escalation)
     return escalation
@@ -205,9 +476,30 @@ def promote_queued_escalation(
             and row.context == "gate"
             and row.gate == gate
             and row.gate_instance_id == instance_id
+            and _row_owner_ready(state, row)
         ):
             row.status = "open"
             _start_open_timer(row)
+            return row
+    return None
+
+
+def next_promotable_escalation(
+    state: AnalysisState,
+) -> Optional[EscalationRequest]:
+    """Return the next queued row without mutating state or taking snapshots.
+
+    Wait loops call this before creating a ``StateTransaction`` so an idle
+    queue never snapshots the session every poll.
+    """
+    if open_escalation(state) is not None:
+        return None
+    for row in sorted(
+        (item for item in (getattr(state, "escalations", None) or [])
+         if item.status == "queued"),
+        key=lambda item: (item.created_at, item.id),
+    ):
+        if _row_owner_ready(state, row):
             return row
     return None
 
@@ -216,83 +508,12 @@ def promote_next_queued_escalation(
     state: AnalysisState,
 ) -> Optional[EscalationRequest]:
     """Promote one queued question whose captured owner is still current."""
-    if open_escalation(state) is not None:
+    row = next_promotable_escalation(state)
+    if row is None:
         return None
-    contexts = getattr(state, "pending_gate_context", None) or {}
-    for row in sorted(
-        (item for item in (getattr(state, "escalations", None) or [])
-         if item.status == "queued"),
-        key=lambda item: (item.created_at, item.id),
-    ):
-        if row.context == "mid_batch":
-            loop = getattr(state, "round_loop", None)
-            park = next(
-                (
-                    item for item in (
-                        getattr(loop, "mid_batch_parks", None) or []
-                    )
-                    if str(item.id) == str(
-                        getattr(loop, "pending_mid_batch_park_id", "") or ""
-                    )
-                    and str(item.escalation_id or "") == str(row.id)
-                    and item.status in {"pending", "answering"}
-                ),
-                None,
-            )
-            if park is None:
-                continue
-            row.status = "open"
-            _start_open_timer(row)
-            return row
-        summary = row.result_summary or {}
-        subcontext = str(summary.get("subcontext") or "")
-        if subcontext in {"run_budget", "integration_conclusion_readiness"}:
-            if row.context != "gate":
-                continue
-            if subcontext == "run_budget":
-                admission = summary.get("admission_identity") or {}
-                if (
-                    isinstance(admission, dict)
-                    and admission.get("round_number") is not None
-                    and int(admission.get("round_number") or 0)
-                    not in {
-                        int(getattr(state, "current_round", 0) or 0),
-                        int(getattr(state, "current_round", 0) or 0) + 1,
-                    }
-                ):
-                    continue
-            if subcontext == "integration_conclusion_readiness":
-                if not summary.get("fingerprint"):
-                    continue
-            row.status = "open"
-            _start_open_timer(row)
-            return row
-        if not isinstance(contexts, dict):
-            continue
-        if row.context == "batch_review":
-            context = contexts.get(
-                batch_review_context_key(
-                    str(row.dispatch_id or ""), str(row.review_id or ""),
-                )
-            )
-            if not isinstance(context, dict):
-                continue
-            if context.get("terminal_recorded") or context.get("stop_recorded"):
-                continue
-            row.status = "open"
-            _start_open_timer(row)
-            return row
-        context = contexts.get(row.gate)
-        if not isinstance(context, dict):
-            continue
-        if context.get("instance_id") != row.gate_instance_id:
-            continue
-        if context.get("terminal_recorded") or context.get("stop_recorded"):
-            continue
-        row.status = "open"
-        _start_open_timer(row)
-        return row
-    return None
+    row.status = "open"
+    _start_open_timer(row)
+    return row
 
 
 def recommended_timer_action(

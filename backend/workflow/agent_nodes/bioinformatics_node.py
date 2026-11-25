@@ -126,6 +126,12 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
     return await _finalize_text_bioinformatics(self, ctx, result)
 
 async def run_bioinformatics_analysis(self, state):
+    # A cold owner captured before entry replaces the checkpoint copy with the
+    # canonical state exactly once, so a durable annotation answer and its
+    # round/lineage/status are not overwritten by deserialization.
+    from ...workflow.gate_recovery import bind_cold_gate_state
+
+    state = bind_cold_gate_state(self, state, "bioinformatics_analysis")
     started = await start_bioinformatics_analysis(self, state)
     if "_continue" not in started:
         return started

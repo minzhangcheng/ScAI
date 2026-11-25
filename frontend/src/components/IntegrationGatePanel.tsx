@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { useCountdownTimer } from '../hooks/useCountdownTimer'
+import { GateTimingNotice } from './GateTimingNotice'
 import { EscalationBanner } from './escalation/EscalationBanner'
 import { countdownSecondsFor, escalationRequiresExplicitUser } from '../utils/escalations'
 import type { EscalationRequest } from '../stores/domain'
@@ -32,6 +33,8 @@ export interface IntegrationGatePanelProps {
   paused?: boolean
   /** True when the server-published presentation is a hard-wait gate. */
   hardWait?: boolean
+  /** Identity of the presentation this dialog is rendering. */
+  presentationIdentityKey?: string | null
 }
 
 export function IntegrationGatePanel({
@@ -49,6 +52,7 @@ export function IntegrationGatePanel({
   actionReadiness = 'ready',
   paused = false,
   hardWait = false,
+  presentationIdentityKey = null,
 }: IntegrationGatePanelProps) {
   const { t } = useTranslation(language === 'zh' ? 'zh' : 'en')
   const actionsReady = actionReadiness === 'ready'
@@ -57,7 +61,7 @@ export function IntegrationGatePanel({
   const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
   useEffect(() => {
     setHardWaitConfirmed(false)
-  }, [escalation?.id, escalation?.questionRevision])
+  }, [escalation?.id, escalation?.questionRevision, presentationIdentityKey])
   const [sel, setSel] = useState<Record<string, boolean>>({})
   const [submitting, setSubmitting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -185,9 +189,12 @@ export function IntegrationGatePanel({
           <div className="mx-6 mt-4 rounded-lg border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200">
             {actionReadiness === 'failed'
               ? t('gatePresentationPrepareFailed')
-              : t('gatePresentationPreparing')}
+              : actionReadiness === 'received'
+                ? t('gateAnswerReceived')
+                : t('gatePresentationPreparing')}
           </div>
         )}
+        <GateTimingNotice gate="integration" />
         {escalation && (
           <div className="px-6 pt-4">
             <EscalationBanner

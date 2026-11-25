@@ -9,6 +9,7 @@ import type {
   ClusterAnnotation,
 } from './useAnnotationDialogController'
 import { StageReviewReportDownload } from '../report/StageReviewReportDownload'
+import { GateTimingNotice } from '../GateTimingNotice'
 import { EscalationBanner } from '../escalation/EscalationBanner'
 import { HardWaitConfirm } from '../escalation/HardWaitConfirm'
 import { countdownSecondsFor } from '../../utils/escalations'
@@ -104,6 +105,7 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
             <X className="w-5 h-5 text-slate-400" />
           </button>
         </div>
+        <GateTimingNotice gate="annotation" />
         {escalation && (
           <div className="px-6 pt-4">
             <EscalationBanner
@@ -123,7 +125,9 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
               ? (language === 'zh'
                 ? '无法准备本轮的展示身份，请刷新后重试。'
                 : 'This presentation could not be prepared. Refresh to retry.')
-              : (language === 'zh' ? '正在准备本轮展示…' : 'Preparing this presentation…')}
+              : actionReadiness === 'received'
+                ? (language === 'zh' ? '答复已接收，正在处理…' : 'Answer received; continuing…')
+                : (language === 'zh' ? '正在准备本轮展示…' : 'Preparing this presentation…')}
           </div>
         )}
         <div className="flex-1 flex overflow-hidden">

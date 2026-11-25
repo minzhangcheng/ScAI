@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation } from '../../i18n/translations'
 import { useAppStore } from '../../stores/appStore'
+import type { GateTimingSource } from '../../stores/domain'
 import type { GateActionReadiness } from '../analysisPanel/types'
 
 interface FigureRequirement {
@@ -58,6 +59,13 @@ export interface PlanReviewDialogProps {
   hardWait?: boolean
   actionReadiness?: GateActionReadiness
   paused?: boolean
+  /** Identity of the presentation this dialog is rendering. Changing it
+   *  invalidates a hard-wait confirmation the user already gave. */
+  presentationIdentityKey?: string | null
+  /** The identity is current but its plan material is still being fetched. */
+  contentLoading?: boolean
+  /** The clock expired offline or cannot be verified: the user must decide. */
+  timingSource?: GateTimingSource | null
 }
 
 function digestText(value: string): string {
@@ -86,6 +94,9 @@ export function usePlanReviewController({
   hardWait = false,
   actionReadiness = 'ready',
   paused = false,
+  presentationIdentityKey = null,
+  contentLoading = false,
+  timingSource = null,
 }: PlanReviewDialogProps) {
   const actionsReady = actionReadiness === 'ready'
   const [userInput, setUserInput] = useState('')
@@ -101,9 +112,11 @@ export function usePlanReviewController({
       expiredRef.current = false
       setHardWaitConfirmed(false)
     }
-  }, [open, countdownSeconds, hardWait])
+  }, [open, countdownSeconds, hardWait, presentationIdentityKey])
   const handleAutoSkip = useCallback(() => {
-    if (!autoSkipEnabled || hardWait || paused || !actionsReady) return
+    // An offline-expired or unverifiable clock is a manual decision; the
+    // browser must never submit one on the user's behalf.
+    if (!autoSkipEnabled || hardWait || paused || !actionsReady || timingSource) return
     if (!submitting && !expiredRef.current) {
       expiredRef.current = true
       // The browser only ever fires its own timer, so the origin is explicit:
@@ -111,7 +124,7 @@ export function usePlanReviewController({
       // attributes the decision to a timer, never to the user.
       onSkip('client_countdown')
     }
-  }, [actionReadiness, actionsReady, autoSkipEnabled, hardWait, onSkip, paused, submitting])
+  }, [actionReadiness, actionsReady, autoSkipEnabled, hardWait, onSkip, paused, submitting, timingSource])
   const planFingerprint = plan
     ? `${plan.id}|${plan.status}|${plan.stage}|${digestText(plan.body || '')}|${(plan.body || '').length}|${plan.steps.map(s => `${s.id}:${s.status}`).join(',')}`
     : 'no-plan'
@@ -192,6 +205,7 @@ export function usePlanReviewController({
     handleSubmitModify, hasCountdown, phaseLabel, plan, round, hardWait, hardWaitConfirmed,
     setHardWaitConfirmed, setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
     timerDisplay, timerUrgent, toggleStep, userInput, escalation, actionReadiness,
+    contentLoading, timingSource,
   }
 }
 

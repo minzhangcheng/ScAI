@@ -194,6 +194,9 @@ def test_resolved_presentation_no_longer_requires_confirmation():
 
 @pytest.mark.asyncio
 async def test_answered_hard_round_gate_does_not_block_recovery(monkeypatch):
+    from backend.tests.test_gate_decisions_round import _Harness
+    from backend.workflow.synthesis_parts.phases import _consume_pending_round_answer
+    from backend.constants import GATE_ROUND_WAIT
     state = _round_state()
     identity = _hard_identity(state, "round_acceptance")
     workflow = MagicMock()
@@ -207,6 +210,12 @@ async def test_answered_hard_round_gate_does_not_block_recovery(monkeypatch):
         ),
     )
     context = gate_context(state, "round_acceptance")
+    assert context["pending_answer"] and context["hard_wait"]
+    consumer = _Harness()
+    consumer.session_id = state.id
+    assert await _consume_pending_round_answer(
+        consumer, {"analysis_state": state}, state, context=context, decision_gate=GATE_ROUND_WAIT,
+    )
     assert context["presentation_resolved"] is True
     assert not context.get("hard_wait")
 

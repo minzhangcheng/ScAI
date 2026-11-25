@@ -12,7 +12,6 @@ from ...services.gate_decisions import (
     gate_decision_id,
     mark_gate_context,
     mark_gate_protocol_ready,
-    publish_gate_presentation,
     record_gate_decision,
 )
 from ...services.gate_actions import (
@@ -34,9 +33,11 @@ from ...services.escalations import (
 )
 from ..gate_protocol import (
     call_gate_model, decision_gate_context, early_stop_trigger,
-    escalation_for_decision, predecision_trigger, publish_gate_question, republish_gate_question,
+    escalation_for_decision, predecision_trigger, publish_gate_question,
+    publish_native_presentation, republish_gate_question,
     send_decision_notice, wait_for_escalation_or_pause,
     wait_for_gate_presentation_or_pause, pause_in_progress,
+    wait_until_resumed,
 )
 from ..helpers import WorkflowTerminatedError
 
@@ -597,7 +598,8 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         )
         self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
         try:
-            presentation = publish_gate_presentation(
+            presentation = await publish_native_presentation(
+                self,
                 analysis_state,
                 gate,
                 wait_seconds=wait_seconds,
@@ -605,9 +607,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 hard_wait=hard_wait,
                 hard_wait_reason=str(hard_trigger.get("code") or ""),
                 trigger=hard_trigger or None,
-            )
-            await self._send_state_sync(
-                analysis_state, "plan_review", raise_on_save_error=True,
+                change_type=gate,
             )
         except BaseException:
             analysis_state.pending_gate_context = previous_gate_context
@@ -622,16 +622,11 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             "phase": analysis_state.analysis_phase.value,
             "round": analysis_state.current_round,
             "stage": state.get("planning_stage", "full"),
-            "wait_seconds": wait_seconds,
+            **presentation,
             "hard_wait": hard_wait,
             "hard_wait_reason": str(hard_trigger.get("code") or ""),
             "requires_explicit_user": hard_wait,
             "trigger_detail": str(hard_trigger.get("detail") or ""),
-            "gate_instance_id": presentation.get("instance_id"),
-            "presentation_revision": presentation.get("presentation_revision"),
-            "plan_id": presentation.get("plan_id"),
-            "deadline_at": presentation.get("deadline_at"),
-            "origin_required": True,
         }, AgentType.PI)
 
         # Block and wait for user (with 1-hour timeout to prevent permanent hang)
@@ -656,20 +651,26 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             )
             budget_park(analysis_state, "native_gate", wait_owner)
             try:
-                outcome = await wait_for_gate_presentation_or_pause(
-                    self,
-                    self._plan_review_event,
-                    analysis_state,
-                    gate,
-                )
+                while True:
+                    outcome = await wait_for_gate_presentation_or_pause(
+                        self,
+                        self._plan_review_event,
+                        analysis_state,
+                        gate,
+                    )
+                    if outcome == "timeout" and pause_in_progress(
+                        self, analysis_state,
+                    ):
+                        # The clock may have reached zero while Pause was
+                        # landing.  Do not inject a timer answer behind the
+                        # pause and do not jump to the top of the loop, which
+                        # would publish a new full window: wait for the resume
+                        # that re-arms the persisted remainder.
+                        await wait_until_resumed(self, analysis_state)
+                        continue
+                    break
             finally:
                 budget_resume(analysis_state, "native_gate", wait_owner)
-            if outcome == "timeout" and pause_in_progress(self, analysis_state):
-                # R21: the clock may have reached zero while Pause was landing.
-                # Do not inject a timer answer behind the pause; wait for the
-                # resume that re-arms the persisted remainder.
-                await self._pause_event.wait()
-                continue
             if outcome == "timeout":
                 # Auto-skip on timeout regardless of auto_approve_plans,
                 # since the user chose a finite wait via round_wait_seconds
@@ -685,6 +686,12 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         # path) or the next gate invocation starts from a clean state.
         self._plan_review_action = None
         self._plan_review_event.clear()
+        # This presentation has been answered.  A clarify loop that re-shows
+        # the gate must publish a fresh revision with its own full window,
+        # never reuse the clock the user just answered.
+        mark_gate_context(
+            analysis_state, gate, presentation_resolved=True,
+        )
 
         action_type = action.get("action", "skip")
         user_input = action.get("user_input", "")
@@ -1080,7 +1087,17 @@ async def _nonlegacy_plan_review_gate(
             mark_gate_protocol_ready(
                 analysis_state, gate, ready=False,
             )
-            promote_next_queued_escalation(analysis_state)
+            promoted = promote_next_queued_escalation(analysis_state)
+            if promoted is not None:
+                # The successor opens and starts its captured clock inside the
+                # same save that records this timer answer.
+                from ..agent_nodes.text_plan_batch import (
+                    prepare_promoted_question,
+                )
+
+                prepare_promoted_question(
+                    analysis_state, promoted, transaction,
+                )
             record_resolution(
                 row, "consumed", row.result_summary or {},
             )
@@ -1320,7 +1337,16 @@ async def _nonlegacy_plan_review_gate(
                 mark_gate_protocol_ready(
                     analysis_state, gate, ready=False,
                 )
-                promote_next_queued_escalation(analysis_state)
+                promoted = promote_next_queued_escalation(analysis_state)
+                if promoted is not None:
+                    # Committed with this timer answer in the same save.
+                    from ..agent_nodes.text_plan_batch import (
+                        prepare_promoted_question,
+                    )
+
+                    prepare_promoted_question(
+                        analysis_state, promoted, transaction,
+                    )
                 record_resolution(
                     row, "consumed", row.result_summary or {},
                 )

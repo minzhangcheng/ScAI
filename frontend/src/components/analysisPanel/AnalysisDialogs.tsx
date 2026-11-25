@@ -1,5 +1,3 @@
-import { useEffect, useRef, useState } from 'react'
-
 import { AnnotationConfirmationDialog } from '../AnnotationConfirmationDialog'
 import ExplorationFailedDialog from '../ExplorationFailedDialog'
 import {
@@ -14,10 +12,16 @@ import { RoundFeedbackDialog } from '../RoundFeedbackDialog'
 import { StopDialog } from '../StopDialog'
 import { TextInputDialog } from '../TextInputDialog'
 import type { AnalysisPanelController } from './useAnalysisPanelController'
-import { apiFetch } from '../../hooks/useApi'
+import type { PlanReviewData } from './types'
+import { useGatePresentationPrepare } from './useGatePresentationPrepare'
 import { useAppStore } from '../../stores/appStore'
 import { withReportBranch } from '../../utils/reportBranch'
-import { transformGateProtocol } from '../../utils/transformLoadResponse'
+import {
+  findCurrentPlanMessage, identityFromPlanData, isAnswerReceived,
+  planReviewDataFromSession, presentationIdentityFromProtocol,
+  presentationIdentityKey,
+  type GatePresentationIdentity, type PlanPresentationPlan,
+} from '../../utils/gatePresentation'
 import {
   isNonLegacy, countdownSecondsFor, escalationForGate, escalationRequiresExplicitUser,
   planGateName, protocolCountdownSeconds, sessionGatePaused,
@@ -28,7 +32,6 @@ interface AnalysisDialogsProps {
 }
 
 export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
-  const prepareKeyRef = useRef<string | null>(null)
   const {
     annotationData, clearSpeciesInputState, currentSession, explorationFailedInfo,
     explorationReportData, feedbackRoundData, finalizeFromIntegration,
@@ -41,7 +44,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     handleSpeciesInput, handleStop, handleStopDialogCancel,
     handleSupplementaryAnalysis, integrationGateData, isCurrentIntegrationGate,
     isSupplementaryRunning, language, llmFailureInfo, llmModifySaved, llmWaitSeconds, maxRounds,
-    planReviewData, roundWaitSeconds, setShowAnnotationDialog, setShowExplorationDialog,
+    roundWaitSeconds, setShowAnnotationDialog, setShowExplorationDialog,
     setShowIntegrationGateDialog, setShowLlmTimeoutDialog,
     showAnnotationDialog, showExplorationDialog,
     showExplorationFailedDialog, showFeedbackDialog, showIntegrationGateDialog,
@@ -57,56 +60,93 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
   const integrationEscalation = escalationForGate(currentSession, 'integration')
   const roundEscalation = escalationForGate(currentSession, 'round_acceptance')
 
-  const [preparedKey, setPreparedKey] = useState<string | null>(null)
-  const [prepareFailedKey, setPrepareFailedKey] = useState<string | null>(null)
   const anyGateOpen = showPlanReviewDialog || showAnnotationDialog
     || showExplorationDialog || showIntegrationGateDialog || showFeedbackDialog
   const gateProtocol = currentSession?.gateProtocol
-  const gateKey = currentSession
-    ? `${currentSession.id}:${gateProtocol?.gate ?? ''}:${gateProtocol?.presentationRevision ?? 0}:${gateProtocol?.instanceId ?? ''}`
-    : ''
+  const storeVersion = useAppStore.getState().stateVersion
+  const answerReceived = isAnswerReceived(gateProtocol)
+  const currentPlanMessage = currentSession
+    ? findCurrentPlanMessage(controller.messages, currentSession, storeVersion)
+    : null
+  const sessionPlanData = currentSession
+    ? planReviewDataFromSession(currentSession, gateProtocol)
+    : null
+  const messagePlanData = currentPlanMessage?.data ?? null
+  const planContentAvailable = Boolean(messagePlanData || sessionPlanData)
+  const prepare = useGatePresentationPrepare({
+    session: currentSession,
+    enabled: anyGateOpen,
+    needsContent: Boolean(
+      showPlanReviewDialog
+      && currentSession
+      && currentSession.planFormat !== 'structured'
+      && !planContentAvailable,
+    ),
+  })
+  const preparedPlanData = prepare.data
+  // The canonical prepare response is the only source of a cold plan body.
+  // Keep the dialog in its loading state until that (or a matching message /
+  // saved material) actually arrived; once it has, the real plan must render
+  // even though ``/load`` carried no messages.
+  const planContentLoading = Boolean(
+    showPlanReviewDialog
+    && currentSession
+    && currentSession.planFormat !== 'structured'
+    && !answerReceived
+    && !planContentAvailable
+    && !preparedPlanData,
+  )
+  const effectivePlanData = messagePlanData ?? preparedPlanData ?? sessionPlanData
+  const effectivePlanIdentity: GatePresentationIdentity | null = effectivePlanData
+    ? identityFromPlanData(effectivePlanData)
+    : presentationIdentityFromProtocol(gateProtocol)
   const prepareRequired = Boolean(currentSession) && anyGateOpen
-    && currentSession?.planFormat !== 'structured' && !gateProtocol?.presentationReady
-  const actionsReady = !prepareRequired || preparedKey === gateKey
-  const prepareFailed = prepareRequired && prepareFailedKey === gateKey
+    && currentSession?.planFormat !== 'structured'
+    && !gateProtocol?.presentationReady && !answerReceived
+  const prepareSatisfied = !prepareRequired
+    || prepare.status === 'ready'
+    || Boolean(gateProtocol?.presentationReady)
+  const actionsReady = !answerReceived && prepareSatisfied && !planContentLoading
+  const prepareFailed = !answerReceived && prepare.status === 'failed'
+    && (!gateProtocol?.presentationReady || planContentLoading)
   const gatePaused = Boolean(currentSession && sessionGatePaused(currentSession, gateProtocol))
-  const actionReadiness = prepareFailed
-    ? 'failed' as const
-    : actionsReady ? 'ready' as const : 'preparing' as const
-
-  useEffect(() => {
-    if (!anyGateOpen || !currentSession) return
-    if (currentSession.planFormat === 'structured') return
-    const protocol = currentSession.gateProtocol
-    if (protocol?.presentationReady) return
-    const key = `${currentSession.id}:${protocol?.gate ?? ''}:${protocol?.presentationRevision ?? 0}:${protocol?.instanceId ?? ''}`
-    if (prepareKeyRef.current === key) return
-    prepareKeyRef.current = key
-    Promise.resolve(apiFetch<any>(
-      `/session/${currentSession.id}/gate-presentation/prepare`,
-      { method: 'POST' },
-    )).then(response => {
-      const data = response?.data
-      if (data?.gate) {
-        const nextProtocol = transformGateProtocol(data)
-        if (nextProtocol) {
-          useAppStore.getState().updateSession({ gateProtocol: nextProtocol })
-        }
-      }
-      setPreparedKey(key)
-      setPrepareFailedKey(current => (current === key ? null : current))
-    }).catch(() => {
-      // Keep the gate actions disabled: the server never prepared this
-      // presentation, so an answer on it is guaranteed to be rejected.
-      setPrepareFailedKey(key)
-    })
-  }, [anyGateOpen, currentSession?.id, currentSession?.planFormat,
-    currentSession?.gateProtocol])
-
-  // Allow a retry after a failed prepare once the user reopens the gate.
-  useEffect(() => {
-    if (!anyGateOpen) prepareKeyRef.current = null
-  }, [anyGateOpen])
+  const actionReadiness = answerReceived
+    ? 'received' as const
+    : prepareFailed
+      ? 'failed' as const
+      : actionsReady ? 'ready' as const : 'preparing' as const
+  const gateIdentityKey = presentationIdentityKey(
+    presentationIdentityFromProtocol(gateProtocol),
+  )
+  const planIdentityKey = presentationIdentityKey(effectivePlanIdentity)
+  const placeholderPlan: PlanPresentationPlan = {
+    id: gateProtocol?.planId ?? '',
+    phase: currentSession?.analysisPhase ?? '',
+    stage: '',
+    body: '',
+    overview: '',
+    steps: [],
+    key_decision_points: [],
+    expected_runtime: '',
+    status: '',
+  }
+  const planDialogData: PlanReviewData = effectivePlanData ?? {
+    plan: placeholderPlan,
+    content_loading: true,
+    plan_id: gateProtocol?.planId ?? null,
+    gate_instance_id: gateProtocol?.instanceId ?? null,
+    presentation_revision: gateProtocol?.presentationRevision ?? null,
+    hard_wait: Boolean(gateProtocol?.hardWait),
+    hard_wait_reason: gateProtocol?.hardWaitReason ?? null,
+    requires_explicit_user: Boolean(gateProtocol?.requiresExplicitUser),
+  }
+  // The prepare material is current for this presentation; the published
+  // protocol carries the same cause after load/state sync.
+  const planTimingSource = planDialogData.timing_source ?? (
+    gateProtocol?.gate === planGateName(currentSession)
+      ? gateProtocol.timingSource ?? null
+      : null
+  )
 
   // Any gate presentation flagged as hard wait must show the explicit
   // confirmation control even when the row itself is not a hard/authority row.
@@ -115,16 +155,16 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
   )
   const planHardWait = Boolean(
     gateProtocol?.hardWait
-    || planReviewData?.hard_wait
-    || planReviewData?.requires_explicit_user
+    || planDialogData.hard_wait
+    || planDialogData.requires_explicit_user
     || escalationRequiresExplicitUser(planEscalation),
   )
   const planLegacyFallback = planEscalation
     ? countdownSecondsFor(planEscalation, -1)
-    : planReviewData?.wait_seconds != null
-      ? planReviewData.wait_seconds
+    : planDialogData.wait_seconds != null
+      ? planDialogData.wait_seconds
       : roundWaitSeconds
-  const planCountdown = planHardWait
+  const planCountdown = planHardWait || planTimingSource
     ? -1
     : protocolCountdownSeconds(
       gateProtocol, planGateName(currentSession), planLegacyFallback,
@@ -175,31 +215,37 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           actionReadiness={actionReadiness}
           paused={gatePaused}
           hardWait={gateHardWait}
+          presentationIdentityKey={gateIdentityKey}
           onClose={() => setShowAnnotationDialog(false)}
         />
       )}
 
       {/* Plan Review Dialog — shown when analysis plan needs user approval */}
-      {showPlanReviewDialog && planReviewData && currentSession && (
+      {showPlanReviewDialog && currentSession && (
         <PlanReviewDialog
           open={showPlanReviewDialog}
-          plan={planReviewData.plan || null}
+          plan={planDialogData.plan || null}
           cohortDeclaration={currentSession.cohortDeclarations?.find(
-            item => item.id === planReviewData.plan?.cohort_declaration_id,
+            item => item.id === planDialogData.plan?.cohort_declaration_id,
           ) ?? null}
-          dialogueHtml={planReviewData.dialogue_html || ''}
-          phase={planReviewData.phase || ''}
-          round={planReviewData.round || currentSession.currentRound || 1}
-          stage={planReviewData.stage || 'full'}
+          dialogueHtml={planDialogData.dialogue_html || ''}
+          phase={planDialogData.phase || ''}
+          round={planDialogData.round || currentSession.currentRound || 1}
+          stage={planDialogData.stage || 'full'}
           countdownSeconds={planCountdown}
-          onApprove={handlePlanApprove}
-          onSkip={handlePlanSkip}
-          onModify={handlePlanModify}
+          onApprove={confirmed => handlePlanApprove(confirmed, effectivePlanIdentity)}
+          onSkip={origin => handlePlanSkip(origin, effectivePlanIdentity)}
+          onModify={(input, confirmed) => (
+            handlePlanModify(input, confirmed, effectivePlanIdentity)
+          )}
           escalation={planEscalation}
           hardWait={planHardWait}
-          autoSkipEnabled={!planHardWait && !isNonLegacy(currentSession)}
+          autoSkipEnabled={!planHardWait && !planTimingSource && !isNonLegacy(currentSession)}
           actionReadiness={actionReadiness}
           paused={gatePaused}
+          presentationIdentityKey={planIdentityKey}
+          contentLoading={planContentLoading}
+          timingSource={planTimingSource}
         />
       )}
 
@@ -222,6 +268,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           actionReadiness={actionReadiness}
           paused={gatePaused}
           hardWait={gateHardWait}
+          presentationIdentityKey={gateIdentityKey}
           onClose={() => setShowExplorationDialog(false)}
         />
       )}
@@ -243,6 +290,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           actionReadiness={actionReadiness}
           paused={gatePaused}
           hardWait={gateHardWait}
+          presentationIdentityKey={gateIdentityKey}
         />
       )}
 
@@ -278,6 +326,8 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           actionReadiness={actionReadiness}
           paused={gatePaused}
           hardWait={gateHardWait}
+          presentationIdentityKey={gateIdentityKey}
+          presentationIdentity={presentationIdentityFromProtocol(gateProtocol)}
         />
       )}
 

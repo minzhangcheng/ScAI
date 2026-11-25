@@ -2,16 +2,33 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from .gate_decisions import EscalationQuestion, GateKind
 from .mandate import ResearchMandate
 
 
 class EscalationRequest(BaseModel):
+    _publication_pending: bool = PrivateAttr(default=False)
+
+    @property
+    def publication_pending(self) -> bool:
+        return self._publication_pending
+
+    @contextmanager
+    def publishing(self):
+        """Suppress live answers while the ready row is being written to disk."""
+        previous = self._publication_pending
+        self._publication_pending = True
+        try:
+            yield
+        finally:
+            self._publication_pending = previous
+
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     context: Literal["gate", "batch_review", "mid_batch"] = "gate"
     gate: Optional[GateKind] = None

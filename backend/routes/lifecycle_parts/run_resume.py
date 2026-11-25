@@ -4,13 +4,15 @@ from __future__ import annotations
 import inspect
 import logging
 
+from fastapi import HTTPException
+
 from backend.constants import (
-    CONTINUE_SIGNAL,
+    GATE_ANNOTATION_CONFIRMATION,
     PAUSE_REASON_NOT_ACQUIRED,
     PAUSE_REASON_PAUSED,
     PAUSE_REASON_RUNTIME_NOT_PERSISTED,
     PAUSE_REASON_STATE_SAVE_FAILED,
-    PI_DECIDE_SIGNAL,
+    SEMANTIC_WAIT_GATES,
 )
 from backend.models.schemas import TaskStatus
 from backend.services.gate_decisions import (
@@ -67,14 +69,6 @@ def _unresolved_nonlegacy_gate(state) -> bool:
     return effective_gate_mode(state, gate) != "legacy"
 
 
-def _has_pending_input(state) -> bool:
-    text = str(getattr(state, "pending_human_input", "") or "").strip()
-    return bool(
-        (text and text not in (CONTINUE_SIGNAL, PI_DECIDE_SIGNAL))
-        or getattr(state, "pending_uploaded_files", None)
-    )
-
-
 def _record_stop_decision(state, gate_kind: str, action: dict) -> None:
     if gate_kind in {"plan_review", "plan_revision"}:
         existing = gate_context(state, gate_kind)
@@ -118,39 +112,6 @@ def _record_stop_decision(state, gate_kind: str, action: dict) -> None:
         delegated_by="user",
     )
 
-
-def _record_restored_continuation(state) -> None:
-    gate_kind = gate_kind_for_wait_gate(
-        str(getattr(state, "restore_resume_gate", "") or "")
-    )
-    if gate_kind not in ("round_acceptance", "direction", "integration"):
-        return
-    context = ensure_gate_context(
-        state,
-        gate_kind,
-        round_number=state.current_round,
-        stage=_boundary_stage(state, gate_kind),
-    )
-    copy_restored_gate_snapshot(state, gate_kind)
-    if gate_kind in ("direction", "integration"):
-        mark_gate_context(state, gate_kind, delegated_by="user")
-    action = {"action": "continue", "has_input": _has_pending_input(state)}
-    record_gate_decision(
-        state,
-        gate=gate_kind,
-        actor="user",
-        action=action,
-        round_number=context.get("round_number", state.current_round),
-        stage=str(
-            context.get("stage")
-            or _boundary_stage(state, gate_kind)
-        ),
-        decision_id=gate_decision_id(state, gate_kind, "terminal"),
-    )
-    mark_gate_context(
-        state, gate_kind, terminal_recorded=True,
-        presentation_resolved=True,
-    )
 
 _OWNED_NAMES = frozenset({'resume_analysis', '_pause_analysis_locked', '_resume_analysis_locked', 'run_analysis', '_run_analysis_locked', 'stop_analysis', 'pause_analysis', '_stop_analysis_locked'})
 
@@ -356,12 +317,16 @@ async def _run_analysis_locked(session_id: str, user_id: str):
         data={"websocket_url": f"/ws/{session_id}"}
     )
 
-async def _commit_pause_exit(session_id, state, target, workflow):
+async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gate=None):
     """Save the destination and both clocks before a live waiter can start."""
     from backend.services.run_budget import resume as resume_budget
 
     transaction = StateTransaction(state)
     try:
+        if receipt_gate:
+            from backend.services.gate_receipts import mark_pending_answer_resume
+            mark_pending_answer_resume(state, receipt_gate)
+            _enter_gate_on_cold_resume(state)
         gate, _ = active_gate_context(state)
         if gate:
             rearm_gate_presentation(state, gate)
@@ -371,7 +336,8 @@ async def _commit_pause_exit(session_id, state, target, workflow):
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.status = target
         state.pre_pause_status = None
-        await bindings.async_save_session(session_id, state, force=True)
+        if await bindings.async_save_session(session_id, state, force=True) is False:
+            raise OSError("Resume save refused")
     except BaseException as exc:
         transaction.rollback()
         if isinstance(exc, Exception):
@@ -388,10 +354,16 @@ async def pause_analysis(session_id: str, request: Request):
     """Pause running analysis"""
     bindings.validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
-    # P1-9: serialize with concurrent resume/stop/llm-failure mutators.
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
-        return await _pause_analysis_locked(session_id, user_id)
+    # The receipt lock is acquired before the session lock: a Pause revokes a
+    # prior Resume's answer-application grant in the same durable save, and
+    # must not race a gate consumer applying that answer.
+    from backend.state import get_receipt_lock
+
+    async with get_receipt_lock(session_id):
+        # P1-9: serialize with concurrent resume/stop/llm-failure mutators.
+        sess_lock = get_session_lock(session_id)
+        async with sess_lock:
+            return await _pause_analysis_locked(session_id, user_id)
 
 
 logger = logging.getLogger(__name__)
@@ -466,11 +438,206 @@ def _paused_response(state):
     return APIResponse(success=True, message=data.get("warning", "Analysis paused"), data=data)
 
 
+def _active_native_gate(state):
+    gate, context = active_gate_context(state)
+    if not gate or not context:
+        return None, {}
+    if context.get("terminal_recorded") or context.get("stop_recorded"):
+        return None, {}
+    return gate, context
+
+
+def _expected_presentation_error(state, body) -> str:
+    """Why an automatic resume no longer targets the gate it was for."""
+    if body is None:
+        return ""
+    gate = str(
+        getattr(body, "expected_gate", None)
+        or getattr(body, "gate", None)
+        or ""
+    )
+    instance = getattr(body, "expected_gate_instance_id", None)
+    if instance is None:
+        instance = getattr(body, "gate_instance_id", None)
+    revision = getattr(body, "expected_presentation_revision", None)
+    if revision is None:
+        revision = getattr(body, "presentation_revision", None)
+    expected_lineage = getattr(body, "lineage_id", None)
+    client_request_id = getattr(body, "client_request_id", None)
+    if (
+        not gate
+        and instance is None
+        and revision is None
+        and expected_lineage is None
+        and not client_request_id
+    ):
+        return ""
+    current_gate, context = active_gate_context(state)
+    if not context:
+        return "missing_gate_presentation"
+    if gate and gate != current_gate:
+        return "stale_gate_instance"
+    gate = current_gate
+    if instance is not None and str(
+        context.get("instance_id") or ""
+    ) != str(instance):
+        return "stale_gate_instance"
+    if revision is not None:
+        try:
+            same_revision = int(
+                context.get("presentation_revision") or 0
+            ) == int(revision)
+        except (TypeError, ValueError):
+            same_revision = False
+        if not same_revision:
+            return "stale_presentation_revision"
+    from backend.services.gate_receipts import (
+        ANSWER_RECEIVED, answer_scope_matches, lineage_id, pending_answer,
+    )
+
+    if expected_lineage is not None and str(expected_lineage) != lineage_id(state):
+        return "stale_lineage"
+    if client_request_id:
+        answer = pending_answer(state, gate)
+        if answer is None:
+            return "missing_answer_receipt"
+        if str(answer.get("client_request_id") or "") != str(client_request_id):
+            return "stale_answer_request"
+        if answer.get("state") != ANSWER_RECEIVED or not answer_scope_matches(
+            answer, state, gate, context,
+        ):
+            return "answer_not_pending"
+    if context.get("terminal_recorded") or context.get("stop_recorded"):
+        return "presentation_resolved"
+    return ""
+
+
+def _enter_gate_on_cold_resume(state) -> None:
+    """Resume a restored gate on its own owner, not after a decision.
+
+    The old path recorded the user's continuation and seeded the post-action
+    node; a receipt-bearing round gate instead re-enters
+    ``wait_for_user_input`` so the durable answer is applied by the gate itself
+    and an unanswered gate is presented again.  Annotation is an executor
+    callback, never a round wait: its exact owner continues at
+    ``bioinformatics_analysis`` once the confirmation loop has applied the
+    answer.
+    """
+    if getattr(state, "restore_resume_kind", None) == "semantic_gate":
+        gate = str(getattr(state, "restore_resume_gate", None) or "")
+        if gate in SEMANTIC_WAIT_GATES:
+            kind = gate_kind_for_wait_gate(gate)
+            previous = gate_context(state, kind)
+            ensure_gate_context(
+                state, kind, round_number=state.current_round,
+                stage=previous.get("stage") or _boundary_stage(state, kind),
+                plan_id=previous.get("plan_id"),
+            )
+            copy_restored_gate_snapshot(state, kind)
+            state.restore_resume_workflow_state = {
+                **(state.restore_resume_workflow_state or {}), "semantic_gate": gate,
+            }
+            state.restore_resume_kind = "graph_node"
+            state.restore_resume_node = (
+                "bioinformatics_analysis" if gate == GATE_ANNOTATION_CONFIRMATION
+                else "user_review_gate" if kind in {"plan_review", "plan_revision"}
+                else "wait_for_user_input"
+            )
+            state.restore_resume_gate = None
+            return
+    # A parked native presentation without a semantic capsule still has an
+    # exact owner.  Route to it; the gate itself decides whether a receipt is
+    # applied or the same identity is presented again.
+    gate, context = active_gate_context(state)
+    if not gate or not context:
+        return
+    if gate in {"round_acceptance", "direction", "integration"}:
+        state.restore_resume_kind = "graph_node"
+        state.restore_resume_node = "wait_for_user_input"
+        state.restore_resume_gate = None
+    elif gate == "annotation":
+        state.restore_resume_kind = "graph_node"
+        state.restore_resume_node = "bioinformatics_analysis"
+        state.restore_resume_gate = None
+
+
+async def _persist_cold_rebuild_and_reconnect(
+    session_id, state, *, transaction=None,
+) -> None:
+    """Persist the PAUSED rebuild marker, then close the socket for reconnect.
+
+    The reconnect must follow a *successful forced save*: closing first let the
+    browser reconnect onto a state whose receipt/rebuild marker had not been
+    written (and a refused save must leave the existing connection alone).
+    """
+    transaction = transaction or StateTransaction(state)
+    try:
+        state.status = TaskStatus.PAUSED
+        await bindings._update_session_cache(session_id, state)
+        saved = await bindings.async_save_session(
+            session_id, state, force=True,
+        )
+        if saved is False:
+            raise OSError("session state save was refused")
+    except BaseException as exc:
+        transaction.rollback()
+        await bindings._update_session_cache(session_id, state)
+        if isinstance(exc, Exception):
+            raise HTTPException(
+                503,
+                "Could not persist the cold resume; the session was not reconnected.",
+            ) from exc
+        raise
+    from backend.utils.websocket_delivery import close_analysis_websocket
+
+    await close_analysis_websocket(session_id, code=4000)
+
+
+async def _signal_pending_answer(workflow, gate: str) -> None:
+    """Wake the live owner; applying the receipt stays the gate's job."""
+    name = (
+        "signal_annotation_confirmed"
+        if gate == "annotation" else "signal_continue"
+    )
+    signal = getattr(workflow, name, None)
+    if not callable(signal):
+        return
+    result = signal()
+    if inspect.isawaitable(result):
+        await result
+
+
 async def _pause_analysis_locked(session_id: str, user_id: str):
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
 
     # Idempotent: already paused → no-op success (rapid double-click safe).
     if state.status == TaskStatus.PAUSED:
+        from backend.services.gate_receipts import pending_answer
+        gate, _ = _active_native_gate(state)
+        answer = pending_answer(state, gate) if gate else None
+        if answer and answer.get("resume_requested_at"):
+            # A cold Resume uses PAUSED while its consumer is starting. An
+            # explicit Pause during that window must revoke the startup grant.
+            transaction = StateTransaction(state)
+            answer.pop("resume_requested_at", None)
+            answer.pop("resume_requested_by", None)
+            state.pre_pause_status = {
+                "annotation": TaskStatus.WAITING_ANNOTATION,
+                "plan_review": TaskStatus.WAITING_PLAN_REVIEW,
+                "plan_revision": TaskStatus.WAITING_PLAN_REVIEW,
+            }.get(gate, TaskStatus.WAITING_INPUT)
+            try:
+                await state.increment_version()
+                if await bindings.async_save_session(session_id, state, force=True) is False:
+                    raise OSError("Pause save refused")
+            except BaseException as exc:
+                transaction.rollback()
+                if isinstance(exc, Exception):
+                    raise HTTPException(503, detail={
+                        "reason": PAUSE_REASON_STATE_SAVE_FAILED,
+                        "message": "The Pause could not be saved.",
+                    }) from exc
+                raise
         return _paused_response(state)
 
     # Accept RUNNING and any WAITING_* state. Pausing while waiting for HITL
@@ -531,6 +698,11 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     result = {}
     previous_warning = state.pause_warning
     old_parks = set(getattr(state.budget_usage, "parked_reasons", {}))
+    # A Resume grant authorizes exactly that Resume's cold rebuild.  A later
+    # Pause must revoke it in the same durable save, or a freshly constructed
+    # workflow (whose pause event starts set) could consume the answer while
+    # the session is paused.
+    removed_resume_grants: list = []
 
     async def rollback():
         generation = result.get("budget_park_generation") or pre_pause_generation
@@ -542,6 +714,12 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
             budget_park_generation=generation,
             remove_budget_park=f"pause:{generation}" not in old_parks,
         )
+        if removed_resume_grants:
+            from backend.services.gate_receipts import (
+                restore_resume_authorization,
+            )
+
+            restore_resume_authorization(removed_resume_grants)
         state.pause_warning = previous_warning
         _restore_pause_gate(workflow, pause_gate_snapshot)
         _clear_pause_markers(state, workflow, clear_pre_pause_status=False)
@@ -569,6 +747,9 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     state.pause_warning = (
         "runtime_not_persisted" if result.get("reason") == PAUSE_REASON_RUNTIME_NOT_PERSISTED else None
     )
+    from backend.services.gate_receipts import clear_resume_authorization
+
+    removed_resume_grants = clear_resume_authorization(state)
     # Give the browser the version of this transition. Other messages can
     # arrive between its Pause request and the committed response.
     previous_version = (state.state_version, state.last_sync_timestamp, state.updated_at)
@@ -596,14 +777,19 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     return _paused_response(state)
 
 
-async def resume_analysis(session_id: str, request: Request):
+async def resume_analysis(session_id: str, request: Request, body=None):
     """Resume paused or completed analysis (for re-analysis)"""
     bindings.validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
-    # P1-9: serialize with concurrent pause/stop/llm-failure mutators.
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
-        return await _resume_analysis_locked(session_id, user_id)
+    # A Resume may grant a pending receipt's consumer; the receipt lock keeps
+    # that grant, its durable save and any withdrawal/application exclusive.
+    from backend.state import get_receipt_lock
+
+    async with get_receipt_lock(session_id):
+        # P1-9: serialize with concurrent pause/stop/llm-failure mutators.
+        sess_lock = get_session_lock(session_id)
+        async with sess_lock:
+            return await _resume_analysis_locked(session_id, user_id, body)
 
 def _why_the_runtime_cannot_be_continued(coherence: str, state) -> str:
     """Say what happened, in the words of the thing that actually happened.
@@ -735,7 +921,7 @@ _LEGAL_RESUME_STATUSES = frozenset({
 })
 
 
-async def _resume_analysis_locked(session_id: str, user_id: str):
+async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
     from uuid import uuid4
 
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
@@ -751,6 +937,24 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
             status_code=400,
             detail="Analysis not paused, waiting, or completed",
         )
+
+    # An automatic cold resume names the presentation it observed.  Reject a
+    # stale identity before anything is sanitized, saved or restarted.
+    expected_error = _expected_presentation_error(state, body)
+    if expected_error:
+        raise HTTPException(status_code=409, detail=expected_error)
+    if state.status == TaskStatus.PAUSED and body and (
+        getattr(body, "gate_instance_id", None) or getattr(body, "expected_gate_instance_id", None)
+    ):
+        from backend.services.gate_receipts import pending_answer
+        gate, _ = _active_native_gate(state)
+        answer = pending_answer(state, gate) if gate else None
+        if not answer or not answer.get("resume_requested_at"):
+            raise HTTPException(409, "The session is paused; resume it explicitly")
+        return APIResponse(success=True, message="Resume already received", data={
+            "needs_reconnect": session_id not in bindings.workflows, "resume_required": False,
+            "status": state.status.value, "answer_gate": gate, "answer_state": "answer_received",
+        })
 
     if (
         state.status == TaskStatus.WAITING_INPUT
@@ -920,77 +1124,59 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
             message="Re-analysis started",
             data={"needs_reconnect": True}
         )
-    elif state.status == TaskStatus.WAITING_INPUT:
-        # P3-5: directionless-INNOVATION default lives in workflow's
-        # _initialize_round (workflow-state invariant, not a transport concern).
-        # Continue from round-end wait (user sent input or skipped)
-        # Signal the workflow to continue from _wait_for_user_input
-        # Grab workflow reference under lock to avoid race with cleanup_stale_sessions
+    elif state.status in {TaskStatus.WAITING_INPUT, TaskStatus.WAITING_ANNOTATION}:
+        from backend.services.gate_receipts import (
+            answer_scope_matches, mark_pending_answer_resume, pending_answer,
+        )
+
+        from backend.state import workflow_consumer_is_active
         async with _state_lock:
             workflow = bindings.workflows.get(session_id)
-        if workflow:
+            if not workflow_consumer_is_active(workflow):
+                workflow = None
+        gate, context = _active_native_gate(state)
+        pending = pending_answer(state, gate) if gate else None
+        if pending is not None and not answer_scope_matches(pending, state, gate, context):
+            raise HTTPException(409, "The saved answer belongs to a different presentation")
+        semantic_wait = (
+            state.restore_resume_kind == "semantic_gate"
+            and state.restore_resume_gate in SEMANTIC_WAIT_GATES
+        )
+        has_presentation = context.get("presentation_revision") is not None
+        if workflow and not (has_presentation or semantic_wait or pending):
+            # Older live workflows that predate presentation identities still
+            # use Resume as their continuation signal.
+            annotation = state.status == TaskStatus.WAITING_ANNOTATION
             state.status = TaskStatus.RUNNING
             await bindings._update_session_cache(session_id, state)
             await bindings.async_save_session(session_id, state)
-            workflow.signal_continue()
-            return APIResponse(
-                success=True,
-                message="Continuing analysis"
-            )
-        else:
-            if (
-                state.restore_resume_kind == "semantic_gate"
-                and state.restore_resume_gate in SEMANTIC_WAIT_GATES
-            ):
-                from backend.workflow.restore_targets import (
-                    prepare_restored_semantic_action,
-                )
+            if annotation:
+                workflow.signal_annotation_confirmed()
+            else:
+                workflow.signal_continue()
+            return APIResponse(success=True, message="Continuing analysis")
 
-                _record_restored_continuation(state)
-                target = prepare_restored_semantic_action(state)
-                if target is None:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Restored semantic gate has no exact post-action target",
-                    )
-                state.status = TaskStatus.RUNNING
-                await bindings._update_session_cache(session_id, state)
-                await bindings.async_save_session(session_id, state)
-                return APIResponse(
-                    success=True,
-                    message="Continuing restored analysis",
-                    data={
-                        "needs_reconnect": True,
-                        "restored_wait_continuation": True,
-                        "next_node": target,
-                    },
-                )
-            await bindings._pause_and_restart_ws(session_id, state)
-            return APIResponse(
-                success=True,
-                message="Continuing analysis",
-                data={"needs_reconnect": True},
+        if not workflow:
+            transaction = StateTransaction(state)
+            if pending:
+                mark_pending_answer_resume(state, gate)
+            _enter_gate_on_cold_resume(state)
+            await _persist_cold_rebuild_and_reconnect(
+                session_id, state, transaction=transaction,
             )
-    elif state.status == TaskStatus.WAITING_ANNOTATION:
-        # Continue from annotation confirmation wait
-        state.status = TaskStatus.RUNNING
-        await bindings._update_session_cache(session_id, state)
-        await bindings.async_save_session(session_id, state)
-        async with _state_lock:
-            workflow = bindings.workflows.get(session_id)
-        if workflow:
-            workflow.signal_annotation_confirmed()
-            return APIResponse(
-                success=True,
-                message="Annotation confirmed, continuing analysis"
-            )
-        else:
-            await bindings._pause_and_restart_ws(session_id, state)
-            return APIResponse(
-                success=True,
-                message="Continuing analysis",
-                data={"needs_reconnect": True},
-            )
+        elif pending:
+            await _signal_pending_answer(workflow, gate)
+        return APIResponse(
+            success=True,
+            message="Answer received; continuing" if pending else "Waiting for the gate decision",
+            data={
+                "needs_reconnect": not bool(workflow),
+                "status": state.status.value,
+                "answer_state": "answer_received" if pending else "",
+                "answer_gate": gate if pending else None,
+                "resume_required": False,
+            },
+        )
     elif state.status == TaskStatus.WAITING_PLAN_REVIEW:
         # Plan review requires an explicit approve/skip/modify action via /plan-review.
         # Generic resume must not silently convert the gate into "skip".
@@ -1033,7 +1219,16 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
         target = state.pre_pause_status if state.pre_pause_status in WAITING_HITL_STATUSES else TaskStatus.RUNNING
         async with _state_lock:
             workflow = bindings.workflows.get(session_id)
-        await _commit_pause_exit(session_id, state, target, workflow)
+        from backend.services.gate_receipts import answer_scope_matches, pending_answer
+        from backend.state import workflow_consumer_is_active
+        if not workflow_consumer_is_active(workflow):
+            workflow = None
+        gate, context = _active_native_gate(state)
+        receipt_gate = None
+        if workflow is None and gate and answer_scope_matches(pending_answer(state, gate), state, gate, context):
+            receipt_gate = gate
+            target = TaskStatus.PAUSED  # A reconnect starts the exact gate consumer.
+        await _commit_pause_exit(session_id, state, target, workflow, receipt_gate=receipt_gate)
         await bindings._update_session_cache(session_id, state)
         if workflow:
             # The gate clock was re-armed above; publish the new deadline so a

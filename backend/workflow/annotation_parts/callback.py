@@ -28,8 +28,8 @@ from ...services.escalations import (
 from ..gate_protocol import (
     attach_trigger_context,
     call_gate_model, decision_gate_context, escalation_for_decision,
-    predecision_trigger, publish_gate_identity, publish_gate_question,
-    republish_gate_question, send_decision_notice,
+    predecision_trigger, publish_gate_question,
+    publish_native_presentation, republish_gate_question, send_decision_notice,
     wait_for_escalation_or_pause, wait_for_gate_presentation_or_pause,
 )
 from ...models.schemas import GateDecision
@@ -721,6 +721,9 @@ async def review_and_confirm_annotations(
         # Step 3: Annotation confirmation loop
         original_status = state.status
         attempted_supplementary = set()
+        # A Pause/Resume cycle keeps the re-armed clock; a new review round
+        # (after an answer or supplementary analysis) publishes a fresh one.
+        reuse_presentation = True
         while True:
             self._annotation_event.clear()
             terminal_context = gate_context(state, "annotation")
@@ -810,7 +813,17 @@ async def review_and_confirm_annotations(
                     mark_gate_protocol_ready(
                         state, "annotation", ready=False,
                     )
-                    promote_next_queued_escalation(state)
+                    promoted = promote_next_queued_escalation(state)
+                    if promoted is not None:
+                        # The successor's open row, captured clock and ready
+                        # projection are committed by this timer's forced save.
+                        from ..agent_nodes.text_plan_batch import (
+                            prepare_promoted_question,
+                        )
+
+                        prepare_promoted_question(
+                            state, promoted, transaction,
+                        )
                     record_resolution(
                         timed_out_row, "consumed",
                         timed_out_row.result_summary or {},
@@ -1131,9 +1144,17 @@ async def review_and_confirm_annotations(
                         "annotation_confirmation", payload, AgentType.LITERATURE,
                     )
                 elif mode == "legacy":
-                    identity = publish_gate_identity(
-                        state, "annotation",
+                    # Publish and persist this round's identity before the
+                    # client can see it; the annotation gate deliberately
+                    # opens a fresh revision per round.
+                    self._set_status(state, TaskStatus.WAITING_ANNOTATION)
+                    identity = await publish_native_presentation(
+                        self,
+                        state,
+                        "annotation",
                         wait_seconds=int(state.round_wait_seconds),
+                        reuse=reuse_presentation,
+                        change_type="annotation_confirmation",
                     )
                     payload = {
                         **payload,
@@ -1142,11 +1163,6 @@ async def review_and_confirm_annotations(
                     }
                     await self._send_message(
                         "annotation_confirmation", payload, AgentType.LITERATURE,
-                    )
-                if mode == "legacy":
-                    self._set_status(state, TaskStatus.WAITING_ANNOTATION)
-                    await self._send_state_sync(
-                        state, "annotation_confirmation",
                     )
                 if not resume_parked:
                     await _capture_annotation_snapshot(self, state)
@@ -1259,7 +1275,17 @@ async def review_and_confirm_annotations(
                             mark_gate_protocol_ready(
                                 state, "annotation", ready=False,
                             )
-                            promote_next_queued_escalation(state)
+                            promoted = promote_next_queued_escalation(state)
+                            if promoted is not None:
+                                # Same forced save as the timer answer: open
+                                # row, deadline and ready projection together.
+                                from ..agent_nodes.text_plan_batch import (
+                                    prepare_promoted_question,
+                                )
+
+                                prepare_promoted_question(
+                                    state, promoted, transaction,
+                                )
                             record_resolution(
                                 row, "consumed", row.result_summary or {},
                             )
@@ -1335,6 +1361,7 @@ async def review_and_confirm_annotations(
                             supplementary_row, "consumed",
                             supplementary_row.result_summary or {},
                         )
+                    reuse_presentation = False
                     continue
                 state.annotation_supplementary_requests.append(req)
                 state.status = TaskStatus.RUNNING
@@ -1413,6 +1440,7 @@ async def review_and_confirm_annotations(
                     **validation_meta,
                 )
                 state.annotation_state = ann_state
+                reuse_presentation = False
                 continue
             else:
                 logger.info(f"[{self.session_id}] Annotation confirmation received")

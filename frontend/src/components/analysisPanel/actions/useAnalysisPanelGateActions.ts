@@ -7,10 +7,43 @@ import {
   escalationForGate, gatePresentationIdentity, openEscalation, planGateName,
   planPresentationIdentity, type PlanPresentationOrigin,
 } from '../../../utils/escalations'
+import {
+  presentationIdentityFromProtocol, samePresentationIdentity,
+  type GatePresentationIdentity,
+} from '../../../utils/gatePresentation'
 import { transformGateDecisionRecord } from '../../../utils/transformLoadResponse'
 import { useGateActionSubmission } from './useGateActionSubmission'
 
 export type { GateContinuationPending } from './useGateActionSubmission'
+
+/**
+ * Body fields for a plan-gate decision. They come from the identity of the
+ * presentation the dialog actually rendered, never from a second store read.
+ */
+function planPresentationBody(
+  identity: GatePresentationIdentity | null | undefined,
+  origin: PlanPresentationOrigin,
+): Record<string, unknown> | null {
+  if (!identity) return null
+  if (!identity.instanceId && identity.presentationRevision == null) return null
+  return {
+    origin,
+    ...(identity.instanceId ? { gate_instance_id: identity.instanceId } : {}),
+    ...(identity.presentationRevision != null
+      ? { presentation_revision: identity.presentationRevision } : {}),
+    ...(identity.planId ? { plan_id: identity.planId } : {}),
+  }
+}
+
+function renderedPresentationIsCurrent(
+  identity: GatePresentationIdentity | null | undefined,
+): boolean {
+  if (!identity) return true
+  const protocol = useAppStore.getState().currentSession?.gateProtocol
+  return samePresentationIdentity(
+    identity, presentationIdentityFromProtocol(protocol),
+  )
+}
 
 function buildDirectionsPayload(
   directions: Array<{ direction: string; notes: string; isCustom?: boolean }>,
@@ -185,10 +218,27 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ).catch(() => options.setShowAnnotationDialog(true))
   }, [options.currentSession, options.setShowAnnotationDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
-  const handlePlanApprove = useCallback(async (hardWaitConfirmed = false) => {
+  const ensureRenderedPresentation = (
+    identity: GatePresentationIdentity | null | undefined,
+    gate: string,
+  ): boolean => {
+    if (renderedPresentationIsCurrent(identity)) return true
+    options.onPresentationStale?.(
+      new Error('The displayed presentation is no longer current.'),
+      gate,
+    )
+    return false
+  }
+
+  const handlePlanApprove = useCallback(async (
+    hardWaitConfirmed = false,
+    identity?: GatePresentationIdentity | null,
+  ) => {
     if (!options.currentSession) return
+    const gate = identity?.gate ?? planGateName(options.currentSession)
+    if (!ensureRenderedPresentation(identity, gate)) return
     const escalated = answerEscalation(
-      planGateName(options.currentSession), { action: 'approve' },
+      gate, { action: 'approve' },
       () => options.setShowPlanReviewDialog(false),
       hardWaitConfirmed,
     )
@@ -197,14 +247,15 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       return
     }
     await submitGateAction(
-      planGateName(options.currentSession),
+      gate,
       token => {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {
           method: 'POST',
           body: JSON.stringify({
             action: 'approve',
-            ...planPresentationIdentity(options.currentSession),
+            ...(planPresentationBody(identity, 'user')
+              ?? planPresentationIdentity(options.currentSession)),
             ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
           }),
         })
@@ -213,12 +264,17 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+  }, [options.currentSession, options.onPresentationStale, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
-  const handlePlanSkip = useCallback(async (origin: PlanPresentationOrigin = 'user') => {
+  const handlePlanSkip = useCallback(async (
+    origin: PlanPresentationOrigin = 'user',
+    identity?: GatePresentationIdentity | null,
+  ) => {
     if (!options.currentSession) return
+    const gate = identity?.gate ?? planGateName(options.currentSession)
+    if (!ensureRenderedPresentation(identity, gate)) return
     const escalated = answerEscalation(
-      planGateName(options.currentSession), { action: 'skip' },
+      gate, { action: 'skip' },
       () => options.setShowPlanReviewDialog(false),
     )
     if (escalated) {
@@ -226,14 +282,15 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       return
     }
     await submitGateAction(
-      planGateName(options.currentSession),
+      gate,
       token => {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {
           method: 'POST',
           body: JSON.stringify({
             action: 'skip',
-            ...planPresentationIdentity(options.currentSession, origin),
+            ...(planPresentationBody(identity, origin)
+              ?? planPresentationIdentity(options.currentSession, origin)),
           }),
         })
       },
@@ -241,15 +298,18 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
         reconnectIfNeeded(ownerKey)
       },
     ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+  }, [options.currentSession, options.onPresentationStale, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
   const handlePlanModify = useCallback(async (
     userInput: string,
     hardWaitConfirmed = false,
+    identity?: GatePresentationIdentity | null,
   ) => {
     if (!options.currentSession) return
+    const gate = identity?.gate ?? planGateName(options.currentSession)
+    if (!ensureRenderedPresentation(identity, gate)) return
     const escalated = answerEscalation(
-      planGateName(options.currentSession), { action: 'modify', user_input: userInput },
+      gate, { action: 'modify', user_input: userInput },
       () => options.setShowPlanReviewDialog(false),
       hardWaitConfirmed,
     )
@@ -258,7 +318,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
       return
     }
     await submitGateAction(
-      planGateName(options.currentSession),
+      gate,
       token => {
         options.setShowPlanReviewDialog(false)
         return apiFetch(`/session/${token.sessionId}/plan-review`, {
@@ -266,14 +326,15 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
           body: JSON.stringify({
             action: 'modify',
             user_input: userInput,
-            ...planPresentationIdentity(options.currentSession),
+            ...(planPresentationBody(identity, 'user')
+              ?? planPresentationIdentity(options.currentSession)),
             ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
           }),
         })
       },
       (ownerKey) => reconnectIfNeeded(ownerKey),
     ).catch(() => options.setShowPlanReviewDialog(true))
-  }, [options.currentSession, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
+  }, [options.currentSession, options.onPresentationStale, options.setShowPlanReviewDialog, reconnectIfNeeded, submitGateAction, submitEscalationAnswer])
 
   const handleChooseDirections = useCallback(async (
     directions: Array<{ direction: string; notes: string; isCustom: boolean }>,

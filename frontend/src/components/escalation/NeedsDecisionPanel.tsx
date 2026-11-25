@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import type { Session } from '../../stores/domain'
 import { escalationRequiresExplicitUser, openEscalation } from '../../utils/escalations'
+import { GateTimingNotice } from '../GateTimingNotice'
 import { EscalationBanner } from './EscalationBanner'
 import { HardWaitConfirm } from './HardWaitConfirm'
 
@@ -131,13 +132,18 @@ export function NeedsDecisionPanel({
     if (!onTextAnswer || !text.trim() || hardWaitBlocked) return
     await run(() => onTextAnswer(text.trim()), true)
   }
+  // D1: the published cause belongs to the same gate instance the row answers.
+  const timingSource = protocol?.gate && protocol.gate === escalation.gate
+    ? protocol.timingSource ?? null
+    : null
   return (
     <div className="space-y-2">
       <EscalationBanner
         escalation={escalation}
         language={language}
-        countdown={countdown}
+        countdown={timingSource ? -1 : countdown}
       />
+      <GateTimingNotice timingSource={timingSource} language={language} />
       {hardWaitRequired && (
         <HardWaitConfirm
           language={language}

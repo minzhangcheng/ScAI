@@ -181,6 +181,7 @@ async def test_batch_question_publishes_ready_and_reload_republishes(monkeypatch
     durable = {}
 
     async def persist(owner, st):
+        assert not st.public_batch_review_projection()["ready"]
         durable["json"] = st.model_dump_json()
         return True
 
@@ -214,7 +215,11 @@ async def test_batch_question_publishes_ready_and_reload_republishes(monkeypatch
 
     reloaded = AnalysisState.model_validate_json(durable["json"])
     assert reloaded.public_batch_review_projection() is not None
-    assert reloaded.public_batch_review_projection()["ready"] is False
+    assert reloaded.public_batch_review_projection()["ready"] is True
+    assert republish_batch_review_readiness(reloaded) is False
+    # Older sessions saved the open row before projecting readiness.
+    from backend.services.escalations import batch_review_context_key
+    reloaded.pending_gate_context[batch_review_context_key(pending.dispatch_id, pending.review_id)]["ready"] = False
     assert republish_batch_review_readiness(reloaded) is True
     assert reloaded.public_batch_review_projection()["ready"] is True
 

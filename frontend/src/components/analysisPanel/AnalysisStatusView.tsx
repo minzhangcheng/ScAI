@@ -61,8 +61,9 @@ interface AnalysisStatusViewProps {
 
 export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
   const {
-    agents, currentSession, expandedRound, getAgentStatus, language, roundSummaries,
-    setExpandedRound, t, unresolvedErrors,
+    agents, answerReceived, answerResumeFailed,
+    answerResumePending, currentSession, expandedRound, getAgentStatus, language,
+    retryAnswerResume, roundSummaries, setExpandedRound, t, unresolvedErrors,
   } = controller
   const [historyRound, setHistoryRound] = useState<number | null>(null)
   const [historyRoundInput, setHistoryRoundInput] = useState(1)
@@ -244,6 +245,28 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
             className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
           >
             {t('readOnlyLegacySession')}
+          </div>
+        )}
+        {answerReceived && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center gap-3 rounded-lg border border-blue-300 bg-blue-50 px-4 py-3 text-sm text-blue-900 dark:border-blue-700 dark:bg-blue-950/40 dark:text-blue-200"
+          >
+            <span>{t('gateAnswerReceived')}</span>
+            {answerResumeFailed && (
+              <span className="text-amber-800 dark:text-amber-200">
+                {t('gateAnswerResumeFailed')}
+              </span>
+            )}
+            {answerResumeFailed && !answerResumePending && (
+              <button
+                type="button"
+                onClick={retryAnswerResume}
+                className="rounded-md border border-blue-400 px-3 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100 dark:border-blue-500 dark:text-blue-100 dark:hover:bg-blue-900/40"
+              >
+                {t('gateAnswerResumeManual')}
+              </button>
+            )}
           </div>
         )}
         <RoundSummaries

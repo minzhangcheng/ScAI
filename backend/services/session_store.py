@@ -884,7 +884,14 @@ async def pause_and_restart_ws(
     state: AnalysisState,
     _legacy_websockets: Optional[Dict[str, Any]] = None,
 ) -> None:
+    # Any cold-Resume grant belonged to that Resume only.  A durable Pause
+    # revokes it in the same projection it persists, so a freshly rebuilt
+    # workflow (whose pause event starts set) cannot consume the answer while
+    # the session is paused.
+    from backend.services.gate_receipts import clear_resume_authorization
+
     state.status = TaskStatus.PAUSED
+    clear_resume_authorization(state)
     await update_session_cache(session_id, state)
     await async_save_session(session_id, state)
     from backend.utils.websocket_delivery import close_analysis_websocket
