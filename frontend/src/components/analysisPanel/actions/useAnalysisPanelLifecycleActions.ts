@@ -2,7 +2,11 @@ import { useCallback } from 'react'
 
 import { apiFetch, generateId } from '../../../hooks/useApi'
 import { useAppStore, type Session } from '../../../stores/appStore'
+import { translations } from '../../../i18n/translations'
 import { gatePresentationIdentity } from '../../../utils/escalations'
+import {
+  hardWaitRejectionCode, isStalePresentationError, refreshGatePresentation,
+} from '../../../utils/gateErrors'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import type { UploadedFileWithAgent } from '../../RoundFeedbackDialog'
 
@@ -159,7 +163,38 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
     return true
   }, [options.isForwardResumeBlocked, options.addMessage, options.language])
 
-  const handleDialogSend = useCallback(async (message: string, files: UploadedFileWithAgent[]) => {
+  // Surface gate-answer rejections: refresh a stale presentation once, but
+  // report a hard-wait rejection (missing confirmation / forbidden skip)
+  // verbatim instead of pretending the presentation expired.
+  const reportGateAnswerError = useCallback(async (
+    error: unknown, label: string, sessionId: string,
+  ) => {
+    const strings = options.language === 'zh' ? translations.zh : translations.en
+    const hardWaitCode = hardWaitRejectionCode(error)
+    let content: string
+    if (hardWaitCode === 'hard_wait_skip_not_allowed') {
+      content = strings.gateHardWaitSkipNotAllowed
+    } else if (hardWaitCode === 'hard_wait_confirmation_required') {
+      content = strings.gateHardWaitConfirmationRequired
+    } else if (isStalePresentationError(error)) {
+      await refreshGatePresentation(sessionId)
+      content = strings.gatePresentationStaleRefresh
+    } else {
+      content = `${label}: ${error instanceof Error ? error.message : String(error)}`
+    }
+    options.addMessage({
+      id: generateId(),
+      type: 'error',
+      content,
+      timestamp: new Date().toISOString(),
+    })
+  }, [options.addMessage, options.language])
+
+  const handleDialogSend = useCallback(async (
+    message: string,
+    files: UploadedFileWithAgent[],
+    hardWaitConfirmed = false,
+  ) => {
     const session = options.currentSession
     const ownerKey = chatOwnerKey(session?.id, session?.restoreBranchId)
     if (!session || !ownerKey || activeOwner() !== ownerKey || blockForwardResume()) return
@@ -225,6 +260,7 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
           uploaded_files: uploadedData,
           target_agent: 'pi',
           ...gatePresentationIdentity(session, 'round_acceptance'),
+          ...(hardWaitConfirmed ? { hard_wait_confirmed: true } : {}),
         }),
       })
       inputAccepted = true
@@ -248,12 +284,11 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       console.error('Failed to send input:', error)
       if (activeOwner() === ownerKey) {
         if (!inputAccepted) options.setShowFeedbackDialog(true)
-        options.addMessage({
-          id: generateId(),
-          type: 'error',
-          content: `Failed to send input: ${error instanceof Error ? error.message : String(error)}`,
-          timestamp: new Date().toISOString(),
-        })
+        await reportGateAnswerError(
+          error,
+          options.language === 'zh' ? '发送反馈失败' : 'Failed to send input',
+          session.id,
+        )
       }
     }
   }, [
@@ -265,6 +300,7 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
     options.addMessage,
     options.language,
     blockForwardResume,
+    reportGateAnswerError,
   ])
 
   const handleDialogSkip = useCallback(async (hardWaitConfirmed = false) => {
@@ -313,18 +349,17 @@ export function useAnalysisPanelLifecycleActions(options: LifecycleActionOptions
       console.error('Failed to continue round:', error)
       if (activeOwner() === ownerKey) {
         options.setShowFeedbackDialog(true)
-        options.addMessage({
-          id: generateId(),
-          type: 'error',
-          content: `Failed to continue round: ${error instanceof Error ? error.message : String(error)}`,
-          timestamp: new Date().toISOString(),
-        })
+        await reportGateAnswerError(
+          error,
+          options.language === 'zh' ? '继续轮次失败' : 'Failed to continue round',
+          session.id,
+        )
       }
     }
   }, [
     options.currentSession, options.continueRound, options.wsConnected,
     options.wsConnect, options.setShowFeedbackDialog, options.addMessage,
-    options.language, blockForwardResume,
+    options.language, blockForwardResume, reportGateAnswerError,
   ])
 
   const handlePause = useCallback(async () => {

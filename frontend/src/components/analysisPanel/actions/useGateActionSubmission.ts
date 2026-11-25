@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { ApiError } from '../../../hooks/api/client'
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
+import { isStalePresentationError } from '../../../utils/gateErrors'
 
 export interface GateContinuationPending {
   ownerKey: string
@@ -202,7 +202,9 @@ export function useGateActionSubmission(options: GateActionSubmissionOptions) {
       if (!reconcileAfterAwait(token.ownerKey, token.generation)) return false
       clearInFlight(token.ownerKey, token.generation)
       clearVisiblePending(token.ownerKey, token.generation)
-      if (error instanceof ApiError && error.status === 409) {
+      // Hard-wait rejections (missing confirmation / skip attempt) are 409s
+      // the user can fix, not a stale presentation to refresh.
+      if (isStalePresentationError(error)) {
         options.onPresentationStale?.(error, action)
       }
       options.onGateActionError?.(error, action)

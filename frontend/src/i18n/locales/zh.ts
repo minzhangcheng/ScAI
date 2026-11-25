@@ -446,6 +446,8 @@ export const zh = {
     gateHardWaitTitle: '此决定需要你明确确认',
     gateHardWaitBody: '该门包含保留决策或授权条件，系统不会代你自动作答。请先确认你对当前展示的内容负责。',
     gateHardWaitConfirm: '我已确认当前展示内容，并明确提交此决定。',
+    gateHardWaitConfirmationRequired: '此硬等待决定需要先勾选确认，才能提交。',
+    gateHardWaitSkipNotAllowed: '硬等待期间不能跳过此决定，请批准该计划或要求修改。',
     planReviewStageExplore: '探索阶段',
     planReviewStageInnovate: '创新阶段',
     planReviewStage1: '阶段 1: QC+聚类+注释',

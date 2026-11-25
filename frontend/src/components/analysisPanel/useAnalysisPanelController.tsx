@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Code2, Eye, FlaskConical, Microscope, Palette, Users, Wrench } from 'lucide-react'
 
-import { apiFetch, generateId, useConfig, useSession, useUserConfig } from '../../hooks/useApi'
-import { reloadSessionState } from '../../hooks/api/websocket/sessionReload'
-import { transformGateProtocol } from '../../utils/transformLoadResponse'
+import { generateId, useConfig, useSession, useUserConfig } from '../../hooks/useApi'
+import { hardWaitRejectionCode, refreshGatePresentation } from '../../utils/gateErrors'
 import { openEscalation } from '../../utils/escalations'
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation } from '../../i18n/translations'
@@ -283,25 +282,8 @@ export function useAnalysisPanelController() {
     })
   }, [store.language, store.addMessage])
 
-  const refreshGatePresentation = useCallback(async (sessionId: string) => {
-    try {
-      await reloadSessionState(sessionId, () => true)
-    } catch {
-      // The prepare below still runs against the server-owned identity.
-    }
-    try {
-      const response = await apiFetch<any>(
-        `/session/${sessionId}/gate-presentation/prepare`,
-        { method: 'POST' },
-      )
-      const data = response?.data
-      if (data?.gate) {
-        const gateProtocol = transformGateProtocol(data)
-        if (gateProtocol) store.updateSession({ gateProtocol })
-      }
-    } catch {
-      // Keep the dialog open; the visible message below tells the user to retry.
-    }
+  const refreshAfterStalePresentation = useCallback(async (sessionId: string) => {
+    await refreshGatePresentation(sessionId)
     store.addMessage({
       id: generateId(),
       type: 'error',
@@ -318,17 +300,22 @@ export function useAnalysisPanelController() {
     setShowIntegrationGateDialog, setIntegrationGateData, setIsSupplementaryRunning,
     roundSupplementaryPendingRef,
     onGateActionError: (error, action) => {
-      const detail = error instanceof Error ? error.message : String(error)
+      const hardWaitCode = hardWaitRejectionCode(error)
+      const detail = hardWaitCode === 'hard_wait_skip_not_allowed'
+        ? t('gateHardWaitSkipNotAllowed')
+        : hardWaitCode === 'hard_wait_confirmation_required'
+          ? t('gateHardWaitConfirmationRequired')
+          : error instanceof Error ? error.message : String(error)
       store.addMessage({
         id: generateId(),
         type: 'error',
-        content: `${action}: ${detail}`,
+        content: hardWaitCode ? detail : `${action}: ${detail}`,
         timestamp: new Date().toISOString(),
       })
     },
     onPresentationStale: () => {
       const sessionId = store.currentSession?.id
-      if (sessionId) void refreshGatePresentation(sessionId)
+      if (sessionId) void refreshAfterStalePresentation(sessionId)
     },
   })
   const startActions = useAnalysisPanelStartActions({
@@ -380,8 +367,10 @@ export function useAnalysisPanelController() {
   })
 
   const currentEscalation = openEscalation(store.currentSession)
-  const handleEscalationAnswer = useCallback(async (action: Record<string, unknown>) => {
-    await gateActions.submitEscalationAnswer({ action })
+  const handleEscalationAnswer = useCallback(async (
+    action: Record<string, unknown>, hardWaitConfirmed = false,
+  ) => {
+    await gateActions.submitEscalationAnswer({ action }, hardWaitConfirmed)
   }, [gateActions.submitEscalationAnswer])
   const handleEscalationTextAnswer = useCallback(async (text: string) => {
     await gateActions.submitEscalationAnswer({ text: text.trim() })

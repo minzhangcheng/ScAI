@@ -446,6 +446,8 @@ export const en = {
     gateHardWaitTitle: 'This decision needs your explicit confirmation',
     gateHardWaitBody: 'This gate contains a reserved decision or authorization condition, so it cannot be answered automatically. Confirm that you take responsibility for the displayed content.',
     gateHardWaitConfirm: 'I have reviewed the current presentation and explicitly submit this decision.',
+    gateHardWaitConfirmationRequired: 'This hard-wait decision needs the explicit confirmation checkbox before it can be submitted.',
+    gateHardWaitSkipNotAllowed: 'This decision cannot be skipped during a hard wait. Approve the plan or ask for modifications.',
     planReviewStageExplore: 'Explore',
     planReviewStageInnovate: 'Innovate',
     planReviewStage1: 'Stage 1: QC+Clustering+Annotation',

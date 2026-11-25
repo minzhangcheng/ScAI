@@ -28,7 +28,11 @@ export interface RoundFeedbackDialogProps {
   language: Language
   countdownSeconds: number  // -1=manual skip only, 0=no wait (auto-skip), positive=countdown
   treatmentGroups: TreatmentGroup[]
-  onSend: (message: string, files: UploadedFileWithAgent[]) => Promise<void>
+  onSend: (
+    message: string,
+    files: UploadedFileWithAgent[],
+    hardWaitConfirmed: boolean,
+  ) => Promise<void>
   onSkip: (hardWaitConfirmed: boolean) => Promise<void>
   onRequestSupplementary: (requestText: string) => Promise<void>
   onStopImmediate?: () => void
@@ -113,6 +117,7 @@ export function useRoundFeedbackController({
   }, [])
   const handleSend = useCallback(async () => {
     if (sending || !actionsReady || paused) return
+    if (hardWaitRequired && !hardWaitConfirmed) return
     if (!userInput.trim() && files.length === 0) return
     const invalidFile = files.find(f =>
       hasCustomOption(getTypeOptions(f.targetAgent)) &&
@@ -124,13 +129,13 @@ export function useRoundFeedbackController({
     }
     setSending(true)
     try {
-      await onSend(userInput.trim(), files)
+      await onSend(userInput.trim(), files, hardWaitConfirmed)
     } catch (error) {
       console.error('Failed to send input:', error)
     } finally {
       setSending(false)
     }
-  }, [userInput, files, sending, onSend])
+  }, [userInput, files, sending, onSend, hardWaitConfirmed, hardWaitRequired])
   const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = e.target.files
     if (!selectedFiles) return

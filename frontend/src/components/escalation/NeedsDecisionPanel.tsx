@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 
 import type { Session } from '../../stores/domain'
-import { openEscalation } from '../../utils/escalations'
+import { escalationRequiresExplicitUser, openEscalation } from '../../utils/escalations'
 import { EscalationBanner } from './EscalationBanner'
+import { HardWaitConfirm } from './HardWaitConfirm'
 
 interface Props {
   session: Session | null
   language?: 'en' | 'zh'
-  onAnswer: (action: Record<string, unknown>) => Promise<void>
+  onAnswer: (action: Record<string, unknown>, hardWaitConfirmed?: boolean) => Promise<void>
   onTextAnswer?: (text: string) => Promise<void>
   onReview: (gate: string) => void
 }
@@ -16,6 +17,7 @@ export function NeedsDecisionPanel({
   session, language = 'en', onAnswer, onTextAnswer, onReview,
 }: Props) {
   const escalation = openEscalation(session)
+  const protocol = session?.gateProtocol
   const owner = `${session?.id}:${session?.restoreBranchId}:${escalation?.id}:${escalation?.questionRevision}`
   const ownerRef = useRef(owner)
   ownerRef.current = owner
@@ -24,12 +26,30 @@ export function NeedsDecisionPanel({
   const [sending, setSending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [now, setNow] = useState(() => Date.now())
+  const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
+  // The backend enforces explicit confirmation for native hard/authority rows
+  // and for any presentation whose gate protocol is a hard wait. The protocol
+  // half matters when the row itself is not classified as hard but the
+  // published presentation is (server-owned hard wait).
+  const protocolHardWait = Boolean(protocol?.hardWait || protocol?.requiresExplicitUser)
+  const hardWaitRequired = Boolean(
+    escalation
+    && (
+      escalationRequiresExplicitUser(escalation)
+      || (protocolHardWait && Boolean(protocol?.gate) && protocol?.gate === escalation.gate)
+    ),
+  )
+  const hardWaitAnchor = `${escalation?.id ?? ''}:${escalation?.questionRevision ?? ''}:${protocol?.presentationRevision ?? ''}:${hardWaitRequired ? 1 : 0}`
+  useEffect(() => {
+    setHardWaitConfirmed(false)
+  }, [hardWaitAnchor])
   useEffect(() => {
     pendingRef.current = null
     setText('')
     setError(null)
     setSending(false)
     setNow(Date.now())
+    setHardWaitConfirmed(false)
   }, [owner])
   useEffect(() => {
     if (!escalation?.deadlineAt) return
@@ -70,12 +90,23 @@ export function NeedsDecisionPanel({
   if (!ready) return null
   const zh = language === 'zh'
   const paused = session?.status === 'paused'
+  const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
   const deadline = escalation.deadlineAt
     ? new Date(escalation.deadlineAt).getTime()
     : null
   const countdown = deadline == null || Number.isNaN(deadline)
     ? -1
     : Math.max(0, Math.ceil((deadline - now) / 1000))
+  // A hard wait must not offer the timer-only "skip" shortcut: the server
+  // rejects it (hard_wait_skip_not_allowed), so hide it rather than let the
+  // user discover the rejection.
+  const visibleOptions = escalation.question.options
+    .map((option, index) => ({ option, index }))
+    .filter(({ option }) => {
+      if (!hardWaitRequired) return true
+      const action = option.action as Record<string, unknown> | undefined
+      return action?.action !== 'skip'
+    })
   const run = async (operation: () => Promise<void>, clearText = false) => {
     if (pendingRef.current) return
     const token = {}
@@ -97,7 +128,7 @@ export function NeedsDecisionPanel({
     }
   }
   const sendText = async () => {
-    if (!onTextAnswer || !text.trim()) return
+    if (!onTextAnswer || !text.trim() || hardWaitBlocked) return
     await run(() => onTextAnswer(text.trim()), true)
   }
   return (
@@ -107,6 +138,13 @@ export function NeedsDecisionPanel({
         language={language}
         countdown={countdown}
       />
+      {hardWaitRequired && (
+        <HardWaitConfirm
+          language={language}
+          confirmed={hardWaitConfirmed}
+          onChange={setHardWaitConfirmed}
+        />
+      )}
       {error && (
         <div role="alert" className="text-xs text-red-600">{error}</div>
       )}
@@ -122,12 +160,16 @@ export function NeedsDecisionPanel({
               : (zh ? '查看并回答' : 'Review decision')}
           </button>
         )}
-        {!paused && escalation.question.options.map((option, index) => (
+        {!paused && visibleOptions.map(({ option, index }) => (
           <button
             key={`${index}-${option.label}`}
-            className="rounded-lg border border-amber-400 px-3 py-1.5 text-sm text-amber-900 hover:bg-amber-100 dark:text-amber-100 dark:hover:bg-amber-900/40"
-            onClick={() => void run(() => onAnswer(option.action))}
-            disabled={sending}
+            className="rounded-lg border border-amber-400 px-3 py-1.5 text-sm text-amber-900 hover:bg-amber-100 disabled:opacity-50 dark:text-amber-100 dark:hover:bg-amber-900/40"
+            onClick={() => void run(() => (
+              hardWaitRequired
+                ? onAnswer(option.action, hardWaitConfirmed)
+                : onAnswer(option.action)
+            ))}
+            disabled={sending || hardWaitBlocked}
           >
             {option.label}
             {escalation.question.recommended === index ? ' ★' : ''}
@@ -154,7 +196,7 @@ export function NeedsDecisionPanel({
           <button
             className="rounded-lg border border-amber-400 px-3 py-1.5 text-sm text-amber-900 hover:bg-amber-100 disabled:opacity-50 dark:text-amber-100 dark:hover:bg-amber-900/40"
             onClick={() => void sendText()}
-            disabled={!text.trim() || sending}
+            disabled={!text.trim() || sending || hardWaitBlocked}
           >
             {sending ? '…' : (zh ? '发送' : 'Send')}
           </button>
