@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.47` — Adds regression coverage for curated labels and sibling tools
+  across interruptions.
+
 - `0.65.46` — Adds regression coverage for nested annotation and pause lock
   deadlocks.
 
