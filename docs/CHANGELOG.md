@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.76` — Adds regression coverage for retired displays and durable
+  attachment upload retries.
+
 - `0.65.75` — Binds cold decisions and species prompts to their durable
   owners.
 
