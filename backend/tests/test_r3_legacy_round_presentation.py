@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend.services import gate_decisions
-from backend.tests.test_gate_decisions_round import _Harness, _state
+from backend.tests.test_gate_decisions_round import _Harness, _state, record_round_click
 
 
 @pytest.mark.asyncio
@@ -47,6 +47,7 @@ async def test_supplement_reopens_round_with_a_new_instance_or_revision(monkeypa
             first["instance_id"], first["presentation_revision"],
         )
         assert gate_decisions.gate_presentation_remaining(state, "round_acceptance") == 60
+        record_round_click(state)
         workflow._continue_event.set()
         await asyncio.wait_for(waiter, timeout=2)
         assert not any(record.actor == "timer" for record in state.gate_decision_records)
