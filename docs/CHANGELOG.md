@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.44` — Adds regression coverage for a stalled pause, round recovery,
+  and timer decisions.
+
 - `0.65.43` — Adds regression coverage for a retargeted legacy batch timer
   after option filtering.
 
