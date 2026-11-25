@@ -376,6 +376,8 @@ export const en = {
     supplementaryBudgetBlocked: 'Run budget exhausted: supplementary analysis is unavailable.',
     roundSupplementaryHint: 'Runs now and comes back to this review point — it does not end the round.',
     roundSupplementaryPlaceholder: 'e.g., Please add one more comparison for the key findings of this round and search relevant literature',
+    supplementaryScopeNotice: 'Runs in the frozen budget scope {scope}.',
+    supplementaryManualOptionHint: 'Exhausted cycles do not block a request you make explicitly at this gate; the wall-clock limit still applies.',
 
     // Chat Panel
     chatPlaceholder: 'Type a message...',

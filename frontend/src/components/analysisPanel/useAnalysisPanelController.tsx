@@ -179,7 +179,10 @@ function usePanelDerivedState(messages: Message[], currentSession: Session | nul
 
 export function useAnalysisPanelController() {
   const store = useAppStore()
-  const { startAnalysis, resumeAnalysis, continueRound, pauseAnalysis, stopAnalysis } = useSession()
+  const {
+    startAnalysis, resumeAnalysis, continueRound, pauseAnalysis, stopAnalysis,
+    loadSession,
+  } = useSession()
   const config = useConfig()
   const userConfig = useUserConfig()
   const { t } = useTranslation(store.language)
@@ -318,6 +321,7 @@ export function useAnalysisPanelController() {
       const sessionId = store.currentSession?.id
       if (sessionId) void refreshAfterStalePresentation(sessionId)
     },
+    reloadSession: loadSession,
   })
   const startActions = useAnalysisPanelStartActions({
     ownerKey: gateOwnerKey,

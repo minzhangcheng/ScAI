@@ -24,7 +24,7 @@ from backend.services.gate_actions import (
     _apply_supplementary_action,
     apply_gate_action,
 )
-from backend.services.gate_decisions import begin_gate_context
+from backend.services.gate_decisions import begin_gate_context, bind_gate_mandate
 from backend.services.supplementary_budget import (
     SupplementaryBudgetError,
     admit_supplementary_charge,
@@ -62,6 +62,18 @@ def _charge(state, request_id: str, *, actor: str = "co_pi") -> None:
 def _exhaust_cycles(state, count: int = 3) -> None:
     for index in range(count):
         _charge(state, f"supp_used_{index}")
+
+
+def _frozen_gate_policy(
+    state: AnalysisState, gate: str, instance_id: str, mandate=None,
+) -> str:
+    """One gate instance that saved the policy it was presented under."""
+    begin_gate_context(
+        state, gate, instance_id=instance_id,
+        round_number=state.current_round,
+    )
+    bind_gate_mandate(state, gate, mandate=mandate)
+    return instance_id
 
 
 def _wall_clock_exhausted_state() -> AnalysisState:
@@ -190,12 +202,14 @@ def test_gate_action_refuses_automatic_supplementary_without_cycles():
 
 def test_start_recovers_a_charge_from_decision_evidence():
     state = _state()
+    instance_id = _frozen_gate_policy(state, "annotation", "gate-recovered")
     state.gate_decision_records.append(
         GateDecisionRecord(
             id="dec-recovered",
             gate="annotation",
             actor="co_pi",
             round_number=2,
+            gate_instance_id=instance_id,
             action={"action": "supplementary"},
         )
     )
@@ -203,11 +217,14 @@ def test_start_recovers_a_charge_from_decision_evidence():
         "request_id": "supp_legacy",
         "decision_id": "dec-recovered",
         "request_scope_id": "supp_scope_legacy",
+        "budget_scope": "r2:full",
     }
     charge = ensure_request_admission(state, record)
     assert charge is not None
     assert record["charge_id"] == charge.id
     assert charge.decision_id == "dec-recovered"
+    assert charge.budget_scope == "r2:full"
+    assert record["budget_scope_source"] == "recorded"
 
 
 def test_start_rejects_uncertain_provenance_without_free_execution():
@@ -229,12 +246,16 @@ def test_start_rejects_uncertain_provenance_without_free_execution():
 ])
 def test_start_keeps_known_provenance_actor_behaviour(actor, counts_toward_budget):
     state = _state()
+    instance_id = _frozen_gate_policy(
+        state, "annotation", f"gate-known-{actor}",
+    )
     state.gate_decision_records.append(
         GateDecisionRecord(
             id=f"dec-known-{actor}",
             gate="annotation",
             actor=actor,
             round_number=2,
+            gate_instance_id=instance_id,
             action={"action": "supplementary"},
         )
     )
@@ -242,6 +263,7 @@ def test_start_keeps_known_provenance_actor_behaviour(actor, counts_toward_budge
         "request_id": f"supp_known_{actor}",
         "decision_id": f"dec-known-{actor}",
         "request_scope_id": f"scope-known-{actor}",
+        "budget_scope": "r2:full",
     }
     charge = ensure_request_admission(state, record)
     assert charge.request_id == f"supp_known_{actor}"
@@ -303,16 +325,19 @@ async def test_unknown_provenance_request_does_not_enter_planning(monkeypatch):
 def test_start_blocks_a_recovered_automatic_request_without_cycles():
     state = _state()
     _exhaust_cycles(state, 3)
+    instance_id = _frozen_gate_policy(state, "annotation", "gate-late")
     state.gate_decision_records.append(
         GateDecisionRecord(
             id="dec-late", gate="annotation", actor="co_pi",
-            round_number=2, action={"action": "supplementary"},
+            round_number=2, gate_instance_id=instance_id,
+            action={"action": "supplementary"},
         )
     )
     record = {
         "request_id": "supp_late",
         "decision_id": "dec-late",
         "request_scope_id": "scope-late",
+        "budget_scope": "r2:full",
     }
     with pytest.raises(SupplementaryBudgetError):
         ensure_request_admission(state, record)
@@ -463,7 +488,7 @@ async def test_admitted_start_refuses_after_wall_clock_exhaustion(monkeypatch):
     )
 
     record = state.sandbox_state["supplementary_requests_v1"]["supp_paid"]
-    assert record["status"] == "failed"
+    assert record["status"] == "budget_blocked"
     assert record["budget_blocked"] == "wall_clock_budget_exhausted"
     workflow.pi_agent.plan_supplementary_analysis.assert_not_awaited()
 
@@ -474,10 +499,12 @@ def test_start_freezes_recorded_budget_scope_on_recovery():
         id="plan-new", version="v9", phase="exploration", stage="stage2",
         body="b" * 40,
     )
+    instance_id = _frozen_gate_policy(state, "annotation", "gate-old")
     state.gate_decision_records.append(
         GateDecisionRecord(
             id="dec-old", gate="annotation", actor="co_pi",
-            round_number=1, action={"action": "supplementary"},
+            round_number=1, gate_instance_id=instance_id,
+            action={"action": "supplementary"},
         )
     )
     # The *current* scope is exhausted; the recorded r1:stage1 scope is not.
@@ -503,7 +530,8 @@ def test_start_freezes_recorded_budget_scope_on_recovery():
     assert record["budget_scope_source"] == "recorded"
 
 
-def test_start_marks_unrecorded_scope_as_current_fallback():
+def test_start_returns_unrecorded_scope_to_the_original_gate():
+    """A missing scope is not replaced by whatever stage happens to be current."""
     state = _state()
     state.gate_decision_records.append(
         GateDecisionRecord(
@@ -512,9 +540,13 @@ def test_start_marks_unrecorded_scope_as_current_fallback():
         )
     )
     record = {"request_id": "supp_fallback", "decision_id": "dec-fallback"}
-    charge = ensure_request_admission(state, record)
-    assert record["budget_scope_source"] == "current"
-    assert charge.budget_scope == budget_status(state)["budget_scope"]
+    with pytest.raises(SupplementaryBudgetError) as failure:
+        ensure_request_admission(state, record)
+    assert failure.value.code == "supplementary_admission_unknown"
+    assert record["admission_uncertain"] is True
+    assert record.get("budget_scope_source") != "current"
+    assert charge_for_request(state, "supp_fallback") is None
+    assert state.round_loop.supplementary_charges == []
 
 
 def test_compaction_keeps_charge_and_decision_correlation():

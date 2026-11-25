@@ -18,7 +18,10 @@ from ...services.gate_decisions import (
     mark_gate_protocol_ready,
 )
 from ...services.gate_actions import GateActionError, apply_gate_action, validate_gate_action
-from ...services.supplementary_budget import SupplementaryBudgetError
+from ...services.supplementary_budget import (
+    SupplementaryBudgetError,
+    is_terminal_supplementary_status,
+)
 from ...services.state_transaction import StateTransaction
 from ...services.escalations import (
     apply_expiry_checks, enqueue_escalation, escalation_for_gate,
@@ -161,6 +164,12 @@ async def _annotation_gate_action(self, state):
         return {"kind": "terminal"}
     gate_ctx = decision_gate_context(state, "annotation")
     trigger = predecision_trigger(state, "annotation")
+    supplementary_blocked = bool(context.get("supplementary_budget_blocked"))
+    if supplementary_blocked:
+        trigger = {
+            "code": "supplementary_budget_blocked",
+            "detail": "The supplementary run reached its wall-clock limit. Decide using the available labels or stop.",
+        }
     if getattr(state, "annotation_state", None) is None:
         trigger = trigger or {
             "code": "annotation_risk",
@@ -324,6 +333,7 @@ async def _annotation_gate_action(self, state):
     row = escalation_for_decision(
         state, "annotation", gate_ctx, decision,
         hard_trigger=trigger, reason="annotation_policy",
+        supplementary_blocked=supplementary_blocked,
     )
     return {"kind": "escalation", "row": row}
 
@@ -1355,7 +1365,7 @@ async def review_and_confirm_annotations(
                     ),
                     None,
                 )
-                if request_status in {"settled", "failed"}:
+                if is_terminal_supplementary_status(request_status):
                     if supplementary_row is not None:
                         record_resolution(
                             supplementary_row, "consumed",
@@ -1375,6 +1385,9 @@ async def review_and_confirm_annotations(
                         supplementary_row.result_summary or {},
                     )
 
+                if gate_context(state, "annotation").get("supplementary_budget_blocked"):
+                    reuse_presentation = False
+                    continue
                 analysis_summary = self._build_annotation_context_report(state, self._current_graph_state)
 
                 try:

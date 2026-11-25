@@ -24,7 +24,10 @@ from backend.services.gate_decisions import (
     record_gate_decision,
 )
 from backend.services.gate_actions import GateActionError, apply_gate_action, validate_gate_action
-from backend.services.supplementary_budget import SupplementaryBudgetError
+from backend.services.supplementary_budget import (
+    SupplementaryBudgetError,
+    is_terminal_supplementary_status,
+)
 from backend.services.state_transaction import StateTransaction
 from backend.services.escalations import (
     apply_expiry_checks, enqueue_escalation, escalation_for_gate,
@@ -1294,6 +1297,120 @@ async def _save_round_boundary_runtime(self, analysis_state) -> None:
             )
 
 
+async def _apply_co_pi_wait_action(
+    self,
+    state,
+    analysis_state,
+    gate_kind,
+    *,
+    validated,
+    decision,
+    decision_id,
+    escalation=None,
+):
+    """Apply one co-PI gate answer for every automatic entry point.
+
+    The ordinary policy branch and the delegated "Let PI decide" branch share
+    this apply and its failure semantics.  An over-budget supplementary answer
+    is a gate outcome, not a workflow failure: the transaction is rolled back
+    and the caller rebuilds the original gate as a hard question.  Decision
+    notice and supplementary execution happen only after the answer's durable
+    write.
+    """
+    if getattr(decision, "independent_review_id", None):
+        await _validate_reviewed_gate_decision(
+            self, analysis_state, decision,
+            gate_kind=gate_kind,
+            gate_instance_id=gate_context(
+                analysis_state, gate_kind,
+            ).get("instance_id"),
+        )
+    transaction = StateTransaction(state)
+    try:
+        result = apply_gate_action(
+            analysis_state, gate_kind, validated,
+            actor="co_pi", decision_id=decision_id,
+            rationale=decision.rationale,
+            effective_context=gate_context(analysis_state, gate_kind),
+            escalation=escalation,
+        )
+        if getattr(decision, "independent_review_id", None):
+            from backend.services.independent_review import (
+                attach_review_to_gate_record,
+            )
+            attach_review_to_gate_record(
+                analysis_state, result.record,
+                decision.independent_review_id,
+                getattr(decision, "reviewer_verdict", None),
+                gate=gate_kind,
+                gate_instance_id=gate_context(
+                    analysis_state, gate_kind,
+                ).get("instance_id"),
+            )
+        # This save is the first durable record of the co-PI answer: the
+        # Stage 1 -> Stage 2 transition it owns must be in it, before any
+        # notification.
+        _apply_stage1_same_round_continue(
+            analysis_state, state,
+            action=str(validated.get("action") or ""),
+            already_applied=result.already_applied,
+        )
+        if escalation is not None:
+            record_resolution(
+                escalation, "consumed", escalation.result_summary or {},
+            )
+        self._set_status(analysis_state, TaskStatus.RUNNING)
+        await self._send_state_sync(
+            analysis_state, "gate_co_pi_decided",
+            raise_on_save_error=True,
+        )
+    except SupplementaryBudgetError as exc:
+        transaction.rollback()
+        return "budget_refused", exc
+    except BaseException:
+        transaction.rollback()
+        raise
+    await send_decision_notice(self, result.record)
+    if result.supplementary_request_id:
+        await self._run_supplementary_analysis(
+            analysis_state, result.supplementary_request_id,
+            "round" if gate_kind == "round_acceptance" else "direction",
+        )
+        return "supplementary", result
+    return "applied", result
+
+
+def _supplementary_refusal_followup(analysis_state, gate_kind, exc, decision):
+    """Turn an over-budget supplementary proposal into the original gate.
+
+    A wall-clock refusal parks the gate: the co-PI may not propose another
+    supplement or a delegation, and the user only decides on current evidence
+    or stops.  A cycle-only refusal keeps the co-PI's concrete proposal so the
+    user can explicitly request exactly that supplement; a user request is
+    exempt from the cycle count.
+    """
+    context = gate_context(analysis_state, gate_kind)
+    wall_blocked = str(getattr(exc, "code", "")) == "wall_clock_budget_exhausted"
+    context["supplementary_budget_blocked"] = wall_blocked
+    if wall_blocked or decision is None:
+        return ""
+    action = decision.action if isinstance(decision.action, dict) else {}
+    if str(action.get("action") or "") != "supplementary":
+        return ""
+    return str(action.get("request_text") or "")[:2000]
+
+
+def _supplementary_refusal_trigger(exc):
+    return {
+        "code": str(getattr(exc, "code", "") or "supplementary_budget_refused"),
+        "detail": (
+            "The co-PI proposed a supplementary analysis, but the shared "
+            f"budget refused it: {exc} The decision returns to the original "
+            "gate."
+        ),
+    }
+
+
 async def _apply_delegated_wait_decision(
     self, state, analysis_state, gate_kind, decision_gate, context, old_row,
 ):
@@ -1302,11 +1419,20 @@ async def _apply_delegated_wait_decision(
 
     trigger = predecision_trigger(analysis_state, gate_kind)
     decision = None
-    if trigger is None:
+    refused_supplementary = ""
+    if trigger is None and not context.get("supplementary_budget_blocked"):
         decision = await call_gate_model(
             self, analysis_state, gate_kind,
             decision_gate_context(analysis_state, gate_kind),
         )
+    if context.get("supplementary_budget_blocked"):
+        trigger = {
+            "code": "supplementary_budget_blocked",
+            "detail": (
+                "The wall-clock budget is exhausted. Decide with the "
+                "available evidence, or stop and report."
+            ),
+        }
     if analysis_state.status == TaskStatus.PAUSED:
         await self._pause_event.wait()
     if context.get("stop_recorded") or context.get("terminal_recorded"):
@@ -1356,65 +1482,33 @@ async def _apply_delegated_wait_decision(
                 analysis_state, gate_kind, validated,
             )
             if not early:
-                if getattr(decision, "independent_review_id", None):
-                    await _validate_reviewed_gate_decision(
-                        self, analysis_state, decision,
-                        gate_kind=gate_kind,
-                        gate_instance_id=context.get("instance_id"),
+                context.pop("delegation_requested", None)
+                decision_id = (
+                    None if validated["action"] == "supplementary"
+                    else gate_decision_id(
+                        analysis_state, gate_kind, "co_pi",
                     )
-                transaction = StateTransaction(analysis_state)
-                try:
-                    context.pop("delegation_requested", None)
-                    result = apply_gate_action(
-                        analysis_state, gate_kind, validated,
-                        actor="co_pi",
-                        decision_id=(
-                            None if validated["action"] == "supplementary"
-                            else gate_decision_id(
-                                analysis_state, gate_kind, "co_pi",
-                            )
-                        ),
-                        rationale=decision.rationale,
-                        effective_context=gate_context(
-                            analysis_state, gate_kind,
-                        ),
-                        escalation=old_row,
+                )
+                outcome, applied = await _apply_co_pi_wait_action(
+                    self, state, analysis_state, gate_kind,
+                    validated=validated, decision=decision,
+                    decision_id=decision_id, escalation=old_row,
+                )
+                if outcome == "budget_refused":
+                    refused_supplementary = _supplementary_refusal_followup(
+                        analysis_state, gate_kind, applied, decision,
                     )
-                    if getattr(decision, "independent_review_id", None):
-                        from backend.services.independent_review import (
-                            attach_review_to_gate_record,
-                        )
-                        attach_review_to_gate_record(
-                            analysis_state, result.record,
-                            decision.independent_review_id,
-                            getattr(decision, "reviewer_verdict", None),
-                            gate=gate_kind,
-                            gate_instance_id=context.get("instance_id"),
-                        )
-                    record_resolution(
-                        old_row, "consumed", old_row.result_summary or {},
-                    )
-                    self._set_status(analysis_state, TaskStatus.RUNNING)
-                    await self._send_state_sync(
-                        analysis_state, "gate_co_pi_decided",
-                        raise_on_save_error=True,
-                    )
-                except BaseException:
-                    transaction.rollback()
-                    raise
-                await send_decision_notice(self, result.record)
-                if result.supplementary_request_id:
-                    await self._run_supplementary_analysis(
-                        analysis_state, result.supplementary_request_id,
-                        "round" if gate_kind == "round_acceptance"
-                        else "direction",
-                    )
+                    trigger = _supplementary_refusal_trigger(applied)
+                    decision = None
+                elif outcome == "supplementary":
                     return "continue"
-                return "applied"
-            trigger = {
-                "code": "selected_directions_incomplete",
-                "detail": early,
-            }
+                else:
+                    return "applied"
+            else:
+                trigger = {
+                    "code": "selected_directions_incomplete",
+                    "detail": early,
+                }
     transaction = StateTransaction(analysis_state)
     context.pop("delegation_requested", None)
     new_row = escalation_for_decision(
@@ -1422,6 +1516,12 @@ async def _apply_delegated_wait_decision(
         decision_gate_context(analysis_state, gate_kind),
         decision, hard_trigger=trigger,
         reason=f"{gate_kind}_delegation",
+        budget_refused_supplementary=refused_supplementary,
+        supplementary_blocked=bool(
+            gate_context(analysis_state, gate_kind).get(
+                "supplementary_budget_blocked"
+            )
+        ),
     )
     new_row = enqueue_escalation(analysis_state, new_row)
     from backend.workflow.gate_protocol import attach_trigger_context
@@ -1638,15 +1738,35 @@ async def _nonlegacy_wait_gate(
         mode = effective_gate_mode(analysis_state, gate_kind)
         if row is None:
             gate_ctx = decision_gate_context(analysis_state, gate_kind)
+            supplementary_blocked = bool(
+                gate_context(analysis_state, gate_kind).get(
+                    "supplementary_budget_blocked"
+                )
+            )
             trigger = (
                 None if recovery_requires_user
                 else predecision_trigger(analysis_state, gate_kind)
             )
             decision = None
-            if trigger is None and not recovery_requires_user:
+            if (
+                trigger is None
+                and not recovery_requires_user
+                and not supplementary_blocked
+            ):
                 decision = await call_gate_model(
                     self, analysis_state, gate_kind, gate_ctx,
                 )
+            if supplementary_blocked and trigger is None:
+                # A supplementary pass already used up the wall-clock
+                # allowance.  No automatic re-decision: the original gate waits
+                # for the user with only a current-evidence decision or Stop.
+                trigger = {
+                    "code": "supplementary_budget_blocked",
+                    "detail": (
+                        "The wall-clock budget is exhausted. Decide with the "
+                        "available evidence, or stop and report."
+                    ),
+                }
             if recovery_requires_user:
                 # The archived round answer cannot be proven: the co-PI must
                 # not decide it, and the question never gets a timer or a
@@ -1672,6 +1792,7 @@ async def _nonlegacy_wait_gate(
             # Analyse one potential automatic action.
             auto_action = None
             budget_refusal = None
+            refused_supplementary = ""
             if (
                 mode == "tiered"
                 and trigger is None
@@ -1745,12 +1866,6 @@ async def _nonlegacy_wait_gate(
                     await self._pause_event.wait()
                     continue
                 validated, decision = auto_action
-                if getattr(decision, "independent_review_id", None):
-                    await _validate_reviewed_gate_decision(
-                        self, analysis_state, decision,
-                        gate_kind=gate_kind,
-                        gate_instance_id=instance_id,
-                    )
                 # A fresh supplementary has no durable gate decision id before
                 # it is applied: the apply step records the decision and puts
                 # its real id on the charge. Keep None instead of fabricating
@@ -1762,75 +1877,39 @@ async def _nonlegacy_wait_gate(
                         analysis_state, gate_kind, "co_pi",
                     )
                 )
-                transaction = StateTransaction(state)
-                try:
-                    result = apply_gate_action(
-                        analysis_state, gate_kind, validated,
-                        actor="co_pi", decision_id=decision_id,
-                        rationale=decision.rationale,
-                        effective_context=gate_context(analysis_state, gate_kind),
+                outcome, applied = await _apply_co_pi_wait_action(
+                    self, state, analysis_state, gate_kind,
+                    validated=validated, decision=decision,
+                    decision_id=decision_id,
+                )
+                if outcome == "budget_refused":
+                    refused_supplementary = _supplementary_refusal_followup(
+                        analysis_state, gate_kind, applied, decision,
                     )
-                    if getattr(decision, "independent_review_id", None):
-                        from backend.services.independent_review import (
-                            attach_review_to_gate_record,
-                        )
-                        attach_review_to_gate_record(
-                            analysis_state, result.record,
-                            decision.independent_review_id,
-                            getattr(decision, "reviewer_verdict", None),
-                            gate=gate_kind,
-                            gate_instance_id=instance_id,
-                        )
-                    # This save is the first durable record of the co-PI
-                    # answer: the Stage 1 -> Stage 2 transition it owns must
-                    # be in it, before any notification.
-                    _apply_stage1_same_round_continue(
-                        analysis_state, state,
-                        action=str(validated.get("action") or ""),
-                        already_applied=result.already_applied,
-                    )
-                    self._set_status(analysis_state, TaskStatus.RUNNING)
-                    await self._send_state_sync(
-                        analysis_state, "gate_co_pi_decided",
-                        raise_on_save_error=True,
-                    )
-                except SupplementaryBudgetError as exc:
-                    # An over-budget automatic supplement is a gate outcome, not
-                    # a workflow failure: undo this apply and let the original
-                    # gate ask the user, mirroring the user-route 409 response.
-                    transaction.rollback()
-                    budget_refusal = exc
-                except BaseException:
-                    transaction.rollback()
-                    raise
-                if budget_refusal is None:
-                    await send_decision_notice(self, result.record)
-                    if result.supplementary_request_id:
-                        await self._run_supplementary_analysis(
-                            analysis_state, result.supplementary_request_id,
-                            "round" if gate_kind == "round_acceptance" else "direction",
-                        )
-                        row = None
-                        continue
+                    # An over-budget automatic supplement is a gate outcome,
+                    # not a workflow failure: undo this apply and let the
+                    # original gate ask the user, mirroring the user-route 409.
+                    budget_refusal = applied
+                    trigger = _supplementary_refusal_trigger(applied)
+                    decision = None
+                elif outcome == "supplementary":
+                    row = None
+                    continue
+                else:
                     return _nonlegacy_wait_result(
                         analysis_state, state, decision_gate,
                     )
-                # Fall through to the user escalation below: it is the original
-                # gate, not a nested owner, and it records the refusal as hard.
-                trigger = {
-                    "code": budget_refusal.code,
-                    "detail": (
-                        "The co-PI proposed a supplementary analysis, but the "
-                        f"shared budget refused it: {budget_refusal} "
-                        "The decision returns to the original gate."
-                    ),
-                }
-                decision = None
             transaction = StateTransaction(analysis_state)
             try:
                 row = escalation_for_decision(
                     analysis_state, gate_kind, gate_ctx, decision,
                     hard_trigger=trigger, reason=f"{gate_kind}_policy",
+                    budget_refused_supplementary=refused_supplementary,
+                    supplementary_blocked=bool(
+                        gate_context(analysis_state, gate_kind).get(
+                            "supplementary_budget_blocked"
+                        )
+                    ),
                 )
                 row = enqueue_escalation(analysis_state, row)
                 from backend.workflow.gate_protocol import (
@@ -2051,7 +2130,7 @@ async def _nonlegacy_wait_gate(
             request_status = str(
                 (request_map.get(req_id) or {}).get("status") or ""
             )
-            if request_status in {"settled", "failed"}:
+            if is_terminal_supplementary_status(request_status):
                 if row is not None and row.status == "answered":
                     record_resolution(
                         row, "consumed", row.result_summary or {},
@@ -2362,8 +2441,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     "skip time" setting, unified across all HITL gates):
       -1  = manual mode: wait indefinitely for user signal
        0  = no-wait mode: proceed immediately without waiting
-      >0  = countdown mode: frontend shows countdown timer, backend waits
-            `wait_seconds + 60s` then auto-skips (60s buffer for client lag)
+      >0  = countdown mode: the frontend and backend use the published deadline
 
     Auto-skip semantics for the post-exploration direction-selection gate:
     equivalent to "let PI decide" (sets user_chosen_direction = [PI_DECIDE]).
@@ -2578,7 +2656,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     # waits indefinitely in legacy mode, regardless of round_wait_seconds.
     recovery_requires_user = bool(context.get("recovery_requires_user"))
     wait_seconds = (
-        -1 if recovery_requires_user
+        -1 if recovery_requires_user or context.get("supplementary_budget_blocked")
         else analysis_state.round_wait_seconds
     )  # -1=manual, 0=no wait, >0=countdown
     is_direction_gate = decision_gate == GATE_DIRECTION_SELECTION

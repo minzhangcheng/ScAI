@@ -6,6 +6,34 @@ from backend.services.run_budget import check_run_budget
 from backend.tests.test_supplementary_budget_charges import _state, _charge
 
 
+@pytest.mark.parametrize("evidence", ["matching", "other_gate", "other_lineage", "empty_decision"])
+def test_recovering_an_unbilled_request_requires_its_own_supplementary_decision(evidence):
+    from backend.models.schemas import GateDecisionRecord
+    from backend.services.gate_decisions import begin_gate_context, bind_gate_mandate
+
+    state = _state()
+    gate = begin_gate_context(state, "annotation", round_number=2)
+    bind_gate_mandate(state, "annotation")
+    state.gate_decision_records.append(GateDecisionRecord(
+        id="d", gate="annotation", gate_instance_id=gate["instance_id"], round_number=2, actor="user",
+        lineage_id="sibling" if evidence == "other_lineage" else "main",
+        action={} if evidence == "empty_decision" else {"action": "supplementary"},
+    ))
+    request = {
+        "request_id": "r", "decision_id": "d", "target": "annotation", "round_number": 2,
+        "gate_instance_id": "unrelated" if evidence == "other_gate" else gate["instance_id"],
+        "budget_scope": "r2:full",
+    }
+    if evidence == "matching":
+        charge = ensure_request_admission(state, request)
+        assert charge.actor == "user" and not charge.counts_toward_budget
+        assert charge.gate_instance_id == gate["instance_id"]
+    else:
+        with pytest.raises(SupplementaryBudgetError):
+            ensure_request_admission(state, request)
+        assert request["admission_uncertain"] and not state.round_loop.supplementary_charges
+
+
 @pytest.mark.parametrize("recorded_policy", ["missing", "unlimited", "one-minute"])
 def test_original_authority_survives_two_loads_and_a_mandate_edit(tmp_path, recorded_policy):
     state = _state()

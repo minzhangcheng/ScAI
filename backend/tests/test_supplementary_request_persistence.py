@@ -119,6 +119,9 @@ def _queued_state():
             run_scope_id="supp-scope",
             settlement_scope_id="supp-scope",
             source="test_persistence_fixture",
+            # The fixture means a genuinely authorized user request, so the
+            # policy in force when it was admitted is part of the record.
+            mandate_snapshot=state.research_mandate.model_copy(deep=True),
         )
     )
     return state

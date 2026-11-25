@@ -657,13 +657,85 @@ def _annotation_disclosure(state: Any) -> tuple[Dict[str, Any], List[str], List[
     return annotation, blocking, cautions
 
 
+def _supplementary_interruption_cautions(state: Any) -> List[str]:
+    """One readable caution per charged supplementary result stopped by budget.
+
+    A budget-blocked supplementary run can still have merged real receipts,
+    findings and literature results.  The report must say that the pass was
+    interrupted by the run's wall-clock budget and that the visible partial
+    work is exactly what survived, rather than presenting it as a complete
+    pass (or silently dropping it).
+    """
+    sandbox_state = _value(state, "sandbox_state", {}) or {}
+    requests = (
+        sandbox_state.get("supplementary_requests_v1")
+        if isinstance(sandbox_state, dict) else None
+    )
+    if not isinstance(requests, dict):
+        return []
+    from backend.services.lineage_visibility import record_visible_for_state
+
+    visible_charges = {
+        (str(_value(charge, "request_id")), str(_value(charge, "id")))
+        for charge in _value(_value(state, "round_loop"), "supplementary_charges", []) or []
+        if record_visible_for_state(charge, state)
+    }
+    cautions: List[str] = []
+    for request_id, record in sorted(
+        requests.items(), key=lambda item: str(item[0]),
+    ):
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "").lower() != "budget_blocked":
+            continue
+        # Only a charged, visible pass is disclosed here.  An unadmitted
+        # proposal has no execution evidence to qualify the report.
+        if (str(request_id), str(record.get("charge_id"))) not in visible_charges:
+            continue
+        partial = record.get("retained_partial_work")
+        partial = partial if isinstance(partial, dict) else {}
+        findings = _integer(partial.get("bioinformatics_findings", 0))
+        topics = _texts(partial.get("literature_topics"), limit=20)
+        retained: List[str] = []
+        if findings:
+            retained.append(f"{findings} bioinformatics finding(s)")
+        if topics:
+            retained.append(
+                f"{len(topics)} completed literature topic(s): "
+                + "; ".join(topic[:120] for topic in topics)
+            )
+        excerpts = _texts(partial.get("findings"), limit=3)
+        excerpts.extend(
+            str(report.get("report") or "")[:500]
+            for report in (partial.get("literature_reports") or [])[:3]
+            if isinstance(report, dict) and report.get("report")
+        )
+        retained.extend(text[:500] for text in excerpts)
+        retained_text = (
+            "; ".join(retained) if retained
+            else "no findings or literature results were recorded"
+        )
+        reason = str(
+            record.get("budget_blocked_reason") or "wall_clock_budget_exhausted"
+        )
+        cautions.append(
+            "Supplementary analysis was interrupted by the run wall-clock "
+            f"budget ({reason}); retained partial work: {retained_text}."
+        )
+    return cautions
+
+
 def build_quality_disclosures(state: Any) -> Dict[str, Any]:
     """Build a stable, non-LLM quality record from retained workflow evidence."""
     rounds, round_blocking, round_cautions = _round_disclosures(state)
     reviews, review_blocking, review_cautions = _review_disclosures(state)
     annotation, annotation_blocking, annotation_cautions = _annotation_disclosure(state)
     blocking = _texts(round_blocking + review_blocking + annotation_blocking, limit=100)
-    cautions = _texts(round_cautions + review_cautions + annotation_cautions, limit=100)
+    cautions = _texts(
+        round_cautions + review_cautions + annotation_cautions
+        + _supplementary_interruption_cautions(state),
+        limit=100,
+    )
 
     from backend.services.independent_review import report_material
     from backend.services.lineage_visibility import current_lineage_id

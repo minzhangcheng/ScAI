@@ -293,6 +293,8 @@ def escalation_for_decision(
     *,
     hard_trigger: Optional[Dict[str, Any]] = None,
     reason: str = "",
+    budget_refused_supplementary: Optional[str] = None,
+    supplementary_blocked: bool = False,
 ) -> Any:
     mandate = context["mandate"]
     if decision is not None and decision.outcome == "escalate" and decision.question:
@@ -392,6 +394,8 @@ def escalation_for_decision(
         why_asking=why,
         question_text=question_text,
         options=host_options,
+        budget_refused_supplementary=budget_refused_supplementary,
+        supplementary_blocked=supplementary_blocked,
     )
 
 
@@ -630,6 +634,10 @@ async def publish_native_presentation(
         supplement_id = source.get("supplement_id")
 
     context_now = gate_context(state, gate)
+    if context_now.get("supplementary_budget_blocked"):
+        wait_seconds = -1
+        if context_now.get("wait_seconds") != -1 and not context_now.get("pending_answer"):
+            reuse = False
     status = presentation_timing_status(state, gate)
     seen = _presentation_seen_markers(workflow)
     instance_key = (str(gate), str(context_now.get("instance_id") or ""))

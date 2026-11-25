@@ -1321,24 +1321,79 @@ class AnalysisState(BaseModel):
             dispatch_records,
         )
         from backend.services.plan_format import is_structured_read_only
+        from backend.services.gate_decisions import active_gate_context, gate_mandate_policy
         from backend.services.lineage_visibility import (
             current_lineage_id, record_visible_for_state,
         )
         from backend.services.run_budget import check_run_budget
+        from backend.services.supplementary_budget import (
+            gate_supplementary_scope, is_terminal_supplementary_status, is_valid_budget_scope,
+            supplementary_charges,
+        )
 
         loop = self.round_loop
         pending = loop.pending_execution_review
         scope = current_budget_scope(self)
         lineage = current_lineage_id(self)
+        revision = loop.pending_text_revision_dispatch
+        gate, gate_data = active_gate_context(self)
+        waiting_for_supplement = (
+            gate in {"annotation", "direction", "round_acceptance"}
+            and self.status in {TaskStatus.WAITING_ANNOTATION, TaskStatus.WAITING_INPUT, TaskStatus.PAUSED}
+            and not gate_data.get("presentation_resolved")
+            and not gate_data.get("terminal_recorded")
+        )
+        gate_policy = gate_mandate_policy(self, gate) if waiting_for_supplement else None
+        if gate_policy is not None:
+            _, scope, _ = gate_supplementary_scope(self, gate)
+
+        # An admitted supplementary request is paced by the policy and scope
+        # frozen on its charge.  While it is still running, the page shows that
+        # same allowance instead of re-deriving one from the latest mandate.
+        active_charge = None
+        request_map = (getattr(self, "sandbox_state", None) or {}).get(
+            "supplementary_requests_v1"
+        )
+        if isinstance(request_map, dict):
+            live_charges = []
+            charges_by_id = {
+                str(charge.id or ""): charge
+                for charge in supplementary_charges(self)
+            }
+            for record in request_map.values():
+                if not isinstance(record, dict):
+                    continue
+                if is_terminal_supplementary_status(record.get("status")):
+                    continue
+                charge = charges_by_id.get(str(record.get("charge_id") or ""))
+                if charge is None or not record_visible_for_state(charge, self):
+                    continue
+                if charge.provenance_missing or not is_valid_budget_scope(charge.budget_scope):
+                    continue
+                live_charges.append(charge)
+            if live_charges:
+                same_scope = [
+                    charge for charge in live_charges
+                    if str(charge.budget_scope) == scope
+                ]
+                active_charge = (same_scope or live_charges)[-1]
+        if active_charge is not None:
+            scope = str(active_charge.budget_scope)
+
         scope_records = [
             record for record in dispatch_records(self, budget_scope=scope)
             if record_visible_for_state(record, self)
         ]
         used = additional_cycles_used(self, budget_scope=scope)
-        revision = loop.pending_text_revision_dispatch
         budget_mandate = self.research_mandate
         budget_source = "current_mandate"
-        if revision is not None and str(revision.budget_scope) == scope:
+        if active_charge is not None:
+            budget_mandate = active_charge.mandate_snapshot
+            budget_source = "supplementary_charge"
+        elif gate_policy is not None:
+            budget_mandate = gate_policy
+            budget_source = "gate_mandate"
+        elif revision is not None and str(revision.budget_scope) == scope:
             budget_mandate = revision.mandate_snapshot
             budget_source = "pending_intent"
         elif scope_records:
@@ -1347,19 +1402,23 @@ class AnalysisState(BaseModel):
         limit = additional_cycles_limit(
             self, budget_scope=scope, mandate=budget_mandate,
         )
-        has_dispatch = bool(scope_records)
+        has_dispatch = bool(scope_records) or active_charge is not None or gate_policy is not None
         plan = self.current_plan
         stop = loop.round_stop_recommendation
         read_only = is_structured_read_only(self)
         _budget_issues: List[Dict[str, Any]] = []
         if budget_mandate is not None:
+            budget_identity = (lineage, int(self.current_round or 0))
+            if active_charge is not None:
+                budget_identity = (
+                    str(active_charge.lineage_id or lineage),
+                    int(active_charge.round_number or 0),
+                )
             try:
                 _budget_issues = check_run_budget(
                     self,
                     mandate=budget_mandate,
-                    admission_identity=(
-                        lineage, int(self.current_round or 0),
-                    ),
+                    admission_identity=budget_identity,
                     new_direction=False,
                 ) or []
             except Exception:
@@ -1386,7 +1445,7 @@ class AnalysisState(BaseModel):
                 if has_dispatch else None
             ),
             "budget_source": budget_source if has_dispatch else None,
-            "wall_clock_exhausted": any(
+            "wall_clock_exhausted": bool(waiting_for_supplement and gate_data.get("supplementary_budget_blocked")) or any(
                 str(issue.get("limit_kind") or "") == "wall_clock"
                 for issue in _budget_issues
             ),

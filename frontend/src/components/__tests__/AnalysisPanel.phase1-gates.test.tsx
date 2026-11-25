@@ -1,7 +1,8 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AnalysisPanel } from '../AnalysisPanel'
+import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import { useAnalysisPanelGateActions } from '../analysisPanel/actions/useAnalysisPanelGateActions'
 import { RoundFeedbackDialog } from '../RoundFeedbackDialog'
 import { useAppStore, type Message, type Session } from '../../stores/appStore'
@@ -18,7 +19,10 @@ const sessionMocks = vi.hoisted(() => ({
 
 vi.mock('../../hooks/useApi', () => ({
   apiFetch: sessionMocks.apiFetch,
-  generateId: () => 'test-id',
+  generateId: (() => {
+    let id = 0
+    return () => `test-id-${++id}`
+  })(),
   useConfig: () => ({
     checkStatus: vi.fn(),
     validateApiKey: vi.fn(),
@@ -142,6 +146,274 @@ describe('Phase 1 live gate consumers', () => {
       request_text: 'Compare the existing evidence', target: 'round',
       gate_instance_id: 'round-2', presentation_revision: 4, client_request_id: expect.any(String),
     })
+  })
+
+  it('keeps a stale supplementary draft and requires a hard-row re-click through the escalation', async () => {
+    const base = makeSession()
+    const draft = 'Compare the existing evidence'
+    window.sessionStorage.removeItem('scai:supplementary-draft:session-1:main:round')
+    useAppStore.setState({
+      currentSession: makeSession({ planFormat: 'text', escalations: [], gateProtocol: {
+        ...base.gateProtocol!, mode: 'legacy', instanceId: 'round-2', presentationRevision: 4,
+        presentationReady: true, waitSeconds: -1, hardWait: true,
+      } }),
+      messages: [waitingRound],
+    })
+    sessionMocks.apiFetch.mockRejectedValueOnce({
+      status: 409, details: { code: 'use_escalation_answer' },
+    })
+    render(<AnalysisPanel />)
+    fireEvent.click(await screen.findByRole('button', { name: /request more analysis/i }))
+    const modal = await screen.findByRole('dialog', { name: /request supplementary analysis/i })
+    fireEvent.change(within(modal).getByRole('textbox'), { target: { value: draft } })
+    // The published presentation is a hard wait, so the acknowledgement is
+    // part of this one click even on the legacy endpoint.
+    fireEvent.click(within(modal).getByRole('checkbox'))
+    fireEvent.click(within(modal).getByRole('button', { name: /^submit$/i }))
+    await waitFor(() => expect(sessionMocks.loadSession).toHaveBeenCalledWith('session-1'))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /request supplementary analysis/i }))
+        .not.toBeInTheDocument()
+    })
+    const staleCalls = sessionMocks.apiFetch.mock.calls.filter(
+      ([path]) => String(path).endsWith('/supplementary-analysis'),
+    )
+    expect(staleCalls).toHaveLength(1)
+    expect(JSON.parse(staleCalls[0][1].body)).toMatchObject({
+      request_text: draft,
+      target: 'round',
+      hard_wait_confirmed: true,
+    })
+
+    // The refreshed session now owns the question. Re-opening the input keeps
+    // the draft, and the hard row requires a fresh acknowledgement.
+    const row = {
+      ...base.escalations![0],
+      gateInstanceId: 'round-2',
+      status: 'open' as const,
+      hardTrigger: 'budget_cycle_exhausted',
+    }
+    useAppStore.setState({
+      currentSession: makeSession({ planFormat: 'text', escalations: [row], gateProtocol: {
+        ...base.gateProtocol!, mode: 'manual', instanceId: 'round-2', presentationRevision: 4,
+        presentationReady: true,
+      } }),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: /request more analysis/i }))
+    const reopened = await screen.findByRole('dialog', { name: /request supplementary analysis/i })
+    expect(within(reopened).getByRole('textbox')).toHaveValue(draft)
+    const submit = within(reopened).getByRole('button', { name: /^submit$/i })
+    expect(submit).toBeDisabled()
+    fireEvent.click(within(reopened).getByRole('checkbox'))
+    expect(submit).not.toBeDisabled()
+    fireEvent.click(submit)
+    await waitFor(() => expect(sessionMocks.apiFetch).toHaveBeenCalledWith(
+      '/session/session-1/escalations/row-1/answer',
+      expect.objectContaining({
+        method: 'POST',
+        body: expect.stringContaining('"action":"supplementary"'),
+      }),
+    ))
+    const answerCall = sessionMocks.apiFetch.mock.calls.find(
+      ([path]) => path === '/session/session-1/escalations/row-1/answer',
+    )
+    expect(JSON.parse(answerCall![1].body)).toMatchObject({
+      action: { action: 'supplementary', request_text: draft },
+      origin: 'user',
+      expected_question_revision: 1,
+      expected_gate_instance_id: 'round-2',
+      hard_wait_confirmed: true,
+    })
+    window.sessionStorage.removeItem('scai:supplementary-draft:session-1:main:round')
+  })
+
+  it('does not carry a hard-wait check from question A to question B', async () => {
+    const base = makeSession()
+    const draft = 'Check the new question evidence'
+    const rowA = {
+      ...base.escalations![0],
+      id: 'row-a',
+      gateInstanceId: 'gate-1',
+      questionRevision: 1,
+      hardTrigger: 'budget_cycle_exhausted',
+    }
+    useAppStore.setState({
+      currentSession: makeSession({
+        escalations: [rowA],
+        gateProtocol: {
+          ...base.gateProtocol!, mode: 'manual', gate: 'round_acceptance',
+          instanceId: 'gate-1', presentationRevision: 4, presentationReady: true,
+        },
+      }),
+      messages: [waitingRound],
+      roundWaitSeconds: -1,
+    })
+    render(<AnalysisPanel />)
+    fireEvent.click(await screen.findByRole('button', { name: /request more analysis/i }))
+    const modal = await screen.findByRole('dialog', { name: /request supplementary analysis/i })
+    fireEvent.change(within(modal).getByRole('textbox'), { target: { value: draft } })
+    fireEvent.click(within(modal).getByRole('checkbox'))
+    expect(within(modal).getByRole('checkbox')).toBeChecked()
+    expect(within(modal).getByRole('button', { name: /^submit$/i })).not.toBeDisabled()
+
+    // A live refresh publishes hard question B while the modal is still open.
+    act(() => {
+      useAppStore.setState({
+        currentSession: makeSession({
+          escalations: [{
+            ...rowA,
+            id: 'row-b',
+            questionRevision: 2,
+            hardTrigger: 'wall_clock_budget_exhausted',
+          }],
+          gateProtocol: {
+            ...base.gateProtocol!, mode: 'manual', gate: 'round_acceptance',
+            instanceId: 'gate-1', presentationRevision: 5, presentationReady: true,
+          },
+        }),
+      })
+    })
+
+    const refreshed = screen.getByRole('dialog', { name: /request supplementary analysis/i })
+    // The text belongs to the session/lineage/target and survives; the check
+    // belonged to question A and is gone.
+    expect(within(refreshed).getByRole('textbox')).toHaveValue(draft)
+    expect(within(refreshed).getByRole('checkbox')).not.toBeChecked()
+    const submitB = within(refreshed).getByRole('button', { name: /^submit$/i })
+    expect(submitB).toBeDisabled()
+    fireEvent.click(submitB)
+    expect(sessionMocks.apiFetch).not.toHaveBeenCalled()
+
+    fireEvent.click(within(refreshed).getByRole('checkbox'))
+    expect(submitB).not.toBeDisabled()
+    fireEvent.click(submitB)
+    await waitFor(() => expect(sessionMocks.apiFetch).toHaveBeenCalledWith(
+      '/session/session-1/escalations/row-b/answer',
+      expect.objectContaining({ method: 'POST' }),
+    ))
+    const answerCall = sessionMocks.apiFetch.mock.calls.find(
+      ([path]) => path === '/session/session-1/escalations/row-b/answer',
+    )
+    expect(JSON.parse(answerCall![1].body)).toMatchObject({
+      action: { action: 'supplementary', request_text: draft },
+      origin: 'user',
+      expected_question_revision: 2,
+      expected_gate_instance_id: 'gate-1',
+      hard_wait_confirmed: true,
+    })
+  })
+
+  it('keeps the historical one-argument callback for ordinary waits and passes true for hard waits', async () => {
+    const ordinary = vi.fn().mockResolvedValue(undefined)
+    const ordinaryView = render(
+      <SupplementaryAnalysisModal
+        language="en"
+        placeholder="draft"
+        onSubmit={ordinary}
+        onClose={vi.fn()}
+        draftKey="round"
+      />,
+    )
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'plain request' } })
+    fireEvent.click(screen.getByRole('button', { name: /^submit$/i }))
+    await waitFor(() => expect(ordinary).toHaveBeenCalledTimes(1))
+    expect(ordinary.mock.calls[0]).toEqual(['plain request'])
+    ordinaryView.unmount()
+
+    const hard = vi.fn().mockResolvedValue(undefined)
+    render(
+      <SupplementaryAnalysisModal
+        language="en"
+        placeholder="draft"
+        onSubmit={hard}
+        hardWaitRequired
+        presentationKey="row-a:gate-1:1:gate-1:4:"
+        onClose={vi.fn()}
+        draftKey="round"
+      />,
+    )
+    const submit = screen.getByRole('button', { name: /^submit$/i })
+    expect(submit).toBeDisabled()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hard request' } })
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(submit)
+    await waitFor(() => expect(hard).toHaveBeenCalledTimes(1))
+    expect(hard.mock.calls[0]).toEqual(['hard request', true])
+  })
+
+  it('submits once for a double click while the first request is in flight', async () => {
+    let release!: () => void
+    const onSubmit = vi.fn(() => new Promise<void>(resolve => { release = resolve }))
+    render(
+      <SupplementaryAnalysisModal
+        language="en"
+        placeholder="draft"
+        onSubmit={onSubmit}
+        onClose={vi.fn()}
+        draftKey="round"
+      />,
+    )
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'only once' } })
+    const submit = screen.getByRole('button', { name: /^submit$/i })
+    fireEvent.click(submit)
+    fireEvent.click(submit)
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    await act(async () => { release() })
+  })
+
+  it('reuses one client request id for a retry and issues a new one for a new presentation', async () => {
+    const base = makeSession()
+    const session = makeSession({
+      planFormat: 'text',
+      escalations: [],
+      gateProtocol: {
+        ...base.gateProtocol!, mode: 'legacy', instanceId: 'round-2',
+        presentationRevision: 4, presentationReady: true, waitSeconds: -1,
+      },
+    })
+    useAppStore.setState({ currentSession: session })
+    sessionMocks.apiFetch.mockResolvedValue({ success: true, data: {} })
+    const options = {
+      currentSession: session, wsConnected: true, wsConnect: null,
+      setShowAnnotationDialog: vi.fn(), setShowPlanReviewDialog: vi.fn(),
+      setShowExplorationDialog: vi.fn(), setShowIntegrationGateDialog: vi.fn(),
+      setIntegrationGateData: vi.fn(), setIsSupplementaryRunning: vi.fn(),
+      roundSupplementaryPendingRef: { current: false },
+    }
+    const { result, rerender } = renderHook(
+      (props: typeof options) => useAnalysisPanelGateActions(props),
+      { initialProps: options },
+    )
+    sessionMocks.apiFetch.mockRejectedValueOnce(new Error('network down'))
+    await act(async () => {
+      await expect(result.current.handleSupplementaryAnalysis('same text', 'round'))
+        .rejects.toThrow('network down')
+    })
+    await act(async () => {
+      await result.current.handleSupplementaryAnalysis('same text', 'round')
+    })
+    const supplementaryBodies = () => sessionMocks.apiFetch.mock.calls
+      .filter(([path]) => String(path).endsWith('/supplementary-analysis'))
+      .map(([, init]) => JSON.parse(init.body))
+    const [first, retry] = supplementaryBodies()
+    expect(first.client_request_id).toBeTruthy()
+    expect(retry.client_request_id).toBe(first.client_request_id)
+
+    const nextSession = makeSession({
+      planFormat: 'text',
+      escalations: [],
+      gateProtocol: {
+        ...base.gateProtocol!, mode: 'legacy', instanceId: 'round-2',
+        presentationRevision: 5, presentationReady: true, waitSeconds: -1,
+      },
+    })
+    useAppStore.setState({ currentSession: nextSession })
+    rerender({ ...options, currentSession: nextSession })
+    await act(async () => {
+      await result.current.handleSupplementaryAnalysis('same text', 'round')
+    })
+    const third = supplementaryBodies()[2]
+    expect(third.client_request_id).not.toBe(first.client_request_id)
   })
 
   it('routes a ready round Skip to the escalation answer endpoint', async () => {

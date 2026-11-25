@@ -234,6 +234,35 @@ def _direction_extension_total(state: Any, lineage_id: str, digest: str) -> int:
     return total
 
 
+def _grant_policy_snapshot(state: Any, extension: Any) -> Optional[Any]:
+    """The one policy snapshot saved by the decision that granted this extension.
+
+    Older extensions predate ``budget_policy_digest``.  Their grant is evidence
+    only when the answering escalation row still holds the exact mandate the
+    user was shown; several different snapshots are ambiguous and prove none.
+    """
+    import json as _json
+
+    escalation_id = str(getattr(extension, "escalation_id", "") or "").strip()
+    if not escalation_id:
+        return None
+    snapshots: Dict[str, Any] = {}
+    for row in getattr(state, "escalations", None) or []:
+        if str(getattr(row, "id", "") or "") != escalation_id:
+            continue
+        if str(getattr(row, "status", "") or "") == "withdrawn":
+            continue
+        snapshot = getattr(row, "mandate_snapshot", None)
+        if snapshot is None:
+            continue
+        snapshots[_json.dumps(
+            snapshot.model_dump(mode="json"), sort_keys=True,
+        )] = snapshot
+    if len(snapshots) != 1:
+        return None
+    return next(iter(snapshots.values()))
+
+
 def _wall_extension_minutes(state: Any, lineage_id: str, digest: str) -> int:
     from backend.services.lineage_visibility import record_visible_for_state
 
@@ -254,12 +283,32 @@ def _wall_extension_minutes(state: Any, lineage_id: str, digest: str) -> int:
             lineage_id != current or not record_visible_for_state(extension, state)
         ):
             continue
-        if (
-            str(getattr(extension, "budget_policy_digest", "") or "")
-            and digest
-            and str(extension.budget_policy_digest) != digest
-        ):
-            continue
+        extension_digest = str(
+            getattr(extension, "budget_policy_digest", "") or ""
+        )
+        if extension_digest:
+            if not digest or extension_digest != digest:
+                continue
+        else:
+            # An extension with no recorded digest cannot be attributed to the
+            # policy this request was admitted under unless the granting row
+            # still proves that policy.  Never count it unconditionally.
+            snapshot = _grant_policy_snapshot(state, extension)
+            granted_digest = (
+                budget_policy_digest(snapshot, KIND_WALL_CLOCK)
+                if snapshot is not None else ""
+            )
+            usage = getattr(state, "budget_usage", None)
+            if not digest or granted_digest != digest:
+                if usage is not None:
+                    _append_warning(
+                        usage,
+                        "Ignored wall-clock extension "
+                        f"{str(getattr(extension, 'id', '') or '')[:80]}: its "
+                        "grant-time policy snapshot is unavailable or does not "
+                        "match the admitted policy.",
+                    )
+                continue
         total += int(getattr(extension, "extra_wall_clock_minutes", 0) or 0)
     return total
 

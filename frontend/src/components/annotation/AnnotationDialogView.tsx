@@ -73,14 +73,23 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
     allLowConfidenceConfirmed, annotations, countdown, editingCluster,
     editValue, expandedClusters, handleConfirmAll, handleConfirmCluster, handleEdit,
     budgetBlocked, handleSaveEdit, hasLowConfidence, initialAnnotations, isSupplementaryRunning, language,
-    lowConfidenceClusters, onClose, onRequestSupplementary, organism, proportionDimension,
+    lowConfidenceClusters, onClose, onRequestSupplementary, onStopSummarize,
+    organism, proportionDimension,
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,
     actionReadiness, hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
     toggleExpanded, validationResult, validationSummary, validationTextSummary,
-    escalation,
+    escalation, presentationIdentityKey,
   } = controller
   const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
+  // Consent in the supplementary form is bound to the row/instance/revision
+  // actually on screen, so a live refresh cannot carry it to a new question.
+  const supplementaryPresentationKey = [
+    escalation?.id ?? '',
+    escalation?.gateInstanceId ?? '',
+    escalation?.questionRevision ?? '',
+    presentationIdentityKey ?? '',
+  ].join(':')
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal max-w-[95vw] w-[1120px] mx-4 max-h-[85vh] flex flex-col animate-scale-in">
@@ -182,7 +191,7 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
                   </div>
                 </div>
               )}
-              {!hasLowConfidence && countdown > 0 && (
+              {!hasLowConfidence && countdown > 0 && !budgetBlocked && (
                 <div className="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-center gap-2">
                   <Clock className="w-5 h-5 text-blue-500" />
                   <span className="text-sm text-blue-700">
@@ -343,11 +352,23 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
                 )}
                 {budgetBlocked && (
                   <span className="text-xs text-amber-700">
-                    {language === 'zh' ? '运行预算已用尽：不能再请求补充分析。' : 'Run budget exhausted: supplementary analysis is unavailable.'}
+                    {language === 'zh'
+                      ? '运行时长预算已用尽：不能再请求补充分析或延长预算。请基于当前结果决策或停止。'
+                      : 'The wall-clock budget is exhausted: supplementary analysis and extensions are unavailable. Decide with the current results or stop.'}
                   </span>
                 )}
+                {budgetBlocked && onStopSummarize && (
+                  <button
+                    onClick={onStopSummarize}
+                    disabled={submitting}
+                    className="flex items-center gap-1 px-3 py-1.5 text-sm rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-700 transition-colors disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {language === 'zh' ? '终止并总结' : 'Stop & Summarize'}
+                  </button>
+                )}
                 <button
-                  onClick={() => setShowSupplementaryInput(true)}
+                  onClick={() => { if (!budgetBlocked) setShowSupplementaryInput(true) }}
                   disabled={submitting || isSupplementaryRunning || budgetBlocked}
                   className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
                 >
@@ -376,13 +397,16 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
           </div>
         </div>
       </div>
-      {showSupplementaryInput && (
+      {showSupplementaryInput && !budgetBlocked && (
         <SupplementaryAnalysisModal
           language={language}
           placeholder={language === 'zh'
             ? '例如：请进一步分析cluster 3和cluster 5的差异基因，并搜索相关文献'
             : 'e.g., Please analyze DEGs between cluster 3 and 5, and search relevant literature'}
           onSubmit={onRequestSupplementary}
+          hardWaitRequired={hardWaitRequired}
+          presentationKey={supplementaryPresentationKey}
+          draftKey="annotation"
           onClose={() => setShowSupplementaryInput(false)}
         />
       )}

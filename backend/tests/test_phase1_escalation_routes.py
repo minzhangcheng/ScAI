@@ -39,14 +39,18 @@ def _request(user_id="owner"):
     return SimpleNamespace(state=SimpleNamespace(user_id=user_id))
 
 
-def _state(*, gate="direction", category="judgement", status=None):
+def _state(
+    *, gate="direction", category="judgement", status=None, mandate=None,
+):
     state = AnalysisState(
         user_id="owner", plan_format="text",
         current_round=1,
         analysis_phase=AnalysisPhase.INNOVATION,
         status=status or TaskStatus.WAITING_INPUT,
     )
-    state.research_mandate = ResearchMandate(
+    # The gate freezes this exact mandate below; a caller that needs a budget
+    # must supply it here so the frozen policy is the one that governs.
+    state.research_mandate = mandate or ResearchMandate(
         objective="find target", autonomy="manual",
     )
     begin_gate_context(state, gate, round_number=1, stage="exploration")
@@ -669,7 +673,13 @@ async def test_human_input_nonlegacy_requires_matching_open_round_row(
 
 @pytest.mark.asyncio
 async def test_wall_clock_exhausted_supplementary_answer_returns_409(monkeypatch):
-    state, row = _state()
+    # The one-minute policy must exist before the gate freezes it; editing the
+    # live mandate afterwards could not (and must not) change that decision.
+    state, row = _state(mandate=ResearchMandate(
+        objective="find target",
+        autonomy="manual",
+        budget={"max_wall_clock_minutes": 1},
+    ))
     row.question.options.append(
         EscalationOption(
             label="More",
@@ -678,12 +688,6 @@ async def test_wall_clock_exhausted_supplementary_answer_returns_409(monkeypatch
     )
     workflow = MagicMock()
     _patch_answer_route(monkeypatch, state, workflow)
-    state.research_mandate = ResearchMandate(
-        objective="find target",
-        autonomy="manual",
-        version=state.research_mandate.version,
-        budget={"max_wall_clock_minutes": 1},
-    )
     state.budget_usage = RunBudgetUsage(
         accumulated_active_seconds=120,
         active_since=datetime.now(timezone.utc),

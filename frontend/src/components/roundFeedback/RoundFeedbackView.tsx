@@ -194,7 +194,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
                 : t('roundRequestSupplementary')}
             </button>
             <span className="text-xs text-slate-500">
-              {budgetBlocked ? t('supplementaryBudgetBlocked') : t('roundSupplementaryHint')}
+              {budgetBlocked ? t('wallClockBudgetExhaustedNote') : t('roundSupplementaryHint')}
             </span>
           </div>
 
@@ -221,6 +221,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
 
 export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
   const {
+    budgetBlocked,
     reportUrl, downloadingReport, reportDownloadError, handleDownloadReport,
     bioinformaticsFindings, biochemistryFindings, handleSkip, hasCountdown, hasDataRequests,
     isManualMode, isSupplementaryRunning, language, literatureFindings, onRequestSupplementary,
@@ -228,8 +229,15 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
     setShowSupplementaryInput, showSupplementaryInput, t, timerDisplay,
     timerUrgent, escalation, actionReadiness,
     hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
+    presentationIdentityKey,
   } = controller
   const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
+  const supplementaryPresentationKey = [
+    escalation?.id ?? '',
+    escalation?.gateInstanceId ?? '',
+    escalation?.questionRevision ?? '',
+    presentationIdentityKey ?? '',
+  ].join(':')
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal w-full max-w-4xl mx-4 max-h-[85vh] flex flex-col overflow-hidden animate-scale-in">
@@ -240,8 +248,9 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
             {t('roundComplete').replace('{round}', String(roundNumber))}
           </h2>
           <div className="flex items-center gap-3">
-            {/* Timer — only shown in countdown mode */}
-            {hasCountdown && (
+            {/* Timer — only shown in countdown mode. A budget-interrupted gate
+                has no native countdown left to act on. */}
+            {hasCountdown && !budgetBlocked && (
               <>
                 <div className="flex items-center gap-2">
                   <Clock className={`w-4 h-4 ${timerUrgent ? 'text-red-500' : 'text-slate-500'}`} />
@@ -436,11 +445,14 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
         <RoundFeedbackComposer controller={controller} />
       </div>
 
-      {showSupplementaryInput && (
+      {showSupplementaryInput && !budgetBlocked && (
         <SupplementaryAnalysisModal
           language={language}
           placeholder={t('roundSupplementaryPlaceholder')}
           onSubmit={onRequestSupplementary}
+          hardWaitRequired={hardWaitRequired}
+          presentationKey={supplementaryPresentationKey}
+          draftKey="round"
           onClose={() => setShowSupplementaryInput(false)}
         />
       )}

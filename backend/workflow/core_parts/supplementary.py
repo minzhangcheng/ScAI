@@ -9,11 +9,59 @@ from backend.agents.literature.research import (
     literature_technical_failure,
 )
 from backend.services.adata_checkpoints.selection import selection_signature
+from backend.services.supplementary_budget import is_terminal_supplementary_status
 from backend.utils.llm_client import UpstreamExhaustedError
 from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
 
 import uuid
 from datetime import datetime
+
+
+def _frozen_request_wall_clock_issue(state, request_record) -> dict | None:
+    """Check a supplementary run against its charge's frozen wall-clock policy.
+
+    A request is admitted once; from then on every planning, executor and
+    literature unit is paced by the mandate snapshot and budget scope captured
+    on that charge.  Reading the session's *current* mandate here would let a
+    later budget edit either resurrect or silently extend an already admitted
+    run.
+    """
+    from backend.services.supplementary_budget import budget_status, charge_for_request
+
+    charge = charge_for_request(
+        state, str((request_record or {}).get("request_id") or ""),
+    )
+    mandate = getattr(charge, "mandate_snapshot", None) if charge is not None else None
+    if mandate is None:
+        return None
+    status = budget_status(
+        state,
+        mandate=mandate,
+        budget_scope_value=str(getattr(charge, "budget_scope", "") or "") or None,
+        admission_identity=(charge.lineage_id, charge.round_number),
+    )
+    if not status.get("wall_clock_exhausted"):
+        return None
+    return dict(
+        status.get("wall_clock_issue")
+        or {"code": "wall_clock_budget_exhausted"}
+    )
+
+
+def _restrict_supplementary_gate(state, charge):
+    if charge is None:
+        return
+    from backend.services.gate_decisions import active_gate_context, gate_context
+
+    context = gate_context(state, charge.gate)
+    if not context or context.get("round_number") != charge.round_number:
+        return
+    if charge.gate_instance_id:
+        if context.get("instance_id") != charge.gate_instance_id:
+            return
+    elif active_gate_context(state)[0] != charge.gate:
+        return
+    context["supplementary_budget_blocked"] = True
 
 
 def bind_facade(facade) -> None:
@@ -91,7 +139,7 @@ def _compact_terminal_requests(state, request_map) -> bool:
         (request_id, record)
         for request_id, record in request_map.items()
         if isinstance(record, dict)
-        and record.get("status") in {"settled", "failed"}
+        and is_terminal_supplementary_status(record.get("status"))
         and not record.get("compacted")
     ]
     terminal.sort(
@@ -129,10 +177,27 @@ def _compact_terminal_requests(state, request_map) -> bool:
         }:
             continue
         source = record.get("adata_source") or {}
+        client_result = record.get("client_result")
         request_map[request_id] = {
             "request_id": str(record.get("request_id") or request_id),
             "request_scope_id": str(record.get("request_scope_id") or ""),
             "target": str(record.get("target") or ""),
+            # The one-click identity survives compaction so a retry after the
+            # terminal record was compacted still replays instead of admitting
+            # a second request and charge.
+            "client_request_id": str(record.get("client_request_id") or ""),
+            "client_lineage_id": str(record.get("client_lineage_id") or ""),
+            "client_request_digest": str(
+                record.get("client_request_digest") or ""
+            ),
+            "request_text_digest": str(
+                record.get("request_text_digest") or ""
+            ),
+            "gate_instance_id": str(record.get("gate_instance_id") or ""),
+            "presentation_revision": record.get("presentation_revision"),
+            "client_result": (
+                dict(client_result) if isinstance(client_result, dict) else None
+            ),
             "round_number": int(record.get("round_number") or 0),
             "status": str(record.get("status") or "failed"),
             "charge_id": str(record.get("charge_id") or ""),
@@ -142,6 +207,9 @@ def _compact_terminal_requests(state, request_map) -> bool:
                 "charge_counts_toward_budget"
             ),
             "budget_scope": str(record.get("budget_scope") or ""),
+            "budget_blocked_reason": record.get("budget_blocked_reason"),
+            "budget_blocked_issue": record.get("budget_blocked_issue"),
+            "retained_partial_work": record.get("retained_partial_work"),
             "stage": str(record.get("stage") or ""),
             "adata_source_mode": str(
                 (source.get("mode") if isinstance(source, dict) else None)
@@ -239,6 +307,12 @@ async def _run_supplementary_analysis(
             _durable.get("request_scope_id") or request_scope_id or ""
         )
         request_text = str(_durable.get("request_text") or request_text)
+        if is_terminal_supplementary_status(_durable.get("status")):
+            # A terminal request is retained evidence, not a runnable unit.
+            # Re-entering it (queue recovery, a restart, or a stop/continue
+            # replay) must not reset it to planning, merge its receipts again,
+            # or charge it twice.
+            return
         _durable["status"] = "planning"
         _durable["updated_at"] = datetime.now().isoformat()
         _request_map[request_id] = _durable
@@ -267,9 +341,15 @@ async def _run_supplementary_analysis(
     )
 
     try:
-        ensure_request_admission(state, _durable)
+        charge = ensure_request_admission(state, _durable)
     except SupplementaryBudgetError as exc:
-        _durable["status"] = "failed"
+        wall_blocked = exc.code == "wall_clock_budget_exhausted"
+        _durable["status"] = "budget_blocked" if wall_blocked else "failed"
+        if wall_blocked:
+            from backend.services.supplementary_budget import charge_for_request
+            _durable["budget_blocked_reason"] = exc.code
+            _durable["budget_blocked_issue"] = _frozen_request_wall_clock_issue(state, _durable)
+            _restrict_supplementary_gate(state, charge_for_request(state, request_id))
         _durable["error_summary"] = str(exc)[:500]
         _durable["budget_blocked"] = exc.code
         _durable["updated_at"] = datetime.now().isoformat()
@@ -284,20 +364,76 @@ async def _run_supplementary_analysis(
         return
     _request_map[request_id] = _durable
     await _persist_request_map(state, _request_map)
-    await self._send_message(
-        "status",
-        f"PI is planning supplementary analysis: {request_text[:200]}...",
-        AgentType.PI,
-    )
+
+    _budget_state = {"blocked": False, "reason": None, "issue": None}
+    _completed_literature_topics: list[str] = []
+    completed_literature_reports = []
+
+    def _mark_budget_blocked(reason: str, issue: dict | None = None) -> None:
+        """Freeze the request as budget-blocked and stop launching work.
+
+        The completed receipts are already merged; the request keeps its
+        charge (no refund) and becomes terminal so a restart cannot replay it.
+        """
+        if _budget_state["blocked"]:
+            return
+        _budget_state.update({
+            "blocked": True,
+            "reason": str(reason or "wall_clock_budget_exhausted"),
+            "issue": dict(issue or {}),
+        })
+
+    def _budget_guard() -> dict | None:
+        if _budget_state["blocked"]:
+            return _budget_state["issue"] or {
+                "code": "wall_clock_budget_exhausted"
+            }
+        return _frozen_request_wall_clock_issue(state, _durable)
+
+    async def _budget_ready() -> bool:
+        """Whether one more unit may start under the charge's frozen policy."""
+        if _budget_state["blocked"]:
+            return False
+        issue = _budget_guard()
+        if issue is not None:
+            _mark_budget_blocked(
+                "wall_clock_budget_exhausted", issue,
+            )
+            return False
+        return True
+
+    if _budget_guard() is not None:
+        _mark_budget_blocked(
+            "wall_clock_budget_exhausted", _budget_guard(),
+        )
+    else:
+        await self._send_message(
+            "status",
+            f"PI is planning supplementary analysis: {request_text[:200]}...",
+            AgentType.PI,
+        )
 
     _skip_llm_call = object()
+    _budget_stop_call = object()
     _intervention_node = (
         "bioinformatics_analysis" if context == "annotation" else "wait_for_user_input"
     )
 
-    async def _run_llm_call(call, stage_label: str):
-        """Retry only one failed supplementary PI/literature call."""
+    async def _run_llm_call(call, stage_label: str, *, budget_guard=None):
+        """Retry only one failed supplementary PI/literature call.
+
+        The frozen wall-clock policy is re-checked before every attempt, so a
+        retry (or a unit after the first one) cannot start after the admitted
+        allowance has run out.
+        """
         while True:
+            if budget_guard is not None:
+                issue = budget_guard()
+                if issue is not None:
+                    _mark_budget_blocked(
+                        "wall_clock_budget_exhausted", issue,
+                    )
+                    return _budget_stop_call
             try:
                 return await call()
             except WorkflowSupersededError:
@@ -344,13 +480,18 @@ async def _run_supplementary_analysis(
     _supp_technical_failure = False
     _supp_error_summary = None
     try:
-        planned = await _run_llm_call(
-            lambda: self.pi_agent.plan_supplementary_analysis(
-                state, request_text, context
-            ),
-            "planning",
-        )
-        if planned is _skip_llm_call:
+        planned = None
+        if not _budget_state["blocked"]:
+            planned = await _run_llm_call(
+                lambda: self.pi_agent.plan_supplementary_analysis(
+                    state, request_text, context
+                ),
+                "planning",
+                budget_guard=_budget_guard,
+            )
+        if planned is _budget_stop_call:
+            pass
+        elif planned is _skip_llm_call:
             _supp_technical_failure = True
             _supp_error_summary = "PI supplementary planning was skipped after LLM failure"
         else:
@@ -374,6 +515,11 @@ async def _run_supplementary_analysis(
         await self._send_message(
             "error", _supp_error_summary, AgentType.PI
         )
+
+    # A planning pass can itself consume the remaining allowance.  Do not
+    # persist a runnable "running" request or start its work once the frozen
+    # policy is exhausted.
+    await _budget_ready()
 
     # B/C: the durable request owns its source.  Omitted selection may inherit
     # the current plan's preparation only when the normalized selection is
@@ -403,20 +549,21 @@ async def _run_supplementary_analysis(
             None,
         )
     _durable = dict(_request_map.get(request_id) or {})
-    _durable.update({
-        "adata_source": _supp_source.model_dump(mode="json"),
-        "source_selection_signature": _supp_signature,
-        "adata_source_preparation_id": _inherited_prep_id,
-        "status": "running" if not _supp_technical_failure else "planning",
-        "updated_at": datetime.now().isoformat(),
-    })
-    _request_map[request_id] = _durable
-    await _persist_request_map(state, _request_map)
+    if not _budget_state["blocked"]:
+        _durable.update({
+            "adata_source": _supp_source.model_dump(mode="json"),
+            "source_selection_signature": _supp_signature,
+            "adata_source_preparation_id": _inherited_prep_id,
+            "status": "running" if not _supp_technical_failure else "planning",
+            "updated_at": datetime.now().isoformat(),
+        })
+        _request_map[request_id] = _durable
+        await _persist_request_map(state, _request_map)
 
     # Execute bioinformatics tasks if planned
     bio_tasks = supp_plan.get("bioinformatics_tasks", [])
     supp_result = None
-    if bio_tasks and self.bioinformatics_agent:
+    if bio_tasks and self.bioinformatics_agent and await _budget_ready():
         await self._send_message("status", "Running supplementary bioinformatics analysis...", AgentType.BIOINFORMATICS)
         _sandbox = getattr(self.bioinformatics_agent, "sandbox", None)
         _had_checkpoint_owner = hasattr(
@@ -437,12 +584,26 @@ async def _run_supplementary_analysis(
                 settlement_scope_id=request_scope_id,
                 run_kind="supplementary",
                 supplementary_request_id=request_id,
+                captured_mandate=charge.mandate_snapshot,
             )
             if supp_result:
                 self._merge_supplementary_findings(
                     "bioinformatics_result", supp_result.get("findings", [])
                 )
                 self._absorb_supplementary_executions(state, supp_result)
+                _bio_status = str(
+                    supp_result.get("status") or ""
+                ).strip().lower()
+                _bio_issues = list(
+                    supp_result.get("run_budget_issues") or []
+                )
+                if _bio_status == "budget_exhausted" or _bio_issues:
+                    _mark_budget_blocked(
+                        "wall_clock_budget_exhausted",
+                        _bio_issues[0] if _bio_issues else {
+                            "code": "wall_clock_budget_exhausted",
+                        },
+                    )
         except asyncio.CancelledError:
             await _mark_request_interrupted(
                 self, state, request_id,
@@ -476,7 +637,7 @@ async def _run_supplementary_analysis(
     # Execute literature tasks if planned
     lit_tasks = supp_plan.get("literature_topics", [])
     literature_failures = []
-    if lit_tasks and self.literature_agent:
+    if lit_tasks and self.literature_agent and await _budget_ready():
         await self._send_message("status", "Running supplementary literature research...", AgentType.LITERATURE)
         try:
             for topic in lit_tasks[:3]:
@@ -497,7 +658,12 @@ async def _run_supplementary_analysis(
 
                 lit_result = await _run_llm_call(
                     _research_topic, "literature research",
+                    budget_guard=_budget_guard,
                 )
+                if lit_result is _budget_stop_call:
+                    # The completed topics above are real evidence and stay
+                    # merged; the remaining topics must not start.
+                    break
                 if lit_result is _skip_llm_call:
                     _supp_technical_failure = True
                     _supp_error_summary = (
@@ -505,6 +671,7 @@ async def _run_supplementary_analysis(
                     )
                     break
                 if lit_result:
+                    _completed_literature_topics.append(str(topic)[:500])
                     technical_failure = literature_technical_failure(lit_result)
                     if technical_failure:
                         literature_failures.append({"topic": topic, **technical_failure})
@@ -515,6 +682,7 @@ async def _run_supplementary_analysis(
                         )[:500]
                     report_text = lit_result.get("report", "") or lit_result.get("synthesis", "")
                     if report_text:
+                        completed_literature_reports.append({"topic": str(topic), "report": report_text})
                         self._merge_supplementary_findings(
                             "literature_result", [report_text[:500]]
                         )
@@ -615,7 +783,29 @@ async def _run_supplementary_analysis(
             _analysis_failed = _supp_technical_failure or _analysis_status in {
                 "failed", "error", "timeout", "adata_source_error",
             }
-            record["status"] = "failed" if _analysis_failed else "settled"
+            _retained_partial_work = {
+                "bioinformatics_findings": (
+                    len(supp_result.get("findings") or [])
+                    if isinstance(supp_result, dict) else 0
+                ),
+                "literature_topics": list(_completed_literature_topics),
+            }
+            if _budget_state["blocked"]:
+                # Terminal: the completed receipts stay merged and the charge
+                # is retained, but restart/queue recovery must not replay it.
+                record["status"] = "budget_blocked"
+                record["budget_blocked_reason"] = (
+                    _budget_state["reason"] or "wall_clock_budget_exhausted"
+                )
+                record["budget_blocked_issue"] = dict(
+                    _budget_state["issue"] or {}
+                )
+                record["retained_partial_work"] = _retained_partial_work
+                record["retained_partial_work"]["findings"] = list((supp_result or {}).get("findings") or [])
+                record["retained_partial_work"]["literature_reports"] = completed_literature_reports
+                _restrict_supplementary_gate(state, charge)
+            else:
+                record["status"] = "failed" if _analysis_failed else "settled"
             if literature_failures:
                 record["literature_technical_failures"] = literature_failures
             record["checkpoint_outcome"] = (
@@ -657,8 +847,9 @@ async def _run_supplementary_analysis(
         research_label=request_text[:240],
         summary_at_capture=str(supp_plan.get("summary") or request_text)[:600],
         outcome_at_capture=(
-            "partial" if _supp_technical_failure else
-            str(supp_result.get("status") or "completed")
+            "partial"
+            if _supp_technical_failure or _budget_state["blocked"]
+            else str(supp_result.get("status") or "completed")
             if isinstance(supp_result, dict)
             else "partial"
         ),
@@ -725,7 +916,9 @@ async def _run_supplementary_analysis(
     await self._send_message(
         "status",
         (
-            "Supplementary analysis finished with a technical failure. Updating reports..."
+            "Supplementary analysis stopped at the wall-clock limit; the completed evidence was retained."
+            if _budget_state["blocked"]
+            else "Supplementary analysis finished with a technical failure. Updating reports..."
             if _supp_technical_failure
             else "Supplementary analysis complete. Updating reports..."
         ),

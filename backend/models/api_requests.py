@@ -226,10 +226,22 @@ class AnnotationConfirmation(BaseModel):
 
 
 class SupplementaryAnalysisRequest(BaseModel):
-    """Request body for supplementary analysis at HITL points"""
+    """Request body for supplementary analysis at HITL points.
+
+    The legacy route is the one place a supplementary request still creates its
+    own admission, so the browser must name the presentation it acted on and
+    the one user click that produced this body.  ``client_request_id`` makes a
+    retry after a lost response replay the original request instead of
+    admitting (and charging) a second one.
+    """
     request_text: str = Field(..., min_length=1, max_length=2000)
     # P1-6: target=round handles supplementary analysis during round-wait gates
     target: str = Field(..., pattern=r"^(annotation|direction|round)$")
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
+    client_request_id: Optional[str] = Field(default=None, max_length=200)
+    # A hard wait requires the user to acknowledge the displayed trigger.
+    hard_wait_confirmed: Optional[bool] = None
 
 
 class DirectionChoice(BaseModel):

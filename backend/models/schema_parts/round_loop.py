@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .gate_decisions import EscalationQuestion
 from .mandate import ResearchMandate
@@ -220,6 +220,45 @@ class SupplementaryCharge(BaseModel):
     run_scope_id: str = ""
     settlement_scope_id: str = ""
     source: str = ""
+    # Raw keys that were absent when this charge was loaded from disk.  The
+    # charge fields above have defaults, so a missing actor/mandate/scope would
+    # otherwise silently become "co-PI with an unlimited policy and a free
+    # scope".  The fact is recorded before those defaults apply and survives
+    # later saves and loads; admission must verify or repair it, never treat
+    # the default as evidence.
+    provenance_missing: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _record_raw_provenance_gaps(cls, data: Any) -> Any:
+        """Remember fields the raw record did not contain before defaults apply.
+
+        Assignment validation (``validate_assignment``) passes the new field
+        value here, not a whole model mapping, so later assignments cannot
+        clear or forge this durable evidence.
+        """
+        if not isinstance(data, dict):
+            return data
+        values = dict(data)
+        missing: List[str] = []
+        for name in ("actor", "mandate_snapshot", "budget_scope"):
+            if name not in values:
+                missing.append(name)
+            elif values.get(name) is None:
+                # An explicit null carried no policy either; dropping it keeps
+                # old exports loadable while preserving the gap as evidence.
+                values.pop(name, None)
+                missing.append(name)
+        if missing:
+            known = values.get("provenance_missing")
+            merged = [
+                str(item) for item in known
+            ] if isinstance(known, (list, tuple)) else []
+            for name in missing:
+                if name not in merged:
+                    merged.append(name)
+            values["provenance_missing"] = merged
+        return values
 
 
 class BudgetExtension(BaseModel):

@@ -56,7 +56,11 @@ export interface AnnotationConfirmationDialogProps {
   language: Language
   countdownSeconds: number  // countdown for high-confidence auto-confirm
   onConfirm: (annotations: Array<{ cluster_id: string; user_override?: string; user_confirmed: boolean }>, hardWaitConfirmed: boolean) => Promise<void>
-  onRequestSupplementary: (requestText: string) => Promise<void>
+  onRequestSupplementary: (
+    requestText: string, hardWaitConfirmed?: boolean,
+  ) => Promise<void>
+  /** Stops the run and summarizes the evidence already collected. */
+  onStopSummarize?: () => void
   onClose: () => void
   isSupplementaryRunning?: boolean
   escalation?: import('../../stores/domain').EscalationRequest | null
@@ -87,6 +91,7 @@ export function useAnnotationDialogController({
   countdownSeconds,
   onConfirm,
   onRequestSupplementary,
+  onStopSummarize,
   onClose,
   isSupplementaryRunning = false,
   escalation = null,
@@ -104,6 +109,11 @@ export function useAnnotationDialogController({
   }, [escalation?.id, escalation?.questionRevision, presentationIdentityKey])
   const [annotations, setAnnotations] = useState(initialAnnotations)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
+  // A gate interrupted by the wall-clock must not keep a nested request form
+  // open (or reopen one) after the sticky restriction arrives.
+  useEffect(() => {
+    if (budgetBlocked) setShowSupplementaryInput(false)
+  }, [budgetBlocked])
   const [editingCluster, setEditingCluster] = useState<string | null>(null)
   const [editValue, setEditValue] = useState('')
   const [countdown, setCountdown] = useState(countdownSeconds > 0 ? countdownSeconds : 0)
@@ -145,14 +155,14 @@ export function useAnnotationDialogController({
     // Display only: the server owns gate expiry and records an automatic
     // annotation acceptance as a timer decision. The browser must not submit a
     // user_confirmed confirmation on its own countdown.
-    if (countdownSeconds <= 0 || hasLowConfidence || paused) return
+    if (countdownSeconds <= 0 || hasLowConfidence || paused || budgetBlocked) return
     intervalRef.current = setInterval(() => {
       setCountdown(prev => (prev <= 1 ? 0 : prev - 1))
     }, 1000)
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
-  }, [countdownSeconds, hasLowConfidence, paused])
+  }, [budgetBlocked, countdownSeconds, hasLowConfidence, paused])
   const stopCountdown = () => {
     setCountdown(0)
     if (intervalRef.current) {
@@ -194,11 +204,13 @@ export function useAnnotationDialogController({
     allLowConfidenceConfirmed, annotations, countdown, detailedReportUrl, editingCluster,
     editValue, expandedClusters, handleConfirmAll, handleConfirmCluster, handleEdit,
     budgetBlocked, handleSaveEdit, hasLowConfidence, initialAnnotations, isSupplementaryRunning, language,
-    lowConfidenceClusters, onClose, onRequestSupplementary, organism, proportionDimension,
+    lowConfidenceClusters, onClose, onRequestSupplementary, onStopSummarize,
+    organism, proportionDimension,
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
     setShowSupplementaryInput, showSupplementaryInput, submitting, tissue, tissueSummary,
     toggleExpanded, validationResult, validationSummary, validationTextSummary,
     escalation, actionReadiness, hardWaitConfirmed, hardWaitRequired, setHardWaitConfirmed,
+    presentationIdentityKey,
   }
 }
 

@@ -20,15 +20,18 @@ from backend.models.schemas import (
 )
 from backend.services.gate_decisions import (
     apply_annotation_confirmation,
+    bind_gate_mandate,
     effective_gate_mode,
     gate_context,
     gate_decision_id,
+    gate_mandate_policy,
     mark_gate_context,
     record_gate_decision,
 )
 from backend.services.supplementary_budget import (
     SupplementaryBudgetError,
     admit_supplementary_charge,
+    gate_supplementary_source,
     validate_supplementary_admission,
 )
 from backend.services.interaction_record_capture import (
@@ -538,11 +541,29 @@ def _apply_supplementary_action(
     meta: Dict[str, Any],
     decision_id: Optional[str] = None,
 ) -> GateApplyResult:
-    mandate = getattr(state, "research_mandate", None)
+    # Admission uses the policy frozen when this gate was presented, never the
+    # mandate as it happens to read when the answer arrives.
+    if gate_context(state, gate).get("supplementary_budget_blocked"):
+        raise SupplementaryBudgetError(
+            "wall_clock_budget_exhausted",
+            "This supplementary run reached its wall-clock limit. Decide with the existing evidence or stop.",
+        )
+    bind_gate_mandate(state, gate)
+    mandate = gate_mandate_policy(state, gate)
+    if mandate is None:
+        raise SupplementaryBudgetError(
+            "supplementary_policy_unavailable",
+            "The policy this gate was opened under is unavailable; request the "
+            "supplementary analysis again from the original gate so it can be "
+            "reauthorized under a frozen policy.",
+        )
+    source = gate_supplementary_source(state, gate)
+    stage_value, scope_value = source["stage"], source["budget_scope"]
     # Admission is the only enforcement boundary: a stale model/timer proposal
     # must never create a request record that later bypasses the budget.
     validate_supplementary_admission(
         state, actor=actor, mandate=mandate,
+        budget_scope_value=scope_value,
     )
     request_id = f"supp_{uuid.uuid4().hex[:12]}"
     # A caller that already owns a durable decision id passes it in, which lets
@@ -585,7 +606,13 @@ def _apply_supplementary_action(
         settlement_scope_id=request_scope_id,
         source="gate_action",
         mandate=mandate,
-        stage=str(context.get("stage") or "") or None,
+        stage=stage_value,
+        budget_scope_value=scope_value,
+        plan=source.get("plan"),
+        dispatch=source.get("dispatch"),
+        plan_id=str(source.get("plan_id") or ""),
+        plan_version=str(source.get("plan_version") or ""),
+        dispatch_id=str(source.get("dispatch_id") or ""),
     )
     request_map = dict(
         (getattr(state, "sandbox_state", None) or {}).get(
@@ -599,6 +626,10 @@ def _apply_supplementary_action(
             "charge_counts_toward_budget": charge.counts_toward_budget,
             "budget_scope": charge.budget_scope,
             "stage": charge.stage,
+            "round_number": charge.round_number,
+            "plan_id": charge.plan_id,
+            "plan_version": charge.plan_version,
+            "dispatch_id": charge.dispatch_id,
         })
         sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
         sandbox_state["supplementary_requests_v1"] = request_map

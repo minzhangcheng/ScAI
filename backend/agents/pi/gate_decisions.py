@@ -10,6 +10,7 @@ from ...models.schemas import (
     EscalationQuestion,
     GateDecision,
 )
+from ...services.gate_decisions import effective_gate_mandate
 from ...utils.direction_payload import investigated_direction_texts
 from .gate_context import render_gate_context
 
@@ -227,21 +228,35 @@ plan-revision contract. Do not claim a scientific result is valid/invalid.
         gate_context: Optional[Dict[str, Any]] = None,
     ) -> Optional[GateDecision]:
         context = gate_context or {}
-        mandate = context.get("mandate") or getattr(
-            state, "research_mandate", None,
+        mandate = context.get("mandate") or effective_gate_mandate(state, gate)
+        from ...services.supplementary_budget import (
+            budget_status,
+            gate_supplementary_scope,
         )
-        from ...services.supplementary_budget import budget_status
 
-        status = budget_status(state, mandate=mandate)
+        _stage, _scope, _round = gate_supplementary_scope(state, gate)
+        status = budget_status(
+            state, mandate=mandate, budget_scope_value=_scope,
+        )
         remaining = int(status.get("cycles_remaining") or 0)
         wall_exhausted = bool(status.get("wall_clock_exhausted"))
-        allow_automatic_extras = remaining > 0 and not wall_exhausted
+        supplementary_blocked = bool(context.get("supplementary_budget_blocked"))
+        allow_automatic_extras = (
+            remaining > 0 and not wall_exhausted and not supplementary_blocked
+        )
         budget_line = (
             "Shared execution-cycle budget (batch re-executions and automatic "
             f"supplementary analysis use the same allowance): {remaining} "
             f"cycle(s) remaining of {status.get('cycles_limit')}."
         )
-        if wall_exhausted:
+        if supplementary_blocked:
+            budget_line += (
+                " A supplementary pass was interrupted by the wall-clock "
+                "budget: do not propose a supplementary analysis, a time "
+                "extension, or a delegation that could propose one. Decide "
+                "with the available evidence or escalate a limited decision."
+            )
+        elif wall_exhausted:
             budget_line += (
                 " The wall-clock budget is exhausted: do not propose a "
                 "supplementary analysis or an extension; decide with the "
@@ -253,6 +268,11 @@ plan-revision contract. Do not claim a scientific result is valid/invalid.
                 "still escalate so the PI can explicitly request one, and any "
                 "such request does not consume a cycle."
             )
+        delegation_line = (
+            " Do not offer let_pi_decide when the supplementary wall-clock "
+            "budget is blocked."
+            if supplementary_blocked else ""
+        )
         prompt = f"""{render_gate_context(state, gate, mandate=mandate, gate_context=context)}
 
 ## Budget
@@ -269,10 +289,10 @@ You may instead escalate one structured question to the PI. Escalation questions
 must have 2-4 actionable user options, an in-range recommended index (or null),
 why_asking, and impact_if_wrong. Each option.action must be one of the PI-facing
 actions for this gate:
-{_render_user_options(gate, allow_supplementary=not wall_exhausted)}
+{_render_user_options(gate, allow_supplementary=not wall_exhausted and not supplementary_blocked)}
 Cite [red_line:<id>] or [objective:<objective_id>] in why_asking when authority
 is required. Do not offer let_pi_decide for a hard-trigger or authority
-question; the PI must answer concretely there.
+question; the PI must answer concretely there.{delegation_line}
 Do not claim a scientific result is valid or invalid; decide only what this gate
 should do next.
 

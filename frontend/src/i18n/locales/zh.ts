@@ -371,6 +371,8 @@ export const zh = {
     supplementaryBudgetBlocked: '运行预算已用尽：不能再请求补充分析。',
     roundSupplementaryHint: '立即执行并返回本审阅节点，不会结束本轮分析。',
     roundSupplementaryPlaceholder: '例如：请针对本轮的关键发现补充一项对比分析，并检索相关文献',
+    supplementaryScopeNotice: '使用冻结的预算范围 {scope} 运行。',
+    supplementaryManualOptionHint: '次数耗尽不阻止您在本门主动请求补充；运行时长上限仍然适用。',
 
     // Chat Panel
     chatPlaceholder: '输入消息...',

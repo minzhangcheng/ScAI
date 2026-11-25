@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.55` — Binds supplementary work to its gate and retains interrupted
+  evidence.
+
 - `0.65.54` — Adds regression coverage for gate policy across admission,
   reload, and endpoint conflicts.
 
