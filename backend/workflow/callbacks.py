@@ -1,4 +1,5 @@
 """Domain callbacks invoked by sub-agents (literature search, PI consult, figure review)."""
+import asyncio
 import hashlib
 import json
 import logging
@@ -789,7 +790,7 @@ Approve if quality_score >= 7."""
                 self._set_status(analysis_state, TaskStatus.WAITING_SPECIES_INPUT)
                 from .planning_parts.pi import persist_species_prompt
 
-                await persist_species_prompt(self.session_id, analysis_state)
+                await persist_species_prompt(self, analysis_state)
                 await self._send_state_sync(
                     analysis_state, StateSyncChangeType.GENE_SPECIES_MISMATCH.value,
                 )
@@ -866,7 +867,12 @@ Approve if quality_score >= 7."""
                 StateSyncChangeType.SPECIES_RESOLVED.value,
             )
             return {**action, "user_input": user_input}
-        finally:
+        except asyncio.CancelledError:
+            # A subsequent session save must still contain the interrupted prompt.
+            raise
+        except Exception:
             analysis_state.species_input_info = None
             analysis_state.wait_input_reason = None
-            self._set_status(analysis_state, original_status)
+            if analysis_state.status != TaskStatus.PAUSED:
+                self._set_status(analysis_state, original_status)
+            raise
