@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.41` — Makes the browser confirm hard waits and surface gate 409
+  responses.
+
 - `0.65.40` — Closes the plan-escalation and hard-wait identity gaps.
 
 - `0.65.39` — Returns automatic supplementary refusals to the original gate.

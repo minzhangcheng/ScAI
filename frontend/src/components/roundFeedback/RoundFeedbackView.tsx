@@ -24,8 +24,9 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
     budgetBlocked, handleSend, isLastRound, isSupplementaryRunning, language, openDropdownIndex,
     openSupplementaryInput, removeFile, sending, setCustomTypeError, setOpenDropdownIndex,
     t, treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType,
-    userInput, actionReadiness,
+    userInput, actionReadiness, hardWaitRequired, hardWaitConfirmed,
   } = controller
+  const hardWaitBlocked = hardWaitRequired && !hardWaitConfirmed
   return (
     <div className="border-t border-slate-200 px-6 py-4 space-y-3 bg-slate-50">
 
@@ -170,7 +171,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
               <button
                 onClick={handleSend}
                 disabled={sending || isSupplementaryRunning || actionReadiness !== 'ready'
-                  || (!userInput.trim() && files.length === 0)}
+                  || hardWaitBlocked || (!userInput.trim() && files.length === 0)}
                 className="p-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:bg-slate-300"
                 title={t('sendInput')}
               >

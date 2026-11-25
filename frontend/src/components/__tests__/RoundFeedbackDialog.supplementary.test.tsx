@@ -67,7 +67,7 @@ describe('RoundFeedbackDialog supplementary analysis', () => {
       target: { value: 'focus on the top hits' },
     })
     fireEvent.click(screen.getByTitle('Send'))
-    await waitFor(() => expect(onSend).toHaveBeenCalledWith('focus on the top hits', []))
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('focus on the top hits', [], false))
 
     fireEvent.click(screen.getByRole('button', { name: /Continue/ }))
     await waitFor(() => expect(onSkip).toHaveBeenCalled())

@@ -74,6 +74,30 @@ describe('hard gate rows require explicit confirmation', () => {
     expect(onSkip).toHaveBeenCalledWith(true)
   })
 
+  it('does not send round feedback before confirmation and forwards it afterwards', async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined)
+    const { result } = renderHook(() => useRoundFeedbackController({
+      roundNumber: 2,
+      maxRounds: 3,
+      roundSummary: {} as RoundSummary,
+      language: 'en',
+      countdownSeconds: -1,
+      treatmentGroups: [],
+      onSend,
+      onSkip: vi.fn().mockResolvedValue(undefined),
+      onRequestSupplementary: vi.fn().mockResolvedValue(undefined),
+      escalation: hardEscalation(),
+    }))
+    act(() => {
+      result.current.handleInputChange({ target: { value: 'please focus on QC' } } as never)
+    })
+    await act(async () => { await result.current.handleSend() })
+    expect(onSend).not.toHaveBeenCalled()
+    act(() => { result.current.setHardWaitConfirmed(true) })
+    await act(async () => { await result.current.handleSend() })
+    expect(onSend).toHaveBeenCalledWith('please focus on QC', [], true)
+  })
+
   it('blocks integration actions until the checkbox is checked', async () => {
     const onLetPiDecide = vi.fn().mockResolvedValue(undefined)
     render(<IntegrationGatePanel

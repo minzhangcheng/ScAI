@@ -90,9 +90,12 @@ describe('NeedsDecisionPanel', () => {
     expect(screen.getByText(/Host hard trigger/)).toBeInTheDocument()
     expect(screen.getByText(/Coverage is complete/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /^Stop/ })).toHaveTextContent('★')
-    fireEvent.click(screen.getByRole('button', { name: /^Continue/ }))
+    const continueButton = screen.getByRole('button', { name: /^Continue/ })
+    expect(continueButton).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(continueButton)
     await waitFor(() => {
-      expect(onAnswer).toHaveBeenCalledWith({ action: 'continue' })
+      expect(onAnswer).toHaveBeenCalledWith({ action: 'continue' }, true)
     })
   })
 
@@ -169,6 +172,8 @@ describe('NeedsDecisionPanel', () => {
     fireEvent.change(screen.getByLabelText('Text answer'), {
       target: { value: 'direction A' },
     })
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox'))
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     await waitFor(() => {
       expect(onTextAnswer).toHaveBeenCalledWith('direction A')
@@ -226,6 +231,7 @@ describe('NeedsDecisionPanel', () => {
     )
     const input = screen.getByLabelText('Text answer')
     fireEvent.change(input, { target: { value: 'keep this' } })
+    fireEvent.click(screen.getByRole('checkbox'))
     const send = screen.getByRole('button', { name: 'Send' })
     fireEvent.click(send)
     fireEvent.click(send)
@@ -244,10 +250,13 @@ describe('NeedsDecisionPanel', () => {
     const props = { onAnswer: vi.fn(), onTextAnswer: answer, onReview: vi.fn() }
     const { rerender } = render(<NeedsDecisionPanel {...props} session={session({ escalations: [escalation] })} />)
     fireEvent.change(screen.getByLabelText('Text answer'), { target: { value: 'old input' } })
+    fireEvent.click(screen.getByRole('checkbox'))
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     rerender(<NeedsDecisionPanel {...props} session={session({ id: 'session-2', escalations: [escalation] })} />)
     expect(screen.getByLabelText('Text answer')).toHaveValue('')
+    expect(screen.getByRole('checkbox')).not.toBeChecked()
     fireEvent.change(screen.getByLabelText('Text answer'), { target: { value: 'new input' } })
+    fireEvent.click(screen.getByRole('checkbox'))
     await act(async () => { if (outcome === 'resolve') resolve(); else reject(new Error('old failure')) })
     expect(screen.getByLabelText('Text answer')).toHaveValue('new input')
     expect(screen.queryByRole('alert')).toBeNull()
@@ -277,6 +286,76 @@ describe('NeedsDecisionPanel', () => {
     expect(screen.getByText('0:02')).toBeInTheDocument()
     expect(onAnswer).not.toHaveBeenCalled()
     vi.useRealTimers()
+  })
+
+  it('hides the skip option and requires confirmation for a plan hard row', async () => {
+    const onAnswer = vi.fn().mockResolvedValue(undefined)
+    const planRow: EscalationRequest = {
+      ...escalation,
+      id: 'plan-row-1',
+      gate: 'plan_review',
+      question: {
+        text: 'Approve this plan?',
+        options: [
+          { label: 'Approve the plan', action: { action: 'approve' } },
+          { label: 'Skip review', action: { action: 'skip' } },
+        ],
+        recommended: 0,
+      },
+    }
+    render(
+      <NeedsDecisionPanel
+        session={session({
+          escalations: [planRow],
+          gateProtocol: {
+            gate: 'plan_review', instanceId: 'gate-1', mode: 'manual',
+            ready: true, questionRevision: 1, hardWait: true,
+          },
+        })}
+        onAnswer={onAnswer}
+        onReview={vi.fn()}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: /Skip review/ })).toBeNull()
+    const approve = screen.getByRole('button', { name: /Approve the plan/ })
+    expect(approve).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(approve)
+    await waitFor(() => {
+      expect(onAnswer).toHaveBeenCalledWith({ action: 'approve' }, true)
+    })
+  })
+
+  it('requires confirmation when the published protocol is a hard wait', async () => {
+    const onAnswer = vi.fn().mockResolvedValue(undefined)
+    const judgementRow: EscalationRequest = {
+      ...escalation,
+      category: 'judgement',
+      question: {
+        text: 'Accept the labels?',
+        options: [{ label: 'Accept labels', action: { action: 'confirm' } }],
+      },
+    }
+    render(
+      <NeedsDecisionPanel
+        session={session({
+          escalations: [judgementRow],
+          gateProtocol: {
+            gate: 'round_acceptance', instanceId: 'gate-1', mode: 'manual',
+            ready: true, questionRevision: 1, hardWait: true,
+          },
+        })}
+        onAnswer={onAnswer}
+        onReview={vi.fn()}
+      />,
+    )
+    const accept = screen.getByRole('button', { name: /Accept labels/ })
+    expect(accept).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(accept)
+    await waitFor(() => {
+      expect(onAnswer).toHaveBeenCalledWith({ action: 'confirm' }, true)
+    })
   })
 })
 
