@@ -3,11 +3,19 @@ import asyncio
 import logging
 from datetime import datetime
 
+from fastapi import HTTPException
+
 from backend.models.schemas import TaskStatus
 from backend.state import workflows, _run_tasks, _monitor_tasks, state_lock
 from backend.utils.websocket_delivery import send_analysis_json
 
 logger = logging.getLogger(__name__)
+
+
+def reject_pause_landing(workflow) -> None:
+    """A runtime or policy change cannot overtake a Pause awaiting its locks."""
+    if getattr(workflow, "_pause_landing", False) is True:
+        raise HTTPException(409, detail={"code": "pause_in_progress"})
 
 
 async def mark_gate_action_received(state) -> None:

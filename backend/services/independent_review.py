@@ -494,15 +494,10 @@ async def _persist(workflow: Any, state: Any) -> Any:
                     "The durable session owner disappeared; the stale review "
                     "state was not saved."
                 )
-            # Genuine headless/unit owners have no session-store object; use
-            # the workflow forced-save contract without creating a cache entry.
-            from backend.workflow.agent_nodes.text_plan_batch import (
-                persist_review_state,
-            )
-
-            if not await persist_review_state(workflow, state):
-                raise RuntimeError("The independent review audit could not be saved")
-            return state
+            # This owner has no state callback. Keep the normal forced disk
+            # write under the session lock without entering a callback that
+            # could acquire the same lock.
+            current = state
         if current is not state:
             raise ReviewerBusy(
                 "The independent review audit owner changed; the stale state "

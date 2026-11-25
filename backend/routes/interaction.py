@@ -2626,8 +2626,7 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
     validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
     # P1-9: serialize read-modify-save with concurrent mutators on this session.
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         _ensure_writable(state)
 
@@ -2764,8 +2763,7 @@ async def request_supplementary_analysis(
     validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
     # P1-9: serialize with other mutators on this session.
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         _ensure_writable(state)
 
@@ -2991,8 +2989,7 @@ async def choose_direction(session_id: str, request: Request, body: DirectionCho
     validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
     # P1-9: serialize read-modify-save with concurrent mutators on this session.
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         return await _choose_direction_locked(session_id, user_id, body)
 
 
@@ -3204,7 +3201,7 @@ async def finalize_from_integration(
     """User stops the integration loop and proceeds to the final report."""
     validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
-    async with get_session_lock(session_id):
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         _ensure_writable(state)
         if not (state.analysis_phase == AnalysisPhase.INTEGRATION
@@ -3309,8 +3306,7 @@ async def request_human_input(session_id: str, request: Request):
     """Request human input (called by workflow when needing guidance)"""
     user_id = getattr(request.state, "user_id", "")
     # P1-9: serialize the flag flip with other mutators.
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         _ensure_writable(state)
         state.human_input_requested = True
@@ -4236,8 +4232,7 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
 async def species_input(session_id: str, request: Request, body: SpeciesInputRequest):
     """User submits species-related input (inference or gene validation)."""
     user_id = getattr(request.state, "user_id", "")
-    sess_lock = get_session_lock(session_id)
-    async with sess_lock:
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         _ensure_writable(state)
         if state.status != TaskStatus.WAITING_SPECIES_INPUT:

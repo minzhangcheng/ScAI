@@ -49,7 +49,7 @@ async def test_gate_request_queues_behind_pause_receipt(monkeypatch, endpoint):
     from backend.routes import interaction
     from backend.state import get_receipt_lock
 
-    sid = "round3-receipt-route"
+    sid = "round3-" + endpoint.replace("_", "-")
     entered = asyncio.Event()
 
     class ReachedSessionCheck(Exception):
@@ -68,6 +68,24 @@ async def test_gate_request_queues_behind_pause_receipt(monkeypatch, endpoint):
     with pytest.raises(ReachedSessionCheck):
         await asyncio.wait_for(submission, timeout=1)
     assert not ran_before_release, "gate entered its mutation path during Pause"
+
+
+@pytest.mark.asyncio
+async def test_round_wait_change_is_refused_during_pause_landing(monkeypatch):
+    from fastapi import HTTPException
+    from unittest.mock import AsyncMock
+    from backend.routes import session_config
+
+    sid = "round3-landing-config"
+    state = SimpleNamespace(round_wait_seconds=42)
+    monkeypatch.setitem(session_config.workflows, sid, SimpleNamespace(_pause_landing=True))
+    monkeypatch.setattr(session_config, "require_session_ownership", AsyncMock(return_value=state))
+    request = SimpleNamespace(state=SimpleNamespace(user_id="owner"))
+    with pytest.raises(HTTPException) as blocked:
+        await session_config.update_round_wait(sid, request, SimpleNamespace(round_wait_seconds=0))
+    assert blocked.value.status_code == 409
+    assert blocked.value.detail["code"] == "pause_in_progress"
+    assert state.round_wait_seconds == 42
 
 
 @pytest.mark.asyncio

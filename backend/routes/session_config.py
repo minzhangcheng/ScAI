@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from backend.routes._helpers import reject_pause_landing
 from backend.services.session_save_receipt import require_session_write
 from backend.config import (
     AgentTemperatures,
@@ -350,6 +351,7 @@ async def update_max_rounds(session_id: str, request: Request, body: MaxRoundsRe
     user_id = getattr(request.state, "user_id", "")
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        reject_pause_landing(workflows.get(session_id))
         state.max_rounds = body.max_rounds
         await update_session_cache(session_id, state)
         await async_save_session(session_id, state)
@@ -374,6 +376,7 @@ async def update_max_directions_per_gate(
     user_id = getattr(request.state, "user_id", "")
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        reject_pause_landing(workflows.get(session_id))
         state.max_directions_per_gate = body.max_directions_per_gate
         await update_session_cache(session_id, state)
         await async_save_session(session_id, state)
@@ -405,6 +408,7 @@ async def update_independent_reviewer(
     user_id = getattr(request.state, "user_id", "")
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        reject_pause_landing(workflows.get(session_id))
         transaction = StateTransaction(state)
         try:
             state.independent_reviewer_enabled = bool(body.enabled)
@@ -450,6 +454,7 @@ async def update_round_wait(session_id: str, request: Request, body: RoundWaitRe
     user_id = getattr(request.state, "user_id", "")
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        reject_pause_landing(workflows.get(session_id))
         state.round_wait_seconds = body.round_wait_seconds
         await update_session_cache(session_id, state)
         await async_save_session(session_id, state)
@@ -490,6 +495,7 @@ async def update_research_mandate(
             reserved.append(gate)
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        reject_pause_landing(workflows.get(session_id))
         transaction = StateTransaction(state)
         updated = state.research_mandate.model_copy(deep=True)
         updated.version = int(updated.version) + 1

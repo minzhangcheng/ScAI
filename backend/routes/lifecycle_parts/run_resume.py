@@ -6,6 +6,7 @@ import logging
 
 from fastapi import HTTPException
 
+from backend.routes._helpers import reject_pause_landing
 from backend.services.session_save_receipt import require_session_write
 from backend.constants import (
     GATE_ANNOTATION_CONFIRMATION,
@@ -143,6 +144,7 @@ async def run_analysis(session_id: str, request: Request):
 
 async def _run_analysis_locked(session_id: str, user_id: str):
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+    reject_pause_landing(bindings.workflows.get(session_id))
     from backend.utils.runtime_pairing import refresh_runtime_availability
     refresh_runtime_availability(state)
 
