@@ -177,3 +177,39 @@ async def test_validate_species_checkpoints_before_callback():
     await handle_validate_species(context, tool_call)
     agent._assess_gene_species_match.assert_awaited_once()
     assert callback.await_args.kwargs["prompt_id"] == record["prompt_id"]
+
+
+@pytest.mark.asyncio
+async def test_resumed_tool_reuses_the_committed_species_change(tmp_path):
+    from backend.agents.bioinformatics.executor_collaboration import handle_validate_species, _species_assessment_digest
+
+    original = "Homo sapiens"
+    assessment = {"match": False, "likely_species": "Mus musculus", "reasoning": "previous assessment"}
+    digest = _species_assessment_digest(assessment)
+    state = AnalysisState(user_id="u", species=original, current_round=1, status=TaskStatus.RUNNING,
+                          species_input_info={"source": "gene_validation", "round": 1,
+                                              "tool_call_id": "call", "prompt_id": "gv-p",
+                                              "answered": True, "answer_input": "use mouse",
+                                              "answer_action": "submit"})
+    owner = _build_callbacks_mixin(state)
+    owner.pi_agent.decide_species_action = AsyncMock(return_value={"action": "change_species", "new_species": "Mus musculus"})
+    disk = tmp_path / "session.json"
+
+    async def persist(current, change_type, **kwargs):
+        assert kwargs["raise_on_save_error"]
+        disk.write_text(current.model_dump_json())
+    owner._send_state_sync = persist
+    await owner._species_validation_callback(["X"], original, assessment, prompt_id="gv-p",
+                                             tool_call_id="call", assessment_digest=digest)
+    current = AnalysisState.model_validate_json(disk.read_bytes())
+    saved_call = {"tool_call_id": "call", "prompt_id": "gv-p", "round_number": 1, "species": original,
+                  "assessment": assessment, "assessment_digest": digest}
+    agent = SimpleNamespace(_current_analysis_state=current, _restored_species_validation=saved_call,
+                            _assess_gene_species_match=AsyncMock(), species_validation_callback=AsyncMock())
+    context = SimpleNamespace(agent=agent, messages=[])
+    await handle_validate_species(context, SimpleNamespace(id="call", arguments={"gene_names": ["X"]}))
+    agent._assess_gene_species_match.assert_not_awaited()
+    agent.species_validation_callback.assert_not_awaited()
+    assert current.species_genes_validated and current.species == "Mus musculus"
+    assert len(context.messages) == 1 and context.messages[0]["tool_call_id"] == "call"
+    assert "Mus musculus" in context.messages[0]["content"]

@@ -115,3 +115,20 @@ async def test_explicit_skip_uses_default_candidate_without_model(monkeypatch):
     assert state.species == "Mus musculus"
     assert state.species_resolved is True
     inst.pi_agent.infer_species_from_hint.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_interrupted_hint_keeps_the_accepted_prompt(failure):
+    from backend.workflow import planning
+    from backend.workflow.planning_parts import pi
+    pi.bind_facade(planning)
+    owner = _build_mixin({})
+    owner.pi_agent.infer_species_from_hint = AsyncMock(side_effect=failure)
+    prompt = {"prompt_id": "p", "source": "pi_inference", "round": 1, "attempt": 1,
+              "suggestions": [], "answered": True, "answer_action": "submit", "answer_input": "mouse"}
+    state = AnalysisState(user_id="u", current_round=1, status=TaskStatus.RUNNING, species_input_info=prompt)
+    with pytest.raises(failure):
+        await pi.start_pi_planning(owner, {"analysis_state": state})
+    assert state.species_input_info == prompt
+    owner.pi_agent.infer_species.assert_not_awaited()

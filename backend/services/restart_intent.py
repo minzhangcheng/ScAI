@@ -855,6 +855,20 @@ def _hitl_hold(state: Any) -> bool:
     )
 
 
+def species_resume_node(state: Any) -> Optional[str]:
+    """The workflow node that owns this round's saved species question."""
+    info = getattr(state, "species_input_info", None)
+    if not isinstance(info, dict) or not info.get("prompt_id"):
+        return None
+    if info.get("round") != getattr(state, "current_round", None):
+        return None
+    if info.get("source") == "pi_inference":
+        return "pi_planning"
+    if info.get("source") == "gene_validation":
+        return "bioinformatics_analysis"
+    return None
+
+
 def connection_start_action(state: Any, *, config: Any = None) -> str:
     """What a *new connection* must do for this session (§6.4.2).
 
@@ -877,6 +891,12 @@ def connection_start_action(state: Any, *, config: Any = None) -> str:
         should_resume_workflow,
     )
 
+    if (
+        getattr(state, "status", None) in {TaskStatus.RUNNING, TaskStatus.WAITING_SPECIES_INPUT}
+        and not getattr(state, "final_report_requested", False)
+        and species_resume_node(state)
+    ):
+        return START_RESUME
     max_rounds = int(getattr(state, "max_rounds", 0) or 0)
     if max_rounds <= 0 and config is not None:
         max_rounds = int(getattr(config, "max_rounds", 0) or 0)

@@ -835,42 +835,53 @@ Approve if quality_score >= 7."""
                 if self._species_user_response is not None
                 else info.get("answer_input", "")
             ) or ""
-            analysis_state.species_input_info = None
-            analysis_state.wait_input_reason = None
-            self._set_status(analysis_state, original_status)
-            await self._send_state_sync(
-                analysis_state,
-                "species_input_received",
-            )
-
             if action_name == "skip":
-                # Explicit skip is exactly the unanswered/auto-skip branch:
-                # keep the current species and do not ask the model.
-                return {"action": "keep", "user_input": ""}
+                action = {"action": "keep"}
+            else:
+                try:
+                    action = await self.pi_agent.decide_species_action(user_input, species, assessment)
+                except Exception:
+                    action = {"action": "keep"}
+            action = {**action, "user_input": user_input}
+            from backend.services.lineage_visibility import current_lineage_id
+            from backend.services.state_transaction import StateTransaction
 
+            transaction = StateTransaction(analysis_state)
             try:
-                action = await self.pi_agent.decide_species_action(user_input, species, assessment)
-            except Exception:
-                action = {"action": "keep", "user_input": user_input}
-
-            if action.get("action") == "change_species" and action.get("new_species"):
-                analysis_state.species = action["new_species"]
-                analysis_state.species_resolved = True
-                await self._send_message(
-                    "status",
-                    f"Species updated to {action['new_species']} (per user input)",
-                    AgentType.PI,
+                if action.get("action") == "change_species" and action.get("new_species"):
+                    analysis_state.species = action["new_species"]
+                    analysis_state.species_resolved = True
+                if tool_call_id:
+                    # A restart can retain the pre-tool checkpoint after this
+                    # decision commits. Only that exact call may reuse it.
+                    analysis_state.sandbox_state = {
+                        **(analysis_state.sandbox_state or {}),
+                        "last_species_validation": {
+                            "tool_call_id": tool_call_id, "prompt_id": prompt_id,
+                            "assessment_digest": digest, "round": analysis_state.current_round,
+                            "lineage_id": current_lineage_id(analysis_state),
+                            "species_after": analysis_state.species, "action": action,
+                        },
+                    }
+                analysis_state.species_input_info = None
+                analysis_state.wait_input_reason = None
+                self._set_status(analysis_state, original_status)
+                await self._send_state_sync(
+                    analysis_state, StateSyncChangeType.SPECIES_RESOLVED.value,
+                    raise_on_save_error=True,
                 )
-
-            await self._send_state_sync(
-                analysis_state,
-                StateSyncChangeType.SPECIES_RESOLVED.value,
-            )
-            return {**action, "user_input": user_input}
+            except BaseException as exc:
+                transaction.rollback(exc)
+                raise
+            if action.get("action") == "change_species" and action.get("new_species"):
+                await self._send_message("status", f"Species updated to {action['new_species']} (per user input)", AgentType.PI)
+            return action
         except asyncio.CancelledError:
             # A subsequent session save must still contain the interrupted prompt.
             raise
         except Exception:
+            if (analysis_state.species_input_info or {}).get("answered"):
+                raise
             analysis_state.species_input_info = None
             analysis_state.wait_input_reason = None
             if analysis_state.status != TaskStatus.PAUSED:

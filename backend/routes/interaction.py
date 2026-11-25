@@ -5360,6 +5360,7 @@ async def species_input(session_id: str, request: Request, body: SpeciesInputReq
             raise HTTPException(status_code=404, detail="No active workflow")
 
         answer_text = (body.input or "") if body.action == "submit" else ""
+        committed_cancellation = None
         if current.get("answered"):
             if not (body.client_request_id
                     and current.get("client_request_id") == body.client_request_id
@@ -5381,13 +5382,16 @@ async def species_input(session_id: str, request: Request, body: SpeciesInputReq
                     if isinstance(exc, Exception):
                         raise HTTPException(503, "Could not save species input") from exc
                     raise
+                committed_cancellation = exc
         workflow.signal_species_input(
             answer_text, action=body.action, prompt_id=current_prompt_id,
             client_request_id=body.client_request_id,
         )
-        await send_gate_action_received(
-            session_id, state, "species_input_received",
-        )
+        try:
+            await send_gate_action_received(session_id, state, "species_input_received")
+        finally:
+            if committed_cancellation is not None:
+                raise committed_cancellation
     return APIResponse(success=True, message="Species input received")
 
 

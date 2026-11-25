@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.87` — Resumes and settles the original species prompt across a
+  restart.
+
 - `0.65.86` — Retains compact click identity and waits on a replacement
   question.
 
