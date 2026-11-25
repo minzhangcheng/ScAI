@@ -1,4 +1,4 @@
-import { useCallback } from 'react'
+import { useCallback, useRef } from 'react'
 
 import { apiFetch, generateId } from '../../../hooks/useApi'
 import { useAppStore, type Session } from '../../../stores/appStore'
@@ -41,6 +41,14 @@ function currentOwner(): string | null {
 }
 
 export function useAnalysisPanelInterventionActions(options: InterventionActionOptions) {
+  const speciesRequestIds = useRef<Record<string, string>>({})
+  const speciesRequestId = useCallback((owner: string, promptId: string) => {
+    const key = `${owner}:${promptId}`
+    if (!speciesRequestIds.current[key]) {
+      speciesRequestIds.current[key] = generateId()
+    }
+    return speciesRequestIds.current[key]
+  }, [])
   const reportActionError = useCallback((action: string, error: unknown) => {
     const detail = error instanceof Error ? error.message : String(error)
     options.addMessage({
@@ -118,10 +126,18 @@ export function useAnalysisPanelInterventionActions(options: InterventionActionO
     // callback retained by the source dialog must not post to the source (or
     // clear the child) after a branch-only session switch.
     if (!session || !owner || currentOwner() !== owner) return
+    const info = useAppStore.getState().speciesInputInfo
+    const promptId = info?.prompt_id || info?.promptId
+    if (!promptId) return
     options.setShowSpeciesInputDialog(false)
     try {
       await apiFetch(`/session/${session.id}/species-input`, {
-        method: 'POST', body: JSON.stringify({ input }),
+        method: 'POST', body: JSON.stringify({
+          action: 'submit',
+          input,
+          prompt_id: promptId,
+          client_request_id: speciesRequestId(owner, promptId),
+        }),
       })
       if (currentOwner() === owner) options.clearSpeciesInputState()
     } catch (error) {
@@ -134,7 +150,37 @@ export function useAnalysisPanelInterventionActions(options: InterventionActionO
     }
   }, [
     options.currentSession, options.clearSpeciesInputState,
-    options.setShowSpeciesInputDialog, reportActionError,
+    options.setShowSpeciesInputDialog, reportActionError, speciesRequestId,
+  ])
+
+  const handleSpeciesSkip = useCallback(async () => {
+    const session = options.currentSession
+    const owner = ownerForSession(session)
+    if (!session || !owner || currentOwner() !== owner) return
+    const info = useAppStore.getState().speciesInputInfo
+    const promptId = info?.prompt_id || info?.promptId
+    if (!promptId) return
+    options.setShowSpeciesInputDialog(false)
+    try {
+      await apiFetch(`/session/${session.id}/species-input`, {
+        method: 'POST', body: JSON.stringify({
+          action: 'skip',
+          prompt_id: promptId,
+          client_request_id: speciesRequestId(owner, promptId),
+        }),
+      })
+      if (currentOwner() === owner) options.clearSpeciesInputState()
+    } catch (error) {
+      console.error('Failed to skip species input:', error)
+      if (currentOwner() === owner) {
+        options.setShowSpeciesInputDialog(true)
+        reportActionError('species_skip', error)
+      }
+      throw error
+    }
+  }, [
+    options.currentSession, options.clearSpeciesInputState,
+    options.setShowSpeciesInputDialog, reportActionError, speciesRequestId,
   ])
 
   const handleLlmModifyAgent = useCallback(() => {
@@ -237,6 +283,7 @@ export function useAnalysisPanelInterventionActions(options: InterventionActionO
     handleLlmSkip,
     handleLlmRetry,
     handleSpeciesInput,
+    handleSpeciesSkip,
     handleLlmModifyAgent,
     handleLlmTerminate,
     handleStopDialogCancel,

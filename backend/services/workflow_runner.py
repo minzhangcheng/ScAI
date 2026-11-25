@@ -414,6 +414,26 @@ async def start_report_generation(
     return True
 
 
+async def _persist_report_intent_consumption(session_id: str, state) -> None:
+    """Persist the ``cold_report`` handoff consumed by report publication.
+
+    §6.5.2: the intent is consumed in the save that publishes the report.  The
+    graph path saves through ``state_callback``; the standalone headless report
+    runner has no such write, so it writes the consumed intent itself.
+    """
+    intent = getattr(state, "restart_intent", None)
+    if intent is None or getattr(intent, "kind", "") != "cold_report":
+        return
+    if getattr(intent, "consumed_at", None) is None:
+        return
+    try:
+        await async_save_session(session_id, state, force=True)
+    except Exception:
+        logger.exception(
+            "Could not persist the consumed cold-report intent for %s", session_id,
+        )
+
+
 async def _run_report_generation(session_id: str):
     """Run only the report generation phase, bypassing analysis rounds."""
     workflow, state = await _build_workflow_for_session(session_id)
@@ -430,7 +450,8 @@ async def _run_report_generation(session_id: str):
         await workflow.close(save_runtime=False)
         return
     try:
-        await workflow.generate_report(state, session_id)
+        report_state = await workflow.generate_report(state, session_id)
+        await _persist_report_intent_consumption(session_id, report_state)
     except WorkflowSupersededError:
         logger.info(
             "Standalone report workflow superseded by restore for %s",
@@ -516,8 +537,23 @@ async def _headless_workflow_runner(
         # locally: the helper lives in the routes layer, which must not be pulled
         # in while this service module is still being imported.
         from backend.routes.websockets import should_resume_workflow
+        from backend.services.restart_intent import connection_start_action
 
-        if should_resume_workflow(state):
+        start_action = connection_start_action(state)
+        if start_action == "hold":
+            # §6.4.2: a PAUSED session (user pause, or a suspended cold intent)
+            # runs nothing headless: no run(), resume() or generate_report().
+            logger.info(
+                "Headless connection start action=hold for %s (status=%s); "
+                "not running the graph",
+                session_id, state.status.value,
+            )
+            return
+        if start_action == "resume":
+            await workflow.resume(session_id, state)
+        elif start_action == "run":
+            await workflow.run(state, session_id)
+        elif should_resume_workflow(state):
             await workflow.resume(session_id, state)
         else:
             await workflow.run(state, session_id)

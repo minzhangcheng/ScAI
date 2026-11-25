@@ -45,6 +45,9 @@ class RestoreEntryPlan(BaseModel):
     workflow_state: dict[str, Any] = Field(default_factory=dict)
     preserve_round_on_initialize: bool = False
     terminal_status: Literal["completed", "stopped", "failed"] | None = None
+    #: The cold-restart intent that authorized this entry (§6.5.1).  The target
+    #: node consumes this exact intent in its first durable commit.
+    restart_intent_id: str | None = None
 
 
 def build_restore_entry_plan(
@@ -62,6 +65,22 @@ def build_restore_entry_plan(
     start_intent = restore_start_intent or getattr(
         analysis_state, "restore_start_intent", None,
     )
+
+    # T3 §6.4/§6.6: a cold decision is represented by its own intent, never by
+    # the snapshot restore fields.  It outranks every restore capsule because it
+    # is the newer, explicitly typed authority for exactly one node.
+    from ..services.restart_intent import active_restart_intent
+
+    cold_intent = active_restart_intent(analysis_state)
+    if cold_intent is not None and cold_intent.target_node:
+        return RestoreEntryPlan(
+            intent="graph_node",
+            target_node=cold_intent.target_node,
+            restart_intent_id=cold_intent.id,
+            workflow_state=copy.deepcopy(
+                getattr(analysis_state, "restore_resume_workflow_state", None) or {}
+            ),
+        )
 
     # Completed re-analysis needs a fresh graph invocation, but unlike an
     # idle/manual snapshot start it advances to a new round and resets the

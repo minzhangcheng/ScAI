@@ -497,6 +497,7 @@ export const zh = {
     speciesGeneValidationTitle: '基因名验证',
     speciesInputPlaceholder: '请输入物种名称，如 Homo sapiens、Mus musculus...',
     speciesGeneValidationPlaceholder: '请输入正确的物种名称，或输入"保持当前设置"...',
+    speciesInputSkip: '跳过',
     waitingSpeciesInput: '等待物种信息输入...',
 
     // Exploration failed dialog (likely a data problem)

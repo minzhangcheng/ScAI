@@ -7,8 +7,27 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import ValidationError
 
+from backend.models.api_requests import SpeciesInputRequest
 from backend.models.schemas import AnalysisState, TaskStatus
+
+
+def test_species_request_accepts_typed_submit_and_skip():
+    submit = SpeciesInputRequest(
+        action="submit", input="  Mus musculus  ",
+        prompt_id="p1", client_request_id="r1",
+    )
+    assert submit.input == "Mus musculus"
+    assert submit.prompt_id == "p1"
+
+    skip = SpeciesInputRequest(action="skip", prompt_id="p1")
+    assert skip.input is None
+
+    with pytest.raises(ValidationError):
+        SpeciesInputRequest(action="skip", input="text")
+    with pytest.raises(ValidationError):
+        SpeciesInputRequest(action="submit", input="   ")
 
 
 class _FakeWorkflow:

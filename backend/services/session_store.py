@@ -8,7 +8,8 @@ Extracted from backend/main.py. Public API:
   - list_saved_sessions() -> list[dict]
   - update_session_cache(session_id, state)
   - touch_session(session_id)
-  - pause_and_restart_ws(session_id, state)
+  - notify_reconnect(session_id)       # close the socket after a commit only
+  - pause_and_restart_ws(session_id, state)  # compatibility shell
 """
 import asyncio
 import json
@@ -806,20 +807,24 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
     async with get_lifecycle_lock(session_id):
         adopt_persisted_generation(state)
 
-    # Clean up a stale workflow-bound gate from a previous process. Every reason
-    # listed here is resolved only by POST /{id}/llm-failure-action, which needs
-    # the live workflow object that set it; after a restart there is none, so the
-    # dialog the WebSocket re-opens would 404 on every button. `agent_disabled`
-    # belongs with the other two — it was omitted, and it is the one gate that
-    # therefore never self-healed.
-    if state.wait_input_reason in (
+    # Clean up a stale workflow-bound gate from a previous process. The
+    # llm/agent/marker reasons are resolved only by an endpoint that needs the
+    # live workflow object that set them; after a restart there is none, so the
+    # dialog the WebSocket re-opens would 404 on every button. Species prompts
+    # are workflow-bound too, but their frozen ``species_input_info`` is the
+    # recovery evidence and is deliberately kept below.
+    _stale_workflow_gate = state.wait_input_reason in (
         WaitInputReason.LLM_FAILURE.value,
         WaitInputReason.AGENT_DISABLED.value,
         WaitInputReason.MARKER_DB_MISSING.value,
-    ):
+        WaitInputReason.SPECIES_INPUT.value,
+        WaitInputReason.GENE_SPECIES_MISMATCH.value,
+    ) or state.status == TaskStatus.WAITING_SPECIES_INPUT
+    if _stale_workflow_gate:
         logger.warning(
             f"Session {session_id}: clearing stale "
-            f"{state.wait_input_reason} gate from previous process"
+            f"{state.wait_input_reason or state.status.value} gate from "
+            f"previous process"
         )
         info = state.llm_failure_info
         if info:
@@ -833,6 +838,10 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
         # Left behind, this still rides out on every state_sync as an open
         # agent-disabled dialog, which is the gate we just declared unresolvable.
         state.agent_disabled_info = None
+        # The species prompt itself is the recovery evidence.  Keep
+        # ``species_input_info`` exactly as published (source, prompt id,
+        # candidates, attempt count), and hold as an ordinary PAUSED session
+        # without a restart intent until the user explicitly resumes.
         state.status = TaskStatus.PAUSED
         logger.info(
             f"Session {session_id}: Analysis paused due to an unresolved "
@@ -929,21 +938,39 @@ def list_saved_sessions() -> List[Dict[str, Any]]:
     return sessions_list
 
 
+async def notify_reconnect(session_id: str) -> None:
+    """Close the analysis socket so the client reconnects.
+
+    This is a notification boundary, never a persistence boundary.  It does
+    not mutate ``AnalysisState``, does not update the cache and does not save.
+    Callers must first commit the state that the reconnect has to observe (and
+    must only call this after that save reports success); a save refused or a
+    rollback leaves the existing connection untouched.
+    """
+    from backend.utils.websocket_delivery import close_analysis_websocket
+
+    await close_analysis_websocket(session_id, code=4000)
+
+
 async def pause_and_restart_ws(
     session_id: str,
     state: AnalysisState,
     _legacy_websockets: Optional[Dict[str, Any]] = None,
 ) -> None:
-    # Any cold-Resume grant belonged to that Resume only.  A durable Pause
-    # revokes it in the same projection it persists, so a freshly rebuilt
-    # workflow (whose pause event starts set) cannot consume the answer while
-    # the session is paused.
-    from backend.services.gate_receipts import clear_resume_authorization
+    """Compatibility shell: notify only, and only for a committed intent.
 
-    state.status = TaskStatus.PAUSED
-    clear_resume_authorization(state)
-    await update_session_cache(session_id, state)
-    await async_save_session(session_id, state)
-    from backend.utils.websocket_delivery import close_analysis_websocket
+    The restart intent is written by the caller in the same forced save as the
+    cold decision (PLAN §6.2); this helper must never write a second PAUSED
+    projection or revoke/establish authorization on its own.  A caller that
+    has not armed an effective intent is rejected instead of silently relying
+    on the old status/save behaviour.
+    """
+    from backend.services.restart_intent import active_restart_intent
 
-    await close_analysis_websocket(session_id, code=4000)
+    if active_restart_intent(state) is None:
+        raise RuntimeError(
+            "pause_and_restart_ws requires an effective restart intent; "
+            "arm one in the decision transaction and call notify_reconnect "
+            "after the save succeeds"
+        )
+    await notify_reconnect(session_id)

@@ -1,11 +1,15 @@
 """Reattach a cold nonlegacy decision to its existing parked producer."""
 from __future__ import annotations
 
+import logging
+
 from backend.models.schemas import TaskStatus
 from backend.services.gate_decisions import (
     active_gate_context, effective_gate_mode, gate_context,
 )
 from backend.services.state_transaction import StateTransaction
+
+logger = logging.getLogger(__name__)
 
 
 def capture_cold_gate_owner(workflow, state, target):
@@ -43,12 +47,19 @@ def bind_cold_gate_state(workflow, graph_state, node):
     return bound
 
 
-async def _resume_bound_graph_owner(workflow, state, seed, config, target):
+async def _resume_bound_graph_owner(
+    workflow, state, seed, config, target, *, restart_intent_id=None,
+):
     """Keep the canonical owner across LangGraph checkpoint deserialization."""
     from backend.workflow.core_parts.execution import _ainvoke_durably
 
     binding = capture_cold_gate_owner(workflow, state, target)
-    seed["_restore_entry_plan"] = {"intent": "graph_node", "target_node": target}
+    plan = {"intent": "graph_node", "target_node": target}
+    if restart_intent_id:
+        # §6.5.1: the entry plan names the intent that authorized this entry, so
+        # the target's first commit consumes exactly that intent.
+        plan["restart_intent_id"] = str(restart_intent_id)
+    seed["_restore_entry_plan"] = plan
     transaction = StateTransaction(state)
     try:
         try:
@@ -247,6 +258,23 @@ def pending_run_budget_answer(state):
 
 
 def needs_cold_gate_owner(state, checkpoint) -> bool:
+    from backend.services.restart_intent import (
+        AUTH_GRANTED, active_restart_intent, restart_authorization,
+    )
+
+    intent = active_restart_intent(state)
+    if intent is not None and intent.kind in {
+        "cold_gate_consumer", "cold_answer_redrive",
+    }:
+        # §6.4.1: the intent authorizes the cold owner, not the checkpoint's
+        # parked-ness.  When it names a gate/instance, that is the one it means.
+        if (
+            state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
+            and restart_authorization(
+                state, gate=intent.gate, instance_id=intent.instance_id,
+            ) == AUTH_GRANTED
+        ):
+            return True
     if pending_mid_batch_answer(state) is not None:
         return state.status not in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
     if pending_run_budget_answer(state) is not None:
@@ -370,9 +398,77 @@ def _activate_answered_cold_wait(state) -> None:
         heartbeat(state)
 
 
+async def resume_cold_restart_intent(workflow, state, checkpoint, config):
+    """Seed the graph at the node an armed restart intent names (§6.4.1/§6.5).
+
+    Returns the workflow result when the intent owned this resume, or ``None``
+    when it did not (no intent, no target node, or an intent whose target has
+    already committed, in which case the ordinary checkpoint restore owns the
+    remainder).
+    """
+    from backend.services.plan_format import ensure_plan_writable
+    from backend.services.restart_intent import (
+        AUTH_GRANTED, active_restart_intent, reconcile_restart_intent_handoff,
+        restart_authorization,
+    )
+
+    if reconcile_restart_intent_handoff(state):
+        # §6.5.4: the handoff result exists, so the intent is repaired to
+        # consumed and the target re-enters on its ordinary checkpoint,
+        # reusing the dispatch/budget question it already wrote.
+        return None
+    intent = active_restart_intent(state)
+    if intent is None or not intent.target_node:
+        return None
+    if restart_authorization(state) != AUTH_GRANTED:
+        # Suspended between arming and reconnect: nobody advances (§6.4.2).
+        logger.info(
+            "[%s] Restart intent %s is not authorized; holding",
+            getattr(workflow, "session_id", ""), intent.id,
+        )
+        return state
+
+    ensure_plan_writable(state)
+    seed = dict(checkpoint.values) if checkpoint and checkpoint.values else (
+        workflow._make_initial_workflow_state(
+            state, current_round=state.current_round,
+        )
+    )
+    seed["analysis_state"] = state
+    seed.pop("messages", None)
+    if intent.kind in {"cold_plan_review", "cold_plan_decision"}:
+        seed["planning_stage"] = str(
+            getattr(getattr(state, "current_plan", None), "stage", "") or "full"
+        )
+    workflow._current_analysis_state = state
+    workflow._current_graph_state = seed
+    workflow._state = state
+    # §6.5.3: re-read the authorization inside the commit mutex.  A Pause that
+    # landed between the check above and this line must stop the seeding.
+    if restart_authorization(state) != AUTH_GRANTED:
+        logger.info(
+            "[%s] Restart intent %s was suspended before its graph seed",
+            getattr(workflow, "session_id", ""), intent.id,
+        )
+        return state
+    logger.info(
+        "[%s] Cold restart intent %s (%s) → seeding %s",
+        getattr(workflow, "session_id", ""), intent.id, intent.kind,
+        intent.target_node,
+    )
+    return await _resume_bound_graph_owner(
+        workflow, state, seed, config, intent.target_node,
+        restart_intent_id=intent.id,
+    )
+
+
 async def resume_cold_gate_owner(workflow, state, checkpoint, config):
     from backend.services.plan_format import ensure_plan_writable
+    from backend.services.restart_intent import active_restart_intent
     from backend.workflow.core_parts.execution import _ainvoke_durably
+
+    cold_intent = active_restart_intent(state)
+    cold_intent_id = cold_intent.id if cold_intent is not None else None
 
     # A cold decision owner must never become an execution entry for a
     # historical structured session, even if a stale restore target remains.
@@ -395,12 +491,18 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
     if pending_mid is not None:
         if str(getattr(pending_mid, "status", "")) == "answered":
             _activate_answered_cold_wait(state)
-        return await _resume_bound_graph_owner(workflow, state, seed, config, "mid_batch_park")
+        return await _resume_bound_graph_owner(
+            workflow, state, seed, config, "mid_batch_park",
+            restart_intent_id=cold_intent_id,
+        )
     pending_budget = pending_run_budget_answer(state)
     if pending_budget is not None:
         if str(getattr(pending_budget, "status", "")) in {"answered", "timed_out"}:
             _activate_answered_cold_wait(state)
-        return await _resume_bound_graph_owner(workflow, state, seed, config, "run_budget_gate")
+        return await _resume_bound_graph_owner(
+            workflow, state, seed, config, "run_budget_gate",
+            restart_intent_id=cold_intent_id,
+        )
     pending_conclusion = pending_integration_conclusion_owner(state)
     if pending_conclusion is not None:
         # The integration owner reuses the committed result/readiness snapshot
@@ -409,12 +511,18 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
         row, _result, _readiness = pending_conclusion
         if str(getattr(row, "status", "")) in {"answered", "timed_out"}:
             _activate_answered_cold_wait(state)
-        return await _resume_bound_graph_owner(workflow, state, seed, config, "integration_synthesis")
+        return await _resume_bound_graph_owner(
+            workflow, state, seed, config, "integration_synthesis",
+            restart_intent_id=cold_intent_id,
+        )
     if pending_integration_readiness_answer(state) is not None:
         # The integration owner rechecks the persisted inputs and applies the
         # user's exact retry/subset/stop choice without replaying model calls.
         _activate_answered_cold_wait(state)
-        return await _resume_bound_graph_owner(workflow, state, seed, config, "integration_synthesis")
+        return await _resume_bound_graph_owner(
+            workflow, state, seed, config, "integration_synthesis",
+            restart_intent_id=cold_intent_id,
+        )
     pending_batch = pending_batch_review_answer(state)
     if pending_batch is not None:
         # Batch-review answers are consumed by the bioinformatics review owner,
@@ -425,6 +533,7 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
         target = "bioinformatics_analysis"
         seed["_restore_entry_plan"] = {
             "intent": "graph_node", "target_node": target,
+            **({"restart_intent_id": cold_intent_id} if cold_intent_id else {}),
         }
         transaction = StateTransaction(state)
         try:
@@ -471,11 +580,18 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
         # checkpoint copy cannot replace the canonical state.
         return await _resume_bound_graph_owner(
             workflow, state, seed, config, "bioinformatics_analysis",
+            restart_intent_id=cold_intent_id,
         )
     elif gate in {"plan_review", "plan_revision"}:
         if state.current_plan is None or str(state.current_plan.id) != context.get("plan_id"):
             raise ValueError("A cold plan decision does not match the saved plan")
         seed["planning_stage"] = context.get("stage") or "full"
-        return await _resume_bound_graph_owner(workflow, state, seed, config, "user_review_gate")
+        return await _resume_bound_graph_owner(
+            workflow, state, seed, config, "user_review_gate",
+            restart_intent_id=cold_intent_id,
+        )
     # Round acceptance, direction and integration use the same waiting node.
-    return await _resume_bound_graph_owner(workflow, state, seed, config, "wait_for_user_input")
+    return await _resume_bound_graph_owner(
+        workflow, state, seed, config, "wait_for_user_input",
+        restart_intent_id=cold_intent_id,
+    )

@@ -587,6 +587,8 @@ async def test_ambiguous_archive_returns_to_a_fresh_legacy_wait(reason):
         assert context.get("wait_seconds") == -1
         assert context.get("deadline_at") is None
 
+        from backend.tests.test_gate_decisions_round import record_round_click
+        record_round_click(state)
         workflow._continue_event.set()
         await asyncio.wait_for(task, timeout=2)
     finally:

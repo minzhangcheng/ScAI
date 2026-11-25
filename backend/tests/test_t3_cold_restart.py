@@ -124,6 +124,9 @@ async def _approve_cold_plan(monkeypatch, disk):
     approved = AnalysisState.model_validate_json(disk.read_bytes())
     assert approved.status == TaskStatus.PAUSED
     assert approved.current_plan.status == "approved"
+    from backend.services.restart_intent import active_restart_intent
+    assert active_restart_intent(approved) is not None
+    sessions[approved.id] = approved
     return approved, disk
 
 
@@ -220,6 +223,8 @@ async def test_cold_plan_approval_reconnect_enters_dispatch_once(
 
     async def dispatch(gs):
         from backend.workflow.agent_nodes.bioinformatics_dispatch import _bind_bioinformatics_dispatch_boundary
+        from backend.workflow.gate_recovery import bind_cold_gate_state
+        gs = bind_cold_gate_state(workflow, gs, "bioinformatics_analysis")
         actual = gs["analysis_state"]
         async def persist():
             return await session_store.async_save_session(actual.id, actual, force=True)

@@ -192,6 +192,63 @@ from .schema_parts.outputs import (  # noqa: F401
     WebSocketMessage,
 )
 
+RestartIntentKind = Literal[
+    "cold_plan_decision",
+    "cold_plan_review",
+    "cold_gate_consumer",
+    "cold_answer_redrive",
+    "cold_report",
+]
+
+
+class RestartIntent(BaseModel):
+    """The one durable authority a cold decision leaves behind (§6.1).
+
+    A cold decision (an HTTP answer applied while no workflow consumes it)
+    cannot keep its authority in memory.  It commits exactly one of these in
+    the same forced save as the decision itself; the target node or gate
+    consumes it at *its* first durable commit and leaves PAUSED then.
+
+    ``suspended`` is the user's Pause of an armed intent; a suspended or
+    consumed intent authorizes nothing.  ``lifecycle_generation`` and
+    ``lineage_id`` bind the intent to the session generation and branch that
+    wrote it, so a recreated session or a sibling branch can never inherit it.
+    """
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    kind: RestartIntentKind
+    #: The graph node the reconnect must enter.  Empty means the intent leaves
+    #: the entry to the gate cold-recovery router (``resume_cold_gate_owner``).
+    target_node: Optional[str] = None
+    #: The status written together with the intent (default PAUSED;
+    #: ``cold_report`` always writes GENERATING_REPORT).
+    target_status: TaskStatus = TaskStatus.PAUSED
+    #: The presentation this intent is bound to, when it names one.
+    gate: Optional[str] = None
+    instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
+    lineage_id: Optional[str] = None
+    #: The cold decision record, pending dispatch intent, receipt and
+    #: supplementary request the intent points at.
+    decision_id: Optional[str] = None
+    dispatch_intent_id: Optional[str] = None
+    receipt_client_request_id: Optional[str] = None
+    supplementary_request_id: Optional[str] = None
+    #: Ownership.
+    lifecycle_generation: int = 0
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    source: str = ""
+    #: Suspended by an explicit user Pause.
+    suspended: bool = False
+    suspended_at: Optional[datetime] = None
+    suspended_by: Optional[str] = None
+    #: Handoff completed (§6.5).  A consumed intent is never authority again.
+    consumed_at: Optional[datetime] = None
+    consumed_by: Optional[str] = None
+    #: Monotonic revision of this intent's own payload.
+    revision: int = 1
+
+
 class AnalysisState(BaseModel):
     """Complete state of an analysis session"""
 
@@ -343,6 +400,14 @@ class AnalysisState(BaseModel):
     # grandchild keeps precisely the inherited work (never a whole-parent
     # whitelist).
     inherited_record_bindings: List[Dict[str, Any]] = Field(default_factory=list)
+    # T3: the single durable authority a cold decision writes (§6.1).  It is
+    # additive to the round-2 evidence chain (§3.7) and never replaces it.
+    # Internal: excluded from _API_KEY_MAP on purpose.
+    restart_intent: Optional[RestartIntent] = None
+    # Old cold approvals whose dispatch intent could not be proven when the
+    # user explicitly resumed (§6.5.5 case 3).  A quarantined row can never be
+    # dispatched again; the plan is reopened for an explicit decision instead.
+    quarantined_dispatch_intents: List[Dict[str, Any]] = Field(default_factory=list)
 
     # Snapshot runtime consistency (Stage 1 foundation safety).
     # "complete": kernel runtime matches restored business state.
@@ -697,6 +762,21 @@ class AnalysisState(BaseModel):
         """
         contexts = self.pending_gate_context or {}
         pointer = contexts.get("_active") if isinstance(contexts, dict) else None
+        # Observation only (§3.5): the page distinguishes a technical PAUSED
+        # (one consumer is authorized; reconnect starts it) from a user PAUSED.
+        # The intent itself stays the only authority.
+        from backend.services.restart_intent import active_restart_intent
+
+        restart_intent = active_restart_intent(self)
+        restart_fields = {
+            "restart_pending": restart_intent is not None,
+            "restart_gate": (
+                restart_intent.gate if restart_intent is not None else None
+            ),
+            "restart_kind": (
+                restart_intent.kind if restart_intent is not None else None
+            ),
+        }
         gate = None
         context: Dict[str, Any] = {}
         if isinstance(pointer, dict):
@@ -721,7 +801,8 @@ class AnalysisState(BaseModel):
                     "answer_state": "", "resume_required": False,
                     "pending_answer": None, "client_request_id": None,
                     "state_version": int(self.state_version or 0),
-                    "lineage_id": str(self.restore_branch_id or "main")}
+                    "lineage_id": str(self.restore_branch_id or "main"),
+                    **restart_fields}
         instance_id = context.get("instance_id")
         open_row = next(
             (
@@ -815,6 +896,7 @@ class AnalysisState(BaseModel):
             ),
             "state_version": int(self.state_version or 0),
             "lineage_id": str(self.restore_branch_id or "main"),
+            **restart_fields,
         }
 
     # --- Data helper methods ---

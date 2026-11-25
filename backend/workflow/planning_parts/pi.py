@@ -17,6 +17,33 @@ def bind_facade(facade) -> None:
     )
 
 
+async def persist_species_prompt(session_id, analysis_state) -> None:
+    """Write the frozen species prompt before it is published.
+
+    A prompt that only exists in memory cannot be re-asked after a restart;
+    saving it (including the attempt number) before the state sync is what
+    makes cold recovery re-present the user's original question instead of
+    running inference again.
+    """
+    from ...services.session_store import async_save_session
+
+    saved = await async_save_session(str(session_id), analysis_state, force=True)
+    if saved is False:
+        raise RuntimeError("Species prompt could not be persisted before publishing.")
+
+
+def pending_pi_species_prompt(analysis_state):
+    """The same-round ``pi_inference`` prompt still bound to this state."""
+    info = getattr(analysis_state, "species_input_info", None)
+    if not isinstance(info, dict) or info.get("source") != "pi_inference":
+        return None
+    if int(info.get("round", 0) or 0) != int(
+        getattr(analysis_state, "current_round", 0) or 0
+    ):
+        return None
+    return dict(info)
+
+
 def _co_pi_decision_id(
     analysis_state, gate: str, action: dict, *, round_number: int, stage: str,
 ) -> str:
@@ -115,62 +142,133 @@ async def start_pi_planning(self, state):
 
     # ── Species inference (Round 1 only) ─────────────────────────────
     if analysis_state.current_round == 1 and not analysis_state.species:
-        await self._send_message("status", "Inferring species from project information...", AgentType.PI)
-
-        inference = await self.pi_agent.infer_species(analysis_state)
-
-        if inference.get("confidence") == "high" and inference.get("species"):
-            analysis_state.species = inference["species"]
-            analysis_state.species_resolved = True
+        # A restored prompt is the original question, not a new inference.
+        # Re-running infer_species could produce a high-confidence answer and
+        # silently skip the question the user was already asked.
+        pending_prompt = pending_pi_species_prompt(analysis_state)
+        if pending_prompt is not None:
+            inference = {
+                "confidence": pending_prompt.get("confidence", "low"),
+                "suggestions": list(pending_prompt.get("suggestions") or []),
+                "reasoning": pending_prompt.get("context", ""),
+            }
+            start_attempt = max(
+                0, int(pending_prompt.get("attempt", 1) or 1) - 1,
+            )
+        else:
             await self._send_message(
-                "status",
-                f"Species inferred: {inference['species']} ({inference.get('reasoning', '')})",
+                "status", "Inferring species from project information...",
                 AgentType.PI,
             )
-            await self._send_state_sync(analysis_state, StateSyncChangeType.SPECIES_RESOLVED.value)
-        else:
+
+            inference = await self.pi_agent.infer_species(analysis_state)
+            start_attempt = 0
+
+            if inference.get("confidence") == "high" and inference.get("species"):
+                analysis_state.species = inference["species"]
+                analysis_state.species_resolved = True
+                await self._send_message(
+                    "status",
+                    f"Species inferred: {inference['species']} ({inference.get('reasoning', '')})",
+                    AgentType.PI,
+                )
+                await self._send_state_sync(analysis_state, StateSyncChangeType.SPECIES_RESOLVED.value)
+
+        if not analysis_state.species:
             # Low confidence or failure — HITL loop (max 3 iterations)
             original_status = analysis_state.status
             try:
-                for attempt in range(MAX_SPECIES_INFERENCE_ATTEMPTS):
-                    analysis_state.species_input_info = {
-                        "source": "pi_inference",
-                        "suggestions": inference.get("suggestions", []),
-                        "context": inference.get("reasoning", "Unable to determine species automatically"),
-                    }
-
+                attempt = start_attempt
+                while attempt < MAX_SPECIES_INFERENCE_ATTEMPTS:
+                    existing = pending_pi_species_prompt(analysis_state)
+                    if (
+                        existing is not None
+                        and int(
+                            existing.get("attempt", attempt + 1)
+                            or (attempt + 1)
+                        ) == attempt + 1
+                    ):
+                        # Frozen prompt: keep the exact source, candidates,
+                        # context, prompt id and attempt number.
+                        prompt = existing
+                    else:
+                        prompt = {
+                            "prompt_id": uuid.uuid4().hex,
+                            "source": "pi_inference",
+                            "suggestions": list(inference.get("suggestions") or []),
+                            "context": inference.get(
+                                "reasoning",
+                                "Unable to determine species automatically",
+                            ),
+                            "confidence": inference.get("confidence"),
+                            "round": int(
+                                getattr(analysis_state, "current_round", 0) or 0
+                            ),
+                            "attempt": attempt + 1,
+                            "max_attempts": MAX_SPECIES_INFERENCE_ATTEMPTS,
+                        }
+                    analysis_state.species_input_info = prompt
+                    self._species_prompt_id = str(prompt.get("prompt_id") or "")
                     self._species_event.clear()
                     self._species_user_response = None
-                    analysis_state.wait_input_reason = WaitInputReason.SPECIES_INPUT.value
-                    self._set_status(analysis_state, TaskStatus.WAITING_SPECIES_INPUT)
-                    await self._send_state_sync(analysis_state, StateSyncChangeType.SPECIES_INPUT.value)
+                    self._species_user_action = "submit"
 
-                    from ...services.run_budget import (
-                        park as budget_park, resume as budget_resume,
-                    )
-
-                    species_wait_owner = (
-                        f"{int(getattr(analysis_state, 'current_round', 0) or 0)}:"
-                        f"{attempt}"
-                    )
-                    budget_park(
-                        analysis_state, "species_input", species_wait_owner,
-                    )
-                    try:
-                        signaled = await wait_with_skip_time(
-                            self._species_event,
-                            -1,
-                            self.session_id,
-                            "species_input",
+                    if prompt.get("answered"):
+                        # The answer was saved but the process stopped before
+                        # this consumer applied it.  Consume it exactly once.
+                        self._species_user_response = str(
+                            prompt.get("answer_input") or ""
                         )
-                    finally:
-                        budget_resume(
-                            analysis_state, "species_input",
-                            species_wait_owner,
+                        self._species_user_action = str(
+                            prompt.get("answer_action") or "submit"
+                        )
+                        signaled = True
+                    else:
+                        analysis_state.wait_input_reason = WaitInputReason.SPECIES_INPUT.value
+                        self._set_status(analysis_state, TaskStatus.WAITING_SPECIES_INPUT)
+                        await persist_species_prompt(
+                            self.session_id, analysis_state,
+                        )
+                        await self._send_state_sync(
+                            analysis_state, StateSyncChangeType.SPECIES_INPUT.value,
                         )
 
+                        from ...services.run_budget import (
+                            park as budget_park, resume as budget_resume,
+                        )
+
+                        species_wait_owner = (
+                            f"{int(getattr(analysis_state, 'current_round', 0) or 0)}:"
+                            f"{attempt}"
+                        )
+                        budget_park(
+                            analysis_state, "species_input", species_wait_owner,
+                        )
+                        try:
+                            signaled = await wait_with_skip_time(
+                                self._species_event,
+                                -1,
+                                self.session_id,
+                                "species_input",
+                            )
+                        finally:
+                            budget_resume(
+                                analysis_state, "species_input",
+                                species_wait_owner,
+                            )
+
+                    # The route persists the accepted answer into the frozen
+                    # prompt before waking this event; read it back so a cold
+                    # consumer sees the same decision.
+                    prompt = dict(
+                        analysis_state.species_input_info or prompt
+                    )
                     if not signaled:
-                        suggestions = inference.get("suggestions", [])
+                        suggestions = list(
+                            prompt.get("suggestions")
+                            or inference.get("suggestions")
+                            or []
+                        )
                         if suggestions:
                             analysis_state.species = suggestions[0]
                             analysis_state.species_resolved = True
@@ -181,15 +279,54 @@ async def start_pi_planning(self, state):
                             )
                         break
 
-                    user_input = self._species_user_response or ""
-                    analysis_state.species_input_info = None
+                    action = (
+                        getattr(self, "_species_user_action", None)
+                        or prompt.get("answer_action")
+                        or "submit"
+                    )
+                    user_input = (
+                        self._species_user_response
+                        if self._species_user_response is not None
+                        else prompt.get("answer_input", "")
+                    ) or ""
                     analysis_state.wait_input_reason = None
                     self._set_status(analysis_state, original_status)
+
+                    if action == "skip":
+                        suggestions = list(
+                            prompt.get("suggestions")
+                            or inference.get("suggestions")
+                            or []
+                        )
+                        analysis_state.species_input_info = None
+                        await self._send_state_sync(
+                            analysis_state, "species_input_received",
+                        )
+                        if suggestions:
+                            analysis_state.species = suggestions[0]
+                            analysis_state.species_resolved = True
+                            await self._send_message(
+                                "status",
+                                f"Species auto-selected: {suggestions[0]} "
+                                "(user skipped; using default candidate)",
+                                AgentType.PI,
+                            )
+                        else:
+                            await self._send_message(
+                                "status",
+                                "Species left unresolved (user skipped).",
+                                AgentType.PI,
+                            )
+                        break
+
+                    analysis_state.species_input_info = None
                     await self._send_state_sync(
                         analysis_state,
                         "species_input_received",
                     )
-                    inference = await self.pi_agent.infer_species_from_hint(analysis_state, user_input)
+                    inference = await self.pi_agent.infer_species_from_hint(
+                        analysis_state, user_input,
+                    )
 
                     if inference.get("confidence") == "high" and inference.get("species"):
                         analysis_state.species = inference["species"]
@@ -200,8 +337,9 @@ async def start_pi_planning(self, state):
                             AgentType.PI,
                         )
                         break
+                    attempt += 1
                 else:
-                    suggestions = inference.get("suggestions", [])
+                    suggestions = list(inference.get("suggestions") or [])
                     if suggestions:
                         analysis_state.species = suggestions[0]
                         analysis_state.species_resolved = True
@@ -720,6 +858,8 @@ async def finalize_pi_planning(self, ctx, state):
 
 
 async def run_pi_planning(self, state):
+    from ..gate_recovery import bind_cold_gate_state
+    state = bind_cold_gate_state(self, state, "pi_planning")
     ctx = await start_pi_planning(self, state)
     if "_continue" not in ctx:
         return ctx

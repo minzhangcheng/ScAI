@@ -9,7 +9,9 @@ import logging
 from uuid import uuid4
 
 from backend.services.session_save_receipt import require_session_write
-from .executor_checkpoint import ANNOTATION_RESUME_NOTE, PendingToolCheckpoint
+from .executor_checkpoint import (
+    ANNOTATION_RESUME_NOTE, PendingToolCheckpoint, SPECIES_VALIDATION_RESUME_NOTE,
+)
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
 from ...models.schemas import AnalysisStep, TaskStatus
@@ -98,6 +100,16 @@ async def _record_figure_followup_attempt(context, tool_call) -> bool:
             text_content=tool_result[:2000],
         ))
         return False
+
+
+def _species_assessment_digest(assessment) -> str:
+    payload = json.dumps(assessment or {}, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _species_validation_prompt_id(tool_call_id: str, digest: str) -> str:
+    seed = f"{tool_call_id}\0{digest}".encode("utf-8")
+    return "gv_" + hashlib.sha256(seed).hexdigest()[:32]
 
 
 def species_validation_response(state, assessment, action=None) -> str:
@@ -1370,14 +1382,102 @@ async def handle_validate_species(context, tool_call) -> ToolAction:
     if not state or not state.species:
         tool_result = "No species set in session. Skipping validation."
     else:
-        assessment = await context.agent._assess_gene_species_match(
-            gene_names, state.species
+        tool_call_id = str(getattr(tool_call, "id", "") or "")
+        info = getattr(state, "species_input_info", None)
+        existing = (
+            dict(info)
+            if isinstance(info, dict)
+            and info.get("source") == "gene_validation"
+            and str(info.get("tool_call_id") or "") == tool_call_id
+            else None
         )
+        restored = getattr(context.agent, "_restored_species_validation", None)
+        if isinstance(restored, dict) and restored.get("tool_call_id") == tool_call_id:
+            if (restored.get("assessment_digest") != _species_assessment_digest(restored["assessment"])
+                    or restored.get("round_number") != state.current_round
+                    or restored.get("species") != state.species
+                    or (existing and (existing.get("prompt_id") != restored["prompt_id"]
+                                      or existing.get("assessment_digest") != restored["assessment_digest"]))):
+                raise ValueError("Restored species prompt does not match the saved assessment")
+            existing = existing or restored
+            context.agent._restored_species_validation = None
+        if existing is not None:
+            # The restored call reconnects to the frozen prompt.  Never run
+            # the assessment again: the user's question is already waiting.
+            assessment = dict(existing.get("assessment") or {})
+            if not assessment:
+                assessment = {
+                    "match": False,
+                    "reasoning": str(existing.get("pi_assessment") or ""),
+                    "likely_species": str(
+                        existing.get("likely_species") or ""
+                    ),
+                }
+            assessment_digest = str(existing.get("assessment_digest") or "")
+            prompt_id = str(existing.get("prompt_id") or "")
+        else:
+            assessment = await context.agent._assess_gene_species_match(
+                gene_names, state.species
+            )
+            assessment_digest = _species_assessment_digest(assessment)
+            prompt_id = _species_validation_prompt_id(
+                tool_call_id, assessment_digest,
+            )
         action = None
         if not assessment.get("match", True) and context.agent.species_validation_callback:
-            action = await context.agent.species_validation_callback(
-                gene_names, state.species, assessment
+            pending_calls, executed_calls, tool_index = _reply_position(
+                context, tool_call,
             )
+            checkpoint = PendingToolCheckpoint(
+                tool_call_id=tool_call_id,
+                tool_name="validate_species",
+                save=context.save_checkpoint,
+                pending_tool_calls=pending_calls,
+                executed_tool_calls=executed_calls,
+                species_validation={
+                    "tool_call_id": tool_call_id,
+                    "tool_index": int(tool_index),
+                    "prompt_id": prompt_id,
+                    "assessment_digest": assessment_digest,
+                    "assessment": dict(assessment),
+                    "gene_names": list(gene_names)[:20],
+                    "species": state.species,
+                    "round_number": int(
+                        getattr(state, "current_round", 0) or 0
+                    ),
+                },
+            )
+            previous_handle = getattr(
+                context.agent, "pending_tool_checkpoint", None,
+            )
+            context.agent.pending_tool_checkpoint = checkpoint
+            try:
+                await checkpoint.checkpoint_now(
+                    f"step_{context.step_count}_pre_species_validation",
+                    result_text=SPECIES_VALIDATION_RESUME_NOTE,
+                )
+                callback = context.agent.species_validation_callback
+                owner = getattr(context, "turn_lock_owner", None)
+                if owner is not None:
+                    async with owner.released():
+                        action = await callback(
+                            gene_names, state.species, assessment,
+                            prompt_id=prompt_id,
+                            tool_call_id=tool_call_id,
+                            assessment_digest=assessment_digest,
+                        )
+                else:
+                    action = await callback(
+                        gene_names, state.species, assessment,
+                        prompt_id=prompt_id,
+                        tool_call_id=tool_call_id,
+                        assessment_digest=assessment_digest,
+                    )
+            finally:
+                if getattr(
+                    context.agent, "pending_tool_checkpoint", None,
+                ) is checkpoint:
+                    context.agent.pending_tool_checkpoint = previous_handle
             if action.get("action") == "custom":
                 context.agent.analysis_context["species_user_directive"] = action.get(
                     "user_input", ""

@@ -832,23 +832,30 @@ def pause_in_progress(workflow, state: AnalysisState) -> bool:
 
 
 def pending_answer_may_apply(workflow, analysis_state, answer) -> bool:
-    """Whether the gate may consume its durable answer right now.
+    """Whether the gate may consume its durable answer right now (§3.5/§6.2.5).
 
-    A live Pause owns the gate: its receipt stays pending until a durable
-    Resume.  A cold rebuild is likewise parked on PAUSED; only the Resume that
-    stored ``resume_requested_at`` on this receipt may authorize its consumer.
+    Two different authorizations, never mixed:
+
+    * **Not PAUSED** - the round-2 live rule.  A live Pause (landing marker or
+      its transition event) owns the gate; otherwise the live consumer applies
+      its receipt.  No intent is needed.
+    * **PAUSED** - a *technical* PAUSED authorizes exactly the consumer named by
+      a valid, unsuspended ``cold_gate_consumer`` intent.  A *user* PAUSED (no
+      intent, or a suspended one) authorizes nobody.
+
+    ``resume_requested_at`` is no longer an authorization source: a session from
+    an older build that only carries that flag stays unauthorized until an
+    explicit Resume writes an intent.
     """
     if not pause_in_progress(workflow, analysis_state):
         return True
-    if not answer.get("resume_requested_at"):
+    if getattr(analysis_state, "status", None) != TaskStatus.PAUSED:
         return False
-    event = getattr(workflow, "_pause_event", None)
-    return bool(
-        getattr(analysis_state, "status", None) == TaskStatus.PAUSED
-        and not getattr(workflow, "_pause_landing", False)
-        and event is not None
-        and event.is_set()
-    )
+    if getattr(workflow, "_pause_landing", False):
+        return False
+    from backend.services.restart_intent import intent_names_receipt
+
+    return intent_names_receipt(analysis_state, answer)
 
 
 def clear_pause_markers(

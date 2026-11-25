@@ -687,6 +687,10 @@ export interface SpeciesInputInfo {
   source: 'pi_inference' | 'gene_validation'
   suggestions: string[]
   context: string
+  prompt_id?: string
+  promptId?: string
+  attempt?: number
+  round?: number
   species?: string
   sampleGenes?: string[]
   piAssessment?: string

@@ -71,7 +71,8 @@ async def test_route_confirm_records_user_and_keeps_fields(monkeypatch):
     async def owner(*args, **kwargs):
         return state
 
-    async def save(session_id, saved_state):
+    async def save(session_id, saved_state, *, force):
+        assert force is True
         assert saved_state.gate_decision_records
         return True
 
@@ -265,7 +266,8 @@ async def test_no_wait_timer_after_early_route_records_distinct_actions(
     async def owner(*args, **kwargs):
         return state
 
-    async def save(session_id, saved_state):
+    async def save(session_id, saved_state, *, force):
+        assert force is True
         assert saved_state.gate_decision_records
         return True
 

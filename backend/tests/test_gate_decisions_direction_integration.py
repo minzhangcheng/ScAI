@@ -71,7 +71,8 @@ def _patch_route(monkeypatch, interaction, state, on_save=None):
     async def owner(*args, **kwargs):
         return state
 
-    async def save(session_id, saved_state):
+    async def save(session_id, saved_state, *, force):
+        assert force is True
         if on_save is not None:
             on_save(saved_state)
         return True

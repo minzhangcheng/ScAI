@@ -191,9 +191,9 @@ class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, Cal
         core_interventions.bind_facade(sys.modules[__name__])
         return core_interventions.signal_batch_review_answer(self, escalation_id)
 
-    def signal_species_input(self, user_input: str) -> bool:
+    def signal_species_input(self, user_input: str, **kwargs) -> bool:
         core_interventions.bind_facade(sys.modules[__name__])
-        return core_interventions.signal_species_input(self, user_input)
+        return core_interventions.signal_species_input(self, user_input, **kwargs)
 
     def signal_llm_failure_action(self, node_name: str, action: str, generation: int) -> bool:
         core_interventions.bind_facade(sys.modules[__name__])

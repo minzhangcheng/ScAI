@@ -33,7 +33,7 @@ def _request():
             TaskStatus.WAITING_SPECIES_INPUT,
             "species_input_received",
             lambda request: interaction.species_input(
-                "session-1", request, SpeciesInputRequest(input="Mus musculus"),
+                "session-1", request, SpeciesInputRequest(input="Mus musculus", prompt_id="p1", client_request_id="species-click"),
             ),
             "signal_species_input",
         ),
@@ -43,6 +43,8 @@ async def test_active_review_gates_publish_running(
     monkeypatch, status, change_type, route_call, signal_name,
 ):
     state = AnalysisState(user_id="user-1", status=status, plan_format="text")
+    state.species_input_info = {"source": "pi_inference", "prompt_id": "p1", "round": state.current_round}
+    monkeypatch.setattr(interaction, "async_save_session", AsyncMock(return_value=True))
     workflow = MagicMock()
     getattr(workflow, signal_name).return_value = True
     sent = []
@@ -196,7 +198,8 @@ async def test_persisted_gates_sync_running_before_signalling(
     async def fake_update(session_id, updated):
         events.append("cache")
 
-    async def fake_save(session_id, updated):
+    async def fake_save(session_id, updated, *, force):
+        assert force is True
         events.append("save")
         return True
 

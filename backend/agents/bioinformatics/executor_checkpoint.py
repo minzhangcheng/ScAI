@@ -21,6 +21,17 @@ ANNOTATION_RESUME_NOTE = (
     "re-run clustering or differential expression."
 )
 
+#: The same contract for the gene/species validation tool.  Restoring the
+#: transcript reconnects to the persisted prompt; the model must not re-run
+#: the validation to discover an answer that is already waiting.
+SPECIES_VALIDATION_RESUME_NOTE = (
+    "[SPECIES VALIDATION AWAITING USER REVIEW] Gene names were checked "
+    "against the session species and the mismatch was handed to the user. If "
+    "you are reading this after a session was restored from this point, call "
+    "validate_species again with the same arguments: it reconnects to the "
+    "same prompt and returns the user's decision without re-evaluating."
+)
+
 
 #: One central recognizer for every legacy or scoped bioinformatics executor
 #: transcript.  Export/import/lifecycle code must call this instead of
@@ -285,25 +296,31 @@ class PendingToolCheckpoint:
     executed_tool_calls: list = field(default_factory=list)
     #: Root source and confirmation context for the annotation being reviewed.
     annotation: dict | None = None
+    #: Persisted prompt identity for the gene/species validation being reviewed.
+    species_validation: dict | None = None
 
     async def checkpoint_now(self, step_name: str, *, result_text: str) -> None:
-        await self.save(
-            step_name,
-            extra_messages=[{
+        payload = {
+            "extra_messages": [{
                 "role": "tool",
                 "tool_call_id": self.tool_call_id,
                 "content": result_text,
             }],
-            pending_tool_calls=(
+            "pending_tool_calls": (
                 [dict(item) for item in self.pending_tool_calls] or None
             ),
-            executed_tool_calls=(
+            "executed_tool_calls": (
                 [dict(item) for item in self.executed_tool_calls] or None
             ),
-            pending_annotation=(
+            "pending_annotation": (
                 dict(self.annotation) if self.annotation else None
             ),
-        )
+        }
+        if self.species_validation:
+            payload["pending_species_validation"] = dict(
+                self.species_validation
+            )
+        await self.save(step_name, **payload)
 
 
 def validate_checkpoint(
@@ -431,6 +448,7 @@ def build_checkpoint_payload(
     pending_tool_calls: list | None = None,
     executed_tool_calls: list | None = None,
     pending_annotation: dict | None = None,
+    pending_species_validation: dict | None = None,
 ) -> dict:
     payload = {
         # Which runtime generation this position belongs to. Spec §3.11: the
@@ -483,6 +501,10 @@ def build_checkpoint_payload(
         ),
         "pending_annotation": (
             dict(pending_annotation) if pending_annotation else None
+        ),
+        "pending_species_validation": (
+            dict(pending_species_validation)
+            if pending_species_validation else None
         ),
         "budget_exhausted": budget_exhausted,
         "completed": False,

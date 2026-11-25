@@ -402,7 +402,7 @@ export function useAnalysisPanelController() {
     handleReviewGate,
     roundWaitSeconds, llmWaitSeconds, maxRounds,
     annotationGateData, speciesInputInfo: ownedSpeciesInputInfo,
-    showSpeciesInputDialog: ownedShowSpeciesInputDialog,
+    showSpeciesInputDialog: ownedShowSpeciesInputDialog, setShowSpeciesInputDialog,
     explorationFailedInfo: ownedExplorationFailedInfo,
     showExplorationFailedDialog: ownedShowExplorationFailedDialog,
     expandedRound, setExpandedRound, showFeedbackDialog,

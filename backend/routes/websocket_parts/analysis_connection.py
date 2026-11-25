@@ -16,7 +16,7 @@ async def _handle_existing_or_held_connection(
     websocket, session_id, state, connection_ref, *,
     snapshot_operation_running, workflow_running, workflow_initializing,
     report_task_running, report_workflow_running, report_tasks,
-    _discard_captured_initializing,
+    _discard_captured_initializing, config=None,
 ) -> bool:
     if (
         snapshot_operation_running
@@ -149,31 +149,9 @@ async def _handle_existing_or_held_connection(
             await bindings.unregister_websocket(connection_ref)
         return True
 
-    # HITL-hold: after snapshot restore, hold connection without starting workflow.
-    # The frontend will show the HITL dialog from data loaded via the /load endpoint.
-    # When user confirms/chooses, the confirm/choose endpoint closes this WebSocket
-    # with code 4000, triggering auto-reconnect which creates a new workflow.
-    # Nonlegacy gate questions need the owning workflow to exist so valid
-    # supplementary/modify/delegation actions have a producer; resume that
-    # producer while keeping the question parked.
-    from backend.services.gate_decisions import (
-        active_gate_context,
-        effective_gate_mode,
-    )
+    from backend.services.restart_intent import connection_start_action
 
-    gate, gate_ctx = active_gate_context(state)
-    nonlegacy_parked = bool(
-        gate
-        and gate_ctx
-        and not gate_ctx.get("terminal_recorded")
-        and not gate_ctx.get("stop_recorded")
-    )
-    if nonlegacy_parked:
-        nonlegacy_parked = effective_gate_mode(state, gate) != "legacy"
-    if (
-        state.status in (TaskStatus.WAITING_ANNOTATION, TaskStatus.WAITING_INPUT)
-        and not nonlegacy_parked
-    ):
+    if connection_start_action(state, config=config) == "hold":
         logger.info(f"[{session_id}] HITL-hold: status={state.status.value}, waiting for user action")
         await _discard_captured_initializing()
         try:
@@ -255,6 +233,7 @@ def make_workflow_state_callback(session_id, current_workflow, session_lock):
 async def _run_owned_analysis_connection(
     websocket, session_id, state, config, connection_ref, *,
     _sess_lock, initializing_token, _discard_captured_initializing,
+    start_action=None,
 ):
     async def message_callback(msg: WebSocketMessage):
         # Save message to realtime_messages for session restoration.
@@ -404,6 +383,13 @@ async def _run_owned_analysis_connection(
     needs_report_only = _needs_report_only(
         state, effective_max_rounds, in_integration_loop
     )
+    # §6.4.2: one shared decision with the headless runner.  It is computed
+    # before the workflow is started so a PAUSED/hold session can never reach
+    # run(), resume() or generate_report() at all.
+    if start_action is None:
+        from backend.services.restart_intent import connection_start_action
+
+        start_action = connection_start_action(state, config=config)
 
     try:
         # Creating the task and publishing its handle is a second producer
@@ -416,20 +402,19 @@ async def _run_owned_analysis_connection(
                 raise SessionGenerationError(
                     "workflow ownership changed before task publication"
                 )
-            if needs_report_only:
+            if start_action == "report_only":
                 logger.info(
                     f"Session {session_id} needs report generation only "
                     f"(round {state.current_round}/{effective_max_rounds}, "
                     f"{len(state.round_results)} round results)"
                 )
                 run_coro = workflow.generate_report(state, session_id)
+            elif start_action == "resume":
+                logger.info(f"Resuming workflow for session {session_id}")
+                run_coro = workflow.resume(session_id, state)
             else:
-                if should_resume_workflow(state):
-                    logger.info(f"Resuming workflow for session {session_id}")
-                    run_coro = workflow.resume(session_id, state)
-                else:
-                    logger.info(f"Starting workflow for session {session_id}")
-                    run_coro = workflow.run(state, session_id)
+                logger.info(f"Starting workflow for session {session_id}")
+                run_coro = workflow.run(state, session_id)
             run_task = asyncio.create_task(run_coro)
             _run_tasks[session_id] = run_task
         try:
@@ -627,16 +612,19 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
         workflow_initializing=workflow_initializing,
         report_task_running=report_task_running,
         report_workflow_running=report_workflow_running,
-        report_tasks=_report_tasks,
+        report_tasks=_report_tasks, config=config,
         _discard_captured_initializing=_discard_captured_initializing,
     )
     if handled:
         return
+    from backend.services.restart_intent import connection_start_action
+    start_action = connection_start_action(state, config=config)
     return await _run_owned_analysis_connection(
         websocket, session_id, state, config, connection_ref,
         _sess_lock=_sess_lock,
         initializing_token=initializing_token,
         _discard_captured_initializing=_discard_captured_initializing,
+        start_action=start_action,
     )
 
 async def report_websocket(websocket: WebSocket, session_id: str):

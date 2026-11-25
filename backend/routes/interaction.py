@@ -51,7 +51,12 @@ from backend.services.plan_approval import (
 from backend.services.session_store import (
     async_save_session, ensure_session_loaded,
     update_session_cache as _update_session_cache,
+    notify_reconnect,
     pause_and_restart_ws as _pause_and_restart_ws_impl,
+)
+from backend.services.restart_intent import (
+    arm_restart_intent,
+    plan_decision_successor,
 )
 from backend.state import (
     get_receipt_lock,
@@ -133,6 +138,95 @@ def _ensure_writable(state) -> None:
 
 async def _pause_and_restart_ws(session_id: str, state):
     await _pause_and_restart_ws_impl(session_id, state)
+
+
+def _pending_dispatch_intent_id(state) -> Optional[str]:
+    pending = getattr(
+        getattr(state, "round_loop", None),
+        "pending_text_revision_dispatch",
+        None,
+    )
+    return pending.dispatch_id if pending else None
+
+
+def _cold_gate_fields(state, gate: Optional[str], context: Optional[dict] = None) -> dict:
+    """The presentation identity a cold intent may consume (PLAN §6.1)."""
+    if context is None and gate:
+        context = gate_context(state, gate)
+    context = context or {}
+    return {
+        "gate": str(gate) if gate else None,
+        "instance_id": str(context.get("instance_id") or "") or None,
+        "presentation_revision": context.get("presentation_revision"),
+        "lineage_id": receipt_lineage_id(state),
+    }
+
+
+async def _arm_cold_answer_redrive(
+    state, *, gate: Optional[str] = None, context: Optional[dict] = None,
+    decision_id: Optional[str] = None, source: str = "cold_structured_answer",
+):
+    """Authorize the gate to re-apply one answer already committed cold.
+
+    The intent and the answer decision share the caller's one forced save; no
+    status, receipt or decision is written here beyond that same commit.
+    """
+    return await arm_restart_intent(
+        state,
+        "cold_answer_redrive",
+        target_status=TaskStatus.PAUSED,
+        target_node=None,
+        decision_id=decision_id,
+        source=source,
+        **_cold_gate_fields(state, gate, context),
+    )
+
+
+async def _arm_cold_plan_decision(
+    state,
+    action,
+    *,
+    gate: Optional[str],
+    context: Optional[dict] = None,
+    decision_id: Optional[str] = None,
+    source: str = "cold_plan_review",
+):
+    """Arm the one successor the committed cold plan decision must enter.
+
+    The successor is computed by the same routing helper the live plan gate
+    uses (PLAN §6.6).  If it cannot be computed the decision is rejected before
+    this transaction is saved; nothing has been persisted at that point.
+    """
+    action_dict = dict(action) if isinstance(action, dict) else {"action": str(action)}
+    target_node = plan_decision_successor(state, action_dict)
+    if not target_node:
+        raise HTTPException(409, "resume_required_for_cold_decision")
+    return await arm_restart_intent(
+        state,
+        "cold_plan_decision",
+        target_status=TaskStatus.PAUSED,
+        target_node=str(target_node),
+        decision_id=decision_id,
+        dispatch_intent_id=_pending_dispatch_intent_id(state),
+        source=source,
+        **_cold_gate_fields(state, gate, context),
+    )
+
+
+async def _arm_cold_report(
+    state, *, gate: Optional[str] = None, context: Optional[dict] = None,
+    decision_id: Optional[str] = None, source: str = "finalize_from_integration",
+):
+    """A completed cold finalize authorizes report generation, not a gate."""
+    return await arm_restart_intent(
+        state,
+        "cold_report",
+        target_status=TaskStatus.GENERATING_REPORT,
+        target_node=None,
+        decision_id=decision_id,
+        source=source,
+        **_cold_gate_fields(state, gate, context),
+    )
 
 
 _WAIT_STATUS_BY_GATE = {
@@ -745,10 +839,16 @@ async def _answer_integration_readiness_locked(
     }
     async with _state_lock:
         workflow = workflows.get(session_id)
-    if workflow is None:
-        state.status = TaskStatus.PAUSED
     try:
-        await state.increment_version()
+        if workflow is None:
+            await _arm_cold_answer_redrive(
+                state,
+                gate=str(getattr(row, "gate", "") or "") or None,
+                decision_id=getattr(row, "decision_id", None),
+                source="cold_integration_readiness_answer",
+            )
+        else:
+            await state.increment_version()
         await _update_session_cache(session_id, state)
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
@@ -1251,10 +1351,16 @@ async def _answer_batch_review_locked(
     }
     async with _state_lock:
         workflow = workflows.get(session_id)
-    if workflow is None:
-        state.status = TaskStatus.PAUSED
     try:
-        await state.increment_version()
+        if workflow is None:
+            await _arm_cold_answer_redrive(
+                state,
+                gate=str(getattr(row, "gate", "") or "") or None,
+                decision_id=getattr(row, "decision_id", None),
+                source="cold_batch_review_answer",
+            )
+        else:
+            await state.increment_version()
         await _update_session_cache(session_id, state)
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
@@ -1460,12 +1566,46 @@ async def _answer_escalation_locked(
                 # gate's own consumer applies it and owns the transition that
                 # follows.  Only a cold edit is waiting for a Resume instead.
                 await state.increment_version()
-            elif workflow is None and not (
-                row.gate == "integration" and action.get("action") == "finalize"
-            ):
+            elif workflow is None:
                 # Commit the complete cold continuation in the answer write.
-                state.status = TaskStatus.PAUSED
-                await state.increment_version()
+                gate_name = str(getattr(row, "gate", "") or "") or None
+                decision_id = (
+                    getattr(row, "decision_id", None)
+                    or summary.get("decision_id")
+                )
+                if gate_name in _PLAN_GATE_KINDS and str(
+                    action.get("action") or ""
+                ) in {"approve", "skip"}:
+                    await _arm_cold_plan_decision(
+                        state,
+                        action,
+                        gate=gate_name,
+                        context=gate_context(state, gate_name),
+                        decision_id=decision_id,
+                        source="cold_plan_escalation_answer",
+                    )
+                elif (
+                    gate_name == "integration"
+                    and action.get("action") == "finalize"
+                ):
+                    await _arm_cold_report(
+                        state,
+                        gate=gate_name,
+                        context=gate_context(state, gate_name),
+                        decision_id=decision_id,
+                        source="cold_integration_finalize",
+                    )
+                else:
+                    await _arm_cold_answer_redrive(
+                        state,
+                        gate=gate_name,
+                        context=(
+                            gate_context(state, gate_name)
+                            if gate_name else None
+                        ),
+                        decision_id=decision_id,
+                        source="cold_structured_answer",
+                    )
             else:
                 await mark_gate_action_received(state)
             await _update_session_cache(session_id, state)
@@ -1519,7 +1659,7 @@ async def _answer_escalation_locked(
                     session_id, state, row.gate, action, workflow, row,
                 )
             else:
-                await close_analysis_websocket(session_id, code=4000)
+                await notify_reconnect(session_id)
             if received_only:
                 return APIResponse(
                     success=True,
@@ -2763,8 +2903,12 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
         ):
             raise HTTPException(409, "no open annotation escalation")
 
+        decision_id = None
         if state.annotation_state:
             copy_restored_gate_snapshot(state, "annotation")
+            decision_id = gate_decision_id(
+                state, "annotation", "timer" if countdown else "user",
+            )
             if countdown:
                 # The default timeout behavior of the annotation gate accepts
                 # the PI labels; it is a timer decision, never a user confirm
@@ -2774,7 +2918,7 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
                     "annotation",
                     {"action": "accept_pi_labels"},
                     actor="timer",
-                    decision_id=gate_decision_id(state, "annotation", "timer"),
+                    decision_id=decision_id,
                     effective_context=gate_context(state, "annotation"),
                 )
             else:
@@ -2798,7 +2942,7 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
                     "annotation",
                     {"action": "confirm", "overrides": prepared_overrides},
                     actor="user",
-                    decision_id=gate_decision_id(state, "annotation", "user"),
+                    decision_id=decision_id,
                     effective_context=gate_context(state, "annotation"),
                 )
 
@@ -2814,11 +2958,25 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
                 state,
                 expected_gate=GATE_ANNOTATION_CONFIRMATION,
             )
+            # The confirmation and the consumer that may re-apply it are one
+            # commit.  notify_reconnect below only closes the socket.
+            await _arm_cold_answer_redrive(
+                state,
+                gate="annotation",
+                context=gate_context(state, "annotation"),
+                decision_id=decision_id,
+                source="cold_confirm_annotations",
+            )
         else:
             await mark_gate_action_received(state)
 
         await _update_session_cache(session_id, state)
-        await async_save_session(session_id, state)
+        if await async_save_session(session_id, state, force=True) is not True:
+            raise HTTPException(
+                503,
+                "Could not persist the annotation confirmation; the session "
+                "was not reconnected.",
+            )
 
         if workflow:
             await send_gate_action_received(
@@ -2826,7 +2984,7 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
             )
             workflow.signal_annotation_confirmed()
         else:
-            await _pause_and_restart_ws(session_id, state)
+            await notify_reconnect(session_id)
 
     return APIResponse(
         success=True,
@@ -3256,6 +3414,14 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
             state,
             expected_gate=expected_gate,
         )
+        # Arm the exact gate owner in the same save as the decision/submit.
+        await _arm_cold_answer_redrive(
+            state,
+            gate=gate_kind,
+            context=gate_context(state, gate_kind),
+            decision_id=decision_id,
+            source="cold_choose_direction",
+        )
     else:
         # The workflow may still be copying a large decision snapshot before
         # it reaches `_wait_for_user_input` and consumes this signal.  The
@@ -3265,13 +3431,18 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
         await mark_gate_action_received(state)
 
     await _update_session_cache(session_id, state)
-    await async_save_session(session_id, state)
+    if await async_save_session(session_id, state, force=True) is not True:
+        raise HTTPException(
+            503,
+            "Could not persist the direction selection; the session was not "
+            "reconnected.",
+        )
 
     if workflow:
         await send_gate_action_received(session_id, state, "direction_selected")
         workflow.signal_continue()
     else:
-        await _pause_and_restart_ws(session_id, state)
+        await notify_reconnect(session_id)
 
     direction_count = len(body.directions) if body.directions else (1 if body.direction else 0)
     return APIResponse(
@@ -3367,25 +3538,31 @@ async def finalize_from_integration(
             workflow = workflows.get(session_id)
         if workflow:
             await mark_gate_action_received(state)
+        else:
+            # A cold finalize authorizes report generation directly.  The
+            # intent and the finalize decision share this one forced save; the
+            # reconnect below is a notification, not a second write.
+            await _arm_cold_report(
+                state,
+                gate="integration",
+                context=gate_context(state, "integration"),
+                decision_id=decision_id,
+                source="cold_finalize_from_integration",
+            )
         await _update_session_cache(session_id, state)
-        await async_save_session(session_id, state)
+        if await async_save_session(session_id, state, force=True) is not True:
+            raise HTTPException(
+                503,
+                "Could not persist the finalize request; the session was not "
+                "reconnected.",
+            )
         if workflow:
             await send_gate_action_received(
                 session_id, state, "integration_finalize_received",
             )
             workflow.signal_continue()
         else:
-            # No active workflow — set GENERATING_REPORT so the WS reconnect
-            # path detects the finalize request via needs_report_only and
-            # runs generate_report directly. Do NOT pause-and-restart
-            # (that sets status=PAUSED, which prevents final_report_requested
-            # from being consumed by the integration-gate wait logic).
-            state.status = TaskStatus.GENERATING_REPORT
-            await _update_session_cache(session_id, state)
-            await async_save_session(session_id, state)
-            # Close any existing WS so the frontend reconnects and triggers
-            # the report-only path.
-            await close_analysis_websocket(session_id, code=4000)
+            await notify_reconnect(session_id)
         return APIResponse(success=True, message="Finalizing: proceeding to the final report")
 
 
@@ -3925,10 +4102,13 @@ async def _fail_plan_review_transition(session_id, state, transaction, exc):
     ) from exc
 
 
-async def _save_plan_review_transition(session_id, state, transaction):
+async def _save_plan_review_transition(
+    session_id, state, transaction, *, increment_version=True,
+):
     """Force the one durable save a plan receipt or decision needs."""
     try:
-        await state.increment_version()
+        if increment_version:
+            await state.increment_version()
         saved = await async_save_session(session_id, state, force=True)
         if saved is not True:
             raise OSError("session state save was refused")
@@ -3976,24 +4156,23 @@ async def _commit_plan_review_receipt(
     return answer
 
 
-def _arm_cold_plan_restart(state) -> None:
-    """Persist where a reconnect resumes a synchronously applied answer.
+async def _arm_cold_plan_restart(state, action, *, gate, decision_id=None) -> None:
+    """Arm the only node a reconnect may enter for this cold plan decision.
 
-    The approval, its audited decision and its dispatch intent are committed
-    before the socket is reconnected.  PAUSED plus the exact graph-node target
-    is the restart boundary that lets a reconnect consume the dispatched plan
-    once if the process dies before ``_pause_and_restart_ws`` runs.  Without a
-    dispatch intent no graph owner is named; PAUSED still keeps the session
-    from being mistaken for a live gate.
+    The intent, its successor and the audited decision are committed by the
+    caller in one forced save.  ``restore_resume_*`` keeps its snapshot-restore
+    meaning; a cold plan decision no longer writes those fields (PLAN §6.6.3).
+    When the successor cannot be determined the caller rolls the whole decision
+    back and answers 409 instead of writing an answer that cannot continue.
     """
-    state.status = TaskStatus.PAUSED
     state.pre_pause_status = None
-    loop = getattr(state, "round_loop", None)
-    if getattr(loop, "pending_text_revision_dispatch", None) is None:
-        return
-    state.restore_resume_kind = "graph_node"
-    state.restore_resume_node = "bioinformatics_analysis"
-    state.restore_resume_gate = None
+    await _arm_cold_plan_decision(
+        state,
+        action,
+        gate=gate,
+        decision_id=decision_id,
+        source="cold_plan_review_route",
+    )
 
 
 @router.post("/{session_id}/plan-review")
@@ -4253,7 +4432,9 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                     # the approval and its dispatch intent.  If this process
                     # dies before the socket is restarted, the reconnect
                     # resumes the dispatched plan exactly once.
-                    _arm_cold_plan_restart(state)
+                    await _arm_cold_plan_restart(
+                        state, {"action": action}, gate=plan_gate, decision_id=decision_id,
+                    )
                 except asyncio.CancelledError as exc:
                     transaction.rollback(exc)
                     raise
@@ -4262,9 +4443,9 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         session_id, state, transaction, exc,
                     )
                 await _save_plan_review_transition(
-                    session_id, state, transaction,
+                    session_id, state, transaction, increment_version=False,
                 )
-                await _pause_and_restart_ws(session_id, state)
+                await notify_reconnect(session_id)
                 return APIResponse(
                     success=True,
                     message="Plan review applied",
@@ -4335,26 +4516,67 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
 
 @router.post("/{session_id}/species-input")
 async def species_input(session_id: str, request: Request, body: SpeciesInputRequest):
-    """User submits species-related input (inference or gene validation)."""
+    """Answer the frozen species prompt with an explicit submit or skip."""
     user_id = getattr(request.state, "user_id", "")
     async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         _ensure_writable(state)
-        if state.status != TaskStatus.WAITING_SPECIES_INPUT:
+        if (state.status != TaskStatus.WAITING_SPECIES_INPUT
+                and not (state.status == TaskStatus.RUNNING and (state.species_input_info or {}).get("answered"))):
             raise HTTPException(status_code=400, detail="Session is not waiting for species input")
+
+        current = (
+            dict(state.species_input_info)
+            if isinstance(state.species_input_info, dict) else {}
+        )
+        current_prompt_id = str(current.get("prompt_id") or "")
+        if not current_prompt_id:
+            raise HTTPException(
+                status_code=409,
+                detail="No frozen species prompt is open for this session",
+            )
+        if not body.prompt_id:
+            raise HTTPException(
+                status_code=409,
+                detail="prompt_id is required for species input",
+            )
+        if str(body.prompt_id) != current_prompt_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Species prompt has changed; answer the current prompt",
+            )
 
         async with _state_lock:
             workflow = workflows.get(session_id)
         if not workflow:
             raise HTTPException(status_code=404, detail="No active workflow")
 
-        accepted = workflow.signal_species_input(body.input)
-        if accepted is False:
-            raise HTTPException(
-                status_code=409,
-                detail="Species input has already been accepted",
-            )
-        await mark_gate_action_received(state)
+        answer_text = (body.input or "") if body.action == "submit" else ""
+        if current.get("answered"):
+            if not (body.client_request_id
+                    and current.get("client_request_id") == body.client_request_id
+                    and current.get("answer_action") == body.action
+                    and current.get("answer_input", "") == answer_text):
+                raise HTTPException(409, "Species input has already been accepted")
+        else:
+            transaction = StateTransaction(state)
+            state.species_input_info = {
+                **current, "answered": True, "answer_action": body.action,
+                "answer_input": answer_text, "client_request_id": body.client_request_id,
+            }
+            await mark_gate_action_received(state)
+            try:
+                await require_session_write(async_save_session(session_id, state, force=True))
+            except BaseException as exc:
+                if not durable_state_commit_confirmed(exc):
+                    transaction.rollback(exc)
+                    if isinstance(exc, Exception):
+                        raise HTTPException(503, "Could not save species input") from exc
+                    raise
+        workflow.signal_species_input(
+            answer_text, action=body.action, prompt_id=current_prompt_id,
+            client_request_id=body.client_request_id,
+        )
         await send_gate_action_received(
             session_id, state, "species_input_received",
         )
