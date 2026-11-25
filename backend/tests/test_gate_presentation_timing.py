@@ -228,20 +228,23 @@ async def test_expiry_during_pause_landing_returns_paused(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_expiry_wait_respects_the_pause_landing_gap():
-    """The route freezes the clock before workflow.pause sets its event.
+    """The route marks the landing before it freezes the clock.
 
-    ``pre_pause_status`` is assigned before the freeze, so it marks the pause
-    as already landing: a deadline that fires in the await gap must not let the
-    expiry path consume the row.
+    A deadline that fires in the await gap must not let the expiry path
+    consume the row.  ``pre_pause_status`` is restart bookkeeping, not a
+    landing signal; the workflow's in-memory marker owns that role.
     """
+    from backend.workflow.core import SingleCellAnalysisWorkflow
+    from backend.workflow.gate_protocol import clear_pause_markers
+
     state = _state()
     _publish(state, wait_seconds=0.05)
-    # The HTTP route assigns the landing marker before it freezes the clock.
-    state.pre_pause_status = TaskStatus.WAITING_PLAN_REVIEW
-    workflow = SimpleNamespace(
-        _pause_event=asyncio.Event(),
-        _pause_transition_event=asyncio.Event(),
-    )
+    workflow = object.__new__(SingleCellAnalysisWorkflow)
+    workflow._pause_event = asyncio.Event()
+    workflow._pause_transition_event = asyncio.Event()
+    workflow.begin_pause_landing()
+    # The cooperative gate can still look "set" while the Pause is landing.
+    workflow._pause_event.set()
     assert pause_in_progress(workflow, state) is True
 
     gate_event = asyncio.Event()
@@ -259,7 +262,8 @@ async def test_expiry_wait_respects_the_pause_landing_gap():
     # Resume clears the landing marker and releases the waiter; only then may
     # the frozen/overshot clock report a timeout.
     assert rearm_gate_presentation(state, "plan_review") is True
-    state.pre_pause_status = None
     state.status = TaskStatus.WAITING_PLAN_REVIEW
+    clear_pause_markers(state, workflow)
+    workflow._pause_transition_event.clear()
     workflow._pause_event.set()
     assert await asyncio.wait_for(waiter, timeout=2) == "timeout"
