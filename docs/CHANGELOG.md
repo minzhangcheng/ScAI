@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.82` — Adds regression coverage for native receipt failures and cold
+  report takeover.
+
 - `0.65.81` — Adds regression coverage for model-gate starvation under a
   persisted Pause.
 
