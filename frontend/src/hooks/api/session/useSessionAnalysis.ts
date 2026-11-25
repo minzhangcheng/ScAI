@@ -1,7 +1,11 @@
 import { useCallback } from 'react'
 
-import { useAppStore, type Session } from '../../../stores/appStore'
+import { TASK_STATUSES, useAppStore, type Session } from '../../../stores/appStore'
 import { buildLiteratureConfigPayload } from '../../../utils/literatureConfig'
+import {
+  resumeRequestBody,
+  type ResumeExpectation,
+} from '../../../utils/gatePresentation'
 import { downloadBlob } from '../../../utils/download'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import { API_BASE, apiFetch, authHeaders } from '../client'
@@ -129,11 +133,16 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
     return { applied: true, reason }
   }, [store.currentSession, store.updateSession])
 
-  const continueRound = useCallback(async () => {
+  const continueRound = useCallback(async (expected?: ResumeExpectation) => {
     const session = useAppStore.getState().currentSession
     if (!session) throw new Error('No active session')
     const ownerKey = chatOwnerKey(session.id, session.restoreBranchId)
-    const response = await apiFetch<any>(`/session/${session.id}/resume`, { method: 'POST' })
+    const response = await apiFetch<any>(`/session/${session.id}/resume`, {
+      method: 'POST',
+      ...(expected
+        ? { body: JSON.stringify(resumeRequestBody(expected)) }
+        : {}),
+    })
     // A delayed response must not project the previous session's runtime
     // refusal onto a session selected while the request was in flight.
     const activeSession = useAppStore.getState().currentSession
@@ -155,16 +164,104 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
       })
       return
     }
+    const data = response?.data && typeof response.data === 'object'
+      ? response.data as Record<string, unknown>
+      : {}
+    // ``/resume`` reports the real persisted status for every branch that
+    // keeps a gate waiting. Apply it locally instead of assuming RUNNING.
+    const serverStatus = typeof data.status === 'string'
+      && (TASK_STATUSES as readonly string[]).includes(data.status)
+      ? data.status as Session['status']
+      : null
+    const applyServerStatus = () => {
+      const current = useAppStore.getState().currentSession
+      if (
+        serverStatus
+        && current
+        && chatOwnerKey(current.id, current.restoreBranchId) === ownerKey
+      ) {
+        useAppStore.getState().updateSession({ status: serverStatus })
+      }
+    }
     if (response?.success === false) return
-    if (response?.data?.needs_decision) {
-      if (response?.data?.needs_reconnect) {
+    if (data.needs_decision) {
+      if (data.needs_reconnect) {
         const { wsConnect } = useAppStore.getState()
         if (wsConnect) setTimeout(() => wsConnect(), 100)
       }
       return
     }
+    if (data.answer_state === 'answer_received' || data.resume_required) {
+      // The resume request reached the server but the receipt is still
+      // waiting: keep the session in its waiting state and let the page offer
+      // the manual retry instead of claiming the analysis is running.
+      const current = useAppStore.getState().currentSession
+      if (current && chatOwnerKey(current.id, current.restoreBranchId) === ownerKey) {
+        const protocol = current.gateProtocol
+        if (protocol) {
+          const pending = data.pending_answer && typeof data.pending_answer === 'object'
+            ? data.pending_answer as Record<string, unknown>
+            : null
+          useAppStore.getState().updateSession({
+            gateProtocol: {
+              ...protocol,
+              gate: typeof data.answer_gate === 'string'
+                ? data.answer_gate
+                : protocol.gate,
+              instanceId: (typeof data.gate_instance_id === 'string'
+                ? data.gate_instance_id
+                : typeof pending?.instance_id === 'string'
+                  ? pending.instance_id
+                  : protocol.instanceId ?? expected?.gate_instance_id ?? null),
+              presentationRevision: (typeof data.presentation_revision === 'number'
+                ? data.presentation_revision
+                : typeof pending?.presentation_revision === 'number'
+                  ? pending.presentation_revision
+                  : protocol.presentationRevision
+                    ?? expected?.presentation_revision ?? null),
+              answerState: 'answer_received',
+              resumeRequired: data.resume_required !== undefined
+                ? Boolean(data.resume_required)
+                : true,
+              clientRequestId:
+                (typeof data.client_request_id === 'string' ? data.client_request_id : null)
+                ?? (typeof pending?.client_request_id === 'string' ? pending.client_request_id : null)
+                ?? protocol.clientRequestId
+                ?? expected?.client_request_id
+                ?? null,
+              lineageId:
+                (typeof data.lineage_id === 'string' ? data.lineage_id : null)
+                ?? (typeof pending?.lineage_id === 'string' ? pending.lineage_id : null)
+                ?? protocol.lineageId
+                ?? expected?.lineage_id
+                ?? null,
+            },
+          })
+        }
+      }
+      applyServerStatus()
+      return
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(data, 'resume_required')
+      && data.resume_required === false
+    ) {
+      // Cold resume of a displayed native gate: the workflow starts but the
+      // gate stays waiting for the user's answer. Keep that real status.
+      applyServerStatus()
+      return
+    }
+    if (serverStatus && serverStatus !== 'running') {
+      applyServerStatus()
+      return
+    }
+    const activeStatus = useAppStore.getState().currentSession?.status
+    if (activeStatus === 'waiting_plan_review') {
+      // Generic resume never approves or skips a plan gate (M7).
+      return
+    }
     useAppStore.getState().updateSession({ status: 'running', pauseWarning: null })
-    if (response?.data?.needs_reconnect) {
+    if (data.needs_reconnect) {
       const { wsConnect } = useAppStore.getState()
       if (wsConnect) setTimeout(() => wsConnect(), 100)
     }

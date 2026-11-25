@@ -120,6 +120,9 @@ export function protocolCountdownSeconds(
 ): number {
   if (!protocol || (protocol.gate && normalizeGateKind(protocol.gate) !== normalizeGateKind(gate))) return legacyFallback
   if (protocol.hardWait || protocol.requiresExplicitUser) return -1
+  // An offline-expired or unverifiable clock is a manual decision now: no
+  // client timer may submit for the user.
+  if (protocol.timingSource) return -1
   if (protocol.deadlineAt) {
     const deadline = new Date(protocol.deadlineAt).getTime()
     if (!Number.isNaN(deadline)) {

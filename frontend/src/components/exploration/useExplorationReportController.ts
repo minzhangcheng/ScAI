@@ -141,6 +141,8 @@ export interface ExplorationReportDialogProps {
   paused?: boolean
   /** True when the server-published presentation is a hard-wait gate. */
   hardWait?: boolean
+  /** Identity of the presentation this dialog is rendering. */
+  presentationIdentityKey?: string | null
 }
 
 export function useExplorationReportController({
@@ -160,6 +162,7 @@ export function useExplorationReportController({
   actionReadiness = 'ready',
   paused = false,
   hardWait = false,
+  presentationIdentityKey = null,
 }: ExplorationReportDialogProps) {
   const isZh = language === 'zh'
   const actionsReady = actionReadiness === 'ready'
@@ -167,7 +170,7 @@ export function useExplorationReportController({
   const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
   useEffect(() => {
     setHardWaitConfirmed(false)
-  }, [escalation?.id, escalation?.questionRevision])
+  }, [escalation?.id, escalation?.questionRevision, presentationIdentityKey])
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set())
   const [candidateNotes, setCandidateNotes] = useState<Record<number, string>>({})
   const [customDirections, setCustomDirections] = useState<Array<{ direction: string; notes: string }>>([])

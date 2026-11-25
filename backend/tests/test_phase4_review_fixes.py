@@ -361,6 +361,14 @@ def test_queued_timer_starts_only_when_the_row_opens():
 
     state = _state()
     state.escalations = []
+    # The first row's captured owner is the current plan-review instance; the
+    # queued row's instance only becomes current after the overwrite below.
+    state.pending_gate_context = {
+        "plan_review": {
+            "instance_id": "g1", "terminal_recorded": False,
+            "stop_recorded": False,
+        },
+    }
     open_row = EscalationRequest(
         id="open-row", context="gate", gate="plan_review",
         gate_instance_id="g1", question=_question("open"),

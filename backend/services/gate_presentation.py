@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional, Tuple
 from backend.services.escalations import escalation_for_gate
 from backend.services.gate_decisions import (
     CLOCK_SKEW_TOLERANCE_SECONDS,
+    begin_gate_context,
     effective_gate_mode,
     gate_presentation_deadline,
     gate_presentation_remaining,
@@ -72,19 +73,54 @@ def plan_gate_presentation_spec(
     )
 
 
+def _bind_stopped_context(
+    state: Any,
+    gate: str,
+    *,
+    plan_id: str,
+    stage: str,
+) -> None:
+    """Pin a cold presentation context to the question currently on disk.
+
+    A changed plan or round is a different question and starts a new identity;
+    the same plan/round/stage keeps the existing context (and its frozen
+    clock).  ``prepare_gate_presentation`` still compares full identities for
+    trigger/question changes.
+    """
+    current_round = int(getattr(state, "current_round", 0) or 0)
+    context = gate_context(state, gate)
+    if not context:
+        ensure_gate_context(
+            state, gate, round_number=current_round,
+            stage=stage, plan_id=plan_id,
+        )
+        return
+    same_round = int(context.get("round_number") or 0) == current_round
+    same_plan = not plan_id or str(
+        context.get("plan_id") or ""
+    ) == str(plan_id)
+    if same_round and same_plan:
+        return
+    begin_gate_context(
+        state,
+        gate,
+        round_number=current_round,
+        stage=str(context.get("stage") or stage),
+        plan_id=plan_id or None,
+    )
+
+
 def prepare_stopped_plan_gate(
     state: Any, gate: str,
 ) -> Tuple[Dict[str, Any], bool]:
     """Publish (or return) the identity of a cold plan-gate presentation."""
     plan = getattr(state, "current_plan", None)
-    if not gate_context(state, gate):
-        ensure_gate_context(
-            state,
-            gate,
-            round_number=getattr(state, "current_round", 0),
-            stage="",
-            plan_id=str(getattr(plan, "id", "") or ""),
-        )
+    _bind_stopped_context(
+        state,
+        gate,
+        plan_id=str(getattr(plan, "id", "") or ""),
+        stage="",
+    )
     (
         wait_seconds, hard, reason, trigger, plan_id, question_revision,
     ) = plan_gate_presentation_spec(state, gate)
@@ -133,13 +169,7 @@ def prepare_stopped_gate(
     """Publish (or return) the identity of a cold presentation for any gate."""
     if gate in ("plan_review", "plan_revision"):
         return prepare_stopped_plan_gate(state, gate)
-    if not gate_context(state, gate):
-        ensure_gate_context(
-            state,
-            gate,
-            round_number=getattr(state, "current_round", 0),
-            stage="",
-        )
+    _bind_stopped_context(state, gate, plan_id="", stage="")
     (
         wait_seconds, hard, reason, trigger, plan_id, question_revision,
     ) = stopped_gate_presentation_spec(state, gate)
@@ -153,6 +183,95 @@ def prepare_stopped_gate(
         trigger=trigger,
         question_revision=question_revision,
     )
+
+
+def sample_conflict_hints(state: Any) -> list[Dict[str, Any]]:
+    """Legacy sample-count conflicts shown next to the plan gate.
+
+    A hint is advisory: it names the group, modality, detected count and the
+    declared count so the user can judge the plan instead of the gate silently
+    accepting or rejecting it.
+    """
+    groups = {
+        str(getattr(group, "id", "") or ""): group
+        for group in (getattr(state, "treatment_groups", None) or [])
+    }
+    hints: list[Dict[str, Any]] = []
+    for record in getattr(state, "detected_sample_counts", None) or []:
+        group = groups.get(str(getattr(record, "group_id", "") or ""))
+        if group is None:
+            continue
+        try:
+            detected = int(getattr(record, "detected_count", 0) or 0)
+            declared = int(getattr(group, "sample_count", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if detected < 1 or detected == declared:
+            continue
+        hints.append({
+            "group_id": str(getattr(group, "id", "") or ""),
+            "group": str(getattr(group, "name", "") or ""),
+            "modality": str(getattr(record, "data_type", "") or ""),
+            "detected_count": detected,
+            "declared_count": declared,
+        })
+    return hints
+
+
+def presentation_material(state: Any, gate: str) -> Dict[str, Any]:
+    """Content that must be rendered with the identity the user answers.
+
+    Cold clients load sessions without messages (``include_messages=False``),
+    and a republished revision may never have been sent as a message, so the
+    dialog content is derived directly from the same saved state as the
+    identity (plan §6.3.5).
+    """
+    context = gate_context(state, gate)
+    plan = (
+        getattr(state, "current_plan", None)
+        if gate in ("plan_review", "plan_revision")
+        else None
+    )
+    plan_payload = (
+        plan.model_dump(mode="json") if plan is not None else None
+    )
+    return {
+        "gate": gate,
+        "identity_gate": gate,
+        "instance_id": context.get("instance_id"),
+        "presentation_revision": context.get("presentation_revision"),
+        "plan_id": str(
+            getattr(plan, "id", "")
+            or context.get("plan_id")
+            or ""
+        ),
+        "plan": plan_payload,
+        "plan_body": str(getattr(plan, "body", "") or ""),
+        "trigger_code": str(context.get("trigger_code") or ""),
+        "trigger_detail": str(context.get("trigger_detail") or ""),
+        "sample_conflicts": sample_conflict_hints(state),
+        "wait_seconds": context.get("wait_seconds"),
+        "hard_wait": bool(
+            context.get("hard_wait")
+            or context.get("requires_explicit_user")
+        ),
+        "hard_wait_reason": str(context.get("hard_wait_reason") or ""),
+        "requires_explicit_user": bool(
+            context.get("requires_explicit_user")
+        ),
+        "deadline_at": context.get("deadline_at"),
+        "paused_remaining_seconds": context.get(
+            "paused_remaining_seconds"
+        ),
+        "remaining_seconds": gate_presentation_remaining(state, gate),
+        "paused": context.get("paused_remaining_seconds") is not None,
+        "timing_source": str(context.get("timing_source") or ""),
+        "origin_required": bool(context.get("origin_required")),
+        "state_version": int(getattr(state, "state_version", 0) or 0),
+        "lineage_id": str(
+            getattr(state, "restore_branch_id", None) or "main"
+        ),
+    }
 
 
 def presentation_error(

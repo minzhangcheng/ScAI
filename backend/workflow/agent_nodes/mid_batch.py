@@ -332,7 +332,6 @@ async def persist_mid_batch_park(
     ):
         row.soft_timeout_seconds = timeout
         row.deadline_at = _utcnow() + timedelta(seconds=timeout)
-    enqueue_escalation(analysis_state, row)
     park = MidBatchPark(
         id=str(data.get("park_id") or ("mbpark_" + uuid.uuid4().hex[:24])),
         park_key=str(data.get("park_key") or ""),
@@ -364,6 +363,9 @@ async def persist_mid_batch_park(
     )
     loop.mid_batch_parks = [*(loop.mid_batch_parks or []), park]
     loop.pending_mid_batch_park_id = park.id
+    # The park is the row's exact owner.  Create it before enqueue so the
+    # question opens (and starts its captured clock) only with a live park.
+    enqueue_escalation(analysis_state, row)
     from backend.services.run_budget import park as park_clock
 
     park_clock(analysis_state, "mid_batch", park.id)
@@ -371,11 +373,10 @@ async def persist_mid_batch_park(
         update_dispatch(analysis_state, dispatch_id, state="parked")
     analysis_state.status = TaskStatus.WAITING_INPUT
     try:
-        if not await persist_review_state(self, analysis_state):
-            raise RuntimeError(
-                "The mid-batch park could not be saved; no PI question was "
-                "published."
-            )
+        with row.publishing():
+            republish_mid_batch_readiness(analysis_state)
+            if not await persist_review_state(self, analysis_state):
+                raise RuntimeError("The mid-batch park could not be saved")
     except BaseException:
         transaction.rollback()
         raise
@@ -401,38 +402,39 @@ async def persist_mid_batch_park(
                 "The stopped mid-batch question could not be withdrawn durably"
             )
         return {"status": "mid_batch_park_cancelled", "park": park}
-    # Acknowledge-before-ready: the durable row/park was saved above with
-    # phase="published". Only now expose the in-memory ready projection at the
-    # same state version; a cold load republishes from the durable row instead.
-    row.result_summary = {**(row.result_summary or {}), "phase": "ready"}
     send_sync = getattr(self, "_send_state_sync", None)
-    if callable(send_sync):
+    if row.status == "open" and callable(send_sync):
         await send_sync(analysis_state, "mid_batch_park", persist=False)
     return {"status": "mid_batch_park", "park": park}
 
 
-async def _persist_mid_batch_mutation(self: Any, state: Any, change) -> None:
+async def _persist_mid_batch_mutation(
+    self: Any, state: Any, change, transaction: Any = None,
+) -> None:
     """Apply one mid-batch UI/timer mutation atomically with its durable save."""
     from .text_plan_batch import persist_review_state
 
     from backend.state import get_session_lock, sessions
 
-    async with get_session_lock(str(state.id)):
-        current = sessions.get(str(state.id))
-        if current is not None and current is not state:
-            raise RuntimeError("The mid-batch owner changed before mutation")
-        if state.round_loop.user_summary_requested or state.status in {
-            TaskStatus.PAUSED, TaskStatus.STOPPED, TaskStatus.COMPLETED, TaskStatus.FAILED,
-        }:
-            raise RuntimeError("The mid-batch question is no longer active")
+    if transaction is None:
         transaction = StateTransaction(state)
-        try:
+    try:
+        async with get_session_lock(str(state.id)):
+            current = sessions.get(str(state.id))
+            if current is not None and current is not state:
+                raise RuntimeError("The mid-batch owner changed before mutation")
+            if state.round_loop.user_summary_requested or state.status in {
+                TaskStatus.PAUSED, TaskStatus.STOPPED, TaskStatus.COMPLETED, TaskStatus.FAILED,
+            }:
+                raise RuntimeError("The mid-batch question is no longer active")
             change()
             if not await persist_review_state(self, state):
                 raise RuntimeError("The mid-batch state could not be saved")
-        except BaseException:
-            transaction.rollback()
-            raise
+    except BaseException:
+        # One rollback boundary owns every early exit, including an owner
+        # change before the mutation; the caller must not roll back again.
+        transaction.rollback()
+        raise
 
 
 async def _save_owner_state(state: Any, error_message: str) -> None:
@@ -673,18 +675,41 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                 break
             if row.status == "queued":
                 from backend.services.escalations import (
+                    next_promotable_escalation,
                     promote_next_queued_escalation,
                 )
 
+                # A pure pre-check keeps an idle queue from snapshotting the
+                # session on every poll.  Only an actual promotion mutates and
+                # snapshots.
+                if next_promotable_escalation(analysis_state) is None:
+                    event = getattr(self, "_batch_review_event", None)
+                    if event is not None:
+                        try:
+                            await asyncio.wait_for(event.wait(), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            pass
+                        else:
+                            event.clear()
+                    else:
+                        await asyncio.sleep(0.5)
+                    continue
+                transaction = StateTransaction(analysis_state)
                 promoted = promote_next_queued_escalation(analysis_state)
+                if promoted is None:
+                    transaction.rollback()
+                    await asyncio.sleep(0.5)
+                    continue
                 if promoted is row:
                     def _publish_promoted():
                         republish_mid_batch_readiness(analysis_state)
                         analysis_state.status = TaskStatus.WAITING_INPUT
 
-                    await _persist_mid_batch_mutation(
-                        self, analysis_state, _publish_promoted,
-                    )
+                    with row.publishing():
+                        await _persist_mid_batch_mutation(
+                            self, analysis_state, _publish_promoted,
+                            transaction,
+                        )
                     send_sync = getattr(self, "_send_state_sync", None)
                     if callable(send_sync):
                         await send_sync(
@@ -692,7 +717,13 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                             persist=False,
                         )
                     continue
-                await asyncio.sleep(0.05)
+                # The shared queue promoted a question owned by another gate
+                # node or park; publish it durably before waiting on.
+                from .text_plan_batch import publish_promoted_question
+
+                await publish_promoted_question(
+                    self, analysis_state, promoted, transaction,
+                )
                 continue
             pause_event = getattr(self, "_pause_event", None)
             if pause_event is not None and not pause_event.is_set():

@@ -42,6 +42,7 @@ export async function refreshGatePresentation(sessionId: string): Promise<boolea
   } catch {
     // The prepare call below still runs against the server-owned identity.
   }
+  const versionAtRequest = useAppStore.getState().stateVersion
   try {
     const response = await apiFetch<any>(
       `/session/${sessionId}/gate-presentation/prepare`,
@@ -49,9 +50,26 @@ export async function refreshGatePresentation(sessionId: string): Promise<boolea
     )
     const data = response?.data
     if (data?.gate) {
+      const currentVersion = useAppStore.getState().stateVersion
+      const responseVersion = typeof data.state_version === 'number'
+        ? data.state_version
+        : null
+      if (
+        currentVersion > versionAtRequest
+        && responseVersion !== null
+        && responseVersion < currentVersion
+      ) {
+        // A newer presentation already won the race; keep it.
+        return false
+      }
       const gateProtocol = transformGateProtocol(data)
       if (gateProtocol) {
         useAppStore.getState().updateSession({ gateProtocol })
+        if (responseVersion !== null) {
+          useAppStore.getState().setStateVersion(
+            Math.max(currentVersion, responseVersion),
+          )
+        }
         return true
       }
     }

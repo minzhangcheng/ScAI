@@ -9,6 +9,7 @@ import {
 } from '../../utils/dataTypes'
 import { CustomTypeInput } from '../shared/CustomTypeInput'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
+import { GateTimingNotice } from '../GateTimingNotice'
 import { EscalationBanner } from '../escalation/EscalationBanner'
 import { HardWaitConfirm } from '../escalation/HardWaitConfirm'
 import { countdownSecondsFor } from '../../utils/escalations'
@@ -302,7 +303,9 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
           <div className="mx-6 mt-4 rounded-lg border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200">
             {actionReadiness === 'failed'
               ? t('gatePresentationPrepareFailed')
-              : t('gatePresentationPreparing')}
+              : actionReadiness === 'received'
+                ? t('gateAnswerReceived')
+                : t('gatePresentationPreparing')}
           </div>
         )}
         {hardWaitRequired && (
@@ -315,6 +318,7 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
           </div>
         )}
         {/* Content area — top 2/3 scrollable */}
+        <GateTimingNotice gate="round_acceptance" />
         {escalation && (
           <div className="px-6 pt-4">
             <EscalationBanner

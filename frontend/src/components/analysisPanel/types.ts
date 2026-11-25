@@ -1,10 +1,16 @@
 import type { RoundSummary } from '../../types'
+import type { GateTimingSource } from '../../stores/domain'
 import type { AnnotationData } from '../../utils/annotationGate'
 import type { AnalysisPlan } from '../PlanReviewDialog'
 import type { ExplorationReport } from '../ExplorationReportDialog'
 
 /** Whether the gate actions may be answered for the current presentation. */
-export type GateActionReadiness = 'ready' | 'preparing' | 'failed'
+export type GateActionReadiness =
+  | 'ready'
+  | 'preparing'
+  | 'failed'
+  /** The answer is durably received but no consumer has applied it yet. */
+  | 'received'
 
 export interface PlanReviewData {
   plan?: AnalysisPlan | null
@@ -12,16 +18,23 @@ export interface PlanReviewData {
   phase?: string
   round?: number
   stage?: string
-  wait_seconds?: number
+  wait_seconds?: number | null
   // Presentation identity / hard-wait fields carried by the plan_review
   // message itself, so the dialog is correct even when state_sync is late.
   gate_instance_id?: string | null
   presentation_revision?: number | null
   plan_id?: string | null
   deadline_at?: string | null
+  timing_source?: GateTimingSource | null
   hard_wait?: boolean
   hard_wait_reason?: string | null
   requires_explicit_user?: boolean
+  trigger_code?: string | null
+  trigger_detail?: string | null
+  sample_conflicts?: Array<Record<string, unknown>> | null
+  lineage_id?: string | null
+  state_version?: number | null
+  content_loading?: boolean
 }
 
 export interface ExplorationReportData extends Partial<ExplorationReport> {

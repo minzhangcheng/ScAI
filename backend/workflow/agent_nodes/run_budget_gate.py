@@ -76,29 +76,54 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                     return
                 if row.status == "queued":
                     from backend.services.escalations import (
+                        next_promotable_escalation,
                         promote_next_queued_escalation,
                     )
 
+                    # Only a real promotion may snapshot the session; an idle
+                    # ownerless queue is a pure read plus a fallback wait.
+                    if next_promotable_escalation(analysis_state) is None:
+                        event = getattr(self, "_batch_review_event", None)
+                        if event is not None:
+                            try:
+                                await asyncio.wait_for(
+                                    event.wait(), timeout=0.5,
+                                )
+                            except asyncio.TimeoutError:
+                                pass
+                            else:
+                                event.clear()
+                        else:
+                            await asyncio.sleep(0.5)
+                        continue
                     # The promotion is part of the durable transition: either
                     # the promoted row and its ready projection are saved, or
                     # the open row is rolled back to its queued state.
                     transaction = StateTransaction(analysis_state)
                     promoted = promote_next_queued_escalation(analysis_state)
+                    if promoted is None:
+                        transaction.rollback()
+                        await asyncio.sleep(0.5)
+                        continue
                     if promoted is row:
+                        # The promoted host question's ready projection belongs
+                        # to the same forced save that opened it.
+                        from .text_plan_batch import prepare_promoted_question
+
+                        prepare_promoted_question(
+                            analysis_state, promoted, transaction,
+                        )
                         await _publish_ready_question(transaction)
                         published = True
                         continue
-                    if promoted is not None:
-                        # The shared queue promoted another owner's row; save
-                        # and publish it instead of leaving an unsaved open
-                        # question behind.
-                        from .text_plan_batch import publish_promoted_question
+                    # The shared queue promoted another owner's row; save
+                    # and publish it instead of leaving an unsaved open
+                    # question behind.
+                    from .text_plan_batch import publish_promoted_question
 
-                        await publish_promoted_question(
-                            self, analysis_state, promoted, transaction,
-                        )
-                        continue
-                    await asyncio.sleep(0.05)
+                    await publish_promoted_question(
+                        self, analysis_state, promoted, transaction,
+                    )
                     continue
                 if not published:
                     await _publish_ready_question()

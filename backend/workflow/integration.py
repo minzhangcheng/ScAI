@@ -122,26 +122,43 @@ async def _wait_for_integration_answer(
         if row.status not in {"queued", "open"}:
             raise WorkflowSupersededError("Integration has no valid user answer")
         if row.status == "queued":
+            from ..services.escalations import next_promotable_escalation
+
+            # A pure read decides whether a promotion is pending; an idle,
+            # ownerless queue must not snapshot the session every poll.
+            if next_promotable_escalation(analysis_state) is None:
+                event = getattr(workflow, "_batch_review_event", None)
+                if event is not None:
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        event.clear()
+                else:
+                    await asyncio.sleep(0.5)
+                continue
             transaction = StateTransaction(analysis_state)
             promoted = promote_next_queued_escalation(analysis_state)
-            if promoted is not None:
-                # The shared queue may promote a row owned by another gate
-                # node.  Reuse the common publisher so the promoted row and
-                # its owner-specific readiness projection are committed
-                # together; a refused save rolls the promotion back.
-                from .agent_nodes.text_plan_batch import (
-                    publish_promoted_question,
-                )
+            if promoted is None:
+                transaction.rollback()
+                await asyncio.sleep(0.5)
+                continue
+            # The shared queue may promote a row owned by another gate
+            # node.  Reuse the common publisher so the promoted row and
+            # its owner-specific readiness projection are committed
+            # together; the publisher rolls the promotion back exactly once
+            # when the save fails, and a notification failure after a
+            # committed save must not roll the durable promotion back.
+            if promoted is row:
+                analysis_state.status = TaskStatus.WAITING_INPUT
+            from .agent_nodes.text_plan_batch import (
+                publish_promoted_question,
+            )
 
-                try:
-                    await publish_promoted_question(
-                        workflow, analysis_state, promoted, transaction,
-                    )
-                except BaseException:
-                    transaction.rollback()
-                    raise
-            else:
-                await asyncio.sleep(0.05)
+            await publish_promoted_question(
+                workflow, analysis_state, promoted, transaction,
+            )
             continue
         event = getattr(workflow, "_batch_review_event", None)
         if event is None:
@@ -447,23 +464,28 @@ class IntegrationMixin:
         context["protocol_ready"] = False
         mark_gate_protocol_ready(
             analysis_state, "integration", ready=False,
-            escalation_id=row.id,
+            escalation_id=row.id if row.status == "open" else None,
             instance_id=context.get("instance_id"),
         )
-        self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+        if row.status == "open":
+            self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+        # The row creation is always durable before the wait.  A queued row
+        # must not publish a ready identity: its promotion (with the same
+        # forced save as the preceding answer) is what opens it.
         await self._send_state_sync(
             analysis_state, "integration_readiness", raise_on_save_error=True,
         )
-        # Acknowledge-before-ready: one persisted publication, then the
-        # in-memory ready projection at the same state version.
-        mark_gate_protocol_ready(
-            analysis_state, "integration", ready=True,
-            escalation_id=row.id,
-            instance_id=context.get("instance_id"),
-        )
-        await self._send_state_sync(
-            analysis_state, "gate_protocol_ready", persist=False,
-        )
+        if row.status == "open":
+            # Acknowledge-before-ready: one persisted publication, then the
+            # in-memory ready projection at the same state version.
+            mark_gate_protocol_ready(
+                analysis_state, "integration", ready=True,
+                escalation_id=row.id,
+                instance_id=context.get("instance_id"),
+            )
+            await self._send_state_sync(
+                analysis_state, "gate_protocol_ready", persist=False,
+            )
         from ..services.run_budget import (
             park as budget_park, resume as budget_resume,
         )
@@ -588,7 +610,11 @@ class IntegrationMixin:
             },
         )
         enqueue_escalation(analysis_state, row)
-        self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+        if row.status == "open":
+            # A queued host row belongs to another active question's wait
+            # status until its own promotion opens it; only an open host
+            # question owns WAITING_INPUT now.
+            self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
         await self._send_state_sync(
             analysis_state, "integration_conclusion_readiness",
             raise_on_save_error=True,
@@ -1162,11 +1188,16 @@ class IntegrationMixin:
                 AgentType.PI,
             )
         else:
-            from .gate_protocol import publish_gate_identity
+            from .gate_protocol import publish_native_presentation
 
-            identity = publish_gate_identity(
-                analysis_state, "integration",
+            # Persist the identity and frozen clock before the client can see
+            # the gate; a failed save rolls back and never announces it.
+            identity = await publish_native_presentation(
+                self,
+                analysis_state,
+                "integration",
                 wait_seconds=int(analysis_state.round_wait_seconds),
+                change_type="integration_gate",
             )
             await self._send_message(
                 "integration_gate",
@@ -1179,7 +1210,6 @@ class IntegrationMixin:
                 },
                 AgentType.PI,
             )
-            await self._send_state_sync(analysis_state, "integration_gate")
         return {**state, "analysis_state": analysis_state, "integration_next": "gate"}
 
     def _after_integration(self, state: WorkflowState) -> str:

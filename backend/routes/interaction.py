@@ -14,9 +14,9 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Request
 
 from backend.models.api_requests import (
-    HumanInputRequest, AnnotationConfirmation, SupplementaryAnalysisRequest,
-    DirectionChoice, IntegrationFinalizeRequest, PlanReviewRequest,
-    SpeciesInputRequest, EscalationAnswerRequest,
+    HumanInputRequest, HumanInputWithdrawRequest, AnnotationConfirmation,
+    SupplementaryAnalysisRequest, DirectionChoice, IntegrationFinalizeRequest,
+    PlanReviewRequest, SpeciesInputRequest, EscalationAnswerRequest,
 )
 from backend.models.schemas import AnalysisPhase, APIResponse, TaskStatus
 from backend.services.escalations import (
@@ -53,6 +53,7 @@ from backend.state import (
     state_lock as _state_lock,
     workflows,
     get_session_lock,
+    workflow_consumer_is_active,
 )
 from backend.utils.auth import require_session_ownership
 from backend.utils.files import validate_session_id
@@ -80,6 +81,25 @@ from backend.services.gate_decisions import (
     has_captured_gate_mandate,
 )
 from backend.services.gate_presentation import prepare_stopped_gate
+from backend.services.gate_receipts import (
+    ANSWER_RECEIVED,
+    ANSWER_WITHDRAWN,
+    CONFLICT as RECEIPT_CONFLICT,
+    REPLAY as RECEIPT_REPLAY,
+    # The receipt digest is keyword-only and semantically different from the
+    # legacy escalation digest imported above; importing it under the same
+    # name silently replaced that positional API and made every cold
+    # structured answer raise TypeError.
+    answer_digest as receipt_answer_digest,
+    answer_receipts,
+    lineage_id as receipt_lineage_id,
+    lookup_answer_receipt,
+    pending_answer as pending_gate_answer,
+    pending_answer_summary,
+    pending_gate,
+    record_pending_answer,
+    withdraw_pending_answer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1122,6 +1142,8 @@ async def _answer_escalation_locked(
     origin: str | None = None,
 ):
     _ensure_writable(state)
+    if row.publication_pending:
+        raise HTTPException(409, "decision is not durably published")
     if option_index is not None and (action is not None or text is not None):
         raise HTTPException(422, "choose one answer form")
     if action is not None and text is not None:
@@ -1243,7 +1265,16 @@ async def _answer_escalation_locked(
                 row.answer = {**dict(row.answer or {}), **answer_extra}
                 if "last_free_text_digest" in answer_extra:
                     row.last_free_text_digest = answer_extra["last_free_text_digest"]
-            promote_next_queued_escalation(state)
+            promoted = promote_next_queued_escalation(state)
+            if promoted is not None:
+                # The successor's open state, captured deadline and ready
+                # projection belong to this same forced save as the answer
+                # effects; nothing is pushed before the save succeeds.
+                from backend.workflow.agent_nodes.text_plan_batch import (
+                    prepare_promoted_question,
+                )
+
+                prepare_promoted_question(state, promoted, transaction)
             if workflow is None and not (
                 row.gate == "integration" and action.get("action") == "finalize"
             ):
@@ -1327,6 +1358,8 @@ async def _cold_pi_agent(state, session_id: str, user_id: str):
 def _find_escalation(state, escalation_id: str):
     for row in state.escalations:
         if row.id == escalation_id:
+            if row.publication_pending:
+                raise HTTPException(409, "decision is not durably published")
             return row
     raise HTTPException(404, "escalation not found")
 
@@ -1714,14 +1747,143 @@ async def _apply_structured_answer(
     return summary
 
 
+def _round_receipt_digest(body, files):
+    has_input = bool(str(body.message or "").strip() or files)
+    action = {"action": "continue", "has_input": has_input}
+    return receipt_answer_digest(
+        text=body.message,
+        files=files,
+        clear_queue=body.clear_queue,
+        action=action,
+    ), action
+
+
+def _receipt_response_data(
+    state,
+    gate: str,
+    receipt: dict,
+    *,
+    live: bool,
+    continuation_started: bool = False,
+):
+    """The stable HTTP projection of one durable answer receipt."""
+    state_name = str(receipt.get("state") or ANSWER_RECEIVED)
+    summary = (
+        pending_answer_summary(receipt)
+        if state_name == ANSWER_RECEIVED else None
+    )
+    return {
+        "gate": gate,
+        "gate_instance_id": receipt.get("instance_id"),
+        "presentation_revision": receipt.get("presentation_revision"),
+        "plan_id": receipt.get("plan_id"),
+        "client_request_id": receipt.get("client_request_id"),
+        "pending_answer": summary,
+        "answer_state": state_name,
+        "resume_required": bool(
+            state_name == ANSWER_RECEIVED and not live and state.status != TaskStatus.PAUSED
+        ),
+        "decision_id": receipt.get("decision_id"),
+        "lineage_id": receipt.get("lineage_id") or receipt_lineage_id(state),
+        "state_version": state.state_version,
+        "continuation_started": continuation_started,
+    }
+
+
+def _withdrawn_receipt_for_retry(
+    state, gate, *, instance_id, presentation_revision, client_request_id,
+):
+    state_session = str(getattr(state, "id", "") or "")
+    state_lineage = receipt_lineage_id(state)
+    for receipt in reversed(answer_receipts(state, gate)):
+        if receipt.get("state") != ANSWER_WITHDRAWN:
+            continue
+        # A receipt from another session/lineage is not this answer even when
+        # an instance id was reused by an import or a branch copy.
+        if state_session and receipt.get("session_id") and str(
+            receipt.get("session_id")
+        ) != state_session:
+            continue
+        if str(receipt.get("lineage_id") or "main") != state_lineage:
+            continue
+        if str(receipt.get("instance_id") or "") != str(instance_id or ""):
+            continue
+        try:
+            same_revision = int(
+                receipt.get("presentation_revision") or 0
+            ) == int(presentation_revision or 0)
+        except (TypeError, ValueError):
+            same_revision = False
+        if not same_revision:
+            continue
+        if client_request_id and str(
+            receipt.get("client_request_id") or ""
+        ) != str(client_request_id):
+            continue
+        return receipt
+    return None
+
+
 @router.post("/{session_id}/human-input")
 async def send_human_input(session_id: str, request: Request, body: HumanInputRequest):
-    """Send human input/intervention to the analysis"""
+    """Send human input/intervention to the analysis.
+
+    The per-session receipt lock is acquired before the session lock: it
+    serializes receipt acceptance against the gate consumer and withdrawal,
+    and keeps one lock order with the state-sync callback (which takes the
+    session lock).
+    """
+    from backend.state import get_receipt_lock
+
+    async with get_receipt_lock(session_id):
+        return await _send_human_input_locked(session_id, request, body)
+
+
+async def _send_human_input_locked(
+    session_id: str, request: Request, body: HumanInputRequest,
+):
     user_id = getattr(request.state, "user_id", "")
     # P1-9: serialize read-modify-save with concurrent mutators on this session.
     sess_lock = get_session_lock(session_id)
     async with sess_lock:
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+
+        files = [f.model_dump() for f in body.uploaded_files]
+        round_context = gate_context(state, "round_acceptance")
+        digest, receipt_action = _round_receipt_digest(body, files)
+        # Idempotent replay and same-display conflicts are answered before any
+        # status, writability or terminal-state check: a response lost after
+        # the receipt was saved must still return its original result after
+        # the session moved on, and a second different answer may not
+        # overwrite the first.  The lookup is scoped by gate/session/lineage,
+        # so it also works when this round's context has already been replaced.
+        if getattr(body, "origin", None) != "client_countdown":
+            lookup = lookup_answer_receipt(
+                state,
+                "round_acceptance",
+                instance_id=getattr(body, "gate_instance_id", None),
+                presentation_revision=getattr(
+                    body, "presentation_revision", None,
+                ),
+                client_request_id=getattr(body, "client_request_id", None),
+                digest=digest,
+            )
+            if lookup.action == RECEIPT_REPLAY:
+                async with _state_lock:
+                    replay_live = workflow_consumer_is_active(
+                        workflows.get(session_id)
+                    )
+                return APIResponse(
+                    success=True,
+                    message="Human input already received",
+                    data=_receipt_response_data(
+                        state, "round_acceptance", lookup.receipt or {},
+                        live=replay_live,
+                    ),
+                )
+            if lookup.action == RECEIPT_CONFLICT:
+                raise HTTPException(409, lookup.code)
+
         _ensure_writable(state)
 
         hard_error = _native_gate_hard_wait_error(
@@ -1816,6 +1978,106 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
         # this endpoint's ``signal_continue``. Only an active presentation may
         # demand identity; the bypass is kept so fail-closed recovery works.
 
+        if (
+            state.status == TaskStatus.WAITING_INPUT
+            and round_context
+            and not round_context.get("terminal_recorded")
+            and round_context.get("presentation_revision") is not None
+        ):
+            # Receipt, not application. The session stays WAITING_INPUT until
+            # the gate's own consumer applies the answer, records the decision,
+            # commits every effect and marks the receipt applied in one save.
+            transaction = StateTransaction(state)
+            try:
+                answer = record_pending_answer(
+                    state,
+                    "round_acceptance",
+                    instance_id=getattr(body, "gate_instance_id", None),
+                    presentation_revision=getattr(
+                        body, "presentation_revision", None,
+                    ),
+                    digest=digest,
+                    text=body.message,
+                    files=files,
+                    clear_queue=body.clear_queue,
+                    action=receipt_action,
+                    client_request_id=getattr(
+                        body, "client_request_id", None,
+                    ),
+                )
+                state.human_messages.append({
+                    "timestamp": datetime.now().isoformat(),
+                    "message": body.message,
+                    "target_agent": body.target_agent,
+                    "uploaded_files": files,
+                    "answer_state": ANSWER_RECEIVED,
+                    "client_request_id": answer.get("client_request_id"),
+                    "gate": "round_acceptance",
+                    "gate_instance_id": answer.get("instance_id"),
+                    "presentation_revision": answer.get(
+                        "presentation_revision",
+                    ),
+                })
+                # The receipt's first forced save is a real state transition;
+                # clients order the acknowledgement against this version.
+                await state.increment_version()
+                saved = await async_save_session(
+                    session_id, state, force=True,
+                )
+                if saved is False:
+                    raise OSError("session state save was refused")
+            except BaseException as exc:
+                transaction.rollback()
+                await _update_session_cache(session_id, state)
+                if isinstance(exc, HTTPException):
+                    raise
+                logger.exception(
+                    "[%s] Could not persist the received human input",
+                    session_id,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="Human input could not be durably received",
+                ) from exc
+
+            await _update_session_cache(session_id, state)
+            await send_analysis_json(session_id, {
+                "type": "human_input_received",
+                "content": {
+                    "message": body.message,
+                    "uploaded_files": files,
+                    "answer_state": ANSWER_RECEIVED,
+                },
+                "target_agent": body.target_agent,
+                "timestamp": datetime.now().isoformat(),
+            })
+
+            async with _state_lock:
+                workflow = workflows.get(session_id)
+            consumer_live = workflow_consumer_is_active(workflow)
+            continuation_started = False
+            if consumer_live:
+                workflow.signal_continue()
+                continuation_started = True
+                logger.info(
+                    "[%s] Human input receipt persisted, signalling workflow "
+                    "to consume it", session_id,
+                )
+            data = _receipt_response_data(
+                state, "round_acceptance", answer,
+                live=consumer_live,
+                continuation_started=continuation_started,
+            )
+            data.update({
+                "target_agent": body.target_agent,
+                "files_count": len(files),
+            })
+            return APIResponse(
+                success=True,
+                message="Human input received",
+                data=data,
+            )
+
         state.pending_human_input = body.message
         state.pending_uploaded_files = [f.model_dump() for f in body.uploaded_files]
         state.human_input_requested = False
@@ -1876,6 +2138,180 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
     )
 
 
+@router.post("/{session_id}/human-input/withdraw")
+async def withdraw_human_input(
+    session_id: str, request: Request, body: HumanInputWithdrawRequest,
+):
+    """Withdraw one received-but-not-applied native gate answer.
+
+    Serialized with receipt acceptance, application and expiry by the shared
+    per-session receipt lock (acquired before the session lock).
+    """
+    from backend.state import get_receipt_lock
+
+    async with get_receipt_lock(session_id):
+        return await _withdraw_human_input_locked(session_id, request, body)
+
+
+async def _withdraw_human_input_locked(
+    session_id: str, request: Request, body: HumanInputWithdrawRequest,
+):
+    """
+
+    No effect has been applied at receipt time, so withdrawal only retires the
+    pending answer (with an audit record) and, for the round gate, publishes a
+    fresh presentation identity so the user can make a different choice.
+    """
+    user_id = getattr(request.state, "user_id", "")
+    sess_lock = get_session_lock(session_id)
+    async with sess_lock:
+        state = await require_session_ownership(
+            session_id=session_id, user_id=user_id,
+        )
+        gate = str(body.gate or "round_acceptance")
+        if gate not in _WAIT_STATUS_BY_GATE:
+            raise HTTPException(409, "unknown_gate")
+        context = gate_context(state, gate)
+        pending = pending_gate_answer(state, gate)
+
+        if pending is None:
+            receipt = _withdrawn_receipt_for_retry(
+                state, gate,
+                instance_id=body.gate_instance_id,
+                presentation_revision=body.presentation_revision,
+                client_request_id=body.client_request_id,
+            )
+            if receipt is None:
+                raise HTTPException(409, "no_pending_answer")
+            async with _state_lock:
+                live = workflow_consumer_is_active(
+                    workflows.get(session_id)
+                )
+            data = _receipt_response_data(
+                state, gate, receipt, live=live,
+            )
+            if context:
+                data["gate_instance_id"] = context.get("instance_id")
+                data["presentation_revision"] = context.get(
+                    "presentation_revision",
+                )
+            return APIResponse(
+                success=True,
+                message="Human input already withdrawn",
+                data=data,
+            )
+
+        _ensure_writable(state)
+        transaction = StateTransaction(state)
+        try:
+            try:
+                withdrawn = withdraw_pending_answer(
+                    state,
+                    gate,
+                    instance_id=body.gate_instance_id,
+                    presentation_revision=body.presentation_revision,
+                    client_request_id=body.client_request_id,
+                    reason=body.reason,
+                )
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            state.human_messages.append({
+                "timestamp": datetime.now().isoformat(),
+                "message": withdrawn.get("text") or "",
+                "target_agent": "pi",
+                "uploaded_files": withdrawn.get("files") or [],
+                "answer_state": ANSWER_WITHDRAWN,
+                "client_request_id": withdrawn.get("client_request_id"),
+                "gate": gate,
+                "gate_instance_id": withdrawn.get("instance_id"),
+                "presentation_revision": withdrawn.get(
+                    "presentation_revision",
+                ),
+                "withdraw_reason": body.reason,
+            })
+            if context:
+                # Retire the withdrawn revision and let the waiting gate show a
+                # fresh one; the withdrawal and the new identity share this
+                # forced save. ``publish_gate_presentation`` owns the clock.
+                # Keeping the supplement id makes the successor the same
+                # presentation across a restart instead of opening yet another
+                # window, while the new revision invalidates the old answer.
+                from backend.services.gate_decisions import (
+                    publish_gate_presentation,
+                )
+
+                trigger = (
+                    {
+                        "code": str(context.get("trigger_code") or ""),
+                        "detail": str(context.get("trigger_detail") or ""),
+                    }
+                    if context.get("trigger_code") else None
+                )
+                wait_seconds = context.get("wait_seconds")
+                publish_gate_presentation(
+                    state,
+                    gate,
+                    wait_seconds=(
+                        int(wait_seconds) if wait_seconds is not None else -1
+                    ),
+                    plan_id=(
+                        context.get("presentation_plan_id")
+                        or context.get("plan_id")
+                    ),
+                    hard_wait=bool(context.get("hard_wait")),
+                    hard_wait_reason=str(
+                        context.get("hard_wait_reason") or ""
+                    ),
+                    trigger=trigger,
+                    question_revision=context.get("question_revision"),
+                    supplement_id=context.get("presentation_supplement_id"),
+                )
+            await state.increment_version()
+            saved = await async_save_session(session_id, state, force=True)
+            if saved is False:
+                raise OSError("session state save was refused")
+        except BaseException as exc:
+            transaction.rollback()
+            await _update_session_cache(session_id, state)
+            if isinstance(exc, HTTPException):
+                raise
+            logger.exception(
+                "[%s] Could not persist the withdrawn human input",
+                session_id,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Human input could not be durably withdrawn",
+            ) from exc
+
+        await _update_session_cache(session_id, state)
+        await send_analysis_json(session_id, {
+            "type": "human_input_withdrawn",
+            "content": {
+                "gate": gate,
+                "answer_state": ANSWER_WITHDRAWN,
+                "client_request_id": withdrawn.get("client_request_id"),
+            },
+            "timestamp": datetime.now().isoformat(),
+        })
+        async with _state_lock:
+            live = workflow_consumer_is_active(workflows.get(session_id))
+        data = _receipt_response_data(
+            state, gate, withdrawn, live=live,
+        )
+        current = gate_context(state, gate)
+        if current:
+            data["gate_instance_id"] = current.get("instance_id")
+            data["presentation_revision"] = current.get(
+                "presentation_revision",
+            )
+        return APIResponse(
+            success=True,
+            message="Human input withdrawn",
+            data=data,
+        )
+
+
 @router.get("/{session_id}/human-input")
 async def get_human_input_status(session_id: str, request: Request):
     """Check if system is waiting for human input"""
@@ -1907,7 +2343,7 @@ async def _republish_stopped_presentation(
     if not gate_context(state, gate):
         return False
     async with _state_lock:
-        if workflows.get(session_id) is not None:
+        if workflow_consumer_is_active(workflows.get(session_id)):
             return False
     from backend.services.gate_presentation import prepare_stopped_gate
 
@@ -2531,9 +2967,61 @@ def _prepare_gate_for_state(state) -> str:
     return ""
 
 
+def _native_prepare_data(
+    state,
+    gate: str,
+    *,
+    live: bool,
+    prepared: bool,
+    created: bool,
+    reason: str = "",
+    retry_after_ms: Optional[int] = None,
+) -> dict:
+    """One response shape: identity, protocol, and the matching dialog body.
+
+    The body (plan, trigger detail, sample conflicts, wait facts) is read from
+    the same saved state as the identity, so the user can never see content
+    from one presentation while submitting the identity of another.
+    """
+    from backend.services.gate_presentation import presentation_material
+
+    data = dict(state.public_gate_protocol(live=live))
+    data.update({
+        "prepared": bool(prepared),
+        "created": bool(created),
+        "live": bool(live),
+        "gate": gate,
+        "identity_gate": gate,
+        "presentation_ready": bool(prepared),
+        "state_version": int(getattr(state, "state_version", 0) or 0),
+        "lineage_id": str(
+            getattr(state, "restore_branch_id", None) or "main"
+        ),
+        "material": presentation_material(state, gate),
+    })
+    if reason:
+        data["reason"] = reason
+    if retry_after_ms is not None:
+        data["retry_after_ms"] = int(retry_after_ms)
+    return data
+
+
 @router.post("/{session_id}/gate-presentation/prepare")
 async def prepare_gate_presentation_route(session_id: str, request: Request):
-    """Idempotently republish a cold gate presentation without touching /load."""
+    """Idempotently republish a cold gate presentation without touching /load.
+
+    Reads the durable receipt state, so it takes the same per-session receipt
+    lock (before the session lock) as acceptance/withdrawal/application.
+    """
+    from backend.state import get_receipt_lock
+
+    async with get_receipt_lock(session_id):
+        return await _prepare_gate_presentation_locked(session_id, request)
+
+
+async def _prepare_gate_presentation_locked(
+    session_id: str, request: Request,
+):
     user_id = getattr(request.state, "user_id", "")
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
@@ -2543,23 +3031,98 @@ async def prepare_gate_presentation_route(session_id: str, request: Request):
             return APIResponse(
                 success=True,
                 message="No native gate presentation to prepare",
-                data={"prepared": False, "reason": "not_waiting_at_native_gate"},
+                data={
+                    "prepared": False,
+                    "reason": "not_waiting_at_native_gate",
+                    "gate": None,
+                    "state_version": int(
+                        getattr(state, "state_version", 0) or 0
+                    ),
+                },
             )
         workflow = workflows.get(session_id)
-        if workflow is not None:
-            data = dict(state.public_gate_protocol())
-            live_ready = bool(data.get("presentation_revision"))
-            data.update({
-                "prepared": live_ready,
-                "created": False,
-                "live": True,
-                "presentation_ready": live_ready,
-                "gate": gate,
-            })
+        # A helper or a not-yet-started workflow object is not a consumer:
+        # reporting the answer as consumed would strand it until a reload.
+        live = workflow_consumer_is_active(workflow)
+        # The gate that owns a durable receipt is the presentation the page
+        # must show, even if the active pointer moved to a sibling boundary
+        # with the same wait status.
+        owner_gate = pending_gate(state)
+        if (
+            owner_gate
+            and owner_gate != gate
+            and owner_gate in _WAIT_STATUS_BY_GATE
+            and _WAIT_STATUS_BY_GATE[owner_gate] == state.status
+        ):
+            gate = owner_gate
+        pending = pending_gate_answer(state, gate)
+
+        if live:
+            data = _native_prepare_data(
+                state, gate,
+                live=True,
+                prepared=True,
+                created=False,
+            )
+            if pending is not None:
+                # The answer is already durable; the live consumer will apply
+                # it, so nothing is republished and no Resume is required.
+                data["answer_state"] = ANSWER_RECEIVED
+                data["resume_required"] = False
+                return APIResponse(
+                    success=True,
+                    message="Gate answer already received",
+                    data=data,
+                )
+            # Identity, not protocol readiness, is what an answer binds to.
+            # A gate that created its context but has not published a
+            # revision yet must be reported as pending.
+            live_ready = data.get("presentation_revision") is not None
+            if not live_ready:
+                # The workflow is between creating the gate and publishing its
+                # identity.  The client must wait for that identity rather than
+                # mark itself ready and submit into a 409.
+                data.update({
+                    "prepared": False,
+                    "created": False,
+                    "presentation_ready": False,
+                    "reason": "presentation_pending",
+                    "retry_after_ms": 250,
+                })
+                return APIResponse(
+                    success=True,
+                    message="Gate presentation pending",
+                    data=data,
+                )
+            data["presentation_ready"] = True
             return APIResponse(
                 success=True, message="Live gate presentation", data=data,
             )
+
+        if pending is not None:
+            # Received-but-not-applied: return the existing identity and body
+            # without publishing a new revision, and tell a cold page that it
+            # must start the consumer exactly once.
+            data = _native_prepare_data(
+                state, gate,
+                live=False,
+                prepared=True,
+                created=False,
+            )
+            data["answer_state"] = ANSWER_RECEIVED
+            data["resume_required"] = True
+            return APIResponse(
+                success=True,
+                message="Gate answer already received",
+                data=data,
+            )
+
         before = copy.deepcopy(state.pending_gate_context or {})
+        previous_version = int(getattr(state, "state_version", 0) or 0)
+        previous_sync_timestamp = getattr(
+            state, "last_sync_timestamp", None,
+        )
+        previous_updated_at = getattr(state, "updated_at", None)
         try:
             _, created = prepare_stopped_gate(state, gate)
             context = gate_context(state, gate)
@@ -2583,10 +3146,21 @@ async def prepare_gate_presentation_route(session_id: str, request: Request):
                 )
                 marked_ready = True
             if created or marked_ready:
-                await async_save_session(session_id, state, force=True)
+                # The version must advance in the same forced save so the
+                # client can order a republished presentation against a
+                # message or prepare response that was already in flight.
+                await state.increment_version()
+                save_result = await async_save_session(
+                    session_id, state, force=True,
+                )
+                if save_result is False:
+                    raise RuntimeError("gate presentation save was skipped")
                 await _update_session_cache(session_id, state)
         except BaseException:
             state.pending_gate_context = before
+            state.state_version = previous_version
+            state.last_sync_timestamp = previous_sync_timestamp
+            state.updated_at = previous_updated_at
             logger.exception(
                 "Failed to prepare gate presentation for %s", session_id,
             )
@@ -2595,8 +3169,12 @@ async def prepare_gate_presentation_route(session_id: str, request: Request):
                 detail="Gate presentation could not be prepared",
             )
 
-        data = dict(state.public_gate_protocol())
-        data.update({"prepared": True, "created": created, "gate": gate})
+        data = _native_prepare_data(
+            state, gate,
+            live=False,
+            prepared=True,
+            created=created,
+        )
         return APIResponse(
             success=True, message="Gate presentation prepared", data=data,
         )
@@ -2854,7 +3432,8 @@ async def answer_escalation(
                 async with _state_lock:
                     plan_workflow = workflows.get(session_id)
                 plan_error = _plan_escalation_answer_error(
-                    state, row, body, live=plan_workflow is not None,
+                    state, row, body,
+                    live=workflow_consumer_is_active(plan_workflow),
                 )
                 if plan_error:
                     raise HTTPException(409, plan_error)

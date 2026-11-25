@@ -60,7 +60,7 @@ class _WaitHarness(SynthesisMixin):
         self._continue_event = asyncio.Event()
         self._supplementary_queue = deque()
 
-    async def _send_state_sync(self, state, change_type):
+    async def _send_state_sync(self, state, change_type, **kwargs):
         return None
 
     def _set_status(self, state, status):
@@ -525,7 +525,7 @@ class _IntegrationHarness(IntegrationMixin):
                 gate_context(self.state, "integration").get("instance_id")
             )
 
-    async def _send_state_sync(self, state, change_type):
+    async def _send_state_sync(self, state, change_type, **kwargs):
         self.seen_context.append(
             gate_context(state, "integration").get("instance_id")
         )

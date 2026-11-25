@@ -3,6 +3,19 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { useAppStore, type Session } from '../../stores/appStore'
 import type { Message } from '../../stores/domain'
 import { mergeGateSnapshotFromMessage } from '../gateSnapshot'
+import { prepareResponseIsStale } from '../gatePresentation'
+
+it('rejects a prepare result older than the gate already visible when the request began', () => {
+  const session = makeSession()
+  for (const [storeVersion, gateVersion] of [[12, 10], [10, 12]]) {
+    expect(prepareResponseIsStale({
+      state_version: 11, instance_id: 'another-gate', presentation_revision: 1, lineage_id: 'main',
+    }, {
+      session, stateVersionAtRequest: storeVersion, currentStateVersion: storeVersion,
+      currentProtocol: { ...session.gateProtocol!, stateVersion: gateVersion },
+    })).toBe(true)
+  }
+})
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -167,4 +180,26 @@ describe('versioned plan presentations', () => {
       gate: 'plan_revision', instanceId: 'new-gate', planId: 'revised-plan',
     })
   })
+})
+
+it('keeps the newest gate and its escalation when gate messages precede state sync', () => {
+  useAppStore.setState({
+    currentSession: makeSession({ restoreBranchId: 'main' }), stateVersion: 16, messages: [],
+  })
+  function presentation(version: number, id: string) {
+    return message('plan_review', {
+      gate: 'plan_review', state_version: version, lineage_id: 'main',
+      plan: { id }, plan_id: id, gate_instance_id: id, presentation_revision: 1,
+      escalation: {
+        id: 'row-' + id, context: 'gate', gate: 'plan_review', gate_instance_id: id,
+        category: 'hard', status: 'open', mode: 'manual',
+        question: { text: id, options: [], chat_allowed: true },
+      },
+    })
+  }
+  mergeGateSnapshotFromMessage(presentation(19, 'new'))
+  mergeGateSnapshotFromMessage(presentation(18, 'old'))
+  const current = useAppStore.getState().currentSession
+  expect(current?.gateProtocol?.instanceId).toBe('new')
+  expect(current?.escalations?.map(row => row.id)).toEqual(['row-new'])
 })

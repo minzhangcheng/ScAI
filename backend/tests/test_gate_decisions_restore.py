@@ -69,11 +69,16 @@ def test_delayed_co_pi_record_uses_restored_snapshot_and_user_delegation():
 
 
 @pytest.mark.asyncio
-async def test_restored_resume_continuation_records_actual_gate():
+@pytest.mark.parametrize("semantic_gate, gate", [
+    (GATE_ROUND_WAIT, "round_acceptance"),
+    (GATE_DIRECTION_SELECTION, "direction"),
+    ("integration_selection", "integration"),
+])
+async def test_restored_resume_reopens_the_exact_gate_without_a_decision(semantic_gate, gate):
     import backend.routes.lifecycle as lifecycle
     from backend.routes.lifecycle_parts import run_resume
 
-    state = _restored_state(GATE_ROUND_WAIT)
+    state = _restored_state(semantic_gate)
     run_resume.bind_facade(lifecycle)
     bindings = SimpleNamespace(
         require_session_ownership=AsyncMock(return_value=state),
@@ -89,12 +94,12 @@ async def test_restored_resume_continuation_records_actual_gate():
     finally:
         run_resume.bindings = previous
     assert response.success is True
-    record = state.gate_decision_records[0]
-    assert record.gate == "round_acceptance"
-    assert record.actor == "user"
-    assert record.action == {"action": "continue", "has_input": False}
-    assert record.snapshot_id == "restored-snap"
+    assert response.data["needs_reconnect"]
+    assert state.gate_decision_records == []
+    assert gate_context(state, gate).get("snapshot_id") == "restored-snap"
+    assert not gate_context(state, gate).get("delegated_by")
     assert state.restore_resume_kind == "graph_node"
+    assert state.restore_resume_node == "wait_for_user_input"
 
 
 @pytest.mark.asyncio

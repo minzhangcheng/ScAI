@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.52` — Publishes durable presentations and applies round answers
+  once.
+
 - `0.65.51` — Adds regression coverage for generic resume deciding an
   unanswered live gate.
 

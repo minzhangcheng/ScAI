@@ -33,9 +33,10 @@ from backend.services.escalations import (
 )
 from backend.workflow.gate_protocol import (
     call_gate_model, decision_gate_context, early_stop_trigger,
-    escalation_for_decision, predecision_trigger, publish_gate_identity,
-    publish_gate_question, republish_gate_question,
-    send_decision_notice, wait_for_escalation_or_pause, wait_for_gate_presentation_or_pause,
+    escalation_for_decision, predecision_trigger,
+    publish_gate_question, publish_native_presentation,
+    republish_gate_question, send_decision_notice,
+    wait_for_escalation_or_pause, wait_for_gate_presentation_or_pause,
 )
 from backend.utils.bioinformatics_evidence import render_evidence_briefs
 
@@ -1579,7 +1580,18 @@ async def _nonlegacy_wait_gate(
                 mark_gate_protocol_ready(
                     analysis_state, gate_kind, ready=False,
                 )
-                promote_next_queued_escalation(analysis_state)
+                promoted = promote_next_queued_escalation(analysis_state)
+                if promoted is not None:
+                    # Same forced save as the timer answer: the successor's
+                    # open row, deadline and ready projection are committed
+                    # together and are only exposed after it succeeds.
+                    from ..agent_nodes.text_plan_batch import (
+                        prepare_promoted_question,
+                    )
+
+                    prepare_promoted_question(
+                        analysis_state, promoted, transaction,
+                    )
                 record_resolution(
                     timed_out_row, "consumed",
                     timed_out_row.result_summary or {},
@@ -1999,7 +2011,16 @@ async def _nonlegacy_wait_gate(
                 mark_gate_protocol_ready(
                     analysis_state, gate_kind, ready=False,
                 )
-                promote_next_queued_escalation(analysis_state)
+                promoted = promote_next_queued_escalation(analysis_state)
+                if promoted is not None:
+                    # Same forced save as the timer answer.
+                    from ..agent_nodes.text_plan_batch import (
+                        prepare_promoted_question,
+                    )
+
+                    prepare_promoted_question(
+                        analysis_state, promoted, transaction,
+                    )
                 record_resolution(
                     row, "consumed", row.result_summary or {},
                 )
@@ -2186,6 +2207,154 @@ async def _commit_stage1_same_round_continue(self, state) -> None:
         raise
 
 
+def _pending_answer_may_apply(workflow, analysis_state, answer) -> bool:
+    """Whether the gate may consume its durable answer right now.
+
+    A live Pause owns the gate: its receipt stays pending until a durable
+    Resume.  A cold rebuild is likewise parked on PAUSED; only the Resume that
+    stored ``resume_requested_at`` on this receipt may authorize its consumer.
+    """
+    from backend.workflow.gate_protocol import pause_in_progress
+
+    if not pause_in_progress(workflow, analysis_state):
+        return True
+    if not answer.get("resume_requested_at"):
+        return False
+    from backend.models.schemas import TaskStatus
+
+    event = getattr(workflow, "_pause_event", None)
+    return bool(
+        getattr(analysis_state, "status", None) == TaskStatus.PAUSED
+        and not getattr(workflow, "_pause_landing", False)
+        and event is not None
+        and event.is_set()
+    )
+
+
+async def _consume_pending_round_answer(
+    workflow, state, analysis_state, *, context, decision_gate, _locked=False,
+) -> bool:
+    """Apply one durable ``/human-input`` receipt in the gate's own save.
+
+    The receipt carries the text, file references, queue intent and a
+    preallocated decision id.  Applying it writes every effect, the audited
+    user decision, the applied receipt and RUNNING together; a failed save
+    rolls all of them back so the original pending answer stays retryable.
+
+    Everything runs under the per-session receipt lock, shared with receipt
+    acceptance, withdrawal and expiry.  That is what stops this consumer from
+    reading a pending answer that the HTTP route has not committed to disk
+    yet; the checks are repeated under the lock against the current owner.
+    """
+    from backend.models.schemas import TaskStatus
+    from backend.services.gate_receipts import (
+        answer_scope_matches,
+        mark_answer_applied,
+        pending_answer,
+    )
+
+    if decision_gate != GATE_ROUND_WAIT:
+        return False
+    if not _locked:
+        from backend.state import get_receipt_lock
+
+        lock_id = str(
+            getattr(workflow, "session_id", "")
+            or getattr(analysis_state, "id", "")
+            or ""
+        )
+        async with get_receipt_lock(lock_id):
+            return await _consume_pending_round_answer(
+                workflow, state, analysis_state,
+                context=context, decision_gate=decision_gate, _locked=True,
+            )
+
+    # Recheck the canonical owner and the current presentation now that the
+    # receipt lock is held: the caller may hold a LangGraph copy or a context
+    # retired by a withdrawal while it waited.
+    from backend.state import sessions
+
+    owner = sessions.get(str(getattr(analysis_state, "id", "") or ""))
+    if owner is not None and owner is not analysis_state:
+        return False
+    current_context = gate_context(analysis_state, "round_acceptance")
+    if not current_context:
+        return False
+    if (
+        str(current_context.get("instance_id") or "")
+        != str(context.get("instance_id") or "")
+        or current_context.get("presentation_revision")
+        != context.get("presentation_revision")
+    ):
+        return False
+    context = current_context
+    if context.get("terminal_recorded") or context.get("presentation_resolved"):
+        return False
+    answer = pending_answer(analysis_state, "round_acceptance")
+    if not answer_scope_matches(
+        answer, analysis_state, "round_acceptance", context,
+    ):
+        return False
+    if not _pending_answer_may_apply(workflow, analysis_state, answer):
+        return False
+
+    transaction = StateTransaction(state)
+    try:
+        text = str(answer.get("text") or "")
+        files = [
+            dict(item) for item in (answer.get("files") or [])
+            if isinstance(item, dict)
+        ]
+        analysis_state.pending_human_input = text
+        analysis_state.pending_uploaded_files = files
+        analysis_state.human_input_requested = False
+        if answer.get("clear_queue") and analysis_state.directions_queue:
+            analysis_state.directions_queue = []
+            analysis_state.max_rounds = analysis_state.current_round + 1
+        action = {
+            "action": "continue",
+            "has_input": bool(text.strip() or files),
+        }
+        result = apply_gate_action(
+            analysis_state,
+            "round_acceptance",
+            action,
+            actor="user",
+            decision_id=str(answer.get("decision_id") or "") or None,
+            effective_context=context,
+        )
+        _apply_stage1_same_round_continue(
+            analysis_state, state, already_applied=result.already_applied,
+        )
+        mark_answer_applied(
+            analysis_state,
+            "round_acceptance",
+            answer,
+            decision_id=(
+                result.record.id if result.record
+                else answer.get("decision_id")
+            ),
+        )
+        # The accepted decision retires this display; a later runtime recovery
+        # can also use WAITING_INPUT and must not inherit its confirmation.
+        context.pop("hard_wait", None)
+        context.pop("hard_wait_reason", None)
+        context.pop("requires_explicit_user", None)
+        workflow._set_status(analysis_state, TaskStatus.RUNNING)
+        await workflow._send_state_sync(
+            analysis_state, "answer_applied", raise_on_save_error=True,
+        )
+        signal_event = getattr(workflow, "_continue_event", None)
+        if signal_event is not None:
+            # The receipt owned this wake-up; a stale event would otherwise
+            # release the next gate without a user answer.
+            signal_event.clear()
+    except BaseException:
+        transaction.rollback()
+        raise
+    return True
+
+
 async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     """Block between rounds, waiting for user input or continue signal from frontend.
 
@@ -2199,6 +2368,14 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     Auto-skip semantics for the post-exploration direction-selection gate:
     equivalent to "let PI decide" (sets user_chosen_direction = [PI_DECIDE]).
     """
+    # A cold gate owner captured before entry replaces this graph copy with the
+    # canonical state once, so the durable receipt/round/status is never
+    # overwritten by the checkpoint's deserialized copy.
+    from backend.workflow.gate_recovery import bind_cold_gate_state
+
+    restored_state = bind_cold_gate_state(self, state, "wait_for_user_input")
+    restored_gate = restored_state.get("semantic_gate") if restored_state is not state else None
+    state = restored_state
     analysis_state = state["analysis_state"]
 
     # Spec 6.4's round boundary. The graph runs pi_synthesis -> this gate ->
@@ -2228,7 +2405,10 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         and int(recovery_context.get("round_number", -1) or -1)
         == int(analysis_state.current_round or 0)
     )
-    decision_gate = round_boundary_gate(analysis_state, state)
+    decision_gate = (
+        restored_gate if restored_gate in {GATE_DIRECTION_SELECTION, GATE_INTEGRATION_SELECTION, GATE_ROUND_WAIT}
+        else round_boundary_gate(analysis_state, state)
+    )
     if recovery_active:
         # The unprovable archive is always the round-acceptance decision; the
         # recovery presentation takes precedence over the ordinary gate kind.
@@ -2309,6 +2489,18 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             )
 
             wait_owner = f"integration:{int(analysis_state.current_round or 0)}"
+            if not active_resolved and gate_context(
+                analysis_state, "integration",
+            ):
+                # Re-entry (including after a restart) keeps the frozen window;
+                # an offline-expired clock becomes a manual wait (D1).
+                await publish_native_presentation(
+                    self,
+                    analysis_state,
+                    "integration",
+                    wait_seconds=int(wait_seconds),
+                    change_type="integration_gate",
+                )
             budget_park(analysis_state, "native_gate", wait_owner)
             budget_park(
                 analysis_state, "round_wait",
@@ -2397,21 +2589,86 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             d for d in analysis_state.directions_queue if d and d.get("direction", "").strip()
         ]
 
-    if wait_seconds == 0:
+    # A durable /human-input receipt owns this gate. It wins over a zero-wait
+    # timer and over a signal that woke this node, and it is applied before any
+    # republish so the answer stays bound to the presentation it answered.
+    if gate_kind == "round_acceptance" and not active_resolved:
+        from backend.services.gate_receipts import (
+            answer_scope_matches,
+            pending_answer,
+        )
+
+        pending_now = pending_answer(analysis_state, "round_acceptance")
+        if (
+            answer_scope_matches(
+                pending_now, analysis_state, "round_acceptance", context,
+            )
+            and not _pending_answer_may_apply(
+                self, analysis_state, pending_now,
+            )
+        ):
+            # A Pause owns the gate.  Yield until a durable Resume (which also
+            # records resume_requested_at) or a rollback releases it, instead
+            # of letting a zero-wait timer consume the pending answer.
+            from backend.workflow.gate_protocol import wait_until_resumed
+
+            await wait_until_resumed(self, analysis_state)
+
+    receipt_applied = False
+    if gate_kind == "round_acceptance":
+        receipt_applied = await _consume_pending_round_answer(
+            self, state, analysis_state,
+            context=context, decision_gate=decision_gate,
+        )
+
+    if receipt_applied:
+        logger.info(
+            "[%s] Applied the received human input for round %s",
+            self.session_id, analysis_state.current_round,
+        )
+    elif wait_seconds == 0:
         # No-wait mode: proceed immediately (with let-PI-decide for direction gate)
         logger.info(f"[{self.session_id}] No-wait mode, proceeding immediately (round {analysis_state.current_round})")
-        await _commit_legacy_continue(self, state, decision_gate, actor="timer", resolved=active_resolved)
+        from backend.state import get_receipt_lock
+
+        receipt_lock_id = str(
+            getattr(self, "session_id", "")
+            or getattr(analysis_state, "id", "")
+            or ""
+        )
+        async with get_receipt_lock(receipt_lock_id):
+            # A receipt may have been committed between the check above and
+            # this lock; the receipt, not the zero-wait timer, owns it.
+            if gate_kind == "round_acceptance" and await _consume_pending_round_answer(
+                self, state, analysis_state,
+                context=gate_context(analysis_state, gate_kind),
+                decision_gate=decision_gate, _locked=True,
+            ):
+                receipt_applied = True
+                active_resolved = True
+            else:
+                await _commit_legacy_continue(
+                    self, state, decision_gate, actor="timer",
+                    resolved=active_resolved,
+                )
     else:
         # Publish the identity before the status sync so any answer that
         # arrives while the dialog is painting joins this presentation. If the
         # boundary was already answered during the save above there is no
         # dialog to present, and republishing would move the active gate away
-        # from the answered one.
+        # from the answered one.  The unified publish persists the identity
+        # (and any frozen clock) before announcing the wait.
+        status_changed = analysis_state.status != TaskStatus.WAITING_INPUT
         if not active_resolved:
-            publish_gate_identity(
-                analysis_state, gate_kind, wait_seconds=int(wait_seconds),
+            self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+            await publish_native_presentation(
+                self,
+                analysis_state,
+                gate_kind,
+                wait_seconds=int(wait_seconds),
+                change_type="waiting_input",
             )
-        if analysis_state.status != TaskStatus.WAITING_INPUT:
+        elif status_changed:
             self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
             await self._send_state_sync(analysis_state, "waiting_input")
 
@@ -2420,6 +2677,15 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         # would discard signals delivered during LangGraph's checkpoint I/O
         # window between the two nodes, forcing the user to click twice.
         while True:
+            # A receipt saved while this node was already waiting (or restored
+            # cold) is applied before the timer can consume the presentation.
+            if gate_kind == "round_acceptance" and await _consume_pending_round_answer(
+                self, state, analysis_state,
+                context=gate_context(analysis_state, gate_kind),
+                decision_gate=decision_gate,
+            ):
+                active_resolved = True
+                break
             from backend.services.run_budget import (
                 park as budget_park, resume as budget_resume,
             )
@@ -2444,14 +2710,57 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             if outcome == "paused":
                 await self._pause_event.wait()
                 continue
+            if outcome == "timeout":
+                # A withdrawal (or any republish) retires the clock this wait
+                # was timed against; wait again on the new presentation instead
+                # of consuming the retired one.
+                current_context = gate_context(analysis_state, gate_kind)
+                if (
+                    str(current_context.get("instance_id") or "")
+                    != str(context.get("instance_id") or "")
+                    or current_context.get("presentation_revision")
+                    != context.get("presentation_revision")
+                ):
+                    context = current_context
+                    active_context = current_context
+                    continue
             signaled = outcome == "signaled"
             if not signaled:
-                await _commit_legacy_continue(
-                    self, state, decision_gate, actor="timer", resolved=active_resolved,
+                # The receipt, not the expired clock, owns a presentation the
+                # user already answered.  The shared receipt lock makes the
+                # accept-vs-expire decision atomic: whichever commits first
+                # wins, and the loser re-reads the committed state.
+                from backend.state import get_receipt_lock
+
+                receipt_lock_id = str(
+                    getattr(self, "session_id", "")
+                    or getattr(analysis_state, "id", "")
+                    or ""
                 )
+                async with get_receipt_lock(receipt_lock_id):
+                    if gate_kind == "round_acceptance" and await _consume_pending_round_answer(
+                        self, state, analysis_state,
+                        context=context, decision_gate=decision_gate,
+                        _locked=True,
+                    ):
+                        active_resolved = True
+                        break
+                    await _commit_legacy_continue(
+                        self, state, decision_gate, actor="timer",
+                        resolved=active_resolved,
+                    )
                 break
             _consume_signal_then_clear(self._continue_event)
             active_resolved = _boundary_resolved(analysis_state, state)
+
+            # A live /human-input signal only announces that a durable receipt
+            # exists; applying it is the gate's job, never a bare continue.
+            if gate_kind == "round_acceptance" and await _consume_pending_round_answer(
+                self, state, analysis_state,
+                context=context, decision_gate=decision_gate,
+            ):
+                active_resolved = True
+                break
 
             if self._supplementary_queue and self._supplementary_queue[0][1] == "direction":
                 req, _target = self._supplementary_queue.popleft()
@@ -2472,6 +2781,15 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     _supp_context = active_context
                 else:
                     _supp_context = gate_context(analysis_state, _supp_gate)
+                # The user answered the presentation that was on screen; its
+                # identity and expired clock must not decide anything while
+                # the supplementary analysis runs.
+                _shown_context = gate_context(analysis_state, gate_kind)
+                if _shown_context:
+                    mark_gate_context(
+                        analysis_state, gate_kind, presentation_resolved=True,
+                    )
+                    _shown_context["deadline_at"] = None
                 record_gate_decision(
                     analysis_state,
                     gate=_supp_gate,
@@ -2528,8 +2846,19 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     logger.error(f"[{self.session_id}] Exploration report regeneration failed: {e}")
                     await self._send_message("error", f"Report regeneration failed: {e}", AgentType.PI)
 
+                # Return to a fresh presentation with a complete window; the
+                # supplement request id keeps this successor stable across a
+                # restart instead of opening yet another window.
                 self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
-                await self._send_state_sync(analysis_state, "waiting_input")
+                await publish_native_presentation(
+                    self,
+                    analysis_state,
+                    gate_kind,
+                    wait_seconds=int(wait_seconds),
+                    reuse=False,
+                    supplement_id=req,
+                    change_type="waiting_input",
+                )
                 continue
             elif self._supplementary_queue and self._supplementary_queue[0][1] == "round":
                 req, _target = self._supplementary_queue.popleft()
@@ -2542,6 +2871,12 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 ):
                     _supp_gate = active_gate
                     _supp_context = active_context
+                _shown_context = gate_context(analysis_state, gate_kind)
+                if _shown_context:
+                    mark_gate_context(
+                        analysis_state, gate_kind, presentation_resolved=True,
+                    )
+                    _shown_context["deadline_at"] = None
                 record_gate_decision(
                     analysis_state,
                     gate=_supp_gate,
@@ -2566,12 +2901,38 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 await self._run_supplementary_analysis(analysis_state, req, "round")
 
                 self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
-                await self._send_state_sync(analysis_state, "waiting_input")
+                await publish_native_presentation(
+                    self,
+                    analysis_state,
+                    gate_kind,
+                    wait_seconds=int(wait_seconds),
+                    reuse=False,
+                    supplement_id=req,
+                    change_type="waiting_input",
+                )
                 continue
             else:
-                await _commit_legacy_continue(
-                    self, state, decision_gate, actor="user", resolved=active_resolved,
+                from backend.state import get_receipt_lock
+
+                receipt_lock_id = str(
+                    getattr(self, "session_id", "")
+                    or getattr(analysis_state, "id", "")
+                    or ""
                 )
+                async with get_receipt_lock(receipt_lock_id):
+                    # A durable receipt that landed after the signal was
+                    # consumed still owns this presentation.
+                    if gate_kind == "round_acceptance" and await _consume_pending_round_answer(
+                        self, state, analysis_state,
+                        context=gate_context(analysis_state, gate_kind),
+                        decision_gate=decision_gate, _locked=True,
+                    ):
+                        active_resolved = True
+                        break
+                    await _commit_legacy_continue(
+                        self, state, decision_gate, actor="user",
+                        resolved=active_resolved,
+                    )
                 logger.info(f"[{self.session_id}] Continue signal received")
                 break
 

@@ -56,6 +56,13 @@ state_lock: asyncio.Lock = asyncio.Lock()
 # Per-session locks for finer-grained save/evict operations.
 session_locks: Dict[str, asyncio.Lock] = {}
 
+# Per-session serialization for durable gate-answer receipts.  Acceptance,
+# withdrawal, application and the competing gate expiry all take the same
+# short lock, so a consumer can never observe a receipt that is not on disk
+# yet.  It is always acquired *before* the session lock (which the state-sync
+# callback takes) to keep one lock order across routes and workflow nodes.
+receipt_locks: Dict[str, asyncio.Lock] = {}
+
 # Last time each session was accessed, used by cache eviction.
 session_access_times: Dict[str, float] = {}
 
@@ -79,14 +86,26 @@ def get_session_lock(session_id: str) -> asyncio.Lock:
 
 
 
+def get_receipt_lock(session_id: str) -> asyncio.Lock:
+    """Return the per-session gate-receipt serialization lock.
+
+    The dict check + insert contains no ``await``, so it is atomic on one
+    event loop, the same contract as :func:`get_session_lock`.
+    """
+    if session_id not in receipt_locks:
+        receipt_locks[session_id] = asyncio.Lock()
+    return receipt_locks[session_id]
+
+
 def release_session_lock_slot(session_id: str) -> None:
-    """Drop a session's lock entry once the session is destroyed.
+    """Drop a session's lock entries once the session is destroyed.
 
     Best-effort: callers should invoke this only when no coroutine still
     holds the lock (i.e. after session cleanup paths). Missing keys are
     silently ignored.
     """
     session_locks.pop(session_id, None)
+    receipt_locks.pop(session_id, None)
 
 
 def touch_access_time(session_id: str) -> None:
@@ -150,6 +169,18 @@ detailed_reports: Dict[str, Any] = {}
 detailed_report_tasks: Dict[str, asyncio.Task] = {}
 
 
+def _has_live_analysis_task(session_id: str) -> bool:
+    """Whether the analysis graph task for this session is still running.
+
+    Deliberately narrower than :func:`has_live_session_task`: a standalone
+    chat or report producer is not a consumer of an analysis gate answer, and
+    treating it as one made a received answer look applied to the UI while no
+    graph would ever consume it.
+    """
+    task = _run_tasks.get(session_id)
+    return task is not None and not task.done()
+
+
 def has_live_session_task(session_id: str) -> bool:
     """Whether any registry holds an unfinished task for this session.
 
@@ -171,3 +202,44 @@ def has_live_session_task(session_id: str) -> bool:
         if task is not None and not task.done():
             return True
     return False
+
+
+def workflow_consumer_is_active(workflow) -> bool:
+    """Whether a registry entry is a live consumer of a gate answer.
+
+    ``workflows`` membership alone is not proof: the WebSocket route publishes
+    the workflow object before it creates the task that drives it, and a route
+    that dies in that window leaves an object that will never consume an
+    answer.  An initialized graph (or the live analysis task/initialization
+    marker) is the evidence that a consumer exists.  A standalone chat or
+    report producer is not a consumer of an analysis gate.
+    """
+    if workflow is None:
+        return False
+    if getattr(workflow, "_restore_superseded", False) is True:
+        return False
+    if getattr(workflow, "_close_complete", False) is True:
+        return False
+    if not hasattr(workflow, "compiled_graph"):
+        # Lightweight owners (route/test harnesses) do not model the
+        # initialize step; a registered object is the consumer.
+        return True
+    if getattr(workflow, "compiled_graph", None) is not None:
+        return True
+    session_id = str(getattr(workflow, "session_id", "") or "")
+    if not session_id:
+        return False
+    return (
+        _has_live_analysis_task(session_id)
+        or session_id in initializing_sessions
+    )
+
+
+def session_has_live_gate_consumer(session_id: str) -> bool:
+    """Whether this session currently has a workflow able to consume a gate answer."""
+    if workflow_consumer_is_active(workflows.get(session_id)):
+        return True
+    return (
+        _has_live_analysis_task(session_id)
+        or session_id in initializing_sessions
+    )

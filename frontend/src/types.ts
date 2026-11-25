@@ -700,10 +700,32 @@ export interface RawGateProtocol {
   wait_seconds?: number | null
   deadline_at?: string | null
   remaining_seconds?: number | null
+  /** ``offline_expired`` / ``unverifiable`` when no timer may act. */
+  timing_source?: string | null
   hard_wait?: boolean
   hard_wait_reason?: string | null
   requires_explicit_user?: boolean
   paused?: boolean
   presentation_ready?: boolean
   origin_required?: boolean
+  trigger_code?: string | null
+  trigger_detail?: string | null
+  trigger_input_digest?: string | null
+  sample_conflicts?: Array<Record<string, unknown>> | null
+  /** ``answer_received`` while a durable answer waits for its consumer. */
+  answer_state?: string | null
+  /** True when the saved answer has no live workflow to apply it. */
+  resume_required?: boolean
+  client_request_id?: string | null
+  /** Canonical receipt projection carried by the public gate protocol. */
+  pending_answer?: {
+    gate?: string | null
+    instance_id?: string | null
+    presentation_revision?: number | null
+    client_request_id?: string | null
+    lineage_id?: string | null
+    [key: string]: unknown
+  } | null
+  lineage_id?: string | null
+  state_version?: number | null
 }

@@ -558,8 +558,8 @@ def _open_batch_question(state, pending, *, raw_action="close_review"):
         round_number=pending.round_number,
         stage=state.current_plan.stage,
     )
-    enqueue_escalation(state, row)
-    pending.escalation_id = row.id
+    # The pending context is the question's exact owner; it must exist before
+    # the row can open and start its captured clock.
     contexts = state.pending_gate_context
     contexts[batch_review_context_key(
         pending.dispatch_id, pending.review_id,
@@ -572,6 +572,8 @@ def _open_batch_question(state, pending, *, raw_action="close_review"):
         "terminal_recorded": False,
         "stop_recorded": False,
     }
+    enqueue_escalation(state, row)
+    pending.escalation_id = row.id
     return row
 
 
@@ -721,6 +723,10 @@ async def test_stage1_end_analysis_continues_stage2_in_same_round(monkeypatch):
             "round_result": round_result,
             "state": graph_state,
         })
+        # Synthesis persists the recommendation with its owning round result.
+        # A graph-local result alone cannot authorize the Stage 2 transition.
+        graph_state["analysis_state"].round_results.append(round_result)
+        await harness._persist(graph_state["analysis_state"], force=True)
         graph_state["round_result"] = round_result
         return graph_state
 

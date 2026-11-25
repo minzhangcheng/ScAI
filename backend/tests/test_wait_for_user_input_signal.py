@@ -16,7 +16,7 @@ class _Harness(SynthesisMixin):
         self._supplementary_queue = []
         self.sent = []
 
-    async def _send_state_sync(self, state, change_type):
+    async def _send_state_sync(self, state, change_type, **kwargs):
         self.sent.append((state.status, change_type))
 
     def _set_status(self, state, status):
@@ -58,4 +58,6 @@ async def test_consumed_continue_signal_immediately_leaves_waiting_status():
     await workflow._wait_for_user_input({"analysis_state": state})
 
     assert state.status == TaskStatus.RUNNING
-    assert workflow.sent == [(TaskStatus.RUNNING, "continue")]
+    # The manual presentation is now persisted before the wait, so the
+    # forwarded continue is the final event rather than the only one.
+    assert workflow.sent[-1] == (TaskStatus.RUNNING, "continue")

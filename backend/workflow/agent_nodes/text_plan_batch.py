@@ -233,6 +233,121 @@ def _mark_promoted_gate_ready(
     )
 
 
+def prepare_promoted_question(
+    state: Any,
+    promoted: Any,
+    transaction: Optional[StateTransaction] = None,
+) -> None:
+    """Apply one promoted question's owner-specific readiness projection.
+
+    This is a durable mutation only: the caller must save it in the same
+    transaction that opened the row and applied the preceding answer, and must
+    not push anything before that save succeeds.  It never saves or notifies on
+    its own, so callers inside an existing forced-save boundary do not nest a
+    second transaction.
+    """
+    from backend.services.escalations import (
+        acknowledge_host_questions,
+        batch_review_context_key,
+        batch_review_row_for_pending,
+        host_question_ready,
+    )
+
+    context = str(getattr(promoted, "context", "") or "")
+    if context == "batch_review":
+        review = getattr(
+            getattr(state, "round_loop", None),
+            "pending_execution_review",
+            None,
+        )
+        if (
+            review is None
+            or str(getattr(promoted, "dispatch_id", "") or "")
+            != str(getattr(review, "dispatch_id", "") or "")
+            or str(getattr(promoted, "review_id", "") or "")
+            != str(getattr(review, "review_id", "") or "")
+        ):
+            if transaction is not None:
+                transaction.rollback()
+            raise RuntimeError(
+                "The promoted batch question is not owned by the current "
+                "execution review; it was not published."
+            )
+        owner = batch_review_row_for_pending(state)
+        if owner is not None and str(owner.id) != str(
+            getattr(promoted, "id", "") or ""
+        ):
+            if transaction is not None:
+                transaction.rollback()
+            raise RuntimeError(
+                "The promoted batch question was superseded by a later row "
+                "for the same review; it was not published."
+            )
+        pending = (state.pending_gate_context or {}).get(
+            batch_review_context_key(
+                str(getattr(promoted, "dispatch_id", "") or ""),
+                str(getattr(promoted, "review_id", "") or ""),
+            )
+        )
+        if not isinstance(pending, dict):
+            if transaction is not None:
+                transaction.rollback()
+            raise RuntimeError(
+                "The promoted batch question has no usable pending context; "
+                "it was not published."
+            )
+        pending["ready"] = True
+        return
+    if context == "mid_batch":
+        # Only the currently pending mid-batch park can be promoted by the
+        # shared queue; mark its durable row ready before the commit, exactly
+        # like the mid-batch owner itself would.
+        from .mid_batch import republish_mid_batch_readiness
+
+        if republish_mid_batch_readiness(state):
+            return
+        summary = getattr(promoted, "result_summary", None) or {}
+        if str(summary.get("phase") or "") == "ready":
+            # Idempotent re-publication of an already acknowledged row.
+            return
+        if transaction is not None:
+            transaction.rollback()
+        raise RuntimeError(
+            "The promoted mid-batch question has no live pending park; it was "
+            "not published."
+        )
+    if context == "gate":
+        subcontext = str(
+            (getattr(promoted, "result_summary", None) or {}).get("subcontext")
+            or ""
+        )
+        if subcontext in {"run_budget", "integration_conclusion_readiness"}:
+            # Host-question acknowledgements own their readiness projection;
+            # the row itself carries the published question identity.
+            acknowledge_host_questions(state)
+            if not host_question_ready(promoted):
+                if transaction is not None:
+                    transaction.rollback()
+                raise RuntimeError(
+                    "The promoted host question could not be acknowledged; it "
+                    "was not published."
+                )
+            return
+        if transaction is None:
+            transaction = StateTransaction(state)
+        _mark_promoted_gate_ready(state, promoted, transaction)
+        return
+    if transaction is not None:
+        transaction.rollback()
+    logger.error(
+        "Cannot publish promoted question %s: unknown context %r",
+        getattr(promoted, "id", ""), context,
+    )
+    raise RuntimeError(
+        "The promoted question has an unknown context; it was not published."
+    )
+
+
 async def publish_promoted_question(
     self: Any,
     state: Any,
@@ -247,51 +362,13 @@ async def publish_promoted_question(
     question is published; a refused save rolls the promotion back instead of
     leaving an in-memory question that the database never received.
     """
-    from backend.services.escalations import acknowledge_host_questions
-
     if transaction is None:
         transaction = StateTransaction(state)
-    context = str(getattr(promoted, "context", "") or "")
-    if context == "batch_review":
-        pending = (state.pending_gate_context or {}).get(
-            batch_review_context_key(
-                str(getattr(promoted, "dispatch_id", "") or ""),
-                str(getattr(promoted, "review_id", "") or ""),
-            )
+    with promoted.publishing():
+        prepare_promoted_question(state, promoted, transaction)
+        await _commit_review_state(
+            self, state, transaction, "The promoted question could not be saved",
         )
-        if isinstance(pending, dict):
-            pending["ready"] = True
-    elif context == "mid_batch":
-        # Only the currently pending mid-batch park can be promoted by the
-        # shared queue; mark its durable row ready before the commit, exactly
-        # like the mid-batch owner itself would.
-        from .mid_batch import republish_mid_batch_readiness
-
-        republish_mid_batch_readiness(state)
-    elif context == "gate":
-        subcontext = str(
-            (getattr(promoted, "result_summary", None) or {}).get("subcontext")
-            or ""
-        )
-        if subcontext in {"run_budget", "integration_conclusion_readiness"}:
-            # Host-question acknowledgements own their readiness projection;
-            # the row itself carries the published question identity.
-            acknowledge_host_questions(state)
-        else:
-            _mark_promoted_gate_ready(state, promoted, transaction)
-    else:
-        logger.error(
-            "Cannot publish promoted question %s: unknown context %r",
-            getattr(promoted, "id", ""), context,
-        )
-        transaction.rollback()
-        raise RuntimeError(
-            "The promoted question has an unknown context; it was not "
-            "published."
-        )
-    await _commit_review_state(
-        self, state, transaction, "The promoted question could not be saved",
-    )
     send_sync = getattr(self, "_send_state_sync", None)
     if callable(send_sync):
         await send_sync(state, "gate_protocol_ready", persist=False)
@@ -613,34 +690,45 @@ async def _wait_for_batch_answer(
         if state.round_loop.summary_requested:
             return
         if row.status == "queued":
+            from backend.services.escalations import (
+                next_promotable_escalation,
+            )
+
+            # Idle behind another open question: deciding whether anything may
+            # be promoted is a pure read.  Only a real promotion snapshots the
+            # session, so an ownerless queue no longer copies state every poll.
+            if next_promotable_escalation(state) is None:
+                event = getattr(self, "_batch_review_event", None)
+                if event is not None:
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        event.clear()
+                        answer = getattr(self, "_batch_review_answer", None)
+                        if (
+                            isinstance(answer, dict)
+                            and str(answer.get("escalation_id") or "")
+                            == str(row.id)
+                        ):
+                            self._batch_review_answer = None
+                else:
+                    await asyncio.sleep(0.5)
+                if pause_in_progress(self, state):
+                    await wait_until_resumed(self, state)
+                continue
             transaction = StateTransaction(state)
             promoted = promote_next_queued_escalation(state)
-            if promoted is row:
-                # Promotion is a durable visibility change, not a second
-                # pending write.  Persist the open row before exposing ready.
-                await _commit_review_state(self, state, transaction, "The promoted batch-review question could not be saved")
-                context = (state.pending_gate_context or {}).get(
-                    batch_review_context_key(
-                        str(row.dispatch_id or ""), str(row.review_id or ""),
-                    )
-                )
-                if isinstance(context, dict):
-                    context["ready"] = True
-                send_sync = getattr(self, "_send_state_sync", None)
-                if callable(send_sync):
-                    await send_sync(
-                        state, "gate_protocol_ready", persist=False,
-                    )
-            elif promoted is not None:
-                # The shared queue promoted a row owned by a different gate
-                # node.  Persist and publish that question before waiting on.
-                await publish_promoted_question(
-                    self, state, promoted, transaction,
-                )
+            if promoted is None:
+                # The pure pre-check raced with another owner; release the
+                # snapshot and retry after the fallback interval.
+                transaction.rollback()
+                await asyncio.sleep(0.5)
+                continue
+            await publish_promoted_question(self, state, promoted, transaction)
             if pause_in_progress(self, state):
                 await wait_until_resumed(self, state)
-            else:
-                await asyncio.sleep(0.05)
             continue
         if row.status != "open":
             return
@@ -759,12 +847,14 @@ async def ask_batch_review_question(
         stage=str(getattr(_stage_plan(state), "stage", "") or ""),
         round_wait_seconds=round_wait_seconds,
     )
-    row = enqueue_escalation(state, row)
-    pending.escalation_id = row.id
     context_key = batch_review_context_key(
         pending.dispatch_id, pending.review_id,
     )
     contexts = state.pending_gate_context
+    # The pending context is the row's exact owner.  Create it before enqueue
+    # so the question opens (and starts its captured clock) only with a live
+    # pending review; a duplicate/restart row stays queued until this context
+    # publishes it.
     contexts[context_key] = {
         "instance_id": row.gate_instance_id,
         "batch_id": pending.batch_id,
@@ -774,15 +864,16 @@ async def ask_batch_review_question(
         "terminal_recorded": False,
         "stop_recorded": False,
     }
+    row = enqueue_escalation(state, row)
+    pending.escalation_id = row.id
     state.status = TaskStatus.WAITING_INPUT
     loop.phase = "reviewing"
-    await _commit_review_state(self, state, transaction, "Batch-review question could not be force-saved; it was not published")
-    await _check_review_owner(self, state, pending)
-    # Acknowledge-before-ready: persist with ready=False, then expose readiness
-    # in memory at the same state version.  Restart republishes the same row.
-    contexts[context_key]["ready"] = True
+    with row.publishing():
+        contexts[context_key]["ready"] = row.status == "open"
+        await _commit_review_state(self, state, transaction, "Batch-review question could not be force-saved; it was not published")
+        await _check_review_owner(self, state, pending)
     send_sync = getattr(self, "_send_state_sync", None)
-    if callable(send_sync):
+    if row.status == "open" and callable(send_sync):
         await send_sync(state, "gate_protocol_ready", persist=False)
     _park_batch_wait(state, row)
     try:

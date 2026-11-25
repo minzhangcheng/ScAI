@@ -13,6 +13,7 @@ import { resultIdentityKey } from '../../utils/roundKey'
 import { chatOwnerKey } from '../../utils/chatOwnership'
 import type { AnnotationData } from '../../utils/annotationGate'
 import { useAnalysisPanelGateActions } from './actions/useAnalysisPanelGateActions'
+import { useGateAnswerResume } from './actions/useGateAnswerResume'
 import { useAnalysisPanelInterventionActions } from './actions/useAnalysisPanelInterventionActions'
 import {
   useAnalysisPanelLifecycleActions,
@@ -335,6 +336,10 @@ export function useAnalysisPanelController() {
     pauseAnalysis, stopAnalysis, wsConnected: store.wsConnected, wsConnect: store.wsConnect,
     setShowFeedbackDialog, setStopping, setShowStopDialog,
   })
+  const answerResume = useGateAnswerResume({
+    currentSession: store.currentSession,
+    resumeAnalysis,
+  })
   const interventionActions = useAnalysisPanelInterventionActions({
     currentSession: store.currentSession, clearExplorationFailedState, clearSpeciesInputState,
     setShowSpeciesInputDialog, setShowLlmTimeoutDialog, setShowStopDialog,
@@ -407,6 +412,7 @@ export function useAnalysisPanelController() {
     roundSummaries: derived.roundSummaries, getAgentStatus: derived.getAgentStatus,
     unresolvedErrors: derived.unresolvedErrors, timeRemaining, isCurrentIntegrationGate,
     ...gateActions, ...startActions, ...lifecycleActions, ...interventionActions,
+    ...answerResume,
   }
 }
 

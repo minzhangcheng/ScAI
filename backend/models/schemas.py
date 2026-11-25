@@ -687,8 +687,14 @@ class AnalysisState(BaseModel):
         "gate_decision_records": "gate_decision_records",
     }
 
-    def public_gate_protocol(self) -> Dict[str, Any]:
-        """Computed, non-authoritative protocol readiness for UI controls."""
+    def public_gate_protocol(
+        self, *, live: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Computed, non-authoritative protocol readiness for UI controls.
+
+        ``live`` says whether a consumer workflow exists; a received answer
+        needs a Resume only when nobody will consume it (``resume_required``).
+        """
         contexts = self.pending_gate_context or {}
         pointer = contexts.get("_active") if isinstance(contexts, dict) else None
         gate = None
@@ -710,7 +716,12 @@ class AnalysisState(BaseModel):
                     "trigger_detail": "", "trigger_input_digest": "",
                     "requires_explicit_user": False, "paused": False,
                     "presentation_ready": False,
-                    "origin_required": True}
+                    "origin_required": True,
+                    "timing_source": "",
+                    "answer_state": "", "resume_required": False,
+                    "pending_answer": None, "client_request_id": None,
+                    "state_version": int(self.state_version or 0),
+                    "lineage_id": str(self.restore_branch_id or "main")}
         instance_id = context.get("instance_id")
         open_row = next(
             (
@@ -742,19 +753,34 @@ class AnalysisState(BaseModel):
                 )
             except (TypeError, ValueError):
                 remaining = None
+        # The receipt owner is the single source for "received, not applied"
+        # and applied/withdrawn results.  Imported lazily: models must not
+        # depend on services at module import time.
+        try:
+            from backend.services.gate_receipts import answer_projection
+
+            answer_projection_data = answer_projection(self, gate)
+        except Exception:
+            answer_projection_data = {}
+        answer_state = str(
+            answer_projection_data.get("answer_state") or ""
+        )
         return {
             "gate": gate,
             "instance_id": instance_id,
             "mode": context.get("mode", "legacy"),
             "ready": (
                 open_row is not None
+                and not open_row.publication_pending
                 and bool(context.get("protocol_ready"))
             ),
             "question_revision": (
                 open_row.question_revision if open_row is not None else None
             ),
             "presentation_revision": context.get("presentation_revision"),
-            "plan_id": context.get("plan_id"),
+            "plan_id": (
+                context.get("presentation_plan_id") or context.get("plan_id")
+            ),
             "wait_seconds": context.get("wait_seconds"),
             "deadline_at": context.get("deadline_at"),
             "remaining_seconds": remaining,
@@ -773,6 +799,20 @@ class AnalysisState(BaseModel):
                 context.get("presentation_prepared")
             ),
             "origin_required": bool(context.get("origin_required")),
+            "timing_source": str(context.get("timing_source") or ""),
+            "answer_state": answer_state,
+            # A consumer (live workflow) will apply the receipt; only a cold
+            # refresh needs to start one via /resume.
+            "resume_required": bool(
+                answer_state == "answer_received" and live is False
+                and self.status != TaskStatus.PAUSED
+            ),
+            "pending_answer": answer_projection_data.get("pending_answer"),
+            "client_request_id": answer_projection_data.get(
+                "client_request_id"
+            ),
+            "state_version": int(self.state_version or 0),
+            "lineage_id": str(self.restore_branch_id or "main"),
         }
 
     # --- Data helper methods ---
@@ -1209,7 +1249,7 @@ class AnalysisState(BaseModel):
         if context.get("terminal_recorded") or context.get("stop_recorded"):
             return None
         return {
-            "ready": context.get("ready") is True,
+            "ready": row.status == "open" and context.get("ready") is True and not row.publication_pending,
             "escalation_id": row.id,
             "gate_instance_id": row.gate_instance_id,
             "dispatch_id": str(row.dispatch_id or ""),
@@ -1255,7 +1295,7 @@ class AnalysisState(BaseModel):
             return None
         summary = row.result_summary or {}
         return {
-            "ready": summary.get("phase") == "ready" and row.status == "open",
+            "ready": summary.get("phase") == "ready" and row.status == "open" and not row.publication_pending,
             "escalation_id": row.id,
             "park_id": park.id,
             "dispatch_id": str(park.dispatch_id or ""),
@@ -1384,16 +1424,16 @@ class AnalysisState(BaseModel):
             "batch_summaries": self.batch_summaries(),
         }
 
-    def to_api_dict(self, *, strip_message_base64=None, include_messages: bool = True) -> dict:
+    def to_api_dict(self, *, strip_message_base64=None, include_messages: bool = True, live: Optional[bool] = None) -> dict:
         """Serialize state for the load_session API response.
 
         Uses model_dump(mode="json") as baseline, then applies snake_case →
         camelCase key renaming via _API_KEY_MAP and special transformations.
         Fields not in _API_KEY_MAP are excluded from the API response.
 
-        Args:
-            strip_message_base64: Optional callable(msg_type, content) -> content
-                to strip large base64 data from messages before sending.
+        ``live`` tells the gate projection whether a consumer workflow exists.
+        A cold load must report ``resume_required`` truthfully, otherwise a
+        refreshed page waits for a consumer that will never start.
         """
         dumped = self.model_dump(
             mode="json",
@@ -1469,7 +1509,7 @@ class AnalysisState(BaseModel):
             f"/api/session/{self.id}/detailed-report/html"
             if getattr(self, 'detailed_report_html_path', None) else None
         )
-        result["gate_protocol"] = self.public_gate_protocol()
+        result["gate_protocol"] = self.public_gate_protocol(live=live)
         from backend.services.plan_format import is_structured_read_only
         result["plan_read_only"] = is_structured_read_only(self)
         result["round_loop_public"] = self.public_loop_projection()

@@ -237,12 +237,44 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
         "plan_review", "plan_revision", "annotation", "direction",
         "integration", "round_acceptance",
     }
-        or effective_gate_mode(state, gate) == "legacy"
         or context.get("stop_recorded")
         or context.get("round_number") != state.current_round
         or state.status in {TaskStatus.STOPPED, TaskStatus.COMPLETED}
     ):
         return False
+    parked = not checkpoint or not checkpoint.values or not checkpoint.next
+    restored_semantic = (state.restore_resume_workflow_state or {}).get("semantic_gate")
+    if state.restore_resume_kind == "graph_node" and restored_semantic:
+        from backend.services.gate_decisions import gate_kind_for_wait_gate
+        if (
+            gate_kind_for_wait_gate(restored_semantic) == gate
+            and context.get("snapshot_id")
+            and context["snapshot_id"] == state.last_restored_snapshot_id
+        ):
+            return True
+    if effective_gate_mode(state, gate) == "legacy":
+        # A persisted native presentation of a legacy round/annotation gate is
+        # still a real parked decision.  The cold owner reattaches the exact
+        # wait node so a validated receipt is applied there (never at an HTTP
+        # route) and an unanswered gate is presented again unchanged.
+        if gate not in {"round_acceptance", "direction", "integration", "annotation"} or not parked:
+            return False
+        if (
+            context.get("presentation_revision") is None
+            or not context.get("presentation_prepared")
+        ):
+            return False
+        if gate == "round_acceptance":
+            from backend.services.gate_receipts import (
+                answer_scope_matches, pending_answer,
+            )
+
+            answer = pending_answer(state, "round_acceptance")
+            if answer is not None and not answer_scope_matches(
+                answer, state, "round_acceptance", context,
+            ):
+                return False
+        return True
     pending = any(
         row.gate == gate and row.gate_instance_id == context.get("instance_id")
         and (row.status == "open" or (
@@ -256,7 +288,7 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
     pending = pending or bool(pending_gate_supplementary(state, gate, context))
     return pending and (
         gate == "annotation" or state.restore_resume_kind == "semantic_gate"
-        or not checkpoint or not checkpoint.values or not checkpoint.next
+        or parked
     )
 
 
@@ -374,14 +406,24 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
         except BaseException:
             transaction.rollback()
             raise
-        target = "bioinformatics_analysis"
+        # The confirmation loop already applied the receipt; continue at the
+        # node that follows annotation, through the bound-owner helper so the
+        # checkpoint copy cannot replace the canonical state.
+        return await _resume_bound_graph_owner(
+            workflow, state, seed, config, "bioinformatics_analysis",
+        )
     elif gate in {"plan_review", "plan_revision"}:
         if state.current_plan is None or str(state.current_plan.id) != context.get("plan_id"):
             raise ValueError("A cold plan decision does not match the saved plan")
         seed["planning_stage"] = context.get("stage") or "full"
         target = "user_review_gate"
     else:
-        target = "wait_for_user_input"
+        # Round acceptance must enter the gate's own wait node so a durable
+        # receipt is applied there and an unanswered gate is re-presented with
+        # its existing identity.  Bound owner: no copy overwrites the answer.
+        return await _resume_bound_graph_owner(
+            workflow, state, seed, config, "wait_for_user_input",
+        )
     seed["_restore_entry_plan"] = {"intent": "graph_node", "target_node": target}
     transaction = StateTransaction(state)
     try:

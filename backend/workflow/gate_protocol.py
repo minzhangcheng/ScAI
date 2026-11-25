@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -17,10 +18,19 @@ from backend.services.escalations import (
     utcnow,
 )
 from backend.services.gate_decisions import (
+    PRESENTATION_EXPIRED,
+    PRESENTATION_HARD_WAIT,
+    PRESENTATION_MANUAL,
+    PRESENTATION_NO_WAIT,
+    PRESENTATION_PAUSED,
+    PRESENTATION_RUNNING,
+    PRESENTATION_UNVERIFIABLE,
     effective_gate_mandate,
     gate_context,
     gate_presentation_deadline,
     gate_presentation_remaining,
+    presentation_prepared_key,
+    presentation_timing_status,
     publish_gate_presentation,
 )
 from backend.services.research_mandate import (
@@ -416,10 +426,9 @@ async def publish_gate_question(
 ) -> None:
     """Acknowledge the question before making its cached projection actionable.
 
-    Readiness is an acknowledgement, not a second pending write. Restart may
-    reload ready=False and safely republish the same durable question. Callers
-    send the ready projection outside their rollback block, so a later answer
-    cannot be undone by failure of a second publication save.
+    The ready flag and clock share the row's durable write. While the write
+    is pending the live projection and answer routes hold back the question.
+    Callers send the ready notification after this function returns.
     """
     from backend.services.gate_decisions import (
         gate_context,
@@ -458,16 +467,65 @@ async def publish_gate_question(
             trigger={"code": reason, "detail": ""} if hard else None,
             question_revision=row.question_revision,
         )
-    mark_gate_protocol_ready(state, gate, ready=False)
-    await workflow._send_state_sync(
-        state, "gate_preparing_committed", raise_on_save_error=True,
-    )
-    mark_gate_protocol_ready(
-        state, gate, ready=True,
-        escalation_id=row.id,
-        question_revision=row.question_revision,
-        instance_id=row.gate_instance_id or context.get("instance_id"),
-    )
+    with row.publishing():
+        mark_gate_protocol_ready(
+            state, gate, ready=row.status == "open",
+            escalation_id=row.id,
+            question_revision=row.question_revision,
+            instance_id=row.gate_instance_id or context.get("instance_id"),
+        )
+        await workflow._send_state_sync(
+            state, "gate_preparing_committed", raise_on_save_error=True,
+        )
+
+
+def gate_presentation_identity(
+    state: AnalysisState,
+    gate: str,
+    *,
+    wait_seconds: Optional[int] = None,
+) -> Dict[str, Any]:
+    """The identity and provenance every gate message carries.
+
+    ``state_version`` lets the client reject a presentation older than the one
+    it already knows; ``lineage_id`` keeps a message from another branch from
+    being rendered in this session (plan §6.3).
+    """
+    context = gate_context(state, gate)
+    if wait_seconds is None:
+        raw_wait = context.get("wait_seconds")
+        try:
+            wait_seconds = int(raw_wait) if raw_wait is not None else None
+        except (TypeError, ValueError):
+            wait_seconds = None
+    return {
+        "gate": gate,
+        "gate_instance_id": context.get("instance_id"),
+        "instance_id": context.get("instance_id"),
+        "presentation_revision": context.get("presentation_revision"),
+        "plan_id": context.get("presentation_plan_id") or context.get("plan_id"),
+        "deadline_at": gate_presentation_deadline(state, gate),
+        "remaining_seconds": gate_presentation_remaining(state, gate),
+        "wait_seconds": wait_seconds,
+        "origin_required": True,
+        "hard_wait": bool(context.get("hard_wait")),
+        "hard_wait_reason": str(context.get("hard_wait_reason") or ""),
+        "trigger_code": str(context.get("trigger_code") or ""),
+        "trigger_detail": str(context.get("trigger_detail") or ""),
+        "timing_source": str(context.get("timing_source") or ""),
+        "state_version": int(getattr(state, "state_version", 0) or 0),
+        "lineage_id": str(getattr(state, "restore_branch_id", None) or "main"),
+        "identity": {
+            "gate": gate,
+            "instance_id": context.get("instance_id"),
+            "presentation_revision": context.get("presentation_revision"),
+            "plan_id": context.get("presentation_plan_id") or context.get("plan_id"),
+            "state_version": int(getattr(state, "state_version", 0) or 0),
+            "lineage_id": str(
+                getattr(state, "restore_branch_id", None) or "main"
+            ),
+        },
+    }
 
 
 def publish_gate_identity(
@@ -476,6 +534,7 @@ def publish_gate_identity(
     *,
     wait_seconds: int,
     plan_id: Any = None,
+    supplement_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Publish the server-owned presentation for a legacy native gate.
 
@@ -487,17 +546,205 @@ def publish_gate_identity(
         gate,
         wait_seconds=int(wait_seconds),
         plan_id=plan_id,
+        supplement_id=supplement_id,
     )
+    return gate_presentation_identity(state, gate, wait_seconds=int(wait_seconds))
+
+
+def _presentation_seen_markers(workflow) -> set:
+    seen = getattr(workflow, "_native_presentation_seen", None)
+    if not isinstance(seen, set):
+        seen = set()
+        try:
+            setattr(workflow, "_native_presentation_seen", seen)
+        except (AttributeError, TypeError):
+            pass
+    return seen
+
+
+def _native_presentation_key(
+    state: AnalysisState,
+    gate: str,
+    *,
+    wait_seconds: int,
+    plan_id: Optional[str],
+    hard_wait: bool,
+    hard_wait_reason: str,
+    trigger: Optional[Dict[str, Any]],
+    question_revision: Optional[int],
+    supplement_id: Optional[str],
+) -> str:
     context = gate_context(state, gate)
-    return {
-        "gate_instance_id": context.get("instance_id"),
-        "presentation_revision": context.get("presentation_revision"),
-        "plan_id": context.get("presentation_plan_id"),
-        "deadline_at": gate_presentation_deadline(state, gate),
-        "remaining_seconds": gate_presentation_remaining(state, gate),
-        "wait_seconds": int(wait_seconds),
-        "origin_required": True,
-    }
+    return presentation_prepared_key(
+        gate=gate,
+        plan_id=str(plan_id or context.get("plan_id") or ""),
+        round_number=int(context.get("round_number") or 0),
+        stage=str(context.get("stage") or ""),
+        wait_seconds=int(wait_seconds),
+        hard_wait=bool(hard_wait),
+        hard_wait_reason=str(hard_wait_reason or ""),
+        trigger=trigger,
+        question_revision=question_revision,
+        supplement_id=(
+            supplement_id
+            if supplement_id is not None
+            else context.get("presentation_supplement_id")
+        ),
+    )
+
+
+async def publish_native_presentation(
+    workflow,
+    state: AnalysisState,
+    gate: str,
+    *,
+    wait_seconds: int,
+    material: Optional[Dict[str, Any]] = None,
+    reuse: bool = True,
+    plan_id: Optional[str] = None,
+    hard_wait: bool = False,
+    hard_wait_reason: str = "",
+    trigger: Optional[Dict[str, Any]] = None,
+    question_revision: Optional[int] = None,
+    supplement_id: Optional[str] = None,
+    change_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Publish one native presentation durably before its message is sent.
+
+    The single owner of "publish then persist then announce" for the native
+    gates (plan, annotation, direction/round, integration).  ``reuse=True``
+    keeps an existing frozen clock for a running gate: an untrustworthy
+    finite clock becomes a manual wait, and a clock that expired while this
+    workflow was not running becomes a manual wait too (D1).  A save failure
+    rolls the publication (and the state it touched) back and raises, so no
+    message is ever sent for a presentation that is not durable.
+    """
+    source = material or {}
+    if plan_id is None:
+        plan_id = source.get("plan_id")
+    if trigger is None:
+        trigger = source.get("trigger")
+    if question_revision is None:
+        question_revision = source.get("question_revision")
+    if supplement_id is None:
+        supplement_id = source.get("supplement_id")
+
+    context_now = gate_context(state, gate)
+    status = presentation_timing_status(state, gate)
+    seen = _presentation_seen_markers(workflow)
+    instance_key = (str(gate), str(context_now.get("instance_id") or ""))
+    already_seen = instance_key in seen
+
+    # §3.10: a received-but-unapplied answer freezes its presentation.  While
+    # it exists the gate must return the same identity (its consumer applies
+    # it), never mint a revision that would strand the receipt.
+    try:
+        from backend.services.gate_receipts import pending_answer
+
+        pending_receipt = pending_answer(state, gate)
+    except Exception:
+        pending_receipt = None
+    if (
+        reuse
+        and pending_receipt is not None
+        and context_now.get("presentation_revision") is not None
+    ):
+        seen.add(instance_key)
+        return gate_presentation_identity(
+            state, gate, wait_seconds=context_now.get("wait_seconds"),
+        )
+
+    reuse_existing = False
+    if (
+        reuse
+        and context_now.get("presentation_revision") is not None
+        and not context_now.get("presentation_resolved")
+    ):
+        if status in (
+            PRESENTATION_HARD_WAIT,
+            PRESENTATION_MANUAL,
+            PRESENTATION_PAUSED,
+            PRESENTATION_NO_WAIT,
+        ):
+            reuse_existing = True
+        elif status == PRESENTATION_RUNNING:
+            reuse_existing = (
+                context_now.get("presentation_prepared_key")
+                == _native_presentation_key(
+                    state,
+                    gate,
+                    wait_seconds=wait_seconds,
+                    plan_id=plan_id,
+                    hard_wait=hard_wait,
+                    hard_wait_reason=hard_wait_reason,
+                    trigger=trigger,
+                    question_revision=question_revision,
+                    supplement_id=supplement_id,
+                )
+            )
+        elif status == PRESENTATION_EXPIRED:
+            # This workflow has been waiting on this clock in this process, so
+            # normal expiry (the server timer) owns it.  On first entry after a
+            # restart the session was offline when it expired (D1).
+            reuse_existing = already_seen
+
+    if reuse_existing:
+        seen.add(instance_key)
+        # The stored presentation owns its clock: the caller's current wait
+        # setting must not make an offline-expired manual wait look finite
+        # again on the next live message.
+        return gate_presentation_identity(state, gate)
+
+    previous_context = copy.deepcopy(state.pending_gate_context or {})
+    previous_status = getattr(state, "status", None)
+    previous_waiting_started = getattr(
+        state, "waiting_input_started_at", None,
+    )
+    reason = ""
+    effective_wait = int(wait_seconds)
+    effective_hard = bool(hard_wait)
+    effective_reason = str(hard_wait_reason or "")
+    effective_trigger = trigger
+    presentation_open = not context_now.get("presentation_resolved")
+    if reuse and presentation_open and status == PRESENTATION_UNVERIFIABLE:
+        reason = "unverifiable"
+        effective_wait, effective_hard, effective_reason = -1, False, ""
+        effective_trigger = None
+    elif (
+        reuse
+        and presentation_open
+        and status == PRESENTATION_EXPIRED
+        and not already_seen
+    ):
+        reason = "offline_expired"
+        effective_wait, effective_hard, effective_reason = -1, False, ""
+        effective_trigger = None
+    try:
+        published = publish_gate_presentation(
+            state,
+            gate,
+            wait_seconds=effective_wait,
+            plan_id=plan_id,
+            hard_wait=effective_hard,
+            hard_wait_reason=effective_reason,
+            trigger=effective_trigger,
+            question_revision=question_revision,
+            supplement_id=supplement_id,
+        )
+        if reason:
+            published["timing_source"] = reason
+        await workflow._send_state_sync(
+            state,
+            change_type or gate,
+            raise_on_save_error=True,
+        )
+    except BaseException:
+        state.pending_gate_context = previous_context
+        state.status = previous_status
+        state.waiting_input_started_at = previous_waiting_started
+        raise
+    seen.add((str(gate), str(gate_context(state, gate).get("instance_id") or "")))
+    return gate_presentation_identity(state, gate, wait_seconds=effective_wait)
 
 
 async def republish_gate_question(workflow, state, gate, row, transaction):

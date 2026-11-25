@@ -453,6 +453,77 @@ def gate_presentation_deadline(
     return parse_utc_datetime(gate_context(state, gate).get("deadline_at"))
 
 
+#: Kinds of persisted gate clock (plan §6.2).  ``running`` and ``expired`` have
+#: a parseable deadline; the rest must not be "repaired" from the current wait
+#: configuration.
+PRESENTATION_NONE = "none"
+PRESENTATION_HARD_WAIT = "hard_wait"
+PRESENTATION_MANUAL = "manual"
+PRESENTATION_PAUSED = "paused"
+PRESENTATION_NO_WAIT = "no_wait"
+PRESENTATION_RUNNING = "running"
+PRESENTATION_EXPIRED = "expired"
+PRESENTATION_UNVERIFIABLE = "unverifiable"
+
+_TRUSTED_WITHOUT_DEADLINE = frozenset({
+    PRESENTATION_HARD_WAIT,
+    PRESENTATION_MANUAL,
+    PRESENTATION_PAUSED,
+    PRESENTATION_NO_WAIT,
+})
+
+
+def _presentation_wait_seconds(context: Dict[str, Any]) -> Optional[int]:
+    raw = context.get("wait_seconds")
+    try:
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def presentation_timing_status(
+    state: AnalysisState, gate: GateKind,
+) -> str:
+    """Classify the persisted presentation clock once (plan §6.2 table).
+
+    Only ``EXPIRED`` is an offline-expiry candidate; ``UNVERIFIABLE`` is a
+    presentation whose finite clock cannot be trusted and must be re-published
+    as a manual wait instead of receiving a fresh deadline from the current
+    configuration.
+    """
+    context = gate_context(state, gate)
+    if not context or context.get("presentation_revision") is None:
+        return PRESENTATION_NONE
+    if context.get("paused_remaining_seconds") is not None:
+        return PRESENTATION_PAUSED
+    if context.get("hard_wait") or context.get("requires_explicit_user"):
+        return PRESENTATION_HARD_WAIT
+    wait = _presentation_wait_seconds(context)
+    if wait is not None and wait <= -1:
+        return PRESENTATION_MANUAL
+    if wait == 0:
+        return PRESENTATION_NO_WAIT
+    prepared = bool(
+        context.get("presentation_prepared")
+        and context.get("presentation_prepared_key")
+    )
+    deadline = parse_utc_datetime(context.get("deadline_at"))
+    if deadline is not None:
+        if deadline > _utcnow():
+            return PRESENTATION_RUNNING if prepared else PRESENTATION_UNVERIFIABLE
+        return PRESENTATION_EXPIRED if prepared else PRESENTATION_UNVERIFIABLE
+    return PRESENTATION_UNVERIFIABLE
+
+
+def presentation_timing_trusted(status: str) -> bool:
+    """Whether an existing clock must be preserved rather than rebuilt."""
+    return status in _TRUSTED_WITHOUT_DEADLINE or status in (
+        PRESENTATION_RUNNING, PRESENTATION_EXPIRED,
+    )
+
+
+
+
 def gate_presentation_remaining(
     state: AnalysisState, gate: GateKind,
 ) -> Optional[float]:
@@ -480,6 +551,7 @@ def publish_gate_presentation(
     hard_wait_reason: str = "",
     trigger: Optional[Dict[str, Any]] = None,
     question_revision: Optional[int] = None,
+    supplement_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Start one server-timed presentation of a gate.
 
@@ -524,6 +596,13 @@ def publish_gate_presentation(
     context["origin_required"] = True
     context["paused_remaining_seconds"] = None
     context["presentation_resolved"] = False
+    # A supplement successor keeps a stable identity across restarts so a
+    # reload returns this presentation instead of opening another full window.
+    context["presentation_supplement_id"] = (
+        str(supplement_id) if supplement_id else None
+    )
+    # Set by callers that republish an untrustworthy or offline-expired clock.
+    context["timing_source"] = ""
     if wait <= -1:
         context["deadline_at"] = None
     else:
@@ -543,10 +622,58 @@ def publish_gate_presentation(
         hard_wait_reason=str(hard_wait_reason or ""),
         trigger=trigger or None,
         question_revision=question_revision,
+        supplement_id=supplement_id,
+    )
+    context["presentation_identity_key"] = presentation_identity_key(
+        gate=gate,
+        plan_id=str(plan_id or context.get("plan_id") or ""),
+        round_number=int(context.get("round_number") or 0),
+        stage=str(context.get("stage") or ""),
+        hard_wait=bool(hard_wait),
+        hard_wait_reason=str(hard_wait_reason or ""),
+        trigger=trigger or None,
+        question_revision=question_revision,
+        supplement_id=supplement_id,
     )
     context["presentation_prepared"] = True
     _set_active_gate(state, gate, context)
     return context
+
+
+def presentation_identity_key(
+    *,
+    gate: str,
+    plan_id: str = "",
+    round_number: int = 0,
+    stage: str = "",
+    hard_wait: bool = False,
+    hard_wait_reason: str = "",
+    trigger: Optional[Dict[str, Any]] = None,
+    question_revision: Optional[int] = None,
+    supplement_id: Optional[str] = None,
+) -> str:
+    """Identity of the question a presentation asks, independent of its clock.
+
+    Plan §6.1/§6.2: changing only the wait *setting* must keep the frozen clock,
+    while a different scientific plan, hard trigger, question revision or round
+    owner is a different presentation and must receive a new identity.  The
+    wait length is therefore deliberately absent from this key (it remains in
+    ``presentation_prepared_key``, which owns clock idempotency).
+    """
+    payload = {
+        "gate": str(gate),
+        "plan_id": str(plan_id or ""),
+        "round": int(round_number or 0),
+        "stage": str(stage or ""),
+        "hard": bool(hard_wait),
+        "reason": str(hard_wait_reason or ""),
+        "trigger": trigger or {},
+        "question_revision": question_revision,
+        "supplement": str(supplement_id or ""),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
 
 
 def presentation_prepared_key(
@@ -560,6 +687,7 @@ def presentation_prepared_key(
     hard_wait_reason: str = "",
     trigger: Optional[Dict[str, Any]] = None,
     question_revision: Optional[int] = None,
+    supplement_id: Optional[str] = None,
 ) -> str:
     """Idempotency key for a cold-side presentation republish."""
     payload = {
@@ -572,10 +700,49 @@ def presentation_prepared_key(
         "reason": str(hard_wait_reason or ""),
         "trigger": trigger or {},
         "question_revision": question_revision,
+        "supplement": str(supplement_id or ""),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()[:24]
+
+
+def _stored_presentation_identity(
+    context: Dict[str, Any], gate: GateKind,
+) -> str:
+    """The identity of an already-published presentation.
+
+    Presentations written before identity binding existed are reconstructed
+    from the fields they did persist, so a wait-setting change alone still
+    keeps their frozen clock instead of republishing them once.
+    """
+    stored = context.get("presentation_identity_key")
+    if isinstance(stored, str) and stored:
+        return stored
+    trigger = None
+    if context.get("trigger_code") or context.get("trigger_detail"):
+        trigger = {
+            "code": str(context.get("trigger_code") or ""),
+            "detail": str(context.get("trigger_detail") or ""),
+        }
+    return presentation_identity_key(
+        gate=gate,
+        plan_id=str(
+            context.get("presentation_plan_id")
+            or context.get("plan_id")
+            or ""
+        ),
+        round_number=int(context.get("round_number") or 0),
+        stage=str(context.get("stage") or ""),
+        hard_wait=bool(
+            context.get("hard_wait")
+            or context.get("requires_explicit_user")
+        ),
+        hard_wait_reason=str(context.get("hard_wait_reason") or ""),
+        trigger=trigger,
+        question_revision=context.get("question_revision"),
+        supplement_id=context.get("presentation_supplement_id"),
+    )
 
 
 def prepare_gate_presentation(
@@ -592,10 +759,63 @@ def prepare_gate_presentation(
     """Return (context, created) for an idempotent cold presentation.
 
     A live workflow publishes its own presentation; this is only for a session
-    that was stopped at the gate and reloaded.  Repeating the call with the
-    same material returns the existing revision instead of restarting a clock.
+    that was stopped at the gate and reloaded.  The persisted clock is
+    classified first (plan §6.2); only an untrustworthy or offline-expired
+    finite clock is rebuilt, and it becomes a manual wait instead of receiving
+    a new deadline from the current wait configuration.
+
+    The identity of the question is checked before the clock.  A different
+    scientific plan, hard trigger, question revision or round owner is a new
+    presentation and must be published even when the stored clock looks
+    trusted; a changed wait *setting* for the same question keeps that clock.
     """
     context = gate_context(state, gate) or {}
+    # §3.10: a presentation with a received-but-unapplied answer is frozen.
+    # Preparing it again must not mint a new revision that would strand the
+    # answer, nor restart the clock the user's receipt was bound to.
+    if isinstance(context.get("pending_answer"), dict):
+        return context, False
+    requested_identity = presentation_identity_key(
+        gate=gate,
+        plan_id=str(plan_id or context.get("plan_id") or ""),
+        round_number=int(context.get("round_number") or 0),
+        stage=str(context.get("stage") or ""),
+        hard_wait=bool(hard_wait),
+        hard_wait_reason=str(hard_wait_reason or ""),
+        trigger=trigger,
+        question_revision=question_revision,
+        supplement_id=context.get("presentation_supplement_id"),
+    )
+    identity_changed = bool(
+        context.get("presentation_revision") is not None
+        and _stored_presentation_identity(context, gate) != requested_identity
+    )
+    status = presentation_timing_status(state, gate)
+    if (
+        context
+        and not context.get("presentation_resolved")
+        and not identity_changed
+    ):
+        if status in _TRUSTED_WITHOUT_DEADLINE or status == PRESENTATION_RUNNING:
+            return context, False
+        if status in (PRESENTATION_UNVERIFIABLE, PRESENTATION_EXPIRED):
+            reason = (
+                "unverifiable"
+                if status == PRESENTATION_UNVERIFIABLE
+                else "offline_expired"
+            )
+            published = publish_gate_presentation(
+                state,
+                gate,
+                wait_seconds=-1,
+                plan_id=plan_id,
+                hard_wait=False,
+                hard_wait_reason="",
+                trigger=None,
+                question_revision=question_revision,
+            )
+            published["timing_source"] = reason
+            return published, True
     key = presentation_prepared_key(
         gate=gate,
         plan_id=str(plan_id or context.get("plan_id") or ""),
@@ -606,15 +826,8 @@ def prepare_gate_presentation(
         hard_wait_reason=hard_wait_reason,
         trigger=trigger,
         question_revision=question_revision,
+        supplement_id=context.get("presentation_supplement_id"),
     )
-    if (
-        context.get("presentation_prepared_key") == key
-        and context.get("presentation_revision")
-        and not context.get("presentation_resolved")
-    ):
-        remaining = gate_presentation_remaining(state, gate)
-        if remaining is None or remaining > 0:
-            return context, False
     published = publish_gate_presentation(
         state,
         gate,

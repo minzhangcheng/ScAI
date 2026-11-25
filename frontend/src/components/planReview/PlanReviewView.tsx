@@ -4,6 +4,7 @@ import {
 
 import type { PlanReviewController } from './usePlanReviewController'
 import { EscalationBanner } from '../escalation/EscalationBanner'
+import { GateTimingNotice } from '../GateTimingNotice'
 import { MarkdownContent } from '../MarkdownContent'
 import { countdownSecondsFor } from '../../utils/escalations'
 
@@ -17,12 +18,53 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
     hasCountdown, hardWait, hardWaitConfirmed, phaseLabel, plan, round, setHardWaitConfirmed,
     setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t, timerDisplay,
     timerUrgent, toggleStep, userInput, escalation, actionReadiness,
+    contentLoading, timingSource,
   } = controller
   const actionsReady = actionReadiness === 'ready'
   if (!plan) return null
+  if (contentLoading) {
+    return (
+      <div role="dialog" aria-modal="true" aria-label={t('planReviewTitle')} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+        <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal w-full max-w-4xl mx-4 overflow-hidden">
+          <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200 dark:border-gray-700">
+            <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+              {t('planReviewTitle')} — {phaseLabel} — Round {round} — {stageLabel}
+            </h2>
+          </div>
+          <div
+            role="status"
+            className="m-6 rounded-lg border border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200"
+          >
+            {actionReadiness === 'failed'
+              ? t('gatePresentationPrepareFailed')
+              : actionReadiness === 'received'
+                ? t('gateAnswerReceived')
+                : t('gatePresentationPreparing')}
+            {' '}
+            {t('gatePresentationLoadingContent')}
+          </div>
+          {timingSource && (
+            <div className="mx-6 mt-4">
+              <GateTimingNotice timingSource={timingSource} />
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-gray-200 bg-gray-50">
+            <button
+              type="button"
+              disabled
+              className="flex items-center gap-1.5 px-4 py-2 text-sm bg-green-600 text-white rounded-lg disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              {hardWait ? t('planReviewApproveHardWait') : t('planReviewApprove')}
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
   const hasTextBody = Boolean(plan.body && plan.body.trim())
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+    <div role="dialog" aria-modal="true" aria-label={t('planReviewTitle')} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
       <div className="bg-white dark:bg-surface-900 rounded-2xl shadow-modal w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
         <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200 dark:border-gray-700">
           <div className="flex items-center gap-3">
@@ -59,15 +101,22 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
           <div className="px-6 pt-4">
             <EscalationBanner
               escalation={escalation}
-              countdown={countdownSecondsFor(escalation, -1)}
+              countdown={timingSource ? -1 : countdownSecondsFor(escalation, -1)}
             />
+          </div>
+        )}
+        {timingSource && (
+          <div className="px-6 pt-4">
+            <GateTimingNotice timingSource={timingSource} />
           </div>
         )}
         {!actionsReady && (
           <div className="mx-6 mt-4 rounded-lg border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200">
             {actionReadiness === 'failed'
               ? t('gatePresentationPrepareFailed')
-              : t('gatePresentationPreparing')}
+              : actionReadiness === 'received'
+                ? t('gateAnswerReceived')
+                : t('gatePresentationPreparing')}
           </div>
         )}
         {hardWait && (

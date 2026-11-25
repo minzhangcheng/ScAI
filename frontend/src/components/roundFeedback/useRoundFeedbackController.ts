@@ -7,6 +7,7 @@ import { escalationRequiresExplicitUser } from '../../utils/escalations'
 import type { TreatmentGroup } from '../../stores/appStore'
 import type { RoundSummary } from '../../types'
 import type { GateActionReadiness } from '../analysisPanel/types'
+import type { GatePresentationIdentity } from '../../utils/gatePresentation'
 import { fetchAndDownload } from '../../utils/download'
 import {
   CUSTOM_TYPE_SENTINEL, getTypeOptions, hasCustomOption,
@@ -32,6 +33,7 @@ export interface RoundFeedbackDialogProps {
     message: string,
     files: UploadedFileWithAgent[],
     hardWaitConfirmed: boolean,
+    presentationIdentity?: GatePresentationIdentity | null,
   ) => Promise<void>
   onSkip: (hardWaitConfirmed: boolean) => Promise<void>
   onRequestSupplementary: (requestText: string) => Promise<void>
@@ -45,6 +47,11 @@ export interface RoundFeedbackDialogProps {
   paused?: boolean
   /** True when the server-published presentation is a hard-wait gate. */
   hardWait?: boolean
+  /** Identity of the presentation this dialog is rendering. Changing it
+   *  invalidates a hard-wait confirmation the user already gave. */
+  presentationIdentityKey?: string | null
+  /** Identity captured when this dialog rendered; the submit must match it. */
+  presentationIdentity?: GatePresentationIdentity | null
 }
 
 export function useRoundFeedbackController({
@@ -66,6 +73,8 @@ export function useRoundFeedbackController({
   actionReadiness = 'ready',
   paused = false,
   hardWait = false,
+  presentationIdentityKey = null,
+  presentationIdentity = null,
 }: RoundFeedbackDialogProps) {
   const { t } = useTranslation(language)
   const actionsReady = actionReadiness === 'ready'
@@ -73,7 +82,7 @@ export function useRoundFeedbackController({
   const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
   useEffect(() => {
     setHardWaitConfirmed(false)
-  }, [escalation?.id, escalation?.questionRevision])
+  }, [escalation?.id, escalation?.questionRevision, presentationIdentityKey])
   const isManualMode = countdownSeconds === -1
   const [userInput, setUserInput] = useState('')
   const [files, setFiles] = useState<UploadedFileWithAgent[]>([])
@@ -129,13 +138,22 @@ export function useRoundFeedbackController({
     }
     setSending(true)
     try {
-      await onSend(userInput.trim(), files, hardWaitConfirmed)
+      // The identity is an optional extension of the historical three-argument
+      // callback. Callers that render the dialog outside the panel still get
+      // the positional signature they relied on.
+      if (presentationIdentity) {
+        await onSend(
+          userInput.trim(), files, hardWaitConfirmed, presentationIdentity,
+        )
+      } else {
+        await onSend(userInput.trim(), files, hardWaitConfirmed)
+      }
     } catch (error) {
       console.error('Failed to send input:', error)
     } finally {
       setSending(false)
     }
-  }, [userInput, files, sending, onSend, hardWaitConfirmed, hardWaitRequired])
+  }, [userInput, files, sending, onSend, hardWaitConfirmed, hardWaitRequired, presentationIdentity])
   const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = e.target.files
     if (!selectedFiles) return

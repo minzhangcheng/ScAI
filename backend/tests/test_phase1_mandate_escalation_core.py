@@ -301,9 +301,17 @@ def _row(state, gate="direction", status=None):
 
 def test_escalation_queue_and_withdraw():
     state = _state()
+    begin_gate_context(state, "direction", round_number=1, stage="exploration")
     first = _row(state)
+    first.gate_instance_id = gate_context(state, "direction")["instance_id"]
     enqueue_escalation(state, first)
+    begin_gate_context(
+        state, "round_acceptance", round_number=1, stage="innovation",
+    )
     second = _row(state, gate="round_acceptance")
+    second.gate_instance_id = gate_context(
+        state, "round_acceptance",
+    )["instance_id"]
     enqueue_escalation(state, second)
     assert open_escalation(state) is first
     assert second.status == "queued"

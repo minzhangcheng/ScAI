@@ -270,7 +270,13 @@ async def test_restart_keeps_the_live_published_deadline(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_changed_wait_republishes_the_cold_presentation(monkeypatch):
+async def test_cold_prepare_keeps_a_running_clock_despite_config_change(monkeypatch):
+    """A running presentation keeps its frozen window (plan §6.2).
+
+    Cold prepare must not derive a new deadline from the current wait setting;
+    only an untrustworthy or offline-expired clock is rebuilt, and then as a
+    manual wait.
+    """
     from backend.services.gate_decisions import publish_gate_presentation
 
     state = _state()
@@ -285,10 +291,10 @@ async def test_changed_wait_republishes_the_cold_presentation(monkeypatch):
     restored.round_wait_seconds = 45
     response, save, _ = await _call(monkeypatch, restored)
 
-    assert response.data["created"] is True
-    assert response.data["presentation_revision"] == revision + 1
-    assert response.data["deadline_at"] != deadline
-    save.assert_awaited_once()
+    assert response.data["created"] is False
+    assert response.data["presentation_revision"] == revision
+    assert response.data["deadline_at"] == deadline
+    save.assert_not_awaited()
 
 
 @pytest.mark.asyncio

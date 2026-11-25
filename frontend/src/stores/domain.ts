@@ -337,6 +337,9 @@ export interface GateDecisionRecord {
   createdAt: string
 }
 
+/** Why a pending gate has no live deadline but still needs a user decision. */
+export type GateTimingSource = 'offline_expired' | 'unverifiable'
+
 export interface GateProtocol {
   gate: string | null
   instanceId: string | null
@@ -348,12 +351,25 @@ export interface GateProtocol {
   waitSeconds?: number | null
   deadlineAt?: string | null
   remainingSeconds?: number | null
+  /** ``offline_expired`` / ``unverifiable``: the countdown cannot decide. */
+  timingSource?: GateTimingSource | null
   hardWait?: boolean
   hardWaitReason?: string | null
   requiresExplicitUser?: boolean
   paused?: boolean
   presentationReady?: boolean
   originRequired?: boolean
+  triggerCode?: string | null
+  triggerDetail?: string | null
+  triggerInputDigest?: string | null
+  sampleConflicts?: Array<Record<string, unknown>> | null
+  /** ``answer_received`` while a durable answer waits for its consumer. */
+  answerState?: string | null
+  /** True when the saved answer has no live workflow to apply it. */
+  resumeRequired?: boolean
+  clientRequestId?: string | null
+  lineageId?: string | null
+  stateVersion?: number | null
 }
 
 export interface Session {

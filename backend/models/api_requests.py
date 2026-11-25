@@ -179,8 +179,39 @@ class HumanInputRequest(BaseModel):
     origin: Optional[Literal["user", "client_countdown"]] = None
     gate_instance_id: Optional[str] = None
     presentation_revision: Optional[int] = None
+    # Stable id for one submitted answer; a retry reuses it so the receipt can
+    # replay the original result without applying the effects twice.
+    client_request_id: Optional[str] = None
     # A hard wait requires the user to acknowledge the displayed trigger.
     hard_wait_confirmed: Optional[bool] = None
+
+
+class HumanInputWithdrawRequest(BaseModel):
+    """Withdraw a received-but-not-applied native gate answer."""
+
+    gate: str = "round_acceptance"
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
+    client_request_id: Optional[str] = None
+    reason: str = ""
+
+
+class ResumeRequest(BaseModel):
+    """Optional identity for an automatic resume of a cold native gate.
+
+    The browser sends the presentation it observed.  Both the short field names
+    used by the resume payload and the explicit ``expected_*`` aliases are
+    accepted; the lineage and client request id bind the answer to its owner.
+    """
+
+    gate: Optional[str] = None
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = None
+    lineage_id: Optional[str] = None
+    client_request_id: Optional[str] = None
+    expected_gate: Optional[str] = None
+    expected_gate_instance_id: Optional[str] = None
+    expected_presentation_revision: Optional[int] = None
 
 
 class AnnotationConfirmation(BaseModel):

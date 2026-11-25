@@ -66,6 +66,8 @@ export interface AnnotationConfirmationDialogProps {
   paused?: boolean
   /** True when the server-published presentation is a hard-wait gate. */
   hardWait?: boolean
+  /** Identity of the presentation this dialog is rendering. */
+  presentationIdentityKey?: string | null
 }
 
 export function useAnnotationDialogController({
@@ -92,13 +94,14 @@ export function useAnnotationDialogController({
   actionReadiness = 'ready',
   paused = false,
   hardWait = false,
+  presentationIdentityKey = null,
 }: AnnotationConfirmationDialogProps) {
   const actionsReady = actionReadiness === 'ready'
   const hardWaitRequired = hardWait || escalationRequiresExplicitUser(escalation ?? undefined)
   const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
   useEffect(() => {
     setHardWaitConfirmed(false)
-  }, [escalation?.id, escalation?.questionRevision])
+  }, [escalation?.id, escalation?.questionRevision, presentationIdentityKey])
   const [annotations, setAnnotations] = useState(initialAnnotations)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
   const [editingCluster, setEditingCluster] = useState<string | null>(null)

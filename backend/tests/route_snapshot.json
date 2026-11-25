@@ -416,6 +416,12 @@
     ]
   ],
   [
+    "/api/session/{session_id}/human-input/withdraw",
+    [
+      "POST"
+    ]
+  ],
+  [
     "/api/session/{session_id}/independent-reviewer",
     [
       "GET"
