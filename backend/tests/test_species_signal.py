@@ -71,3 +71,34 @@ async def test_resume_from_paused_restores_waiting_species_input(monkeypatch):
         assert fake_wf.resume_called is True
     finally:
         workflows.pop(sid, None)
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_species_write_wakes_live_consumer(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from backend.routes import interaction
+    from backend.services.state_transaction import mark_state_commit_confirmed
+
+    st = AnalysisState(id="species-committed", user_id="owner", plan_format="text",
+                       status=TaskStatus.WAITING_SPECIES_INPUT, species_input_info={"prompt_id": "p"})
+    workflow = SimpleNamespace(signal_species_input=MagicMock())
+    monkeypatch.setattr(interaction, "workflows", {st.id: workflow})
+    monkeypatch.setattr(interaction, "require_session_ownership", AsyncMock(return_value=st))
+    monkeypatch.setattr(interaction, "send_gate_action_received", AsyncMock())
+    archive = tmp_path / "session.json"
+
+    async def commit_then_cancel(session_id, state, *, force):
+        assert force
+        archive.write_text(state.model_dump_json())
+        exc = asyncio.CancelledError()
+        mark_state_commit_confirmed(exc)
+        raise exc
+
+    monkeypatch.setattr(interaction, "async_save_session", commit_then_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await interaction.species_input(st.id, SimpleNamespace(state=SimpleNamespace(user_id=st.user_id)),
+                                       SpeciesInputRequest(action="skip", prompt_id="p", client_request_id="once"))
+    saved = AnalysisState.model_validate_json(archive.read_bytes())
+    assert saved.species_input_info["answered"] and saved.species_input_info["client_request_id"] == "once"
+    workflow.signal_species_input.assert_called_once_with("", action="skip", prompt_id="p", client_request_id="once")

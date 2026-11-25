@@ -950,21 +950,17 @@ async def resume(
 
         # Session load preserves an unanswered species prompt while parked. Explicit
         # Resume commits RUNNING; its saved prompt identifies the interrupted node.
-        species_prompt = analysis_state.species_input_info or {}
-        if (analysis_state.status == TaskStatus.RUNNING and species_prompt.get("prompt_id")
-                and species_prompt.get("round") == analysis_state.current_round
-                and not active_restart_intent(analysis_state)):
-            node = {"pi_inference": "pi_planning", "gene_validation": "bioinformatics_analysis"}.get(
-                species_prompt.get("source")
+        from backend.services.restart_intent import species_resume_node
+        node = species_resume_node(analysis_state)
+        if (node and analysis_state.status in {TaskStatus.RUNNING, TaskStatus.WAITING_SPECIES_INPUT}
+                and not analysis_state.final_report_requested and not active_restart_intent(analysis_state)):
+            from ..gate_recovery import _resume_bound_graph_owner
+            seed = dict(state.values) if state and state.values else self._make_initial_workflow_state(
+                analysis_state, current_round=analysis_state.current_round,
             )
-            if node:
-                from ..gate_recovery import _resume_bound_graph_owner
-                seed = dict(state.values) if state and state.values else self._make_initial_workflow_state(
-                    analysis_state, current_round=analysis_state.current_round,
-                )
-                seed["analysis_state"] = analysis_state
-                seed.pop("messages", None)
-                return await _resume_bound_graph_owner(self, analysis_state, seed, config, node)
+            seed["analysis_state"] = analysis_state
+            seed.pop("messages", None)
+            return await _resume_bound_graph_owner(self, analysis_state, seed, config, node)
 
         # §6.5.4: repair an intent whose target already committed.  A repaired
         # (or already consumed) intent is not authority; the ordinary checkpoint

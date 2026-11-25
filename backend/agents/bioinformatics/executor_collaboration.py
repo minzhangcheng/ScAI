@@ -1393,6 +1393,29 @@ async def handle_validate_species(context, tool_call) -> ToolAction:
         )
         restored = getattr(context.agent, "_restored_species_validation", None)
         if isinstance(restored, dict) and restored.get("tool_call_id") == tool_call_id:
+            from backend.services.lineage_visibility import current_lineage_id
+
+            receipt = (state.sandbox_state or {}).get("last_species_validation") or {}
+            if (
+                receipt.get("tool_call_id") == tool_call_id
+                and (not info or (existing and existing.get("prompt_id") == restored.get("prompt_id")
+                                  and existing.get("assessment_digest") == restored.get("assessment_digest")))
+                and receipt.get("prompt_id") == restored.get("prompt_id")
+                and receipt.get("assessment_digest") == restored.get("assessment_digest")
+                and restored.get("assessment_digest") == _species_assessment_digest(restored["assessment"])
+                and receipt.get("round") == restored.get("round_number") == state.current_round
+                and receipt.get("lineage_id") == current_lineage_id(state)
+                and receipt.get("species_after") == state.species
+                and isinstance(receipt.get("action"), dict)
+            ):
+                action = receipt["action"]
+                context.agent._restored_species_validation = None
+                if action.get("action") == "custom":
+                    context.agent.analysis_context["species_user_directive"] = action.get("user_input", "")
+                result = species_validation_response(state, restored["assessment"], action)
+                context.messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": result})
+                state.species_genes_validated = True
+                return ToolAction.CONTINUE
             if (restored.get("assessment_digest") != _species_assessment_digest(restored["assessment"])
                     or restored.get("round_number") != state.current_round
                     or restored.get("species") != state.species

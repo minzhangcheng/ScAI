@@ -1901,6 +1901,11 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         from backend.state import workflow_consumer_is_active
         if not workflow_consumer_is_active(workflow):
             workflow = None
+        if workflow is None and target == TaskStatus.WAITING_SPECIES_INPUT:
+            from backend.services.restart_intent import species_resume_node
+
+            if species_resume_node(state):
+                target = TaskStatus.RUNNING
         gate, context = _active_native_gate(state)
         pending = pending_answer(state, gate) if gate else None
         receipt_valid = bool(

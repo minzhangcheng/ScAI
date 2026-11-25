@@ -298,10 +298,6 @@ async def start_pi_planning(self, state):
                             or inference.get("suggestions")
                             or []
                         )
-                        analysis_state.species_input_info = None
-                        await self._send_state_sync(
-                            analysis_state, "species_input_received",
-                        )
                         if suggestions:
                             analysis_state.species = suggestions[0]
                             analysis_state.species_resolved = True
@@ -319,11 +315,8 @@ async def start_pi_planning(self, state):
                             )
                         break
 
-                    analysis_state.species_input_info = None
-                    await self._send_state_sync(
-                        analysis_state,
-                        "species_input_received",
-                    )
+                    # Keep the accepted answer until its result or the next
+                    # attempt is recorded. A restart can resume this same hint.
                     inference = await self.pi_agent.infer_species_from_hint(
                         analysis_state, user_input,
                     )
@@ -369,6 +362,8 @@ async def start_pi_planning(self, state):
                 # The saved question remains the recovery cursor if this worker exits.
                 raise
             except Exception:
+                if (analysis_state.species_input_info or {}).get("answered"):
+                    raise
                 analysis_state.species_input_info = None
                 analysis_state.wait_input_reason = None
                 if analysis_state.status != TaskStatus.PAUSED:

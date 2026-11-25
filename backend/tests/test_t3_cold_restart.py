@@ -308,3 +308,105 @@ async def test_live_species_resume_leaves_the_prompt_unanswered(monkeypatch):
     assert workflow.signal_species_input.call_count == 0
 
     assert state.status == TaskStatus.WAITING_SPECIES_INPUT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,target", [("pi_inference", "pi_planning"), ("gene_validation", "bioinformatics_analysis")])
+@pytest.mark.parametrize("user_paused", [True, False])
+async def test_frozen_species_prompt_rejoins_its_graph_node(monkeypatch, session_disk, source, target, user_paused):
+    from backend.agents.bioinformatics.executor_collaboration import _species_assessment_digest, handle_validate_species
+    from backend.models.api_requests import SpeciesInputRequest
+    from backend.models.schemas import RoundResult
+    from backend.routes._helpers import mark_gate_action_received
+    from backend.services.restart_intent import connection_start_action
+    from backend.tests.test_t3_handoff import _bind_lifecycle, _real_workflow
+    from backend.workflow import planning
+    from backend.workflow.gate_recovery import bind_cold_gate_state
+    from backend.workflow.planning_parts import pi
+
+    disk, _ = session_disk
+    assessment = {"match": False, "reasoning": "original question", "likely_species": "Mus musculus"}
+    digest = _species_assessment_digest(assessment)
+    prompt = {"prompt_id": "original-prompt", "source": source, "round": 1, "attempt": 1,
+              "context": "original question", "suggestions": ["Mus musculus"]}
+    if source == "gene_validation":
+        prompt.update(tool_call_id="tool-1", assessment_digest=digest, assessment=assessment)
+    old = AnalysisState(
+        id=f"frozen-{source}-{user_paused}", user_id="u", current_round=1, max_rounds=1,
+        plan_format="text", lifecycle_generation=1, round_results=[RoundResult(round_number=1)],
+        status=TaskStatus.PAUSED if user_paused else TaskStatus.WAITING_SPECIES_INPUT,
+        pre_pause_status=TaskStatus.WAITING_SPECIES_INPUT if user_paused else None,
+        species="Homo sapiens" if source == "gene_validation" else "", species_input_info=prompt,
+    )
+    assert await session_store.async_save_session(old.id, old, force=True)
+    sessions.pop(old.id, None)
+    cold = await session_store.ensure_session_loaded(old.id)
+    assert cold is not old and cold.species_input_info == prompt
+    assert connection_start_action(cold) == "hold"
+    _bind_lifecycle(monkeypatch, cold)
+    request = SimpleNamespace(state=SimpleNamespace(user_id=cold.user_id))
+    resumed = await lifecycle.resume_analysis(cold.id, request)
+    assert resumed.success and resumed.data["needs_reconnect"] and connection_start_action(cold) == "resume"
+
+    wf = await _real_workflow(monkeypatch, cold)
+    wf._species_event = asyncio.Event()
+    wf._require_core_agent = AsyncMock(return_value=None)
+    wf.pi_agent.infer_species = AsyncMock()
+    wf.pi_agent.infer_species_from_hint = AsyncMock()
+    wf.pi_agent.decide_species_action = AsyncMock()
+    agent = SimpleNamespace(_current_analysis_state=cold, analysis_context={}, _assess_gene_species_match=AsyncMock(),
+                            species_validation_callback=wf._species_validation_callback)
+    monkeypatch.setattr(interaction, "require_session_ownership", AsyncMock(return_value=cold))
+    monkeypatch.setattr(interaction, "async_save_session", session_store.async_save_session)
+    monkeypatch.setattr(interaction, "mark_gate_action_received", mark_gate_action_received)
+    monkeypatch.setattr(interaction, "send_gate_action_received", AsyncMock())
+    entered = []
+    messages = []
+
+    async def execute(gs):
+        gs = bind_cold_gate_state(wf, gs, target)
+        assert gs["analysis_state"] is cold
+        entered.append(target)
+        wf._current_analysis_state = cold
+        if source == "pi_inference":
+            pi.bind_facade(planning)
+            await pi.start_pi_planning(wf, gs)
+        else:
+            tool = {"id": "tool-1", "name": "validate_species", "arguments": {"gene_names": ["TP53"]}, "index": 0}
+            agent._restored_species_validation = {
+                "tool_call_id": tool["id"], "round_number": 1, "species": cold.species,
+                "prompt_id": prompt["prompt_id"], "assessment_digest": digest, "assessment": assessment,
+            }
+            context = SimpleNamespace(agent=agent, state=cold, step_count=1, messages=messages, analysis_log=[],
+                                      response_tool_calls=[tool], tool_index=0, save_checkpoint=AsyncMock(), turn_lock_owner=None)
+            await handle_validate_species(context, SimpleNamespace(**tool))
+        return gs
+
+    graph = StateGraph(WorkflowState)
+    graph.add_node("restore_entry", wf._restore_entry)
+    graph.add_node(target, execute)
+    graph.set_entry_point("restore_entry")
+    graph.add_conditional_edges("restore_entry", wf._route_from_restore_entry, {"hold": END, f"route_{target}": target})
+    graph.add_edge(target, END)
+    wf.compiled_graph = graph.compile(checkpointer=MemorySaver())
+    config = {"configurable": {"thread_id": cold.id}}
+    await wf.compiled_graph.aupdate_state(config, {"analysis_state": old}, as_node=target)
+    task = asyncio.create_task(wf.resume(cold.id, cold))
+    try:
+        from backend.tests.test_phase1_cold_gate_recovery import _until
+        await _until(lambda: AnalysisState.model_validate_json(disk.read_bytes()).status == TaskStatus.WAITING_SPECIES_INPUT, task)
+        assert AnalysisState.model_validate_json(disk.read_bytes()).species_input_info == prompt
+        body = SpeciesInputRequest(action="skip", prompt_id=prompt["prompt_id"], client_request_id="one-click")
+        assert (await interaction.species_input(cold.id, request, body)).success
+        await asyncio.wait_for(task, 3)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    persisted = AnalysisState.model_validate_json(disk.read_bytes())
+    assert entered == [target] and persisted.species_input_info is None
+    assert persisted.species == ("Mus musculus" if source == "pi_inference" else "Homo sapiens")
+    assert not (await wf.compiled_graph.aget_state(config)).next
+    assert [message["tool_call_id"] for message in messages] == (["tool-1"] if source == "gene_validation" else [])
+    for model in (wf.pi_agent.infer_species, wf.pi_agent.infer_species_from_hint, wf.pi_agent.decide_species_action, agent._assess_gene_species_match):
+        model.assert_not_awaited()
