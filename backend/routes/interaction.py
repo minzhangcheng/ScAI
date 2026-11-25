@@ -178,10 +178,17 @@ def _signal_gate_answer(session_id: str, state, gate: str, action: dict, workflo
 
 def _current_plan_gate(state) -> str:
     revision = gate_context(state, "plan_revision")
+    current_plan = getattr(state, "current_plan", None)
     if (
         revision
         and not revision.get("terminal_recorded")
+        and not revision.get("presentation_resolved")
         and state.status == TaskStatus.WAITING_PLAN_REVIEW
+        and (
+            not revision.get("plan_id")
+            or current_plan is None
+            or str(revision.get("plan_id")) == str(getattr(current_plan, "id", ""))
+        )
     ):
         return "plan_revision"
     return "plan_review"
@@ -401,8 +408,75 @@ def _native_gate_hard_wait_error(state, gate, *, hard_wait_confirmed) -> str:
             and (row.category in ("hard", "authority") or row.hard_trigger)
         )
     )
+    if context.get("presentation_resolved") or context.get("terminal_recorded"):
+        # A resolved presentation no longer demands an acknowledgement.  The
+        # durable flags survive the answer on legacy paths, so without this
+        # guard the snapshot/runtime-persistence recovery call on the same
+        # WAITING_INPUT status would be refused as a new hard-wait answer.
+        return ""
     if hard and hard_wait_confirmed is not True:
         return "hard_wait_confirmation_required"
+    return ""
+
+
+def _plan_escalation_answer_error(state, row, body, *, live: bool) -> str:
+    """Why a plan decision answered through the generic escalation route fails.
+
+    Plan presentations are normally answered through ``/plan-review``, but the
+    durable escalation row is also a legitimate surface (the review panel falls
+    back to it whenever a row is open).  Both surfaces must enforce the same
+    origin/instance/revision/hard-wait contract, otherwise the generic route
+    silently bypasses a hard-wait approval.
+    """
+    gate = str(getattr(row, "gate", "") or "")
+    if gate not in _PLAN_GATE_KINDS:
+        return ""
+    origin = getattr(body, "origin", None)
+    if origin not in ("user", "client_countdown"):
+        return "missing_presentation_origin"
+    context = gate_context(state, gate)
+    if not context:
+        return "missing_presentation"
+    instance_id = str(row.gate_instance_id or context.get("instance_id") or "")
+    if (
+        not getattr(body, "expected_gate_instance_id", None)
+        or str(body.expected_gate_instance_id) != instance_id
+    ):
+        return "stale_gate_instance"
+    current_revision = context.get("presentation_revision")
+    if current_revision is not None and (
+        getattr(body, "presentation_revision", None) is None
+        or int(body.presentation_revision) != int(current_revision)
+    ):
+        return "stale_presentation"
+    action = getattr(body, "action", None)
+    if not isinstance(action, dict) and getattr(body, "option_index", None) is not None:
+        options = getattr(getattr(row, "question", None), "options", None) or []
+        index = int(body.option_index)
+        if 0 <= index < len(options):
+            action = dict(options[index].action or {})
+    hard = bool(
+        context.get("hard_wait")
+        or context.get("requires_explicit_user")
+        or getattr(row, "category", "") in ("hard", "authority")
+        or getattr(row, "hard_trigger", None)
+    )
+    if origin == "client_countdown":
+        # Only the per-gate review loop owns a plan countdown, and it records
+        # the timer itself.  A browser countdown must never approve or skip a
+        # plan through this route.
+        return "countdown_not_allowed_for_plan_escalation"
+    if hard:
+        if isinstance(action, dict) and action.get("action") == "skip":
+            return "hard_wait_skip_not_allowed"
+        if not getattr(body, "hard_wait_confirmed", False):
+            return "hard_wait_confirmation_required"
+    if (
+        not live
+        and context.get("presentation_revision") is not None
+        and not context.get("presentation_prepared")
+    ):
+        return "presentation_not_prepared"
     return ""
 
 
@@ -1488,14 +1562,14 @@ async def _apply_structured_answer(
         decision_id = (
             None
             if action.get("action") == "modify"
-            else gate_decision_id(state, "plan_review", "terminal")
+            else gate_decision_id(state, gate, "terminal")
         )
         context["answer_escalation_id"] = row.id
         row.decision_id = decision_id
         row.answer = dict(action)
         row.answer_digest = digest
         row.status = "answered"
-        row.answered_by = "user"
+        row.answered_by = actor
         row.resolution_phase = "received"
         row.answered_at = datetime.now(timezone.utc)
         row.result_summary = {
@@ -1542,7 +1616,7 @@ async def _apply_structured_answer(
             complete_text_plan_approval,
         )
 
-        mandate = effective_gate_mandate(state, "plan_review")
+        mandate = effective_gate_mandate(state, gate)
         try:
             complete_text_plan_approval(
                 state,
@@ -1776,6 +1850,16 @@ async def send_human_input(session_id: str, request: Request, body: HumanInputRe
             )
             workflow.signal_continue()
             continuation_started = True
+            # The round presentation was answered: retire its context so a
+            # later recovery call on the same WAITING_INPUT status is not
+            # refused as another hard-wait answer.
+            round_context = gate_context(state, "round_acceptance")
+            if round_context:
+                round_context["terminal_recorded"] = True
+                round_context["presentation_resolved"] = True
+                round_context.pop("hard_wait", None)
+                round_context.pop("hard_wait_reason", None)
+                round_context.pop("requires_explicit_user", None)
             logger.info(f"[{session_id}] Human input received, signalling workflow to continue")
 
     return APIResponse(
@@ -2475,7 +2559,27 @@ async def prepare_gate_presentation_route(session_id: str, request: Request):
         before = copy.deepcopy(state.pending_gate_context or {})
         try:
             _, created = prepare_stopped_gate(state, gate)
-            if created:
+            context = gate_context(state, gate)
+            marked_ready = False
+            if (
+                context is not None
+                and context.get("escalation_id")
+                and not context.get("protocol_ready")
+            ):
+                # A crash between the "not ready" save and the in-memory
+                # "ready" flip left the durable copy answering 409
+                # "decision is not durably published"; cold prepare is the
+                # only chance to re-publish that bit.
+                mark_gate_protocol_ready(
+                    state,
+                    gate,
+                    ready=True,
+                    escalation_id=context.get("escalation_id"),
+                    question_revision=context.get("question_revision"),
+                    instance_id=context.get("instance_id"),
+                )
+                marked_ready = True
+            if created or marked_ready:
                 await async_save_session(session_id, state, force=True)
                 await _update_session_cache(session_id, state)
         except BaseException:
@@ -2743,6 +2847,14 @@ async def answer_escalation(
                     session_id, state, row,
                     option_index=body.option_index, action=body.action,
                 )
+            if str(row.gate) in _PLAN_GATE_KINDS:
+                async with _state_lock:
+                    plan_workflow = workflows.get(session_id)
+                plan_error = _plan_escalation_answer_error(
+                    state, row, body, live=plan_workflow is not None,
+                )
+                if plan_error:
+                    raise HTTPException(409, plan_error)
             answer_error = _native_gate_answer_error(
                 state,
                 row,
@@ -2789,6 +2901,13 @@ async def answer_escalation(
             )
             if identity_error:
                 raise HTTPException(409, identity_error)
+            if str(getattr(row, "gate", "") or "") in _NATIVE_GATE_KINDS:
+                hard_error = _native_gate_hard_wait_error(
+                    state, row.gate,
+                    hard_wait_confirmed=body.hard_wait_confirmed,
+                )
+                if hard_error:
+                    raise HTTPException(409, hard_error)
         if row.status == "answered":
             if row.last_free_text_digest == text_digest:
                 return APIResponse(

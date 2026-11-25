@@ -176,3 +176,47 @@ async def test_round_hard_wait_requires_confirmation(monkeypatch):
     )
     assert response.success is True
     workflow.signal_continue.assert_called_once()
+
+
+def test_resolved_presentation_no_longer_requires_confirmation():
+    state = _direction_state()
+    _hard_identity(state, "direction")
+    context = gate_context(state, "direction")
+    assert context["presentation_resolved"] is False
+
+    context["presentation_resolved"] = True
+    context["terminal_recorded"] = True
+
+    assert interaction._native_gate_hard_wait_error(
+        state, "direction", hard_wait_confirmed=None,
+    ) == ""
+
+
+@pytest.mark.asyncio
+async def test_answered_hard_round_gate_does_not_block_recovery(monkeypatch):
+    state = _round_state()
+    identity = _hard_identity(state, "round_acceptance")
+    workflow = MagicMock()
+    _patch_route(monkeypatch, state, workflow)
+
+    await interaction.send_human_input(
+        "s", _request(),
+        HumanInputRequest(
+            message="break out", origin="user",
+            hard_wait_confirmed=True, **identity,
+        ),
+    )
+    context = gate_context(state, "round_acceptance")
+    assert context["presentation_resolved"] is True
+    assert not context.get("hard_wait")
+
+    # The snapshot/runtime-persistence failure gate reuses the same endpoint
+    # for its recovery signal and must not be refused by the answered
+    # presentation's leftover hard-wait flags.  A restored run is parked on
+    # WAITING_INPUT again, without a new presentation.
+    state.status = TaskStatus.WAITING_INPUT
+    response = await interaction.send_human_input(
+        "s", _request(), HumanInputRequest(message="recover the run"),
+    )
+    assert response.success is True
+    assert workflow.signal_continue.call_count == 2

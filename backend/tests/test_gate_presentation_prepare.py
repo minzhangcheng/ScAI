@@ -394,3 +394,26 @@ async def test_gate_question_publication_matches_the_cold_plan_spec(monkeypatch)
     assert created is False
     assert stopped["presentation_revision"] == published_revision
     assert stopped["deadline_at"] == published_deadline
+
+
+@pytest.mark.asyncio
+async def test_cold_prepare_restores_the_durable_ready_bit(monkeypatch):
+    from backend.services.gate_decisions import publish_gate_presentation
+
+    state = _state()
+    monkeypatch.setattr(interaction, "workflows", {})
+    publish_gate_presentation(state, "plan_review", wait_seconds=30, plan_id="plan-1")
+    context = gate_context(state, "plan_review")
+    context["escalation_id"] = "esc-1"
+    # The publish persisted ready=False, then flipped it in memory only; a
+    # crash in between leaves the durable row answering "not durably
+    # published" although its presentation exists.
+    context["protocol_ready"] = False
+
+    response, save, _ = await _call(monkeypatch, state)
+
+    assert response.data["created"] is False
+    assert response.data["prepared"] is True
+    assert save.await_count == 1
+    assert gate_context(state, "plan_review")["protocol_ready"] is True
+    assert gate_context(state, "plan_review")["escalation_id"] == "esc-1"
