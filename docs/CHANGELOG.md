@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.39` — Returns automatic supplementary refusals to the original gate.
+
 - `0.65.38` — Publishes cross-owner promotions inside the save transaction.
 
 - `0.65.37` — Cuts plan context by whole blocks and keeps the method

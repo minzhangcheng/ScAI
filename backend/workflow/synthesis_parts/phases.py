@@ -24,6 +24,7 @@ from backend.services.gate_decisions import (
     record_gate_decision,
 )
 from backend.services.gate_actions import GateActionError, apply_gate_action, validate_gate_action
+from backend.services.supplementary_budget import SupplementaryBudgetError
 from backend.services.state_transaction import StateTransaction
 from backend.services.escalations import (
     apply_expiry_checks, enqueue_escalation, escalation_for_gate,
@@ -1584,6 +1585,7 @@ async def _nonlegacy_wait_gate(
                 )
             # Analyse one potential automatic action.
             auto_action = None
+            budget_refusal = None
             if (
                 mode == "tiered"
                 and trigger is None
@@ -1698,20 +1700,38 @@ async def _nonlegacy_wait_gate(
                         analysis_state, "gate_co_pi_decided",
                         raise_on_save_error=True,
                     )
+                except SupplementaryBudgetError as exc:
+                    # An over-budget automatic supplement is a gate outcome, not
+                    # a workflow failure: undo this apply and let the original
+                    # gate ask the user, mirroring the user-route 409 response.
+                    transaction.rollback()
+                    budget_refusal = exc
                 except BaseException:
                     transaction.rollback()
                     raise
-                await send_decision_notice(self, result.record)
-                if result.supplementary_request_id:
-                    await self._run_supplementary_analysis(
-                        analysis_state, result.supplementary_request_id,
-                        "round" if gate_kind == "round_acceptance" else "direction",
+                if budget_refusal is None:
+                    await send_decision_notice(self, result.record)
+                    if result.supplementary_request_id:
+                        await self._run_supplementary_analysis(
+                            analysis_state, result.supplementary_request_id,
+                            "round" if gate_kind == "round_acceptance" else "direction",
+                        )
+                        row = None
+                        continue
+                    return _nonlegacy_wait_result(
+                        analysis_state, state, decision_gate,
                     )
-                    row = None
-                    continue
-                return _nonlegacy_wait_result(
-                    analysis_state, state, decision_gate,
-                )
+                # Fall through to the user escalation below: it is the original
+                # gate, not a nested owner, and it records the refusal as hard.
+                trigger = {
+                    "code": budget_refusal.code,
+                    "detail": (
+                        "The co-PI proposed a supplementary analysis, but the "
+                        f"shared budget refused it: {budget_refusal} "
+                        "The decision returns to the original gate."
+                    ),
+                }
+                decision = None
             transaction = StateTransaction(analysis_state)
             try:
                 row = escalation_for_decision(
@@ -1723,6 +1743,19 @@ async def _nonlegacy_wait_gate(
                     attach_trigger_context,
                 )
                 attach_trigger_context(analysis_state, row, trigger)
+                if budget_refusal is not None:
+                    row.result_summary = {
+                        **(row.result_summary or {}),
+                        "budget_blocked": budget_refusal.code,
+                        "return_to_gate": True,
+                    }
+                    await self._send_message(
+                        "status",
+                        "Supplementary analysis was not started: "
+                        f"{budget_refusal} "
+                        "The decision returns to the original gate.",
+                        AgentType.PI,
+                    )
                 if getattr(decision, "independent_review_id", None):
                     from backend.services.independent_review import (
                         attach_review_escalation,

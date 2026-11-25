@@ -21,6 +21,7 @@ from backend.models.schemas import (
     GateDecision,
     PlanStep,
     ResearchMandate,
+    RunBudget,
     TaskStatus,
 )
 from backend.services.gate_decisions import (
@@ -381,3 +382,62 @@ async def test_tiered_integration_gate_applies_model_select(monkeypatch):
     assert state.directions_queue[0]["direction"] == "B"
     assert state.integration_gate_candidates == []
     assert result["should_continue"] is True
+
+
+def _no_cycles_direction_state():
+    state = _direction_state()
+    state.research_mandate = ResearchMandate(
+        objective="x", autonomy="tiered",
+        budget=RunBudget(max_additional_cycles=0),
+    )
+    bind_gate_mandate(state, "direction")
+    return state
+
+
+@pytest.mark.asyncio
+async def test_direction_supplementary_budget_refusal_returns_to_gate(monkeypatch):
+    state = _no_cycles_direction_state()
+    decision = GateDecision(
+        gate="direction",
+        outcome="decide",
+        action={
+            "action": "supplementary",
+            "request_text": "Explore direction A with a new batch.",
+        },
+        rationale="A needs extra evidence",
+    )
+    wf = _gate_workflow(decision, "select_best_directions")
+    capture = AsyncMock(return_value="snap")
+    monkeypatch.setattr(phases, "capture_decision_snapshot", capture)
+    task = asyncio.create_task(wf._nonlegacy_wait_gate(
+        {"analysis_state": state}, state, GATE_DIRECTION_SELECTION,
+        "direction", context=gate_context(state, "direction"),
+        active_resolved=False,
+    ))
+    for _ in range(100):
+        await asyncio.sleep(0)
+        if state.escalations:
+            break
+    assert state.escalations, "budget refusal must ask the original gate"
+    row = state.escalations[0]
+    assert row.category == "hard"
+    assert row.hard_trigger == "supplementary_cycle_budget_exhausted"
+    summary = row.result_summary or {}
+    assert summary.get("budget_blocked") == "supplementary_cycle_budget_exhausted"
+    assert summary.get("return_to_gate") is True
+    assert "shared budget refused" in summary.get("trigger_detail", "")
+    assert state.status == TaskStatus.WAITING_INPUT
+    assert state.gate_decision_records == []
+    assert state.round_loop.supplementary_charges == []
+    assert not (state.sandbox_state or {}).get("supplementary_requests_v1")
+    wf._run_supplementary_analysis.assert_not_awaited()
+    assert any(
+        call.args and call.args[0] == "status"
+        for call in wf._send_message.await_args_list
+    )
+    # The refusal rolls back the apply and falls through to the original
+    # gate, which captures a fresh snapshot that includes the new row.
+    assert capture.await_count >= 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
