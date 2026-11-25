@@ -185,6 +185,15 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     gateProtocol, 'round_wait',
     roundEscalation ? countdownSecondsFor(roundEscalation, -1) : roundWaitSeconds,
   )
+  // The sticky gate restriction governs the gate's timer and delegated
+  // decision; the ambient wall-clock status only removes the supplement exit.
+  const gateSupplementaryBlocked = Boolean(
+    currentSession?.roundLoopPublic?.gateSupplementaryBlocked,
+  )
+  const wallClockExhausted = Boolean(
+    currentSession?.roundLoopPublic?.wallClockExhausted,
+  )
+  const supplementBlocked = gateSupplementaryBlocked || wallClockExhausted
 
   return (
     <>
@@ -212,7 +221,8 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           )}
           onStopSummarize={() => handleStop('summarize')}
           isSupplementaryRunning={isSupplementaryRunning}
-          budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
+          budgetBlocked={gateSupplementaryBlocked}
+          supplementBlocked={supplementBlocked}
           escalation={annotationEscalation}
           autoSkipEnabled={!isNonLegacy(currentSession)}
           actionReadiness={actionReadiness}
@@ -276,7 +286,8 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           )}
           onStopSummarize={() => handleStop('summarize')}
           isSupplementaryRunning={isSupplementaryRunning}
-          budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
+          budgetBlocked={gateSupplementaryBlocked}
+          supplementBlocked={supplementBlocked}
           escalation={directionEscalation}
           autoSkipEnabled={!isNonLegacy(currentSession)}
           actionReadiness={actionReadiness}
@@ -334,7 +345,8 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
             handleSupplementaryAnalysis(text, 'round', confirmed)
           )}
           isSupplementaryRunning={isSupplementaryRunning}
-          budgetBlocked={Boolean(currentSession.roundLoopPublic?.wallClockExhausted)}
+          budgetBlocked={gateSupplementaryBlocked}
+          supplementBlocked={supplementBlocked}
           onStopImmediate={() => handleStop('immediate')}
           onStopSummarize={() => handleStop('summarize')}
           escalation={roundEscalation}

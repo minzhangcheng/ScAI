@@ -6,6 +6,15 @@ from typing import Any, Dict
 from pydantic import BaseModel
 
 
+def mark_state_commit_confirmed(exc: BaseException) -> None:
+    """Attach the durable outcome to an exception from the notification path."""
+    setattr(exc, "_scai_durable_state_committed", True)
+
+
+def durable_state_commit_confirmed(exc: BaseException | None) -> bool:
+    return bool(getattr(exc, "_scai_durable_state_committed", False))
+
+
 def _snapshot(value: Any, seen: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
     identity = id(value)
     if identity in seen:
@@ -81,7 +90,7 @@ class StateTransaction:
         self._snapshot = _snapshot(state, {})
         self._rolled_back = False
 
-    def rollback(self) -> None:
+    def rollback(self, error: BaseException | None = None) -> None:
         """Restore the snapshot exactly once.
 
         Nested owners (a publisher that detects a bad owner and its caller's
@@ -89,7 +98,7 @@ class StateTransaction:
         second release must not undo mutations made after the first restore,
         and the durable boundary must remain the one that owns the snapshot.
         """
-        if self._rolled_back:
+        if self._rolled_back or durable_state_commit_confirmed(error):
             return
         self._rolled_back = True
         _restore(self._snapshot)

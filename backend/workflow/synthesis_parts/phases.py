@@ -28,7 +28,7 @@ from backend.services.supplementary_budget import (
     SupplementaryBudgetError,
     is_terminal_supplementary_status,
 )
-from backend.services.state_transaction import StateTransaction
+from backend.services.state_transaction import StateTransaction, durable_state_commit_confirmed
 from backend.services.escalations import (
     apply_expiry_checks, enqueue_escalation, escalation_for_gate,
     promote_next_queued_escalation, recommended_timer_action,
@@ -207,8 +207,9 @@ async def _commit_legacy_continue(workflow, state, decision_gate, *, actor, reso
             )
         workflow._set_status(analysis_state, TaskStatus.RUNNING)
         await workflow._send_state_sync(analysis_state, change, raise_on_save_error=True)
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        if not durable_state_commit_confirmed(exc):
+            transaction.rollback()
         raise
 
 
@@ -1208,9 +1209,9 @@ async def run_pi_synthesis(self, state):
         await persist_round_result(
             self, ctx, raise_on_save_error=True, transaction=transaction,
         )
-    except BaseException:
+    except BaseException as exc:
         if not ctx.get("_round_state_committed"):
-            transaction.rollback()
+            transaction.rollback(exc)
         raise
     if ctx.get("text_exploration_announcement"):
         await self._send_message(
@@ -1367,8 +1368,8 @@ async def _apply_co_pi_wait_action(
     except SupplementaryBudgetError as exc:
         transaction.rollback()
         return "budget_refused", exc
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
     await send_decision_notice(self, result.record)
     if result.supplementary_request_id:
@@ -1593,8 +1594,8 @@ async def _nonlegacy_wait_gate(
         if changed:
             try:
                 await self._send_state_sync(analysis_state, "gate_decision_consumed", raise_on_save_error=True)
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
 
     row = escalation_for_gate(analysis_state, gate_kind, instance_id)
@@ -1701,8 +1702,8 @@ async def _nonlegacy_wait_gate(
                     analysis_state, "gate_timer_decided",
                     raise_on_save_error=True,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             return _nonlegacy_wait_result(
                 analysis_state, state, decision_gate,
@@ -1721,8 +1722,8 @@ async def _nonlegacy_wait_gate(
                     record_resolution(answered, "consumed", answered.result_summary or {})
             self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
             await self._send_state_sync(analysis_state, "supplementary_complete", raise_on_save_error=True)
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         row = escalation_for_gate(analysis_state, gate_kind, instance_id)
 
@@ -1966,8 +1967,8 @@ async def _nonlegacy_wait_gate(
                 await publish_gate_question(
                     self, analysis_state, gate_kind, row,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             await self._send_state_sync(
                 analysis_state, "gate_protocol_ready", persist=False,
@@ -2001,8 +2002,8 @@ async def _nonlegacy_wait_gate(
                 await publish_gate_question(
                     self, analysis_state, gate_kind, row,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             await self._send_state_sync(
                 analysis_state, "gate_protocol_ready", persist=False,
@@ -2108,8 +2109,8 @@ async def _nonlegacy_wait_gate(
                     analysis_state, "gate_timer_decided",
                     raise_on_save_error=True,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             return _nonlegacy_wait_result(
                 analysis_state, state, decision_gate,
@@ -2201,8 +2202,8 @@ async def _nonlegacy_wait_gate(
                 )
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 await self._send_state_sync(analysis_state, "gate_decision_consumed", raise_on_save_error=True)
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             return _nonlegacy_wait_result(
                 analysis_state, state, decision_gate,
@@ -2281,8 +2282,8 @@ async def _commit_stage1_same_round_continue(self, state) -> None:
         await self._send_state_sync(
             analysis_state, "stage1_stage2_continue", raise_on_save_error=True,
         )
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
 
 
@@ -2399,14 +2400,14 @@ async def _consume_pending_round_answer(
         await workflow._send_state_sync(
             analysis_state, "answer_applied", raise_on_save_error=True,
         )
-        signal_event = getattr(workflow, "_continue_event", None)
-        if signal_event is not None:
-            # The receipt owned this wake-up; a stale event would otherwise
-            # release the next gate without a user answer.
-            signal_event.clear()
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        if not durable_state_commit_confirmed(exc):
+            transaction.rollback()
+        elif getattr(workflow, "_continue_event", None) is not None:
+            workflow._continue_event.clear()
         raise
+    if getattr(workflow, "_continue_event", None) is not None:
+        workflow._continue_event.clear()
     return True
 
 
@@ -2865,40 +2866,45 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
 
                 await self._run_supplementary_analysis(analysis_state, req, "direction")
 
-                try:
-                    last_round = analysis_state.round_results[-1] if analysis_state.round_results else None
-                    if last_round and analysis_state.exploration_report:
-                        exploration_report = await self._generate_evidence_gated_exploration_report(
-                            state, analysis_state, last_round
-                        )
-                        analysis_state.exploration_report = exploration_report
+                # The terminal save already kept all completed evidence. An
+                # interrupted supplement cannot authorize another model call.
+                requests = (analysis_state.sandbox_state or {}).get("supplementary_requests_v1") or {}
+                blocked = (requests.get(req) or {}).get("status") == "budget_blocked"
+                if not blocked and not gate_context(analysis_state, gate_kind).get("supplementary_budget_blocked"):
+                    try:
+                        last_round = analysis_state.round_results[-1] if analysis_state.round_results else None
+                        if last_round and analysis_state.exploration_report:
+                            exploration_report = await self._generate_evidence_gated_exploration_report(
+                                state, analysis_state, last_round
+                            )
+                            analysis_state.exploration_report = exploration_report
 
-                        from ...services.report.stage_reviews import build_stage_review
-                        html_url = await build_stage_review(
-                            analysis_state, self.pi_agent, "stage2",
-                            graph_state=self._current_graph_state or state, round_result=last_round,
-                        )
-                        detailed_report_url = f"/api/session/{self.session_id}/detailed-report/html" if analysis_state.detailed_report_html_path else None
+                            from ...services.report.stage_reviews import build_stage_review
+                            html_url = await build_stage_review(
+                                analysis_state, self.pi_agent, "stage2",
+                                graph_state=self._current_graph_state or state, round_result=last_round,
+                            )
+                            detailed_report_url = f"/api/session/{self.session_id}/detailed-report/html" if analysis_state.detailed_report_html_path else None
 
-                        await self._send_message("exploration_report", {
-                            "report_a": exploration_report.model_dump(mode="json"),
-                            "round": last_round.round_number,
-                            "summary": last_round.pi_summary,
-                            "html_url": html_url,
-                            "detailed_report_url": detailed_report_url,
-                        }, AgentType.PI)
-                except Exception as e:
-                    from ...services.report.stage_reviews import record_stage_review_failure
-                    record_stage_review_failure(analysis_state, "stage2")
-                    if analysis_state.exploration_report:
-                        await self._send_message("exploration_report", {
-                            "report_a": analysis_state.exploration_report.model_dump(mode="json"),
-                            "round": analysis_state.current_round,
-                            "summary": "Review regeneration failed; previous direction suggestions are retained.",
-                            "html_url": None, "detailed_report_url": None,
-                        }, AgentType.PI)
-                    logger.error(f"[{self.session_id}] Exploration report regeneration failed: {e}")
-                    await self._send_message("error", f"Report regeneration failed: {e}", AgentType.PI)
+                            await self._send_message("exploration_report", {
+                                "report_a": exploration_report.model_dump(mode="json"),
+                                "round": last_round.round_number,
+                                "summary": last_round.pi_summary,
+                                "html_url": html_url,
+                                "detailed_report_url": detailed_report_url,
+                            }, AgentType.PI)
+                    except Exception as e:
+                        from ...services.report.stage_reviews import record_stage_review_failure
+                        record_stage_review_failure(analysis_state, "stage2")
+                        if analysis_state.exploration_report:
+                            await self._send_message("exploration_report", {
+                                "report_a": analysis_state.exploration_report.model_dump(mode="json"),
+                                "round": analysis_state.current_round,
+                                "summary": "Review regeneration failed; previous direction suggestions are retained.",
+                                "html_url": None, "detailed_report_url": None,
+                            }, AgentType.PI)
+                        logger.error(f"[{self.session_id}] Exploration report regeneration failed: {e}")
+                        await self._send_message("error", f"Report regeneration failed: {e}", AgentType.PI)
 
                 # Return to a fresh presentation with a complete window; the
                 # supplement request id keeps this successor stable across a

@@ -27,7 +27,7 @@ from ...services.plan_approval import (
     complete_text_plan_approval,
     prepare_plan_approval,
 )
-from ...services.state_transaction import StateTransaction
+from ...services.state_transaction import StateTransaction, durable_state_commit_confirmed, mark_state_commit_confirmed
 from ...services.escalations import (
     apply_expiry_checks, escalation_for_gate, open_escalation,
     recommended_timer_action, record_resolution, timer_action_for_gate,
@@ -242,27 +242,44 @@ async def _approve_plan(
     # legacy plan whose gate policy itself is legacy.
     transactional = durable or text_plan or receipt_answer is not None
     transaction = StateTransaction([state, analysis_state]) if transactional else None
+    # Notices are sent only once the approval (or its recorded rejection) is
+    # durably committed; a disconnect while notifying may never roll that back.
+    post_commit: list = []
     try:
         context = gate_context(analysis_state, gate)
         if durable and context.get("terminal_recorded") and plan.status == "approved":
             # The durable action already prepared provenance and approved_at.
+            state["plan_approved"] = True
             if escalation is not None and escalation.resolution_phase != "consumed":
                 record_resolution(escalation, "consumed", escalation.result_summary or {})
                 await self._send_state_sync(
                     analysis_state, "gate_decision_consumed", raise_on_save_error=True,
                 )
-            state["plan_approved"] = True
             return True
-        return await _approve_plan_impl(
+        result = await _approve_plan_impl(
             self, state, plan, analysis_state, action,
             allow_legacy_approved=allow_legacy_approved, escalation=escalation,
             receipt_answer=receipt_answer,
             receipt_result=receipt_result,
+            post_commit=post_commit,
         )
-    except BaseException:
+    except BaseException as exc:
+        # A cancelled/failed notification after the acknowledged save has
+        # already published this approval to disk and cache.  Rolling the
+        # in-memory graph back to its draft snapshot would strand the session
+        # on a decision the durable state has already applied.
         if transaction is not None:
-            transaction.rollback()
+            transaction.rollback(exc)
         raise
+    try:
+        for notice in post_commit:
+            await self._send_message(*notice)
+    except BaseException as exc:
+        if transactional:
+            mark_state_commit_confirmed(exc)
+        raise
+    return result
+
 
 async def _approve_plan_impl(
     self,
@@ -275,6 +292,7 @@ async def _approve_plan_impl(
     escalation=None,
     receipt_answer: Optional[dict] = None,
     receipt_result: Optional[dict] = None,
+    post_commit: list,
 ) -> bool:
     """Mark plan as approved and notify frontend."""
     gate = _plan_gate_name(analysis_state, plan, state)
@@ -320,21 +338,19 @@ async def _approve_plan_impl(
             "Host technical validation requires a corrected Innovation scope "
             f"declaration: {detail}"
         )
+        rejection_notice = (
+            "error",
+            "This Innovation plan was not approved because its structured foundation "
+            f"references are invalid: {detail}. The planner will make one bounded correction.",
+            AgentType.PI,
+        )
         if not commit_durable:
-            await self._send_message(
-                "error",
-                "This Innovation plan was not approved because its structured foundation "
-                f"references are invalid: {detail}. The planner will make one bounded correction.",
-                AgentType.PI,
-            )
+            await self._send_message(*rejection_notice)
         await save_rejection("plan_scope_validation_failed")
         if commit_durable:
-            await self._send_message(
-                "error",
-                "This Innovation plan was not approved because its structured foundation "
-                f"references are invalid: {detail}. The planner will make one bounded correction.",
-                AgentType.PI,
-            )
+            # The recorded rejection is durable now; notify after the commit
+            # boundary so a disconnect cannot undo it.
+            post_commit.append(rejection_notice)
         return False
 
     actor = context.get("pending_actor")
@@ -467,6 +483,12 @@ async def _approve_plan_impl(
         context.pop("hard_wait_reason", None)
         context.pop("requires_explicit_user", None)
     self._set_status(analysis_state, TaskStatus.RUNNING)
+    # Graph flags describe the same committed state as the plan and receipt,
+    # so they are part of the save below (and roll back with it on refusal).
+    state["plan_approved"] = True
+    if state.get("plan_revision_needed"):
+        state["plan_revision_resume"] = True
+        state["plan_revision_needed"] = False
     if receipt_answer is not None:
         await _save_plan_answer(self, analysis_state, "plan_approved")
     else:
@@ -474,14 +496,13 @@ async def _approve_plan_impl(
             analysis_state, "plan_approved",
             **({"raise_on_save_error": True} if commit_durable else {}),
         )
-    await self._send_message("plan_approved", {
-        "plan_id": plan.id,
-        "action": action,
-    }, AgentType.PI)
-    state["plan_approved"] = True
-    if state.get("plan_revision_needed"):
-        state["plan_revision_resume"] = True
-        state["plan_revision_needed"] = False
+    # Frontend notification is transport, not commit: the caller sends it once
+    # the durable transaction above is sealed.
+    post_commit.append((
+        "plan_approved",
+        {"plan_id": plan.id, "action": action},
+        AgentType.PI,
+    ))
     return True
 
 def _pending_plan_action(answer):
@@ -628,7 +649,7 @@ def _plan_receipt_save_failure(exc: BaseException) -> bool:
     """Whether a failed apply is a refused save that leaves the receipt pending."""
     from ..helpers import WorkflowSupersededError
 
-    if isinstance(exc, (WorkflowSupersededError, WorkflowTerminatedError)):
+    if durable_state_commit_confirmed(exc) or isinstance(exc, (WorkflowSupersededError, WorkflowTerminatedError)):
         return False
     if isinstance(exc, (OSError, TimeoutError)):
         return True
@@ -691,8 +712,8 @@ async def _commit_plan_modify_outcome(
             )
             state["plan_approved"] = False
         await _save_plan_answer(self, analysis_state, "plan_modify_result")
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
 
 
@@ -855,7 +876,8 @@ async def _process_plan_wake_action(
                     **({"allow_legacy_approved": True} if allow_legacy_approved else {}),
                 )
             except BaseException as exc:
-                state["user_plan_feedback"] = previous_feedback
+                if not durable_state_commit_confirmed(exc):
+                    state["user_plan_feedback"] = previous_feedback
                 if not _plan_receipt_save_failure(exc):
                     raise
                 await _notify_plan_receipt_retry(self, gate, exc)
@@ -916,6 +938,8 @@ async def _save_plan_answer(workflow, analysis_state, change):
     except (WorkflowSupersededError, WorkflowTerminatedError):
         raise
     except Exception as exc:
+        if durable_state_commit_confirmed(exc):
+            raise
         raise _PlanAnswerSaveError("Could not save the plan decision") from exc
 
 
@@ -1185,8 +1209,8 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 if state["plan_approved"]:
                     self._set_status(analysis_state, TaskStatus.RUNNING)
                 await self._send_state_sync(analysis_state, "gate_decision_consumed", raise_on_save_error=True)
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         return state
 
@@ -1456,8 +1480,8 @@ async def _nonlegacy_plan_review_gate(
                     "approved" if action == "approve" else "skipped",
                     allow_legacy_approved=allow_legacy_approved, escalation=row,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             return "terminal"
         if action == "modify":
@@ -1508,8 +1532,8 @@ async def _nonlegacy_plan_review_gate(
                         analysis_state, "plan_modify_result",
                         **({"raise_on_save_error": True} if durable else {}),
                     )
-                except BaseException:
-                    transaction.rollback()
+                except BaseException as exc:
+                    transaction.rollback(exc)
                     raise
             outcome = str(stored.get("outcome") or "")
             if outcome == "proceed":
@@ -1531,8 +1555,8 @@ async def _nonlegacy_plan_review_gate(
                             allow_legacy_approved=allow_legacy_approved,
                             escalation=row,
                         )
-                    except BaseException:
-                        transaction.rollback()
+                    except BaseException as exc:
+                        transaction.rollback(exc)
                         raise
                 return "terminal"
             if outcome == "clarify":
@@ -1543,8 +1567,8 @@ async def _nonlegacy_plan_review_gate(
                         await self._send_state_sync(
                             analysis_state, "plan_modify_consumed", raise_on_save_error=True,
                         )
-                except BaseException:
-                    transaction.rollback()
+                except BaseException as exc:
+                    transaction.rollback(exc)
                     raise
                 await self._send_message(
                     "status",
@@ -1561,8 +1585,8 @@ async def _nonlegacy_plan_review_gate(
                         await self._send_state_sync(
                             analysis_state, "plan_modify_consumed", raise_on_save_error=True,
                         )
-                except BaseException:
-                    transaction.rollback()
+                except BaseException as exc:
+                    transaction.rollback(exc)
                     raise
                 return "clarify"
             state["user_plan_feedback"] = stored.get("guidance", user_input)
@@ -1578,8 +1602,8 @@ async def _nonlegacy_plan_review_gate(
                         await self._send_state_sync(
                             analysis_state, "plan_modify_consumed", raise_on_save_error=True,
                         )
-                except BaseException:
-                    transaction.rollback()
+                except BaseException as exc:
+                    transaction.rollback(exc)
                     raise
             return "revise"
         return "wait"
@@ -1670,8 +1694,8 @@ async def _nonlegacy_plan_review_gate(
             row.decision_id = gate_decision_id(
                 analysis_state, gate, "terminal",
             )
-        except BaseException:
-            transaction.rollback()
+        except BaseException as exc:
+            transaction.rollback(exc)
             raise
         return True
 
@@ -1812,8 +1836,8 @@ async def _nonlegacy_plan_review_gate(
                                 None,
                             )
                             await send_decision_notice(self, record)
-                    except BaseException:
-                        transaction.rollback()
+                    except BaseException as exc:
+                        transaction.rollback(exc)
                         raise
                     auto_applied = True
             if auto_applied:
@@ -1836,8 +1860,8 @@ async def _nonlegacy_plan_review_gate(
                 await publish_gate_question(
                     self, analysis_state, gate, row,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             await self._send_state_sync(
                 analysis_state, "gate_protocol_ready", persist=False,
@@ -1868,8 +1892,8 @@ async def _nonlegacy_plan_review_gate(
                 await publish_gate_question(
                     self, analysis_state, gate, row,
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             await self._send_state_sync(
                 analysis_state, "gate_protocol_ready", persist=False,
@@ -1951,8 +1975,8 @@ async def _nonlegacy_plan_review_gate(
                 row.decision_id = gate_decision_id(
                     analysis_state, gate, "terminal",
                 )
-            except BaseException:
-                transaction.rollback()
+            except BaseException as exc:
+                transaction.rollback(exc)
                 raise
             return state
         if outcome == "resolved":

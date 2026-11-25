@@ -65,7 +65,10 @@ export interface AnnotationConfirmationDialogProps {
   isSupplementaryRunning?: boolean
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
+  /** The active gate itself is restricted by the server (sticky). */
   budgetBlocked?: boolean
+  /** Supplementary analysis is unavailable (gate restriction or wall clock). */
+  supplementBlocked?: boolean
   actionReadiness?: GateActionReadiness
   paused?: boolean
   /** True when the server-published presentation is a hard-wait gate. */
@@ -96,6 +99,7 @@ export function useAnnotationDialogController({
   isSupplementaryRunning = false,
   escalation = null,
   budgetBlocked = false,
+  supplementBlocked = false,
   actionReadiness = 'ready',
   paused = false,
   hardWait = false,
@@ -109,11 +113,12 @@ export function useAnnotationDialogController({
   }, [escalation?.id, escalation?.questionRevision, presentationIdentityKey])
   const [annotations, setAnnotations] = useState(initialAnnotations)
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
-  // A gate interrupted by the wall-clock must not keep a nested request form
-  // open (or reopen one) after the sticky restriction arrives.
+  // Supplementary analysis must not keep a nested request form open (or
+  // reopen one) once the server gate is restricted or the wall clock is out.
+  const supplementUnavailable = budgetBlocked || supplementBlocked
   useEffect(() => {
-    if (budgetBlocked) setShowSupplementaryInput(false)
-  }, [budgetBlocked])
+    if (supplementUnavailable) setShowSupplementaryInput(false)
+  }, [supplementUnavailable])
   const [editingCluster, setEditingCluster] = useState<string | null>(null)
   const [editValue, setEditValue] = useState('')
   const [countdown, setCountdown] = useState(countdownSeconds > 0 ? countdownSeconds : 0)
@@ -203,7 +208,8 @@ export function useAnnotationDialogController({
   return {
     allLowConfidenceConfirmed, annotations, countdown, detailedReportUrl, editingCluster,
     editValue, expandedClusters, handleConfirmAll, handleConfirmCluster, handleEdit,
-    budgetBlocked, handleSaveEdit, hasLowConfidence, initialAnnotations, isSupplementaryRunning, language,
+    budgetBlocked, supplementBlocked: supplementUnavailable,
+    handleSaveEdit, hasLowConfidence, initialAnnotations, isSupplementaryRunning, language,
     lowConfidenceClusters, onClose, onRequestSupplementary, onStopSummarize,
     organism, proportionDimension,
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,

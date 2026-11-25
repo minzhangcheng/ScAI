@@ -44,7 +44,10 @@ export interface RoundFeedbackDialogProps {
   isSupplementaryRunning?: boolean
   escalation?: import('../../stores/domain').EscalationRequest | null
   autoSkipEnabled?: boolean
+  /** The active gate itself is restricted by the server (sticky). */
   budgetBlocked?: boolean
+  /** Supplementary analysis is unavailable (gate restriction or wall clock). */
+  supplementBlocked?: boolean
   actionReadiness?: GateActionReadiness
   paused?: boolean
   /** True when the server-published presentation is a hard-wait gate. */
@@ -72,6 +75,7 @@ export function useRoundFeedbackController({
   isSupplementaryRunning = false,
   escalation = null,
   budgetBlocked = false,
+  supplementBlocked = false,
   actionReadiness = 'ready',
   paused = false,
   hardWait = false,
@@ -94,11 +98,12 @@ export function useRoundFeedbackController({
   const [customTypeError, setCustomTypeError] = useState('')
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  // A gate interrupted by the wall-clock must not keep a nested request form
-  // open (or reopen one) after the sticky restriction arrives.
+  // Supplementary analysis must not keep a nested request form open (or
+  // reopen one) once the server gate is restricted or the wall clock is out.
+  const supplementUnavailable = budgetBlocked || supplementBlocked
   useEffect(() => {
-    if (budgetBlocked) setShowSupplementaryInput(false)
-  }, [budgetBlocked])
+    if (supplementUnavailable) setShowSupplementaryInput(false)
+  }, [supplementUnavailable])
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
     // A budget-interrupted gate is server-owned and cannot auto-decide.
@@ -130,9 +135,9 @@ export function useRoundFeedbackController({
     await onSkip(hardWaitConfirmed)
   }, [actionsReady, hardWaitConfirmed, hardWaitRequired, onSkip, paused])
   const openSupplementaryInput = useCallback(() => {
-    if (budgetBlocked) return
+    if (supplementUnavailable) return
     setShowSupplementaryInput(true)
-  }, [budgetBlocked])
+  }, [supplementUnavailable])
   const handleSend = useCallback(async () => {
     if (sending || !actionsReady || paused) return
     if (hardWaitRequired && !hardWaitConfirmed) return
@@ -218,6 +223,7 @@ export function useRoundFeedbackController({
   )
   return {
     budgetBlocked,
+    supplementBlocked: supplementUnavailable,
     reportUrl, downloadingReport, reportDownloadError, handleDownloadReport,
     bioinformaticsFindings, biochemistryFindings, customTypeError, dropdownRef, fileInputRef,
     files, handleFileSelect, handleInputChange, handleSend, handleSkip, hasCountdown,

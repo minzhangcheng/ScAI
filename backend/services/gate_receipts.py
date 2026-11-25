@@ -224,6 +224,9 @@ def compact_receipt(
         key: receipt.get(key) for key in _COMPACT_RECEIPT_KEYS
         if key in receipt
     }
+    escalation_id = receipt.get("escalation_id") or (receipt.get("extra") or {}).get("escalation_id")
+    if escalation_id:
+        compact["escalation_id"] = escalation_id
     text = str(receipt.get("text") or "")
     if text:
         compact["text"] = text[:text_limit]

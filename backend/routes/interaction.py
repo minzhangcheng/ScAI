@@ -1794,13 +1794,11 @@ async def _apply_structured_answer(
         # Use the same receipt identity as the native plan-review route, so
         # either surface may replay the other's durable click.
         plan_id = str(context.get("presentation_plan_id") or context.get("plan_id") or "")
-        receipt_digest = receipt_answer_digest(
-            text=str(action.get("user_input") or ""),
-            action=dict(action),
-            extra={
-                "origin": origin, "plan_id": plan_id,
-                "hard_wait_confirmed": bool(hard_wait_confirmed),
-            },
+        receipt_digest = _plan_row_receipt_digest(
+            action,
+            origin=origin,
+            plan_id=plan_id,
+            hard_wait_confirmed=hard_wait_confirmed,
         )
         try:
             record_pending_answer(
@@ -2453,11 +2451,15 @@ async def _withdraw_human_input_locked(
                     linked_row.resolution_phase = None
                     linked_row.result_summary = dict(extra.get("question_summary") or {})
                     linked_row.question_revision += 1
-                    if linked_row.timeout_seconds is not None and linked_row.timeout_seconds >= 0:
-                        linked_row.deadline_at = datetime.now(timezone.utc) + timedelta(seconds=linked_row.timeout_seconds)
-                    else:
-                        linked_row.deadline_at = None
-                    linked_row.paused_remaining_seconds = None
+                    # Reopen the same answer window promotion would start: the
+                    # captured soft timeout (never the batch-only
+                    # ``timeout_seconds``), and a frozen Pause remainder stays
+                    # frozen for Resume instead of being restarted or lost.
+                    from backend.services.escalations import (
+                        reopen_escalation_timer,
+                    )
+
+                    reopen_escalation_timer(linked_row, paused=state.status == TaskStatus.PAUSED)
                     mark_gate_protocol_ready(
                         state, gate, ready=True, escalation_id=linked_row.id,
                         question_revision=linked_row.question_revision,
@@ -3572,6 +3574,88 @@ def _plan_review_receipt_digest(body, action_payload, receipt_text):
     )
 
 
+def _plan_row_receipt_digest(
+    action_payload, *, origin, plan_id, hard_wait_confirmed,
+):
+    """The receipt identity one escalation-backed plan click records.
+
+    The structured answer surface and the native plan-review route must agree
+    on this digest, otherwise a retry through the other surface cannot find
+    the applied receipt it already owns.
+    """
+    return receipt_answer_digest(
+        text=str(dict(action_payload).get("user_input") or ""),
+        action=dict(action_payload),
+        extra={
+            "origin": origin,
+            "plan_id": str(plan_id or ""),
+            "hard_wait_confirmed": bool(hard_wait_confirmed),
+        },
+    )
+
+
+def _plan_row_replay(state, row, body, *, live, text_digest=None):
+    """Replay the original receipt, including after another plan has been published."""
+    if row.status != "answered":
+        return None
+    gate = row.gate
+    candidates = answer_receipts(state, gate)
+    pending = pending_answer_for_escalation(state, gate, row.id)
+    if pending:
+        candidates.append(pending)
+    for receipt in reversed(candidates):
+        if (receipt.get("session_id") != str(state.id)
+                or receipt.get("lineage_id") != receipt_lineage_id(state)
+                or receipt.get("instance_id") != row.gate_instance_id):
+            continue
+        linked = receipt.get("escalation_id") or (receipt.get("extra") or {}).get("escalation_id")
+        if linked and linked != row.id:
+            continue
+        if not linked:
+            # Old compact receipts dropped the row id. They may be replayed
+            # only when a unique answered row on that instance matches the
+            # retained action. Ambiguous history cannot decide a newer row.
+            action = receipt.get("action") or {}
+            matches = [r.id for r in state.escalations if r.gate == gate
+                       and r.gate_instance_id == row.gate_instance_id and r.status == "answered"
+                       and action and all((r.answer or {}).get(k) == v for k, v in action.items())]
+            if matches != [row.id]:
+                continue
+        if receipt.get("state") not in (ANSWER_APPLIED, ANSWER_RECEIVED):
+            continue
+        if (body.expected_gate_instance_id != row.gate_instance_id
+                or body.presentation_revision != receipt.get("presentation_revision")
+                or (body.client_request_id or None) != (receipt.get("client_request_id") or None)):
+            raise HTTPException(409, "stale_presentation")
+        if text_digest is not None:
+            if (row.answer or {}).get("interpreted_by") != "co_pi" or row.last_free_text_digest != text_digest:
+                raise HTTPException(409, "conflicting answer")
+            action = receipt["action"]
+        else:
+            if (row.answer or {}).get("interpreted_by") == "co_pi":
+                raise HTTPException(409, "conflicting answer")
+            action = body.action
+            if body.option_index is not None:
+                if action is not None or not 0 <= body.option_index < len(row.question.options):
+                    raise HTTPException(422, "choose one valid answer")
+                action = row.question.options[body.option_index].action
+            if not isinstance(action, dict):
+                raise HTTPException(422, "choose one valid answer")
+            action = _sanitize_gate_action(state, gate, action)
+        digest = _plan_row_receipt_digest(
+            action, origin=body.origin, plan_id=receipt.get("plan_id"),
+            hard_wait_confirmed=body.hard_wait_confirmed,
+        )
+        if digest != receipt.get("digest"):
+            raise HTTPException(409, "client_request_id_conflict")
+        data = _receipt_response_data(state, gate, receipt, live=live)
+        if receipt.get("result") is not None:
+            data["result"] = receipt["result"]
+        message = "Answer already received" if receipt["state"] == ANSWER_RECEIVED else "Answer already applied"
+        return APIResponse(success=True, message=message, data=data)
+    return None
+
+
 def _record_plan_review_answer(
     state, gate, body, *, digest, receipt_text, action_payload, actor,
     decision_id=None,
@@ -4249,6 +4333,9 @@ async def answer_escalation(
             if str(row.gate) in _PLAN_GATE_KINDS:
                 async with _state_lock:
                     plan_workflow = workflows.get(session_id)
+                replay = _plan_row_replay(state, row, body, live=workflow_consumer_is_active(plan_workflow))
+                if replay is not None:
+                    return replay
                 plan_error = _plan_escalation_answer_error(
                     state, row, body,
                     live=workflow_consumer_is_active(plan_workflow),
@@ -4315,6 +4402,12 @@ async def answer_escalation(
                     raise HTTPException(409, hard_error)
         if row.status == "answered":
             if row.last_free_text_digest == text_digest:
+                if str(getattr(row, "gate", "") or "") in _PLAN_GATE_KINDS:
+                    async with _state_lock:
+                        live = workflow_consumer_is_active(workflows.get(session_id))
+                    replay = _plan_row_replay(state, row, body, live=live, text_digest=text_digest)
+                    if replay is not None:
+                        return replay
                 return APIResponse(
                     success=True, message="Answer already applied",
                     data=row.result_summary or {},
@@ -4886,6 +4979,7 @@ async def answer_escalation(
             session_id, state, row,
             action=action,
             origin=body.origin,
+            hard_wait_confirmed=body.hard_wait_confirmed,
             client_request_id=body.client_request_id,
             answer_extra={
                 "text": text,

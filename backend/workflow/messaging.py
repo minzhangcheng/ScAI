@@ -1,14 +1,29 @@
 """WebSocket messaging and state-sync helpers."""
+import asyncio
 import logging
 from typing import Any, List, Optional, TYPE_CHECKING
 
 from ..agents.supervisor_agent import SupervisorEvalResult
 from ..models.schemas import AgentType, AnalysisStep, AnalysisState, WebSocketMessage
+from ..services.state_transaction import mark_state_commit_confirmed
+from ..utils.asyncio_tasks import await_with_deferred_cancellation
 
 if TYPE_CHECKING:
     pass
 
 logger = logging.getLogger(__name__)
+
+async def _force_state_write(callback, state):
+    """Drain the owned write and distinguish cancellation after a positive receipt."""
+    task = asyncio.ensure_future(callback(state, force=True))
+    try:
+        saved = await await_with_deferred_cancellation(task)
+    except asyncio.CancelledError as exc:
+        if task.done() and not task.cancelled() and task.exception() is None and task.result() is True:
+            mark_state_commit_confirmed(exc)
+        raise
+    if saved is not True:
+        raise RuntimeError("State callback did not acknowledge persistence")
 
 
 class MessagingMixin:
@@ -65,31 +80,37 @@ class MessagingMixin:
             for row in analysis_state.escalations or []
         )
         require_ack = raise_on_save_error or publishing_host_question
-        # Save state via callback first
+        committed = False
         if persist and self.state_callback:
             try:
                 if require_ack:
-                    saved = await self.state_callback(analysis_state, force=True)
+                    await _force_state_write(self.state_callback, analysis_state)
+                    committed = True
                 else:
-                    saved = await self.state_callback(analysis_state)
-                if require_ack and saved is not True:
-                    raise RuntimeError("State callback did not acknowledge persistence")
-            except Exception as e:
+                    await self.state_callback(analysis_state)
+            except Exception:
                 logger.exception(f"[{self.session_id}] State callback failed")
                 if require_ack:
                     raise
         elif persist and require_ack:
             raise RuntimeError("No state callback is available for persistence")
 
-        if persist and publishing_host_question:
-            from backend.state import sessions
+        try:
+            if persist and publishing_host_question:
+                from backend.state import sessions
 
-            current = sessions.get(str(analysis_state.id))
-            if current is not None and current is not analysis_state:
-                raise RuntimeError("The host-question owner changed during publication")
-            acknowledge_host_questions(analysis_state)
+                current = sessions.get(str(analysis_state.id))
+                if current is not None and current is not analysis_state:
+                    raise RuntimeError("The host-question owner changed during publication")
+                acknowledge_host_questions(analysis_state)
+            await self._publish_state_sync(analysis_state, change_type)
+        except BaseException as exc:
+            if committed:
+                mark_state_commit_confirmed(exc)
+            raise
 
-        # Then send sync message to frontend
+    async def _publish_state_sync(self, analysis_state, change_type):
+        """Publish the projection after the durable owner has acknowledged the save."""
         if self.message_callback:
             open_row = next(
                 (

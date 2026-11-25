@@ -22,7 +22,7 @@ interface RoundFeedbackViewProps {
 function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
   const {
     customTypeError, dropdownRef, fileInputRef, files, handleFileSelect, handleInputChange,
-    budgetBlocked, handleSend, isLastRound, isSupplementaryRunning, language, openDropdownIndex,
+    supplementBlocked, handleSend, isLastRound, isSupplementaryRunning, language, openDropdownIndex,
     openSupplementaryInput, removeFile, sending, setCustomTypeError, setOpenDropdownIndex,
     t, treatmentGroups, updateFileAgent, updateFileGroup, updateFileSample, updateFileType,
     userInput, actionReadiness, hardWaitRequired, hardWaitConfirmed,
@@ -186,7 +186,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
           <div className="flex items-center gap-3">
             <button
               onClick={openSupplementaryInput}
-              disabled={sending || isSupplementaryRunning || budgetBlocked || actionReadiness !== 'ready'}
+              disabled={sending || isSupplementaryRunning || supplementBlocked || actionReadiness !== 'ready'}
               className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
             >
               {isSupplementaryRunning
@@ -194,7 +194,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
                 : t('roundRequestSupplementary')}
             </button>
             <span className="text-xs text-slate-500">
-              {budgetBlocked ? t('wallClockBudgetExhaustedNote') : t('roundSupplementaryHint')}
+              {supplementBlocked ? t('wallClockBudgetExhaustedNote') : t('roundSupplementaryHint')}
             </span>
           </div>
 
@@ -221,7 +221,7 @@ function RoundFeedbackComposer({ controller }: RoundFeedbackViewProps) {
 
 export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
   const {
-    budgetBlocked,
+    budgetBlocked, supplementBlocked,
     reportUrl, downloadingReport, reportDownloadError, handleDownloadReport,
     bioinformaticsFindings, biochemistryFindings, handleSkip, hasCountdown, hasDataRequests,
     isManualMode, isSupplementaryRunning, language, literatureFindings, onRequestSupplementary,
@@ -445,7 +445,7 @@ export function RoundFeedbackView({ controller }: RoundFeedbackViewProps) {
         <RoundFeedbackComposer controller={controller} />
       </div>
 
-      {showSupplementaryInput && !budgetBlocked && (
+      {showSupplementaryInput && !supplementBlocked && (
         <SupplementaryAnalysisModal
           language={language}
           placeholder={t('roundSupplementaryPlaceholder')}

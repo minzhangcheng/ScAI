@@ -173,6 +173,32 @@ def _start_open_timer(row: EscalationRequest) -> None:
     row.deadline_at = utcnow() + timedelta(seconds=max(0, int(timeout)))
 
 
+def reopen_escalation_timer(row: EscalationRequest, *, paused: bool) -> None:
+    """Restart a reopened row's answer window from its captured policy.
+
+    Promotion and withdrawal share one timer rule: only the soft window
+    captured when the question was built may arm a clock.  A hard or manual
+    row has no captured window, so it stays untimed; ``timeout_seconds`` is
+    the batch-review policy field and is normally unset on a regular plan row.
+    A row holding the remainder frozen by Pause keeps that remainder (and no
+    deadline) so Resume re-arms the same remainder instead of restarting the
+    full window.
+    """
+    if row.mode == "manual" or row.category in ("hard", "authority") or row.hard_trigger:
+        row.deadline_at = None
+        row.paused_remaining_seconds = None
+        return
+    if row.paused_remaining_seconds is not None:
+        row.deadline_at = None
+        return
+    if paused:
+        row.deadline_at = None
+        timeout = row.soft_timeout_seconds
+        row.paused_remaining_seconds = float(timeout) if timeout is not None and timeout >= 0 else None
+        return
+    _start_open_timer(row)
+
+
 def _current_lineage(state: AnalysisState) -> str:
     from backend.services.lineage_visibility import current_lineage_id
 

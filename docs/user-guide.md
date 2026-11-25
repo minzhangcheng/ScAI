@@ -157,6 +157,8 @@ While the analysis runs:
 - **Pause** temporarily holds workflow progress at cooperative checkpoints. Use it when you need time to inspect an issue or adjust settings, then resume the same analysis.
 - **Stop** ends the active analysis rather than temporarily holding it. Depending on the dialog, you may be able to terminate immediately or stop and summarize completed work. Review the wording before confirming because stopped work does not resume like paused work.
 
+If Pause cannot acquire the executor in time, the analysis continues and you can try again. If the session pauses with a runtime checkpoint warning, it stays paused. A session-state save failure restores the previous state. Check the displayed status before you resume.
+
 ### Respond to model or agent failures
 
 If an upstream model provider returns an error, a connection fails, or a model produces unusable output, ScAI may pause the analysis and open a failure decision dialog.
@@ -197,6 +199,10 @@ Choose one of three actions:
 ![Providing feedback to modify an analysis plan](images/plan-modify.png)
 
 Plan Review normally includes a server-owned countdown. There is no separate browser pause; pause the session if you need to stop the clock, and resume to continue from the remaining time. If the deadline expires without an action, ScAI uses the dialog's automatic skip behavior. When the plan needs a decision the mandate reserves for you or changes the declared cohort, Plan Review becomes a hard wait: no countdown, skip is unavailable, and you must confirm the change when approving. Use manual wait, and respond before any deadline, when the plan contains decisions that require expert review.
+
+If the workflow was offline when a timed plan expired, reopening it asks you to decide. The current plan text, trigger and confirmation belong to the same presentation. You can request a change or ask a question at a hard wait. To approve it, acknowledge the displayed trigger and click **Approve**. You can also **Pause** the session from the dialog or choose **Stop** to end it.
+
+“Answer received” means your choice has been saved. The plan is approved when the workflow applies that choice. If application needs another attempt, retry the saved answer. To choose differently, withdraw the pending answer and submit the new choice on the refreshed plan. If a supplementary request opens a newer question, your draft is retained. Review that question and click again to submit.
 
 ### Confirm cell annotations
 

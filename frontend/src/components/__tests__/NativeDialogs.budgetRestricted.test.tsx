@@ -66,6 +66,11 @@ describe('native gates restricted by the exhausted wall-clock', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Request More Analysis' }))
     expect(screen.getByPlaceholderText(/search for more literature/i)).toBeInTheDocument()
 
+    rerender(<ExplorationReportDialog {...props} supplementBlocked onStopSummarize={onStopSummarize} />)
+    expect(screen.getByRole('button', { name: /let co-pi decide/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Request More Analysis' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Submit' })).toBeNull()
+
     rerender(
       <ExplorationReportDialog {...props} budgetBlocked onStopSummarize={onStopSummarize} />,
     )

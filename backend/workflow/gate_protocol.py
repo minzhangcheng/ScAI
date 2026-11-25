@@ -38,6 +38,7 @@ from backend.services.research_mandate import (
     evaluate_predecision_triggers,
 )
 from backend.services.gate_presentation import plan_question_trigger, sample_conflict_hints
+from backend.services.state_transaction import durable_state_commit_confirmed
 from backend.utils.llm_client import UpstreamExhaustedError
 
 logger = logging.getLogger(__name__)
@@ -745,10 +746,13 @@ async def publish_native_presentation(
             change_type or gate,
             raise_on_save_error=True,
         )
-    except BaseException:
-        state.pending_gate_context = previous_context
-        state.status = previous_status
-        state.waiting_input_started_at = previous_waiting_started
+    except BaseException as exc:
+        if durable_state_commit_confirmed(exc):
+            seen.add((str(gate), str(published.get("instance_id") or "")))
+        else:
+            state.pending_gate_context = previous_context
+            state.status = previous_status
+            state.waiting_input_started_at = previous_waiting_started
         raise
     seen.add((str(gate), str(gate_context(state, gate).get("instance_id") or "")))
     return gate_presentation_identity(state, gate, wait_seconds=effective_wait)
@@ -758,8 +762,8 @@ async def republish_gate_question(workflow, state, gate, row, transaction):
     """Commit a changed question atomically, then publish its ready projection."""
     try:
         await publish_gate_question(workflow, state, gate, row)
-    except BaseException:
-        transaction.rollback()
+    except BaseException as exc:
+        transaction.rollback(exc)
         raise
     await workflow._send_state_sync(state, "gate_escalation_reopened", persist=False)
 

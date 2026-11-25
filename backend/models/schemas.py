@@ -1349,6 +1349,7 @@ class AnalysisState(BaseModel):
             and not gate_data.get("presentation_resolved")
             and not gate_data.get("terminal_recorded")
         )
+        restricted_gate = bool(waiting_for_supplement and gate_data.get("supplementary_budget_blocked"))
         gate_policy = gate_mandate_policy(self, gate) if waiting_for_supplement else None
         if gate_policy is not None:
             _, scope, _ = gate_supplementary_scope(self, gate)
@@ -1451,9 +1452,9 @@ class AnalysisState(BaseModel):
                 if has_dispatch else None
             ),
             "budget_source": budget_source if has_dispatch else None,
-            "wall_clock_exhausted": bool(waiting_for_supplement and gate_data.get("supplementary_budget_blocked")) or any(
-                str(issue.get("limit_kind") or "") == "wall_clock"
-                for issue in _budget_issues
+            "gate_supplementary_blocked": restricted_gate,
+            "wall_clock_exhausted": restricted_gate or any(
+                str(issue.get("limit_kind") or "") == "wall_clock" for issue in _budget_issues
             ),
             "budget_blocked_codes": [
                 str(issue.get("code") or "") for issue in _budget_issues[:4]

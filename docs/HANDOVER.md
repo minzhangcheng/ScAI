@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.65.63 · **Last updated**: 2026-11-25
+**Version**: 0.65.64 · **Last updated**: 2026-11-25
 
 ## Architecture and source map
 
@@ -89,12 +89,19 @@ also persists `deadline_at`, so a closed browser no longer grants the old
 save and resuming re-arms it only after the save succeeds; gate waits consult
 the Pause transition before treating an expiry as authoritative.
 
+A Pause in progress blocks timer consumption until the Pause explicitly rolls back or a later Resume is durable. A lock timeout returns `pause_not_acquired` and execution continues. A durable Pause with an unavailable runtime checkpoint returns `paused_runtime_not_persisted` and leaves the session paused. A failed session-state write returns `session_state_save_failed` and rolls the transition back.
+
+For live plan answers, cold plan edits and native round input, a successful receipt means the answer is recoverable from disk. The gate remains waiting with `answer_state=answer_received`. A cold receipt can return `resume_required=true` so the client can start its consumer. While the receipt is pending, prepare reuses it, timers cannot decide the gate and a different answer receives HTTP 409. Withdrawal must be persisted before a new revision is actionable. Application of the original answer, its decision record and any dispatch intent share the workflow's save. A synchronously approved cold plan commits those effects before reconnect. A lost-response retry with the same identity and content can replay the saved result.
+
+A supplementary HTTP 409 points the client at the current question. Preserve the draft and require another user click on that question, including a new acknowledgement when required. Changes in this remediation belong to the existing development line.
+
 Cold sessions get their identity from the idempotent
 `POST /api/session/{session_id}/gate-presentation/prepare` route. `/load` and
 WebSocket reconnect remain read-only, and structured read-only sessions are
 never written. A live publish records the same prepared key as the cold prepare
-route, so preparing unchanged material after a restart keeps the frozen
-`deadline_at` instead of restarting the clock. Plan gates additionally carry
+route. A verifiable deadline still in the future retains its original
+`deadline_at`. A deadline that elapsed offline or lacks verifiable timing
+evidence requires an explicit human decision. Plan gates additionally carry
 their plan id and may be hard waits (`wait_seconds=-1`) for reserved, cohort,
 authority, or other hard triggers; `hard_wait_confirmed` is required to approve
 through one. The same identity and confirmation also apply to answers on the
@@ -105,8 +112,8 @@ are recorded with `actor="timer"`, and a cold annotation answer may receive one
 the client resolves by refreshing the presentation. Plan gates answered through
 the generic escalation route carry the identical contract: their decision is
 recorded under the actual plan slot (`plan_review` or `plan_revision`) with the
-acting actor. Answering a gate retires its presentation and hard-wait flags, so
-recovery calls are not refused as fresh hard-wait answers; a cold prepare
+acting actor. A pending answer keeps its presentation while it awaits application. Applying
+the answer retires the presentation and its hard-wait flags; a cold prepare
 restores the durable protocol-ready bit, and Resume pushes the re-armed gate
 clock. Cross-owner queue promotions share the promoting transaction and publish
 readiness only after the save.

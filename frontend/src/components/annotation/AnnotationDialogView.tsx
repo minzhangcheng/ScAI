@@ -72,7 +72,8 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
   const {
     allLowConfidenceConfirmed, annotations, countdown, editingCluster,
     editValue, expandedClusters, handleConfirmAll, handleConfirmCluster, handleEdit,
-    budgetBlocked, handleSaveEdit, hasLowConfidence, initialAnnotations, isSupplementaryRunning, language,
+    budgetBlocked, supplementBlocked,
+    handleSaveEdit, hasLowConfidence, initialAnnotations, isSupplementaryRunning, language,
     lowConfidenceClusters, onClose, onRequestSupplementary, onStopSummarize,
     organism, proportionDimension,
     proportionGroupLabels, reclusteringRecommendations, reportHtmlUrl, setEditValue,
@@ -368,8 +369,8 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
                   </button>
                 )}
                 <button
-                  onClick={() => { if (!budgetBlocked) setShowSupplementaryInput(true) }}
-                  disabled={submitting || isSupplementaryRunning || budgetBlocked}
+                  onClick={() => { if (!supplementBlocked) setShowSupplementaryInput(true) }}
+                  disabled={submitting || isSupplementaryRunning || supplementBlocked}
                   className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-300 text-amber-700 hover:bg-amber-50 transition-all disabled:opacity-50"
                 >
                   {isSupplementaryRunning
@@ -397,7 +398,7 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
           </div>
         </div>
       </div>
-      {showSupplementaryInput && !budgetBlocked && (
+      {showSupplementaryInput && !supplementBlocked && (
         <SupplementaryAnalysisModal
           language={language}
           placeholder={language === 'zh'

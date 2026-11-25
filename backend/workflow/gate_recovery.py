@@ -64,19 +64,64 @@ async def _resume_bound_graph_owner(workflow, state, seed, config, target):
             workflow._cold_gate_owner_binding = None
 
 
-def pending_gate_supplementary(state, gate, context):
-    """Find nonterminal requests by their durable audit's exact presentation."""
+def supplementary_request_matches_gate(state, request, gate, context, *, request_id):
+    """Require the request and its available admission evidence to name this gate."""
+    from backend.services.lineage_visibility import current_lineage_id, record_visible_for_state
     from backend.services.supplementary_budget import (
-        is_terminal_supplementary_status,
+        is_terminal_supplementary_status, supplementary_admission_decision,
+        supplementary_charges, supplementary_target_gate,
     )
 
-    ids = {record.id for record in state.gate_decision_records
-           if record.gate == gate and record.gate_instance_id == context.get("instance_id")}
-    return [(request_id, request) for request_id, request in
-            ((state.sandbox_state or {}).get("supplementary_requests_v1") or {}).items()
-            if request.get("decision_id") in ids
-            and not is_terminal_supplementary_status(request.get("status"))
-            and request.get("round_number") == state.current_round]
+    if not isinstance(request, dict) or is_terminal_supplementary_status(request.get("status")):
+        return False
+    instance = context.get("instance_id")
+    if (not instance or context.get("terminal_recorded") or context.get("stop_recorded")
+            or supplementary_target_gate(request.get("target")) != gate):
+        return False
+    if request.get("gate_instance_id") and request["gate_instance_id"] != instance:
+        return False
+    revision = request.get("presentation_revision")
+    if revision is not None and str(revision) != str(context.get("presentation_revision")):
+        return False
+    round_number = int(state.current_round or 0)
+    for recorded in (context.get("round_number"), request.get("round_number")):
+        if recorded is not None and str(recorded) != str(round_number):
+            return False
+
+    charges = [c for c in supplementary_charges(state) if c.request_id == request_id]
+    if len(charges) > 1:
+        return False
+    charge = charges[0] if charges else None
+    if charge and (charge.gate != gate or charge.round_number != round_number
+                   or not record_visible_for_state(charge, state)
+                   or (request.get("charge_id") and charge.id != request["charge_id"])
+                   or (charge.gate_instance_id and charge.gate_instance_id != instance)):
+        return False
+    decision_id = request.get("decision_id") or (charge.decision_id if charge else None)
+    decision = None
+    if decision_id:
+        rows = [row for row in state.gate_decision_records if row.id == decision_id]
+        if rows:
+            decision = supplementary_admission_decision(state, request, charge=charge)
+            if not decision or decision.gate_instance_id != instance or decision.gate != gate:
+                return False
+        elif not charge or charge.decision_id != decision_id or charge.gate_instance_id != instance:
+            return False
+    if charge and not charge.gate_instance_id and decision is None:
+        return False
+    source = request.get("client_lineage_id")
+    if source and source != current_lineage_id(state):
+        # The same gate in a sibling is never authority. The original exact
+        # charge or decision must actually be visible to this restored branch.
+        return any(row and row.lineage_id == source for row in (charge, decision))
+    return True
+
+
+def pending_gate_supplementary(state, gate, context):
+    """Find nonterminal requests bound to the parked producer's presentation."""
+    requests = (state.sandbox_state or {}).get("supplementary_requests_v1") or {}
+    return [(key, row) for key, row in requests.items()
+            if supplementary_request_matches_gate(state, row, gate, context, request_id=key)]
 
 
 def pending_batch_review_answer(state):
