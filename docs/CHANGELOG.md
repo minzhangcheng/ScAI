@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.68` — Adds regression coverage for Pause blocked after the batch
+  question is written.
+
 - `0.65.67` — Adds regression coverage for stale round wakes and competing
   batch answers.
 
