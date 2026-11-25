@@ -14,6 +14,8 @@ from typing import Any, Awaitable, Callable, TypeVar
 
 from backend.config import REPORTS_DIR, SESSION_DIR, STATE_DIR, UPLOAD_DIR, WORKSPACE_DIR
 from backend.constants import VERSION
+
+from backend.utils.lock_order import workflow_lock
 from backend.utils.files import (
     atomic_write_bytes,
     legacy_session_state_paths,
@@ -66,7 +68,7 @@ def get_lifecycle_lock(session_id: str) -> asyncio.Lock:
             _locks[loop] = loop_locks
         lock = loop_locks.get(session_id)
         if lock is None:
-            lock = asyncio.Lock()
+            lock = workflow_lock("lifecycle")
             loop_locks[session_id] = lock
         return lock
 

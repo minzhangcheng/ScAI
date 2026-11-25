@@ -40,13 +40,14 @@ def _pause_lock_timeout_seconds() -> float:
 async def _acquire_pause_lock(lock, deadline: float) -> None:
     """Acquire one pause lock against the shared monotonic deadline.
 
-    ``asyncio.wait_for`` bounds the acquisition only; the caller's kernel save
+    The timeout bounds acquisition in the calling task; the caller's kernel save
     is intentionally outside this helper.
     """
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0:
         raise asyncio.TimeoutError
-    await asyncio.wait_for(lock.acquire(), timeout=remaining)
+    async with asyncio.timeout(remaining):
+        await lock.acquire()
 
 
 def bind_facade(facade) -> None:

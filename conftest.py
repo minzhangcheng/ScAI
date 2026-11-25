@@ -16,6 +16,8 @@ import os
 import sys
 import tempfile
 
+os.environ.setdefault("SCAI_LOCK_ORDER_CHECK", "1")
+
 _DEFAULT_DATA_DIR = "/tmp/scai_test_data"
 
 

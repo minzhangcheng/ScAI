@@ -10,6 +10,7 @@ import hashlib
 import uuid
 
 from backend.services.session_save_receipt import require_session_write
+from backend.utils.lock_order import workflow_lock
 from ...constants import NO_OUTPUT_TOKEN_CAP
 from ...utils.llm_client_parts.retry import retry_replay_safe_llm_call
 from ...utils.llm_client_parts.prompt_cache import (
@@ -2272,7 +2273,7 @@ async def _resume_pending_reply(context) -> LoopExit:
 async def run_turn_loop(context) -> Dict[str, Any]:
     turn_lock = getattr(context.agent, "_pause_turn_lock", None)
     if turn_lock is None:
-        turn_lock = asyncio.Lock()
+        turn_lock = workflow_lock("turn")
         context.agent._pause_turn_lock = turn_lock
     owner = TurnLockOwner(turn_lock, context.agent)
     context.turn_lock_owner = owner

@@ -1,8 +1,10 @@
 """SingleCellAnalysisWorkflow initialization method owners."""
 from __future__ import annotations
 
-
 from backend.services.session_save_receipt import require_session_write
+from backend.utils.lock_order import workflow_lock
+
+
 def bind_facade(facade) -> None:
     globals().update(
         {name: value for name, value in vars(facade).items() if not name.startswith("__")}
@@ -207,7 +209,7 @@ def __init__(
     self._pause_landing = False
     # Serializes pause persistence with the workflow-owned work that follows
     # the autonomous Bioinformatics loop (review, figure follow-up, PI summary).
-    self._pause_bioinformatics_tail_lock = asyncio.Lock()
+    self._pause_bioinformatics_tail_lock = workflow_lock("tail")
 
     # Event for blocking between rounds (wait for user input or continue signal)
     self._continue_event = asyncio.Event()
