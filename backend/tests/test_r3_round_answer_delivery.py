@@ -78,3 +78,29 @@ async def test_round_receipt_freezes_identity_and_defers_effects(monkeypatch, tm
     assert len(state.human_messages) == 1 and state.human_messages[0]["uploaded_files"][0]["id"] == "file-1"
     assert (await interaction.send_human_input(state.id, req, body())).success
     assert len(state.human_messages) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate,status", [
+    ("round_acceptance", TaskStatus.WAITING_INPUT),
+    ("annotation", TaskStatus.WAITING_ANNOTATION),
+])
+async def test_generic_resume_preserves_an_unanswered_live_native_gate(monkeypatch, gate, status):
+    from backend.routes import lifecycle
+
+    state = _state(id="s", status=status, round_wait_seconds=-1)
+    begin_gate_context(state, gate, round_number=state.current_round, stage="innovation")
+    presentation = publish_gate_presentation(state, gate, wait_seconds=-1)
+    identity = (presentation["instance_id"], presentation["presentation_revision"])
+    workflow = MagicMock()
+    monkeypatch.setattr(lifecycle, "require_session_ownership", AsyncMock(return_value=state))
+    monkeypatch.setattr(lifecycle, "workflows", {state.id: workflow})
+    monkeypatch.setattr(lifecycle, "_update_session_cache", AsyncMock())
+    monkeypatch.setattr(lifecycle, "async_save_session", AsyncMock())
+    response = await lifecycle.resume_analysis(state.id, SimpleNamespace(state=SimpleNamespace(user_id=state.user_id)))
+    assert response.success
+    workflow.signal_continue.assert_not_called()
+    workflow.signal_annotation_confirmed.assert_not_called()
+    assert state.status == status and not state.gate_decision_records
+    current = gate_context(state, gate)
+    assert (current["instance_id"], current["presentation_revision"]) == identity
