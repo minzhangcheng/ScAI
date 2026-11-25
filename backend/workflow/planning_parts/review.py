@@ -1162,15 +1162,15 @@ async def _ensure_plan_recovery_instance(
         active_restart_intent, consume_restart_intent, quarantined_dispatch_ids,
     )
 
+    existing = gate_context(analysis_state, gate)
     intent = active_restart_intent(analysis_state)
     if intent is None or intent.kind != "cold_plan_review":
-        return False
-    existing = gate_context(analysis_state, gate)
-    if (
-        str(existing.get("restart_recovery_intent_id") or "") == str(intent.id)
-        and existing.get("instance_id")
-    ):
-        # A second restart shows the same recovery instance.
+        return bool(
+            existing.get("restart_recovery_intent_id") and existing.get("requires_explicit_user")
+            and existing.get("plan_id") == str(plan.id)
+            and not existing.get("terminal_recorded")
+        )
+    if existing.get("restart_recovery_intent_id") == intent.id and existing.get("instance_id"):
         state["plan_approved"] = False
         return True
 

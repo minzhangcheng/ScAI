@@ -263,6 +263,10 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
     )
 
     intent = active_restart_intent(state)
+    if state.status == TaskStatus.PAUSED and intent is None:
+        # A user hold (or a suspended intent) authorizes no cold owner.  Only
+        # the explicit Resume may change that (§6.4.1).
+        return False
     if intent is not None and intent.kind in {
         "cold_gate_consumer", "cold_answer_redrive",
     }:
@@ -473,6 +477,40 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
     # A cold decision owner must never become an execution entry for a
     # historical structured session, even if a stale restore target remains.
     ensure_plan_writable(state)
+
+    # A cold supplementary grant names its request directly.  That request --
+    # not whatever gate happens to be active -- is the owner: its target picks
+    # the node that can re-enter the queued supplement after the rebuild.
+    if cold_intent is not None and cold_intent.supplementary_request_id:
+        request_map = (
+            (getattr(state, "sandbox_state", None) or {}).get(
+                "supplementary_requests_v1"
+            )
+        )
+        record = (
+            request_map.get(str(cold_intent.supplementary_request_id))
+            if isinstance(request_map, dict) else None
+        )
+        target_node = {
+            "annotation": "bioinformatics_analysis",
+            "direction": "wait_for_user_input",
+            "round": "wait_for_user_input",
+        }.get(str((record or {}).get("target") or ""))
+        if target_node:
+            seed = dict(checkpoint.values) if checkpoint and checkpoint.values else (
+                workflow._make_initial_workflow_state(
+                    state, current_round=state.current_round,
+                )
+            )
+            seed["analysis_state"] = state
+            seed.pop("messages", None)
+            workflow._current_analysis_state = state
+            workflow._current_graph_state = seed
+            workflow._state = state
+            return await _resume_bound_graph_owner(
+                workflow, state, seed, config, target_node,
+                restart_intent_id=cold_intent_id,
+            )
 
     gate, context = active_gate_context(state)
     seed = dict(checkpoint.values) if checkpoint and checkpoint.values else workflow._make_initial_workflow_state(

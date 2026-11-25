@@ -29,6 +29,7 @@ mutation so the caller can put it inside its own ``StateTransaction``.
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -226,6 +227,22 @@ async def arm_restart_intent(
     # generation only accepts Stop, never Pause, so it cannot be suspended.
     if kind == "cold_report":
         target_status = TaskStatus.GENERATING_REPORT
+        # The intent names the one report generation it authorizes.  Reuse the
+        # generation already registered for this decision (the cold finalize
+        # decision id), otherwise mint one now and stamp it on the session so a
+        # later completion can only reconcile against *that* generation.
+        generation = str(
+            fields.get("decision_id")
+            or getattr(state, "report_generation_id", None)
+            or ""
+        ).strip()
+        if not generation:
+            generation = str(uuid.uuid4())
+        fields["decision_id"] = generation
+        try:
+            state.report_generation_id = generation
+        except Exception:  # noqa: BLE001 - a read-only mock state stays read-only
+            pass
 
     lineage = str(fields.get("lineage_id") or "") or _current_lineage(state)
     if not state.lifecycle_generation:
@@ -483,15 +500,129 @@ def _supplementary_finished(state: Any, request_id: str) -> bool:
         )
     except Exception:  # noqa: BLE001
         return False
+    target = str(request_id or "").strip()
+    if not target:
+        return False
     requests = (getattr(state, "sandbox_state", None) or {}).get(
         "supplementary_requests_v1"
     )
-    if not isinstance(requests, dict):
-        return False
-    record = requests.get(str(request_id))
-    if not isinstance(record, dict):
-        return False
-    return bool(is_terminal_supplementary_status(record.get("status")))
+    request = requests.get(target) if isinstance(requests, dict) else None
+
+    def _terminal(record: Any) -> bool:
+        if isinstance(record, dict):
+            for key in ("status", "phase", "state", "resolution_phase"):
+                if is_terminal_supplementary_status(record.get(key)):
+                    return True
+            return bool(record.get("applied") is True)
+        if record is None:
+            return False
+        for key in ("status", "phase", "state", "resolution_phase"):
+            if is_terminal_supplementary_status(getattr(record, key, None)):
+                return True
+        return bool(getattr(record, "applied", False))
+
+    if _terminal(request):
+        return True
+    # A charge is the other durable representation of the same request.  A
+    # terminal charge is evidence the request finished even if the request-map
+    # projection was compacted or written by an older build.
+    for charge in getattr(
+        getattr(state, "round_loop", None), "supplementary_charges", None,
+    ) or []:
+        if str(getattr(charge, "request_id", "") or "") == target and _terminal(
+            charge
+        ):
+            return True
+    return False
+
+
+def _decision_applied(state: Any, intent: RestartIntent) -> bool:
+    """Durable evidence that the gate *applied* this recorded decision.
+
+    The HTTP route records a cold decision before any consumer exists, so the
+    bare existence of a ``GateDecisionRecord`` with the intent's id proves only
+    that the click was accepted.  The handoff is complete only when the gate
+    itself committed the decision: its context is terminal and tracks that id,
+    or the escalation/pending row reached an applied/consumed result, or the
+    gate receipt store holds the applied receipt for the same presentation.
+    """
+    from backend.services.gate_decisions import gate_context
+
+    gate = str(intent.gate or "")
+    decision_id = str(intent.decision_id or "")
+    instance_id = str(intent.instance_id or "")
+    context = gate_context(state, gate) if gate else {}
+
+    tracked: set[str] = set()
+    record_ids = context.get("record_ids")
+    if isinstance(record_ids, (list, tuple, set)):
+        tracked.update(str(item) for item in record_ids)
+    decision_ids = context.get("decision_ids")
+    if isinstance(decision_ids, dict):
+        tracked.update(str(item) for item in decision_ids.values() if item)
+    terminal = bool(
+        context.get("terminal_recorded")
+        or context.get("stop_recorded")
+        or context.get("presentation_resolved")
+    )
+    if decision_id:
+        if decision_id in tracked and terminal:
+            return True
+        if terminal and any(
+            str(getattr(record, "id", "")) == decision_id
+            for record in (getattr(state, "gate_decision_records", None) or [])
+        ):
+            return True
+    # A row-backed consumer (batch review, integration readiness, mid-batch)
+    # records the applied result on the row/park instead of a gate receipt.
+    for row in getattr(state, "escalations", None) or []:
+        row_gate = str(getattr(row, "gate", "") or "")
+        if gate and row_gate and row_gate != gate:
+            continue
+        if instance_id:
+            row_instance = str(getattr(row, "gate_instance_id", "") or "")
+            if row_instance and row_instance != instance_id:
+                continue
+        row_decision = str(getattr(row, "decision_id", "") or "")
+        summary = getattr(row, "result_summary", None) or {}
+        if not isinstance(summary, dict):
+            summary = {}
+        applied = bool(
+            summary.get("applied") is True
+            or str(getattr(row, "resolution_phase", "") or "")
+            in {"applied", "consumed"}
+        )
+        if not applied:
+            continue
+        if decision_id and row_decision and row_decision != decision_id:
+            # A different terminal decision on this row cannot prove that the
+            # intent's own recorded decision was applied.
+            continue
+        return True
+    if gate:
+        try:
+            from backend.services.gate_receipts import (
+                ANSWER_APPLIED, answer_receipts,
+            )
+
+            for receipt in answer_receipts(state, gate):
+                if str(receipt.get("state") or "") != ANSWER_APPLIED:
+                    continue
+                if instance_id and str(
+                    receipt.get("instance_id") or ""
+                ) != instance_id:
+                    continue
+                receipt_decision = str(receipt.get("decision_id") or "")
+                if decision_id and receipt_decision and receipt_decision != decision_id:
+                    continue
+                if intent.receipt_client_request_id and str(
+                    receipt.get("client_request_id") or ""
+                ) != str(intent.receipt_client_request_id):
+                    continue
+                return True
+        except Exception:
+            return False
+    return False
 
 
 def _run_budget_row(state: Any) -> Any:
@@ -541,15 +672,24 @@ def handoff_result(state: Any, intent: RestartIntent) -> Optional[str]:
         return None
     if intent.kind == "cold_answer_redrive":
         decision_id = str(intent.decision_id or "")
-        if decision_id and any(
-            str(getattr(record, "id", "")) == decision_id
-            for record in (getattr(state, "gate_decision_records", None) or [])
-        ):
+        if decision_id and _decision_applied(state, intent):
             return f"decision:{decision_id}"
+        if not decision_id and _decision_applied(state, intent):
+            return f"gate_decision:{intent.gate or ''}"
         return None
     if intent.kind == "cold_report":
-        if getattr(state, "status", None) == TaskStatus.COMPLETED:
-            return "report_publication"
+        generation = str(getattr(state, "report_generation_id", None) or "")
+        expected = str(intent.decision_id or "")
+        # Only a completion of *this* report generation proves the handoff.
+        # Registering report generation, or completing a different generation,
+        # is not enough (§6.5.2).
+        if (
+            expected
+            and generation
+            and generation == expected
+            and getattr(state, "status", None) == TaskStatus.COMPLETED
+        ):
+            return f"report:{generation}"
         return None
     return None
 
@@ -567,6 +707,10 @@ def reconcile_restart_intent_handoff(state: Any) -> bool:
         return False
     if intent.consumed_at is not None:
         return True
+    # A user Pause owns this intent.  Repairing it would silently remove the
+    # hold's authority; only the explicit Resume may lift a suspension.
+    if intent.suspended or intent.suspended_at is not None:
+        return False
     if not owner_is_current(state):
         return False
     evidence = handoff_result(state, intent)
@@ -575,6 +719,14 @@ def reconcile_restart_intent_handoff(state: Any) -> bool:
     intent.consumed_at = _utcnow()
     intent.consumed_by = evidence
     intent.revision = int(intent.revision or 0) + 1
+    # The target already committed, so this is a *technical* PAUSED.  Leaving
+    # it behind would strand an otherwise completed handoff in the user-hold
+    # branch; a user pause is never repaired here (see the suspension guard).
+    if (
+        intent.target_status == TaskStatus.PAUSED
+        and getattr(state, "status", None) == TaskStatus.PAUSED
+    ):
+        state.status = TaskStatus.RUNNING
     return True
 
 

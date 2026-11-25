@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 
 from backend.models.schema_parts.round_loop import PendingDispatchIntent
 from backend.models.plan_text import is_approved_text_plan
-from backend.models.schemas import AnalysisPhase
+from backend.models.schemas import AnalysisPhase, TaskStatus
 from backend.services.execution_cycles import (
     DispatchAdmissionError,
     additional_cycles_remaining,
@@ -26,6 +26,7 @@ from backend.services.restart_intent import (
     dispatch_is_quarantined,
     intent_is_suspended,
     restart_authorization,
+    restart_intent_of,
     revert_restart_intent_consumption,
 )
 
@@ -252,6 +253,84 @@ async def _wait_for_restart_authority(workflow: Any, analysis_state: Any) -> Non
         await asyncio.sleep(0.1)
 
 
+def _dispatch_authorized(
+    analysis_state: Any, expected_dispatch_id: Optional[str] = None,
+) -> bool:
+    """Whether this node may still bind its exact dispatch (§6.5.3).
+
+    A target PAUSED session is authorized only by an active, unsuspended
+    ``cold_plan_decision`` intent that names the dispatch we are about to
+    create.  A wrong or stale intent, a user pause with no intent, and a
+    suspended intent all authorize nothing.
+    """
+    binding = active_restart_intent(analysis_state)
+    status = getattr(analysis_state, "status", None)
+    if status == TaskStatus.PAUSED:
+        if binding is None or binding.kind != "cold_plan_decision":
+            return False
+        if expected_dispatch_id and str(
+            binding.dispatch_intent_id or ""
+        ) != str(expected_dispatch_id):
+            return False
+        return restart_authorization(
+            analysis_state, kind="cold_plan_decision",
+        ) == "granted"
+    if binding is not None and binding.kind == "cold_plan_decision":
+        if expected_dispatch_id and str(
+            binding.dispatch_intent_id or ""
+        ) != str(expected_dispatch_id):
+            return False
+        return restart_authorization(
+            analysis_state, kind="cold_plan_decision",
+        ) == "granted"
+    return True
+
+
+async def _await_dispatch_authority(
+    workflow: Any, analysis_state: Any, expected_dispatch_id: Optional[str],
+) -> bool:
+    """Wait *outside* every lock for a durable Resume, or report a replacement.
+
+    Only a suspension can be lifted by Resume.  A user hold (no intent) or an
+    intent replaced by another lifecycle/branch can never become authority, so
+    the caller refuses instead of spinning.
+    """
+    while not _dispatch_authorized(analysis_state, expected_dispatch_id):
+        if not intent_is_suspended(analysis_state):
+            return False
+        await _wait_for_restart_authority(workflow, analysis_state)
+        if (
+            not _dispatch_authorized(analysis_state, expected_dispatch_id)
+            and not intent_is_suspended(analysis_state)
+        ):
+            return False
+    return True
+
+
+def _blocked_dispatch_result(
+    state: Dict[str, Any], analysis_state: Any, planning_stage: str,
+    reason: str, **extra: Any,
+) -> Dict[str, Any]:
+    state["unified_dispatch_blocked"] = True
+    state["dispatch_refusal_reason"] = reason
+    return {
+        "state": state,
+        "analysis_state": analysis_state,
+        "planning_stage": planning_stage,
+        "instruction": "",
+        "max_steps": 0,
+        **extra,
+    }
+
+
+def _budget_row_matches_intent(row: Any, dispatch_id: Optional[str]) -> bool:
+    if row is None:
+        return False
+    summary = dict(getattr(row, "result_summary", None) or {})
+    recorded = str(summary.get("intent_dispatch_id") or "")
+    return bool(dispatch_id) and recorded == str(dispatch_id)
+
+
 async def _bind_bioinformatics_dispatch_boundary(
     self: Any,
     state: Dict[str, Any],
@@ -262,6 +341,32 @@ async def _bind_bioinformatics_dispatch_boundary(
     """Bind/reuse one durable dispatch before any executor work."""
     state["auto_revision_dispatch"] = False
     loop = analysis_state.round_loop
+
+    # A PAUSED session without a cold dispatch intent is a user hold, and a
+    # PAUSED session whose only intent names another consumer is not this
+    # node's authority.  Neither may start execution (§3.5/§6.5.3).
+    if getattr(analysis_state, "status", None) == TaskStatus.PAUSED:
+        binding = active_restart_intent(analysis_state)
+        raw_intent = restart_intent_of(analysis_state)
+        if binding is None and not (
+            raw_intent is not None
+            and raw_intent.kind == "cold_plan_decision"
+            and raw_intent.suspended
+        ):
+            return _blocked_dispatch_result(
+                state, analysis_state, planning_stage,
+                "The session is paused and no cold dispatch intent authorizes "
+                "execution; no execution was started.",
+            )
+        if (
+            binding is not None
+            and binding.kind != "cold_plan_decision"
+        ):
+            return _blocked_dispatch_result(
+                state, analysis_state, planning_stage,
+                "The paused session is owned by a different cold consumer; no "
+                "execution was started.",
+            )
 
     # T3 §6.5.3: this is the commit point of a cold plan decision.  The intent
     # written by the cold route is the only authority to start execution; a
@@ -633,121 +738,195 @@ async def _bind_bioinformatics_dispatch_boundary(
         from backend.services.run_budget_gate import (
             build_run_budget_row, run_budget_row,
         )
+        from backend.state import get_receipt_lock
 
-        if run_budget_row(analysis_state) is None:
-            gate_row = build_run_budget_row(
-                analysis_state,
-                issues=run_budget_issues,
-                admission_identity=(
-                    lineage, int(analysis_state.current_round or 0),
-                ),
-                resume_target="bioinformatics_analysis",
-                plan_id=str(getattr(plan, "id", "") or ""),
-                intent_dispatch_id=str(intent.dispatch_id or ""),
-                budget_scope=str(intent.budget_scope or ""),
-                stage=str(getattr(plan, "stage", "") or ""),
-            )
-            enqueue_escalation(analysis_state, gate_row)
-        state["unified_dispatch_blocked"] = True
-        state["unified_budget_blocked"] = True
-        state["dispatch_refusal_reason"] = (
-            "The run budget is exhausted before dispatch admission: "
-            + "; ".join(
-                f"{issue.get('limit_kind')} used={issue.get('used', issue.get('used_seconds'))} "
-                f"limit={issue.get('limit', issue.get('limit_seconds'))}"
-                for issue in run_budget_issues
-            )
+        session_id = str(
+            getattr(analysis_state, "id", "")
+            or getattr(self, "session_id", "")
+            or ""
         )
-        # §6.5.2: persisting the budget question that names this exact dispatch
-        # intent is a completed handoff, so it is consumed in the same save.
-        budget_row = run_budget_row(analysis_state)
-        previous_status = analysis_state.status
-        consumed = consume_restart_intent(
-            analysis_state,
-            consumed_by=(
-                f"run_budget:{getattr(budget_row, 'id', '')}"
-                if budget_row is not None
-                else f"run_budget:{intent.dispatch_id}"
-            ),
-            kinds={"cold_plan_decision"},
-        )
-        if not await persist_boundary_state():
-            revert_restart_intent_consumption(consumed)
-            if consumed is not None:
-                analysis_state.status = previous_status
-            if run_budget_row(analysis_state) is not None:
-                analysis_state.escalations = [
-                    item for item in analysis_state.escalations
-                    if (item.result_summary or {}).get("subcontext") != "run_budget"
-                ]
-            state["unified_persistence_blocked"] = True
-            state["dispatch_refusal_reason"] = (
-                "The run-budget question could not be saved; no dispatch or "
-                "cycle was created."
+        existing_budget = run_budget_row(analysis_state)
+        if existing_budget is not None and not _budget_row_matches_intent(
+            existing_budget, intent.dispatch_id,
+        ):
+            return _blocked_dispatch_result(
+                state, analysis_state, planning_stage,
+                "A restored run-budget question names a different dispatch "
+                "intent; this dispatch cannot be admitted.",
+                unified_budget_blocked=True,
             )
-            return {
-                "state": state,
-                "analysis_state": analysis_state,
-                "planning_stage": planning_stage,
-                "instruction": "",
-                "max_steps": 0,
-                "run_budget_issues": run_budget_issues,
-            }
-        return {
-            "state": state,
-            "analysis_state": analysis_state,
-            "planning_stage": planning_stage,
-            "instruction": "",
-            "max_steps": 0,
-            "run_budget_issues": run_budget_issues,
-            "run_budget_gate": True,
-        }
+        while True:
+            if not await _await_dispatch_authority(
+                self, analysis_state, intent.dispatch_id,
+            ):
+                return _blocked_dispatch_result(
+                    state, analysis_state, planning_stage,
+                    "The cold restart authorization was replaced before the "
+                    "run-budget question could be committed; no dispatch was "
+                    "started.",
+                    cold_restart_intent_blocked=True,
+                )
+            # §6.5.3: the first commit is serialized with Pause by the real
+            # receipt lock.  Pause cannot land between this re-read and the
+            # forced save; the user wait just above happens outside the lock.
+            async with get_receipt_lock(session_id):
+                if not _dispatch_authorized(
+                    analysis_state, intent.dispatch_id,
+                ):
+                    hold = True
+                else:
+                    hold = False
+                    budget_row = run_budget_row(analysis_state)
+                    if budget_row is not None and not _budget_row_matches_intent(
+                        budget_row, intent.dispatch_id,
+                    ):
+                        return _blocked_dispatch_result(
+                            state, analysis_state, planning_stage,
+                            "The restored run-budget question belongs to a "
+                            "different dispatch intent; no dispatch was started.",
+                            unified_budget_blocked=True,
+                        )
+                    if budget_row is None:
+                        budget_row = build_run_budget_row(
+                            analysis_state,
+                            issues=run_budget_issues,
+                            admission_identity=(
+                                lineage, int(analysis_state.current_round or 0),
+                            ),
+                            resume_target="bioinformatics_analysis",
+                            plan_id=str(getattr(plan, "id", "") or ""),
+                            intent_dispatch_id=str(intent.dispatch_id or ""),
+                            budget_scope=str(intent.budget_scope or ""),
+                            stage=str(getattr(plan, "stage", "") or ""),
+                        )
+                        enqueue_escalation(analysis_state, budget_row)
+                    state["unified_dispatch_blocked"] = True
+                    state["unified_budget_blocked"] = True
+                    state["dispatch_refusal_reason"] = (
+                        "The run budget is exhausted before dispatch admission: "
+                        + "; ".join(
+                            f"{issue.get('limit_kind')} used={issue.get('used', issue.get('used_seconds'))} "
+                            f"limit={issue.get('limit', issue.get('limit_seconds'))}"
+                            for issue in run_budget_issues
+                        )
+                    )
+                    # §6.5.2: persisting the budget question that names this
+                    # exact dispatch intent is a completed handoff, so it is
+                    # consumed in the same save.
+                    previous_status = analysis_state.status
+                    consumed = consume_restart_intent(
+                        analysis_state,
+                        consumed_by=(
+                            f"run_budget:{getattr(budget_row, 'id', '')}"
+                            if budget_row is not None
+                            else f"run_budget:{intent.dispatch_id}"
+                        ),
+                        kinds={"cold_plan_decision"},
+                    )
+                    if not await persist_boundary_state():
+                        revert_restart_intent_consumption(consumed)
+                        if consumed is not None:
+                            analysis_state.status = previous_status
+                        if budget_row is not None:
+                            analysis_state.escalations = [
+                                item for item in analysis_state.escalations
+                                if item is not budget_row
+                            ]
+                        state["unified_persistence_blocked"] = True
+                        state["dispatch_refusal_reason"] = (
+                            "The run-budget question could not be saved; no "
+                            "dispatch or cycle was created."
+                        )
+                        return _blocked_dispatch_result(
+                            state, analysis_state, planning_stage,
+                            state["dispatch_refusal_reason"],
+                            run_budget_issues=run_budget_issues,
+                        )
+                    return _blocked_dispatch_result(
+                        state, analysis_state, planning_stage,
+                        state["dispatch_refusal_reason"],
+                        run_budget_issues=run_budget_issues,
+                        run_budget_gate=True,
+                    )
+            if hold:
+                continue
+        return _blocked_dispatch_result(
+            state, analysis_state, planning_stage,
+            "The run-budget gate could not be committed.",
+            run_budget_issues=run_budget_issues,
+        )
 
-    start_active_clock(analysis_state)
-    heartbeat(analysis_state)
-    try:
-        record = record_dispatch(analysis_state, intent=intent)
-    except DispatchAdmissionError as exc:
-        loop.pending_text_revision_dispatch = None
-        state["unified_dispatch_blocked"] = True
-        state["dispatch_refusal_reason"] = str(exc)
-        return {
-            "state": state,
-            "analysis_state": analysis_state,
-            "planning_stage": planning_stage,
-            "instruction": "",
-            "max_steps": 0,
-        }
-    record.run_scope_id = getattr(plan, "bioinformatics_run_scope_id", None)
-    record.handoff_run_key = f"handoff_dispatch_{record.dispatch_id}"
-    # §6.5.2: creating the DispatchRecord with the intent's own id is the
-    # handoff.  Consume in this save; a refused save restores the intent.
-    previous_status = analysis_state.status
-    consumed = consume_restart_intent(
-        analysis_state, consumed_by=record.dispatch_id,
-        kinds={"cold_plan_decision"},
+    from backend.state import get_receipt_lock
+
+    session_id = str(
+        getattr(analysis_state, "id", "")
+        or getattr(self, "session_id", "")
+        or ""
     )
-    if not await persist_boundary_state():
-        revert_restart_intent_consumption(consumed)
-        if consumed is not None:
-            analysis_state.status = previous_status
-        loop.additional_execution_dispatches = [
-            item for item in loop.additional_execution_dispatches
-            if item.dispatch_id != record.dispatch_id
-        ]
-        state["unified_dispatch_blocked"] = True
-        state["unified_persistence_blocked"] = True
-        state["dispatch_refusal_reason"] = (
-            "The dispatch record and its charge could not be persisted; no "
-            "execution was started and no cycle is reported spent."
-        )
-        return {
-            "state": state,
-            "analysis_state": analysis_state,
-            "planning_stage": planning_stage,
-            "instruction": "",
-            "max_steps": 0,
-        }
+    while True:
+        if not await _await_dispatch_authority(
+            self, analysis_state, intent.dispatch_id,
+        ):
+            return _blocked_dispatch_result(
+                state, analysis_state, planning_stage,
+                "The cold restart authorization was replaced before dispatch; "
+                "no execution was started.",
+                cold_restart_intent_blocked=True,
+            )
+        # §6.5.3: re-read the authorization inside the commit mutex.  The real
+        # per-session receipt lock is what Pause takes for its whole landing and
+        # final commit, so a Pause either lands before this check (we wait
+        # outside the lock and retry) or after this commit is durable.
+        async with get_receipt_lock(session_id):
+            if not _dispatch_authorized(
+                analysis_state, intent.dispatch_id,
+            ):
+                hold = True
+            else:
+                hold = False
+                start_active_clock(analysis_state)
+                heartbeat(analysis_state)
+                try:
+                    record = record_dispatch(analysis_state, intent=intent)
+                except DispatchAdmissionError as exc:
+                    loop.pending_text_revision_dispatch = None
+                    return _blocked_dispatch_result(
+                        state, analysis_state, planning_stage, str(exc),
+                    )
+                record.run_scope_id = getattr(
+                    plan, "bioinformatics_run_scope_id", None,
+                )
+                record.handoff_run_key = f"handoff_dispatch_{record.dispatch_id}"
+                # §6.5.2: creating the DispatchRecord with the intent's own id
+                # is the handoff.  Consume in this save; a refused save restores
+                # the intent.
+                previous_status = analysis_state.status
+                consumed = consume_restart_intent(
+                    analysis_state, consumed_by=record.dispatch_id,
+                    kinds={"cold_plan_decision"},
+                )
+                if not await persist_boundary_state():
+                    revert_restart_intent_consumption(consumed)
+                    if consumed is not None:
+                        analysis_state.status = previous_status
+                    loop.additional_execution_dispatches = [
+                        item for item in loop.additional_execution_dispatches
+                        if item.dispatch_id != record.dispatch_id
+                    ]
+                    state["unified_dispatch_blocked"] = True
+                    state["unified_persistence_blocked"] = True
+                    state["dispatch_refusal_reason"] = (
+                        "The dispatch record and its charge could not be "
+                        "persisted; no execution was started and no cycle is "
+                        "reported spent."
+                    )
+                    return _blocked_dispatch_result(
+                        state, analysis_state, planning_stage,
+                        state["dispatch_refusal_reason"],
+                    )
+                break
+        if hold:
+            continue
 
     # The record is durable: consume the intent and stamp exact identities.
     loop.pending_text_revision_dispatch = None

@@ -5,6 +5,7 @@ import asyncio
 import logging
 import math
 import os
+import uuid
 
 # Both pause locks are acquired under one shared deadline. The kernel dump is
 # deliberately outside this bound: once both locks are owned, a slow but
@@ -127,6 +128,40 @@ def _restore_pause_gate_after_failed_attempt(self, snapshot: dict) -> None:
 async def _ainvoke_durably(graph, value, config):
     """Do not enter the next graph step before its checkpoint is durable."""
     return await graph.ainvoke(value, config, durability="sync")
+
+
+async def _persist_reconciled_restart_intent(
+    self, analysis_state, transaction=None,
+) -> bool:
+    """Make a repaired §6.5.4 handoff durable before the resume proceeds.
+
+    The repair consumes an intent whose target already committed.  That is a
+    real state transition (and, for a technical PAUSED, the write that leaves
+    it), so it must reach disk before any checkpoint is resumed.  The caller
+    opens the transaction *before* the repair so a refused save restores the
+    exact pre-repair intent and status (T2 transaction safeguards).
+    """
+    from backend.services.state_transaction import (
+        StateTransaction, durable_state_commit_confirmed,
+    )
+
+    transaction = transaction or StateTransaction(analysis_state)
+    try:
+        await analysis_state.increment_version()
+        await self._send_state_sync(
+            analysis_state, "restart_intent_reconciled",
+            raise_on_save_error=True,
+        )
+    except BaseException as exc:
+        if durable_state_commit_confirmed(exc):
+            return True
+        transaction.rollback(exc)
+        logger.warning(
+            "[%s] The repaired restart handoff could not be persisted; holding",
+            getattr(self, "session_id", ""), exc_info=True,
+        )
+        return False
+    return True
 
 
 async def _latest_failure_state(self, config, fallback):
@@ -386,6 +421,23 @@ async def generate_report(
         if initial_state.status == TaskStatus.COMPLETED:
             return initial_state
 
+    # §6.5.2 (cold_report): bind this report run to exactly one generation.
+    # A cold finalize intent names that generation; an ordinary report run
+    # mints a fresh id so an older completion can never satisfy a later intent.
+    from backend.services.restart_intent import active_restart_intent
+
+    cold_report_intent = active_restart_intent(initial_state)
+    expected_report_generation = ""
+    if (
+        cold_report_intent is not None
+        and cold_report_intent.kind == "cold_report"
+        and cold_report_intent.decision_id
+    ):
+        expected_report_generation = str(cold_report_intent.decision_id)
+        initial_state.report_generation_id = expected_report_generation
+    elif not getattr(initial_state, "report_generation_id", None):
+        initial_state.report_generation_id = uuid.uuid4().hex
+
     # Store state for settings provider initialization
     self._state = initial_state
 
@@ -491,13 +543,22 @@ async def generate_report(
         logger.info(f"[{self.session_id}] Report generation completed")
         final = state["analysis_state"]
         # §6.5.2 (cold_report): the handoff completes on the save that published
-        # the report -- registering the generation record is not enough.
-        if getattr(final, "status", None) == TaskStatus.COMPLETED:
+        # the report -- registering the generation record is not enough, and a
+        # completion of a different generation cannot satisfy this intent.
+        final_generation = str(
+            getattr(final, "report_generation_id", None) or ""
+        )
+        if (
+            getattr(final, "status", None) == TaskStatus.COMPLETED
+            and expected_report_generation
+            and final_generation == expected_report_generation
+        ):
             from backend.services.restart_intent import consume_restart_intent
 
             consume_restart_intent(
                 final, kinds={"cold_report"},
-                consumed_by="report_publication", clear_paused=False,
+                consumed_by=f"report_publication:{final_generation}",
+                clear_paused=False,
             )
         return final
     except WorkflowSupersededError as e:
@@ -815,6 +876,7 @@ async def resume(
     if analysis_state is not None and not retry_request:
         from backend.services.restart_intent import (
             active_restart_intent, reconcile_restart_intent_handoff,
+            restart_intent_of,
         )
         from ..gate_recovery import (
             needs_cold_gate_owner, resume_cold_gate_owner,
@@ -856,7 +918,29 @@ async def resume(
         # §6.5.4: repair an intent whose target already committed.  A repaired
         # (or already consumed) intent is not authority; the ordinary checkpoint
         # path below then re-enters the target, which reuses its own record.
-        reconcile_restart_intent_handoff(analysis_state)
+        # The repair is itself a write: persist it with the T2 safeguards
+        # before any checkpoint is resumed.
+        intent_before = restart_intent_of(analysis_state)
+        was_consumed = bool(
+            intent_before is not None
+            and (intent_before.consumed_at is not None or intent_before.consumed_by)
+        )
+        repair_transaction = None
+        if intent_before is not None and not was_consumed:
+            from backend.services.state_transaction import StateTransaction
+
+            repair_transaction = StateTransaction(analysis_state)
+        repaired = reconcile_restart_intent_handoff(analysis_state)
+        newly_repaired = bool(
+            repaired
+            and not was_consumed
+            and intent_before is not None
+            and intent_before.consumed_at is not None
+        )
+        if newly_repaired and not await _persist_reconciled_restart_intent(
+            self, analysis_state, repair_transaction,
+        ):
+            return analysis_state
 
         # An armed intent with a target node seeds that node directly, whatever
         # the checkpoint says (END, parked gate, or no checkpoint at all).
@@ -870,6 +954,22 @@ async def resume(
         # recovery router, authorized by the intent (§6.4.1).
         if needs_cold_gate_owner(analysis_state, state):
             return await resume_cold_gate_owner(self, analysis_state, state, config)
+
+        # The target may have committed to session.json and then died inside its
+        # graph task. Keep that task and its checkpoint cursor; bind its state to
+        # the loaded owner rather than asking LangGraph to infer a new predecessor.
+        intent = restart_intent_of(analysis_state)
+        if (intent and intent.consumed_at and intent.kind in {"cold_plan_decision", "cold_plan_review"}
+                and intent.target_node and state and tuple(state.next or ()) == (intent.target_node,)):
+            from ..gate_recovery import capture_cold_gate_owner
+            binding = capture_cold_gate_owner(self, analysis_state, intent.target_node)
+            try:
+                _start_validated_resume_clock()
+                result = await _ainvoke_durably(self.compiled_graph, None, config)
+                return result["analysis_state"]
+            finally:
+                if getattr(self, "_cold_gate_owner_binding", None) is binding:
+                    self._cold_gate_owner_binding = None
 
     # Graph already at END (no pending nodes) — nothing to resume.
     # Continuing would inject stale RUNNING status and ainvoke(None)
