@@ -8,7 +8,7 @@ ScAI is a general-purpose, multi-agent analysis platform. It coordinates special
 
 Three **core agents** are required for the main workflow:
 
-- **PI** coordinates the study strategy, reviews agent findings, and synthesizes conclusions.
+- **Co-PI** (internally the PI agent) coordinates the study strategy, reviews agent findings, and synthesizes conclusions. You are the PI; the Co-PI acts under the mandate you set.
 - **Bioinformatics** performs computational analyses in the analysis workspace.
 - **Literature** searches and summarizes relevant evidence.
 
@@ -44,7 +44,7 @@ Complete the fields as follows:
 
 After saving:
 
-1. Check that models can be entered for all three core agents: PI, Bioinformatics, and Literature. Model identifiers are free-text, provider-specific values; ScAI does not enumerate every model available to your account.
+1. Check that models can be entered for all three core agents: Co-PI, Bioinformatics, and Literature. Model identifiers are free-text, provider-specific values; ScAI does not enumerate every model available to your account.
 2. When you select **Start Analysis**, ScAI validates the configured service and credentials. If validation fails, use **Reconfigure API Key** to correct the settings. **Ignore Error** bypasses only the preflight check and may lead to model-call failures later.
 3. If you plan to use an optional agent, confirm that an appropriate model is available for it too.
 4. Follow your organization's data-governance rules when choosing external model providers, particularly for sensitive or controlled data.
@@ -107,15 +107,16 @@ Open **Agent Settings** after the analysis has been created and the data types a
 
 Configure agents with the following priorities:
 
-1. Assign models to the **PI**, **Bioinformatics**, and **Literature** core agents.
+1. Assign models to the **Co-PI**, **Bioinformatics**, and **Literature** core agents.
 2. Enable optional agents only when relevant data are present and a suitable model is configured.
 3. Review each agent's prompt and temperature only if your study requires a deliberate change from the defaults.
 4. Enable vision capabilities only for agents and models expected to inspect images.
+5. Configure the **Supervisor** model if you want independent review of the Co-PI's decisions.
 
 Controls differ by agent. Review the controls that are displayed for the selected agent:
 
 - **Model**: enter the exact model identifier exposed by the selected provider. Model names are provider-specific.
-- **Vision Support**: where this switch is displayed, enable it only when the selected model accepts image input and the agent must inspect images. PI vision can support figure review. Pathology requires a vision-capable model for slide interpretation, although its card does not use the same separate Vision Support switch.
+- **Vision Support**: where this switch is displayed, enable it only when the selected model accepts image input and the agent must inspect images. Co-PI vision can support figure review. Pathology requires a vision-capable model for slide interpretation, although its card does not use the same separate Vision Support switch.
 - **LLM Server / API Key**: leave the per-agent override closed or empty to use the default API configuration. Expand it when one agent must use a different provider, endpoint, or credential.
 - **Temperature**: lower values generally favor consistent analytical output; higher values permit more variation. Use the defaults unless there is a documented reason to change them.
 - **System Prompt**: this defines the agent's role and constraints. Changes can alter scientific behavior, so record and review every customization. Select **Reset** to return the selected agent to its default settings and **Save** after an intended change.
@@ -128,14 +129,37 @@ Before starting, verify this minimum configuration:
 
 | Agent | Role | Requirement |
 | --- | --- | --- |
-| PI | Strategy, review, synthesis, and research-direction decisions | Core; select a model |
+| Co-PI | Strategy, review, synthesis, and research-direction decisions | Core; select a model |
 | Bioinformatics | Computational analysis and figures | Core; select a model |
 | Literature | Evidence search and contextualization | Core; select a model |
 | Pathology | Image-based pathology assessment | Optional; use only with relevant images and a capable model |
 | Biochemistry | Indicator and image interpretation | Optional; use only with relevant measurements or images |
 | Painter | Graphic-abstract generation | Optional; requires a compatible image-generation model |
-| Supervisor | Reviews Bioinformatics steps and contributes to detailed reporting | Optional; a fast analytical model is usually sufficient |
+| Supervisor | Reviews Bioinformatics steps, supports detailed reporting, and performs optional independent review | Optional; required for independent review |
 | Technique | Looks up installed package APIs and summarizes technical errors | Optional; a fast general model is usually sufficient |
+
+## Set the Research Mandate and Autonomy
+
+In the session sidebar, select the edit (pencil) icon, then **Research mandate & autonomy**. The mandate states what the Co-PI may decide and when it must ask you. It is saved with the session; a change applies from the next decision point and does not alter a question that is already open.
+
+- **Objective**: prefilled from the analysis objective. Keep it specific; the Co-PI cites it when an action would change the study's aim.
+- **Constraints**: standing requirements, such as preserving pairing or reporting a specific comparison.
+- **Red lines**: up to 20 rules, each with a short id. The Co-PI must ask for your authority before crossing one.
+- **Reserved decisions**: gates that always wait for you: plan review, annotation, direction, round acceptance, and integration.
+- **Autonomy**: see the table below.
+- **Judgement escalation timeout**: how long a judgement question waits before its recommended option may apply. In tiered mode, `-1` waits indefinitely, `0` applies at once, and a positive value is a countdown in seconds. In legacy mode the default `-1` uses the round wait. Manual mode never applies a timer.
+- **Extra cycles**, **Direction-round limit**, and **Active execution limit**: the run budget. The default is 3 extra cycles; empty limits are unlimited. Active time excludes time spent waiting for you.
+- **Allowed excluded samples / groups / regroupings**: cohort changes the Co-PI may accept without asking, one exact label per line. Any other cohort change waits for you.
+
+| Autonomy | Behaviour |
+| --- | --- |
+| **Legacy** (default) | Keeps your round wait. The mandate applies only to plan review and revision, where cohort changes, reserved decisions, and authority questions still need your explicit answer; other reservations are marked ineffective. |
+| **Manual** | Every gate waits for you; no timer runs. |
+| **Tiered** | The Co-PI decides judgement questions within the mandate, or applies its recommendation when the timeout expires. Reserved decisions, authority questions, and hard triggers always wait for you. |
+
+### Independent Supervisor review
+
+The same sidebar panel has **Independent Supervisor review (prospective)**. When it is on, the Supervisor checks the Co-PI's annotation, stage 1 close, direction, and core-claim decisions before they are applied. If the Supervisor does not agree, or no Supervisor model is configured, the decision comes to you instead of being applied automatically. The setting affects only decisions made after it is turned on.
 
 ## Start and Monitor Analysis
 
@@ -180,15 +204,21 @@ These failure decisions do not use the routine **Round Wait Time** to automatica
 
 Human review is part of the analysis, not an interruption to it. At each gate, compare the proposal with the study design, raw evidence, controls, and domain knowledge.
 
+Decision cards share one layout: the question, **Why**, **Impact**, and **Recommended** (also marked ★ on its option), followed by up to four options. You can also type an answer in your own words; the Co-PI turns it into one supported action and may first ask one clarifying question (shown as **Clarify**).
+
+The banner shows why you are being asked:
+
+- **Host hard trigger**: a mandate or technical condition requires you, such as a reserved decision, an annotation or sample-count risk, or evidence that is not ready to close.
+- **Authority required**: the Co-PI believes the action would cross a red line or change the objective.
+- **Co-PI judgement**: a question the Co-PI could decide within the mandate.
+
+Hard and authority questions have no countdown and cannot be delegated to the Co-PI; a hard wait also requires the confirmation checkbox. “Answer received” means your choice is saved but not yet applied. If a countdown expired while the session was offline, the card asks you to decide instead of applying the timer. Every applied answer appears in the [decision log](#review-and-restore-from-the-decision-log).
+
 ### Review the analysis plan
 
-The **Plan Review** dialog summarizes the proposed workflow, phase, round, stage, and expected runtime.
+The **Plan Review** dialog shows the phase, round, and stage, followed by the plan document. A revised plan explains what changed, and a plan that changes the cohort shows its cohort declaration (excluded samples or groups, regrouping). You can also download the planning dialogue for a more complete audit trail.
 
 ![Plan Review dialog](images/plan.png)
-
-Expand individual steps to inspect the method, input, expected output, rationale, dependencies, and status. You can also download the planning dialogue for a more complete audit trail.
-
-![Expanded plan-step details](images/plan-detial.png)
 
 Choose one of three actions:
 
@@ -214,7 +244,7 @@ Review each cluster's proposed cell type, confidence, group or sample proportion
 
 ![Annotation confidence, evidence, and alternative labels](images/cell-annot-detail.png)
 
-You can confirm a cluster, edit its label, and then confirm all annotations. In the dialog, low-confidence clusters disable **Confirm All Annotations** until they have been reviewed. However, under **No wait** or after a finite server-side waiting period, the workflow may accept the PI-proposed labels and continue without manual confirmation. Select manual wait when low-confidence labels must remain blocked for expert review. Editing or manually confirming a cluster stops the browser's automatic-confirmation timer for the current review.
+You can confirm a cluster, edit its label, and then confirm all annotations. In the dialog, low-confidence clusters disable **Confirm All Annotations** until they have been reviewed. However, under **No wait** or after a finite server-side waiting period, the workflow may accept the Co-PI-proposed labels and continue without manual confirmation. Select manual wait when low-confidence labels must remain blocked for expert review. Editing or manually confirming a cluster stops the browser's automatic-confirmation timer for the current review.
 
 ![Editing a proposed cell annotation](images/cell-annot-modify.png)
 
@@ -222,7 +252,7 @@ Select **Request More Analysis** when the evidence is insufficient. This opens *
 
 ![Requesting supplementary analysis during cell annotation review](images/addition_analysis.png)
 
-Describe a bounded supplementary task, including the relevant cluster IDs and the question to resolve, such as comparing marker expression for two plausible labels, checking cluster-specific differential expression, or consulting relevant literature. Supplementary runs requested by the co-PI automatically share the same additional-execution-cycle budget as ordinary follow-up batches; a request you submit directly is exempt from that cycle count but still stops when the wall-clock budget is exhausted. Select **Submit** to send the request; the PI coordinates agents to perform the supplementary work and update the review report. **Cancel** returns to annotation review without submitting the request.
+Describe a bounded supplementary task, including the relevant cluster IDs and the question to resolve, such as comparing marker expression for two plausible labels, checking cluster-specific differential expression, or consulting relevant literature. Supplementary runs requested by the Co-PI automatically share the same additional-execution-cycle budget as ordinary follow-up batches; a request you submit directly is exempt from that cycle count but still stops when the wall-clock budget is exhausted. Select **Submit** to send the request; the Co-PI coordinates agents to perform the supplementary work and update the review report. **Cancel** returns to annotation review without submitting the request.
 
 Reassess the updated evidence before confirming. Annotation labels remain analytical interpretations and should be validated independently when they support a central claim.
 
@@ -240,7 +270,7 @@ Add adjustment notes to a proposed direction when its scope, comparison, or word
 
 ![Modifying a proposed research direction](images/direction-modify.png)
 
-Select one or more directions and choose **Start Innovation Analysis** before follow-up rounds begin. Alternatively, choose **Let PI Decide**. With **No wait**, or when a finite direction-selection timer expires, the PI-decision path is used. The selected set and any notes determine where analytical effort is concentrated.
+Select one or more directions and choose **Start Innovation Analysis** before follow-up rounds begin. Alternatively, choose **Let co-PI decide**. With **No wait**, or when a finite direction-selection timer expires, the Co-PI-decision path is used. The selected set and any notes determine where analytical effort is concentrated.
 
 ![Confirmed research direction selection](images/direction-selected.png)
 
@@ -248,7 +278,7 @@ After refreshing a paused session, choose **Resume** when you are ready to conti
 
 ### Give round feedback
 
-At the end of a round, the **Round Feedback** dialog presents the PI summary, key findings by agent, and any requests for additional data.
+At the end of a round, the **Round Feedback** dialog presents the Co-PI summary, key findings by agent, and any requests for additional data.
 
 ![Round summary and feedback controls](images/round-summary.png)
 
@@ -263,6 +293,14 @@ Choose **Continue** without feedback to submit an empty round answer. While the 
 
 The countdown is owned by the server; typing, adding a file, or opening this dialog does not pause it, and there is no local timer pause. Pause the session to freeze the remaining time. **No wait** continues immediately. With a finite wait, expiry continues without unsent guidance or files. Before sending supplementary data, verify its sample identity and target agent.
 
+### Review batch results
+
+Each analysis plan runs in batches, and the Co-PI reviews each batch before the next one starts. The **Batches** card in the analysis panel shows each batch's plan version, status, review action and reviewer, any cohort declaration, and cycles used.
+
+When a batch review needs you, the card offers the Co-PI's options, such as continuing, requesting changes, closing with limitations, or stopping. If you request changes, state the correction precisely; the next batch is built from it. When the work is usable but incomplete, close with limitations rather than continuing as if it were complete. Timers follow the rules above and never accept a cohort change or a budget extension for you.
+
+During a batch, the Bioinformatics agent may pause to ask a question. You can continue with guidance, stop, or request a plan revision.
+
 ### Review integration choices
 
 After a batch of research directions, ScAI may synthesize cross-direction evidence and ask whether to continue with integration candidates or finalize the analysis.
@@ -273,9 +311,25 @@ Select **View Integration Report** when available to review the synthesis before
 
 - **Continue with Selected**: check one or more candidate directions, then continue with those directions.
 - **Write Report**: finalize the current analysis and proceed to reporting.
-- **Let PI Decide**: ask the PI to decide whether to continue or finalize.
+- **Let co-PI decide**: ask the Co-PI to decide whether to continue or finalize.
 
-If the integration countdown expires, the PI-decision path is used. Treat cross-direction links as hypotheses unless the data and external evidence establish otherwise.
+If the integration countdown expires, the Co-PI-decision path is used. Treat cross-direction links as hypotheses unless the data and external evidence establish otherwise.
+
+### Respond to a run-budget limit
+
+The run budget counts active execution only; time spent waiting for you, paused, or in review is not charged. When the direction-round or active-time limit is reached, the run waits at a budget question:
+
+- **Extend direction rounds by one** or **Extend wall-clock time by 30 minutes**, for whichever limit was reached.
+- **Accept the budget limit and report stored work**.
+- **Stop and report stored results**.
+
+When the extra-cycle limit is reached, the batch review offers a one-cycle extension instead. Extensions are never granted automatically, and changing the base budget in the mandate does not carry an earlier extension forward.
+
+### Review and restore from the decision log
+
+The **Decision log** panel in the analysis controls lists applied gate answers, newest first, with the gate, round and stage, actor (**You (PI)**, **Co-PI**, or **Timer**), mandate mode and version, action, and rationale. Batch reviews are listed below.
+
+If an entry has a decision snapshot, **Restore before this decision** creates a new session waiting at that gate, as described in [Go back to an earlier decision](#go-back-to-an-earlier-decision). The original session is unchanged.
 
 ### Go back to an earlier decision
 
@@ -336,11 +390,11 @@ Before sharing or citing a report:
 
 ## Discuss Results and Request Follow-up Work in Chat
 
-Open **Chat** in the current session to ask the PI about the analysis, clarify findings, or request follow-up work based on existing results. You can also use it after the main analysis has completed.
+Open **Chat** in the current session to ask the Co-PI about the analysis, clarify findings, or request follow-up work based on existing results. You can also use it after the main analysis has completed.
 
 ![Chat workspace with a follow-up request and real-time agent activity](images/chat.png)
 
-Describe the question, relevant results or figures, requested output, and any limits on the work. For example, ask the PI to compare two interpretations, check a particular result, or prepare an additional figure from existing data. The PI can answer directly or coordinate specialist agents when the request requires analysis.
+Describe the question, relevant results or figures, requested output, and any limits on the work. For example, ask the Co-PI to compare two interpretations, check a particular result, or prepare an additional figure from existing data. The Co-PI can answer directly or coordinate specialist agents when the request requires analysis.
 
 Use the composer controls as follows:
 
@@ -357,8 +411,10 @@ Review any new findings and figures against the underlying evidence before using
 - [ ] The research objective and primary comparisons are explicit.
 - [ ] Groups, samples, replicates, pairing, batches, and covariates are correctly represented.
 - [ ] Uploaded files are readable, de-identified where required, and assigned to the correct group, sample, and data type.
-- [ ] PI, Bioinformatics, and Literature each have a configured model.
+- [ ] Co-PI, Bioinformatics, and Literature each have a configured model.
 - [ ] Optional agents are enabled only when supported by relevant data and suitable models.
+- [ ] The research mandate records the objective, constraints, red lines, and decisions reserved for you.
+- [ ] The autonomy mode and judgement timeout match how closely you intend to supervise the analysis.
 - [ ] QC decisions will be based on study context and observed distributions, not universal thresholds.
 
 ### Decision-gate checklist
@@ -369,7 +425,10 @@ Review any new findings and figures against the underlying evidence before using
 - [ ] Supplementary requests are specific and answerable.
 - [ ] Selected research directions are evidence-based and feasible.
 - [ ] Round feedback records corrections, limitations, and next priorities.
+- [ ] Batch results have been reviewed before the next batch starts.
 - [ ] A timer will not make an unattended decision that requires expert review.
+- [ ] Run-budget extensions are deliberate and recorded when a limit is reached.
+- [ ] The decision log has been checked when reconstructing why an analysis changed direction.
 
 ### Final-review checklist
 
@@ -383,7 +442,7 @@ Review any new findings and figures against the underlying evidence before using
 
 | Problem | What to check | Recommended action |
 | --- | --- | --- |
-| A core agent cannot start | PI, Bioinformatics, or Literature has no usable model or credential | Use **Modify Agent Settings** or return to API Settings and Agent Settings, save the correction, then retry |
+| A core agent cannot start | Co-PI, Bioinformatics, or Literature has no usable model or credential | Use **Modify Agent Settings** or return to API Settings and Agent Settings, save the correction, then retry |
 | An optional agent is absent | Its model is empty, unsupported, or irrelevant to uploaded data | Configure a suitable model only if the corresponding data and analysis are needed |
 | A plan is scientifically incomplete | Missing contrast, covariate, control, method, or expected output | Select **Modify** and provide specific, testable feedback |
 | Annotation confidence is low | Marker support, alternatives, uncertainty reason, proportions, validation evidence, and wait mode | Use manual wait; confirm or edit each low-confidence cluster; request supplementary analysis if evidence remains insufficient |
@@ -393,5 +452,10 @@ Review any new findings and figures against the underlying evidence before using
 | You need time to review | The workflow is active but no termination is intended | Use **Pause**, inspect the issue, then resume |
 | The analysis should end | Continuing is no longer useful or scientifically appropriate | Use **Stop**; choose immediate termination or summarization according to the offered options |
 | A report claim seems too strong | The claim may combine analysis, literature context, and AI inference | Trace it to primary outputs and sources, revise the wording, and require independent experimental validation |
+| A decision is expected but no card appears | The question may not be published yet, the page may be reconnecting, or this is a read-only legacy session | Wait or refresh. A legacy structured session cannot run new analysis; its results, reports, and exports remain available |
+| A countdown is running but you need more time | The server owns the countdown; typing or scrolling does not pause it | Use **Pause** to freeze the remaining time, or change the judgement timeout for future gates |
+| The run waits at a budget question | Active execution time or direction rounds reached the limit | Extend by the offered amount, accept the limit and report stored work, or stop |
+| Independent review is unavailable | No Supervisor model is configured | Configure a Supervisor model for future reviews; the current decision waits for you |
+| A decision cannot be restored from the log | The entry has no decision snapshot, or snapshots are disabled on this installation | Continue from the current session, or ask the administrator about enabling snapshots |
 
 When in doubt, preserve the audit trail: record what you changed, why you changed it, what evidence supported the decision, and which uncertainty remains.

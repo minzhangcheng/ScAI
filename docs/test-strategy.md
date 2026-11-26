@@ -53,9 +53,15 @@ Release `0.62.1` measures test code with `scripts/test_code_size.py`. The
 measurement includes retained tests, fixtures, helpers, frontend test setup,
 and test infrastructure, while the application denominator is `backend`,
 `frontend/src`, and `clients/python/scai_client` with test paths excluded.
-The release baseline is 193,529 application lines and 58,047 test and
-infrastructure lines, or 29.994%. Run the counter after test edits and keep the
-result at or below 30%.
+The 0.62.1 baseline is 193,529 application lines and 58,047 test and
+infrastructure lines, or 29.994%. Run the counter after test edits; the target
+remains at or below 30%.
+
+After the 0.65 workflow rebuild the counter reports 255,357 application lines
+and 105,621 test and infrastructure lines, or **41.3621%**, which is over the
+30% target. This is a known gap, not a new ceiling: reduce it by consolidating
+fixtures and duplicated harness setup rather than by deleting load-bearing
+coverage, and report the measured ratio until it is back at or below 30%.
 
 The size ceiling is subordinate to load-bearing coverage. Persistence and crash
 recovery, authentication and ownership, execution identity, cleanup leases,
@@ -66,10 +72,11 @@ checks are summarized in the [changelog](CHANGELOG.md). Current test results
 must be read from the evidence produced by the selected profile.
 
 There was a fifth, `backend-full-gate-off`, which ran the same suite with the
-snapshot subsystem disabled — the configuration production actually shipped.
-The subsystem is gone, so the build has one configuration and presenting one
-measurement as two would overstate it. The runner refuses the retired profile
-name rather than serving `backend-full` under it.
+Snapshot V2 subsystem disabled — the configuration production actually shipped.
+That subsystem is gone (current decision snapshots are a separate facility), so
+the build has one configuration and presenting one measurement as two would
+overstate it. The runner refuses the retired profile name rather than serving
+`backend-full` under it.
 
 The raw form accepts only explicit pytest arguments and does not create another
 profile:

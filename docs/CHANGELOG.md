@@ -11,6 +11,11 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.92` — Documents the research mandate and autonomy modes, structured
+  gate decisions and the decision log, batch review, run budgets, independent
+  Supervisor review, and the claim ledger; corrects the administrator manuals'
+  direct-start requirement to Python 3.11.
+
 - `0.65.91` — Recovers final-round gate waits on reconnects and serializes
   Stop with report publication; partial report approvals accept a stable
   client request id.

@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.65.91 · **Last updated**: 2026-11-26
+**Version**: 0.65.92 · **Last updated**: 2026-11-26
 
 ## Architecture and source map
 
@@ -21,8 +21,11 @@ application metadata.
 | `backend/main.py`, `backend/routes/` | Application lifecycle, HTTP routes, and WebSockets. |
 | `backend/constants.py` | Version, graph-node registry, workflow signals, and node mappings. |
 | `backend/workflow/` | Planning, execution, review, synthesis, and report orchestration. |
-| `backend/agents/` | PI, Bioinformatics, Literature, and optional specialist agents. |
+| `backend/agents/` | Co-PI (PI agent), Bioinformatics, Literature, and optional specialist agents. |
 | `backend/services/` | Session storage, task ownership, uploads, reports, and artifact services. |
+| `backend/services/research_mandate.py`, `backend/services/escalations.py`, `backend/services/gate_decisions.py` | Mandate policy, hard-trigger evaluation, structured escalation lifecycle, and durable gate decisions. |
+| `backend/services/run_budget.py`, `backend/services/execution_cycles.py`, `backend/services/independent_review.py`, `backend/services/batch_dossier.py` | Active-time and cycle budgets, Supervisor review, and bounded batch review packets. |
+| `backend/services/claim_ledger.py`, `backend/services/working_memory/`, `backend/services/cohort_identity.py` | Claim/evidence provenance, bounded agent memory, and cohort identity. |
 | `backend/models/` | Pydantic request and state schemas. |
 | `backend/utils/` | LLM protocols, settings resolution, Jupyter execution, and runtime persistence. |
 | `backend/state.py` | Active session, workflow, task, lock, and WebSocket registries. |
@@ -40,8 +43,11 @@ implementation owner while preserving public imports and existing patch points.
 
 `SingleCellAnalysisWorkflow` starts at `restore_entry`, which selects the correct
 continuation node. Ordinary runs proceed through initialization, data profiling,
-PI planning, optional modality analyses, Bioinformatics execution, literature
-research, PI synthesis, and user feedback. Conditional routes handle plan
+Co-PI planning, optional modality analyses, Bioinformatics execution, literature
+research, Co-PI synthesis, and user feedback. Text plans execute in bounded
+batches, each reviewed before the next can start. `run_budget_gate` parks the
+run when a budget cannot admit more work, and `mid_batch_park` holds a batch
+whose executor has asked the PI a question. Conditional routes handle plan
 revision, further rounds, integration, and reporting. Stage 1 covers initial
 exploration and annotation; Stage 2 performs the approved downstream analyses.
 The final report sequence is summary, graphic abstract, then detailed report.
@@ -59,9 +65,10 @@ Agent configuration resolves through `AgentSettingsProvider` in three layers:
 3. Session overrides on `AnalysisState`.
 
 The provider reads the current session settings on each access. Agent code uses
-it instead of reading global configuration directly. PI, Bioinformatics, and
-Literature are core agents; unavailable core models require user intervention.
-Pathology, Biochemistry, Painter, Supervisor, and Technique are optional. Most
+it instead of reading global configuration directly. The Co-PI (PI agent),
+Bioinformatics, and Literature are core agents; unavailable core models require
+user intervention. Pathology, Biochemistry, Painter, Supervisor, and Technique
+are optional. Most
 agents inherit `BaseAgent`; `SupervisorAgent` exposes a parallel interface.
 LLM protocol handling and English output enforcement live in
 `backend/utils/llm_client.py`.
@@ -74,7 +81,53 @@ third waits for an explicit action. Annotation-tool failures require an explicit
 Retry, Skip, or Terminate choice. These recovery paths do not change the routine
 wait setting.
 
-### Native gate presentation protocol and run budget (2026-11-24)
+## Research mandate, autonomy, and decision records
+
+`ResearchMandate` (`backend/models/schema_parts/mandate.py`) holds the objective,
+constraints, red lines, reserved decisions, autonomy mode, soft escalation
+timeout, run budget, and cohort authorization. `POST
+/api/session/{session_id}/mandate` validates and versions it. A gate captures a
+mandate snapshot when its question is published, so an edit takes effect at the
+next gate. The mandate gates are `MANDATE_GATES` in
+`backend/services/research_mandate.py`; reserving `plan_review` also reserves
+`plan_revision`.
+
+- `legacy` (default): existing round-wait behavior. The mandate applies only to
+  plan review and revision, where cohort changes, reserved decisions, and
+  authority conditions still require an explicit answer.
+- `manual`: every gate asks the user; no timer is armed.
+- `tiered`: the co-PI decides judgement gates within the mandate. A judgement
+  question may apply its recommendation after `soft_escalation_timeout_seconds`
+  (`-1` waits indefinitely; in legacy, `-1` inherits the round wait).
+
+A question is `hard`, `authority`, or `judgement`. `evaluate_predecision_triggers`
+selects one hard trigger in the order `reserved_decision`, `annotation_risk`,
+`sample_count_conflict`, `conclusion_not_ready`, `core_claim_contradiction`; a
+non-legacy gate without its captured policy becomes `missing_mandate_policy`.
+Citing `[red_line:<id>]` or `[objective:<id>]` in `why_asking` makes a question
+`authority`. Hard and authority questions have no timer and no delegation
+option; an unknown citation id also disables delegation and drops the
+recommendation.
+
+`EscalationRequest` (`backend/models/schema_parts/escalations.py`) carries at
+most four options, a status (`queued`, `open`, `answered`, `withdrawn`,
+`timed_out`), and a resolution phase (`received`, `applied`, `consumed`). Free
+text is interpreted by the co-PI into one action, with at most one
+clarification. Each applied answer becomes a `GateDecisionRecord` with its actor
+(`user`, `co_pi`, or `timer`), mandate version, and optional `snapshot_id`; the
+UI decision log is built from these records and batch-review history. Restoring
+a record's snapshot creates a new session.
+
+Independent Supervisor review (`backend/services/independent_review.py`, toggled
+through `POST /api/session/{session_id}/independent-reviewer`) checks co-PI
+decisions on annotation, stage-1 close, direction, and core claims. Only an
+`agree` outcome lets the co-PI decision apply; any other outcome, including
+`unavailable` when no Supervisor model is configured, escalates to the user.
+The review policy digest includes the enabled flag, so a boundary captured while
+review was off is never reviewed retroactively. A recovered pending attempt
+becomes `uncertain` instead of being replayed.
+
+## Native gate presentation and supplementary work (2026-11-24)
 
 Native decision gates (plan review/revision, annotation, direction, integration,
 round acceptance) now publish a server-owned presentation identity through
@@ -152,14 +205,42 @@ automatic (co-PI or annotation-triggered) supplement, the decision is rolled
 back and a hard question is published on the original gate instead of failing
 the session.
 
+## Batch execution, review, and run budgets
+
+Each text-plan batch is a dispatch counted by `backend/services/execution_cycles.py`.
+After a batch is persisted, `_run_text_plan_batch_review`
+(`backend/workflow/agent_nodes/text_plan_batch.py`) runs the mandatory co-PI
+review over a bounded dossier from `backend/services/batch_dossier.py`. The
+review records `close_review` (continuing with `continue_workflow`,
+`stage2_planning`, or `end_analysis`), `request_changes`, `inspect`,
+`consult_literature`, `escalate`, or `review_failed`. A question to the user uses
+context `batch_review`, key `batch:{dispatch_id}:{review_id}`, and the mandate
+and round wait frozen at the review boundary. A timer may apply only a
+recommended judgement action, never cohort consent (`accept_design`), a cycle
+extension, or `request_changes` without a stated change. A mid-batch park
+(`backend/workflow/agent_nodes/mid_batch.py`) accepts only `continue` with
+guidance, `stop`, or `request_plan_revision`.
+
+`backend/services/run_budget.py` enforces direction-round and active wall-clock
+limits. The clock stores active intervals only: Pause, gate waits, and batch
+reviews park it by key, and `reconcile_usage_on_load` never charges offline time
+after a restart. Extensions are per lineage and bound to a policy digest that
+includes the base limit, so changing the base does not inherit an older
+extension. When a limit blocks admission, `run_budget_gate`
+(`backend/services/run_budget_gate.py`) publishes, after a durable save, at most
+four options: one more direction round, 30 more active minutes, accept the
+limit and report stored work, or stop. Cycle exhaustion is handled in the batch
+review, which offers a one-cycle extension.
+
 ## Scientific decisions and evidence
 
 The PI agent owns scientific planning, method review, evidence interpretation,
-and synthesis. Host code may measure design facts, identify missing provenance,
-and attach observations for PI review. Those observations do not reject tools,
-force supplementary work, change a scientific result's status, withhold
-evidence, or block reports. Authentication, parseable schemas, execution and
-cohort identity, persistence integrity, resource limits, and artifact linkage
+and synthesis. It is labelled **Co-PI** in the user interface; the human user is
+the PI and retains final authority. Host code may measure design facts, identify
+missing provenance, and attach observations for PI review. Those observations do
+not reject tools, force supplementary work, change a scientific result's status,
+withhold evidence, or block reports. Authentication, parseable schemas, execution
+and cohort identity, persistence integrity, resource limits, and artifact linkage
 remain technical contracts enforced by the host.
 
 Method guidance is stored in `backend/data/method_rules.yaml` and retrieved
@@ -174,6 +255,19 @@ tables, and figures alongside their execution identities. Preserve that linkage
 through persistence and report assembly. A completed execution proves that code
 ran; scientific sufficiency requires separate review. Retain older registered
 plans and scores so the PI can assess the full record.
+
+The claim/evidence ledger (`backend/services/claim_ledger.py`) stores bounded
+claims, evidence links, and relations. Claim status (`candidate`, `supported`,
+`refuted`, `inconclusive`, `withdrawn`) is an attributed assessment by the
+co-PI, a reviewer, or the user. The host validates identity, source resolution,
+lineage visibility, and execution freshness (`source_valid`) but never derives
+scientific status from that check. `backend/services/ledger_triggers.py` feeds
+core-claim contradictions to the hard-trigger evaluation.
+
+Bioinformatics working memory (`backend/services/working_memory/`) is
+host-assembled and token-bounded: prior findings, lineage, design maps, kernel
+state, and handoff records, plus explicit recall and probe tools. It is not a
+transcript replay.
 
 The analysis environment is Python-only. There is no R runtime or R service;
 method guidance records relevant limitations of the Python alternatives.
@@ -218,7 +312,9 @@ without parking the analysis on a new gate. Unsupported values are named in
 load and import. It refuses an unfinished legacy restore transaction, including
 an unreadable journal, because the session files may describe different points
 in the run. Such a transaction must be completed or rolled back before running
-the session.
+the session. Sessions saved with a legacy structured plan load read-only
+(`backend/services/plan_format.py`): results, reports, exports, and snapshots
+remain available, but no new analysis can run.
 
 Decision snapshots are an **experimental, opt-in** facility under
 `backend/services/round_snapshots/`, enabled by an absolute `SCAI_SNAPSHOT_DIR`.
