@@ -13,7 +13,7 @@ ScAI production serves the built Vite/React application, REST API, and WebSocket
 The supported deployment choices are:
 
 - Docker: a Node.js 20.19 build stage compiles the frontend; the Python 3.11 runtime contains no Node.js/npm and exposes the single application port `3000`.
-- Direct startup: a Linux environment with GNU-compatible `find`, `grep`, `head`, `cut`, `tr`, `cmp`, and `cp`; `python3.12` for virtual-environment creation; `python3`; and `pgrep`, `pkill`, `lsof`, and `kill` is required. Node.js 20.19+ or 22.12+ and npm/npx are required for development and whenever production must rebuild stale frontend assets. The scripts are not designed as portable POSIX-only tooling.
+- Direct startup: a Linux environment with GNU-compatible `find`, `grep`, `head`, `cut`, `tr`, `cmp`, and `cp`; `python3.11` (or `uv`, which provisions Python 3.11) for virtual-environment creation; `python3`; and `pgrep`, `pkill`, `lsof`, and `kill` is required. Node.js 20.19+ or 22.12+ and npm/npx are required for development and whenever production must rebuild stale frontend assets. The scripts are not designed as portable POSIX-only tooling.
 
 Size storage for uploaded datasets, generated artifacts, logs, temporary uploads, and dependencies. The host must be able to reach configured model endpoints and the Python package registry during startup. Docker startup installs Python requirements, so the first start can be substantially slower; frontend dependencies are resolved only while the image is built.
 
@@ -114,10 +114,10 @@ The recommended figures include **30% safety margin** over the modelled peak.
 | 20 | 500,000 | 158.7 GiB | **209 GiB**  |
 | 100 | 1,000,000 | 320.0 GiB | **418 GiB** |
 
-The recommended column is **per concurrent analysis**. Earlier releases carried
-a second, higher column for instances running snapshots; snapshots are gone
-(section 8) and that margin is no longer needed. Meanwhile,
-use the middle column.
+The recommended column is **per concurrent analysis**. Earlier builds also
+listed a higher "snapshots on" column for the retired kernel-based snapshot
+subsystem. Current decision snapshots (section 8) only copy files on disk and
+need no memory margin; plan their disk capacity separately.
 
 **Assumptions and limits of this table.**
 
@@ -303,7 +303,7 @@ To remove the service but preserve data, stop and remove only the container. **W
 
 ## 4. Direct startup and shutdown
 
-Install Python 3.12, clone the repository, and run. Install Node.js 20.19+ or 22.12+ with npm when the production frontend must be built or when using development mode:
+Install Python 3.11, clone the repository, and run. Install Node.js 20.19+ or 22.12+ with npm when the production frontend must be built or when using development mode:
 
 ```bash
 ./start.sh
@@ -323,7 +323,7 @@ Example for network access and non-default ports:
 ./start.sh --prod --host 0.0.0.0 --port 3000
 ```
 
-Relative to the repository directory `<REPO>`, startup stores dependencies in `<REPO>/../dep`, data in `<REPO>/../data`, and process metadata in `<REPO>/.scai.pid`. It creates the environment with `python3.12 -m venv`, updates pip, installs backend requirements, and starts Uvicorn on the application port. If any frontend build input is newer than `dist/index.html`, it installs the exact `package-lock.json` graph with `npm ci` outside the checkout and rebuilds first. Development instead records both Uvicorn and Vite PIDs.
+Relative to the repository directory `<REPO>`, startup stores dependencies in `<REPO>/../dep`, data in `<REPO>/../data`, and process metadata in `<REPO>/.scai.pid`. It creates `<REPO>/../dep/venv-py311` with Python 3.11 (`python3.11` or a uv-managed 3.11), updates pip, installs backend requirements, and starts Uvicorn on the application port. If any frontend build input is newer than `dist/index.html`, it installs the exact `package-lock.json` graph with `npm ci` outside the checkout and rebuilds first. Development instead records both Uvicorn and Vite PIDs.
 
 Direct-run environment controls include `SCAI_DATA_DIR` (backend data-root override), `SCAI_JWT_SECRET`, `SCAI_CONFIG_SECRET`, `SCAI_ENABLE_REPRODUCIBILITY`, `SCAI_AUTO_FETCH_MARKERS=1`, and `SCAI_AUTO_FETCH_CELLTYPIST=1`. The two fetch options download optional resources if missing and do not block startup on failure: the marker databases for annotation priors, and the CellTypist model repertoire (each model is a few MB) into `$SCAI_DATA_DIR/celltypist`, which every analysis kernel sees through its `CELLTYPIST_FOLDER`. Without the cache a kernel downloads a model on demand and needs network access to do so. For the container, run `docker exec <container> /dep/venv/bin/python /app/scripts/fetch_celltypist_models.py` once; the cache persists on the data volume. When `SCAI_DATA_DIR` is set, `start.sh` still creates and prints `<REPO>/../data`, but the backend actually reads and writes the override path; monitor and back up the override, not the printed sibling directory.
 
@@ -358,8 +358,8 @@ The release helper always builds both the selected tag and `latest`:
 ```
 
 ```bash
-./build.sh --version 0.65.91
-./build.sh --version 0.65.91 --push
+./build.sh --version 0.65.92
+./build.sh --version 0.65.92 --push
 ```
 
 Without `--version`, the helper uses the newest Git tag returned by `git describe --tags --abbrev=0`, or `latest` if none exists. `--push` pushes both tags to `ghcr.io/minzhangcheng/scai`; authenticate Docker to that registry before using it. The helper does not accept registry, image-name, platform, or build-argument flags.
@@ -398,7 +398,18 @@ Docker uses `/data`; direct startup normally uses the sibling `data` directory u
 | `logs/` | Service logs; Docker writes `logs/scai.log` |
 | `upload_temp/` | In-progress upload data |
 
-Docker only needs `/dep/venv` persisted; the frontend assets are compiled into the image. Direct startup uses `<REPO>/../dep/venv` and `<REPO>/../dep/frontend/node_modules`. Dependencies are reproducible and may be rebuilt, but persistence reduces restart time.
+Docker only needs `/dep/venv` persisted; the frontend assets are compiled into the image. Direct startup uses `<REPO>/../dep/venv-py311` and `<REPO>/../dep/frontend/node_modules`. Dependencies are reproducible and may be rebuilt, but persistence reduces restart time.
+
+### Session control state: mandate, decisions, and reviewer
+
+Each session stores its control state with the rest of its analysis state:
+
+- **Research mandate**: objective, constraints, red lines, reserved decisions, autonomy (`legacy` by default), judgement timeout, run budget, and cohort authorization. It is versioned; edits apply from the next gate without a restart.
+- **Gate decisions**: append-only records of applied answers with gate, round, actor (`user`, `co_pi`, or `timer`), mandate version, and optional snapshot reference. The UI decision log is a view of these records.
+- **Escalations**: open and settled questions, including server-owned deadlines and paused remainders.
+- **Independent review**: the per-session setting and each outcome (`agree`, `disagree`, `unavailable`, `failed`, or `malformed`).
+
+Change these only through the UI or API, never by editing `session.json` or the serialized state. Backups of the session files preserve them; service logs cannot reconstruct them. Independent review uses the session's Supervisor model and the same outbound model endpoint as other agents. Without a Supervisor model the outcome is `unavailable` and the decision goes to the user; this is not a service error.
 
 ## 8. Decision snapshots
 
@@ -447,7 +458,7 @@ else:
 
 An error or incident dialog — an LLM failure, a disabled agent, a missing
 marker database — is not one of these and is not snapshotted. A run with the
-skip time set to zero, where the PI decides instead of the user, is: at this
+skip time set to zero, where the Co-PI decides instead of the user, is: at this
 layer that is the same decision made by a different party, and a user who comes
 back to an unattended run is exactly who a rollback is for.
 
@@ -513,12 +524,6 @@ installations, use portable export/import (sections 9 and 13).
   disk; deleting a session deletes them with it. You may delete those two
   directories to reclaim space once you are satisfied you do not need the old
   build. Nothing in this version can restore from them.
-
-- **Existing snapshot data is inert, not migrated.** `sessions/<id>/v2/` and
-  `sessions/<id>/snapshots/` are no longer read or written. They still occupy
-  disk; deleting a session deletes them with it. You may delete those two
-  directories to reclaim space once you are satisfied you do not need the old
-  build. Nothing in this version can restore from them.
 - **A session interrupted mid-restore will refuse to start.** If the previous
   build crashed while applying a restore, that session's files describe
   different points in the same run, and no code here can finish or roll it
@@ -530,11 +535,9 @@ installations, use portable export/import (sections 9 and 13).
   skipped, and the session imports with its content. An archive that carries
   *only* snapshot data and no session state is refused with an explanatory
   error.
-- **Memory sizing is unaffected by this feature.** The "snapshots on" column
-  in [Memory sizing](#memory-sizing) belonged to the old subsystem, which
-  captured through the kernel; use the other one. A decision snapshot allocates
-  no kernel memory at all — it copies files an ordinary save has already
-  written.
+- **Memory sizing is unaffected by this feature.** A decision snapshot allocates
+  no kernel memory; it copies files an ordinary save has already written, so
+  [Memory sizing](#memory-sizing) applies unchanged.
 
 **What protects a running analysis.** The kernel's runtime is saved at each persistence
 boundary to `sessions/<id>/states/<id>_session.pkl` under a crash-recoverable
@@ -831,7 +834,7 @@ python3 session_manager.py --url http://localhost:3000 --api-key '<API_KEY>' \
 | Frontend opens but API calls fail | In production, check the single process and `curl http://127.0.0.1:3000/api/health`; in development, check the backend port and Vite proxy variables. Review browser/server logs. |
 | Direct startup says instance is running | Read `.scai.pid` and verify each PID. On a dedicated host, run `./stop.sh`; on a shared host, stop only verified PIDs. Remove the PID file only if all recorded services are gone. |
 | Address already in use | Use `lsof -i:<PORT>`, identify ownership, stop only the intended process, or choose `--port`/development `--backport`. `stop.sh` cleans the recorded custom ports but can kill an unrelated occupant of them. |
-| `python3.12` not found | Install Python 3.12 and its venv support; `start.sh` checks generic `python3` first but explicitly invokes `python3.12` for initial environment creation. |
+| `python3.11` not found | Install Python 3.11 and its venv support, or install `uv`. `start.sh` looks for `python3.11`, otherwise provisions Python 3.11 through uv, and refuses any other minor version. |
 | Node/npm or package installation fails | Node is not used by the packaged runtime. For a source build or development, verify Node.js 20.19+ or 22.12+, npm, registry access, proxy/index settings, free space, and ownership of the dependency directory. Preserve logs before retrying. |
 | Model configuration saves but analysis fails | Saving does not validate credentials. Use the validation action, confirm base URL/proxy/key, model availability, quotas, and outbound connectivity. |
 | Stored model key disappears or cannot decrypt | Restore the original `SCAI_CONFIG_SECRET` or `.config_secret` from protected backup, then restart. Do not overwrite the database while diagnosing. |
@@ -883,6 +886,9 @@ python3 session_manager.py --url http://localhost:3000 --api-key '<API_KEY>' \
 | `PIP_INDEX_URL` | pip environment/default | Docker Python package index |
 | `SCAI_AUTO_FETCH_MARKERS` | `0` | Direct startup; `1` attempts marker-database download |
 | `SCAI_AUTO_FETCH_CELLTYPIST` | `0` | Direct startup; `1` caches CellTypist models under `$SCAI_DATA_DIR/celltypist` |
+| `SCAI_CONTEXT_WINDOW_DEFAULT` | `200000` | Default context-window budget for new analyses; integer ≥ `8192`, invalid values stop startup. See section 10 |
+| `SCAI_ENABLE_METHOD_DECISION_GUIDANCE` | disabled | Truthy `1`, `true`, or `yes` enables the experimental, non-binding method-decision card |
+| `SCAI_PAUSE_LOCK_TIMEOUT_SECONDS` | `30` | Seconds allowed to acquire the pause locks; invalid or non-positive values warn and fall back. The kernel save after acquisition is not bounded by it |
 | `SCAI_HOST` | Set internally | Vite proxy host; scripts set it from startup context |
 | `SCAI_BACKPORT` | Set internally | Vite proxy backend port; scripts set it from startup context |
 

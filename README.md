@@ -2,19 +2,22 @@
 
 ScAI is a general-purpose, multi-agent platform for biomedical analysis. It coordinates sequencing analysis, pathology imaging, biochemical indicators, literature research, and human review in one iterative workflow. Models can be configured per agent through OpenAI-compatible endpoints, Google APIs, or local deployments.
 
-**Version**: 0.65.91 | **License**: Apache 2.0
+**Version**: 0.65.92 | **License**: Apache 2.0
 
 ## Core Capabilities
 
-- Multi-agent planning, execution, synthesis, and supervision.
+- Multi-agent planning, execution, synthesis, and supervision, coordinated by a Co-PI agent under the user's authority.
 - scRNA-seq, snRNA-seq, bulk RNA-seq, pathology images, and biochemical data.
-- Human-in-the-loop plan review, annotation confirmation, direction selection, and round guidance.
-- Local Jupyter execution with publication-ready figures and integrated reports.
+- A research mandate (objective, constraints, red lines, reserved decisions, cohort authorization) with `legacy`, `manual`, or `tiered` autonomy.
+- Structured review gates for plans, annotations, directions, batches, rounds, and integration, with a decision log and optional restore from a decision snapshot.
+- Run budgets for execution cycles, direction rounds, and active execution time.
+- Local Jupyter execution with publication-ready figures, a claim/evidence ledger, and integrated reports.
+- Optional independent Supervisor review of Co-PI decisions.
 - Persistent sessions, portable export/import, browser UI, and Python client.
 
 ## Workflow
 
-ScAI begins with broad exploration and annotation, continues with approved downstream analysis directions, integrates evidence across rounds and modalities, and produces final reports. Users remain in control at review gates and can pause, resume, or redirect the analysis.
+ScAI begins with broad exploration and annotation, continues with approved downstream analysis directions, integrates evidence across rounds and modalities, and produces final reports. Each analysis plan runs in batches, and each batch is reviewed before the next one starts. Users remain in control at review gates and can pause, resume, redirect, or stop the analysis. Every applied gate answer is recorded with its actor (user, Co-PI, or timer) and mandate version. When a run budget is exhausted, the run waits for an explicit extension, report, or stop decision.
 
 ## Docker Quick Start
 
@@ -62,8 +65,8 @@ Requirements: the startup script needs Python 3.11 exactly -- it looks for `pyth
 1. Open the web UI and complete administrator setup.
 2. Configure LLM credentials and models.
 3. Create a session, define groups, and upload data.
-4. Start analysis and respond to review gates.
-5. Inspect results, generate reports, or export the session.
+4. Optionally set the research mandate and autonomy, start analysis, and respond to review gates.
+5. Inspect results and the decision log, generate reports, or export the session.
 
 See the [User Guide](docs/user-guide.md) or [中文用户指南](docs/user-guide-cn.md) for the complete walkthrough.
 

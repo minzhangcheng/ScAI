@@ -13,7 +13,7 @@ ScAI 在生产模式下由同一个 FastAPI/Uvicorn 进程在端口 `3000` 提�
 支持以下部署方式：
 
 - Docker：Node.js 20.19 构建阶段编译前端；Python 3.11 运行时不包含 Node.js/npm，只公开应用端口 `3000`。
-- 直接启动：需要 Linux 环境及与 GNU 兼容的 `find`、`grep`、`head`、`cut`、`tr`、`cmp` 和 `cp`；用于创建虚拟环境的 `python3.12`；`python3`；以及 `pgrep`、`pkill`、`lsof` 和 `kill`。开发模式以及生产前端产物缺失或过期时，还需要 Node.js 20.19+ 或 22.12+ 以及 npm/npx。这些脚本并非按仅兼容可移植 POSIX 工具的方式设计。
+- 直接启动：需要 Linux 环境及与 GNU 兼容的 `find`、`grep`、`head`、`cut`、`tr`、`cmp` 和 `cp`；用于创建虚拟环境的 `python3.11`（或可提供 Python 3.11 的 `uv`）；`python3`；以及 `pgrep`、`pkill`、`lsof` 和 `kill`。开发模式以及生产前端产物缺失或过期时，还需要 Node.js 20.19+ 或 22.12+ 以及 npm/npx。这些脚本并非按仅兼容可移植 POSIX 工具的方式设计。
 
 请为上传的数据集、生成的产物、日志、临时上传文件和依赖项预留存储空间。主机必须能够访问已配置的模型端点，并在启动期间访问 Python 软件包注册表。Docker 启动会安装 Python requirements，因此首次启动可能明显较慢；前端依赖只在构建镜像时解析。
 
@@ -101,8 +101,9 @@ docker exec scai /dep/venv/bin/python -c \
 |     20 |  500,000 | 158.7 GiB |  **209 GiB** |
 |    100 | 1,000,000 | 320.0 GiB |  **418 GiB** |
 
-推荐列为**单次并发分析**的数值。早期版本还有一列更高的“启用快照”推荐值；快照已经移除
-（第 8 节），那份余量不再需要。
+推荐列为**单次并发分析**的数值。早期版本还有一列更高的“启用快照”推荐值，对应已移除的、
+通过内核捕获的旧快照子系统。当前决策快照（第 8 节）只在磁盘上复制文件，不需要内存余量；
+请单独规划其磁盘容量。
 
 **本表的假设与适用边界。**
 
@@ -261,7 +262,7 @@ docker run -d --name scai \
 
 ## 4. 直接启动与关闭
 
-安装 Python 3.12，克隆仓库，然后运行。当生产前端需要构建或使用开发模式时，还需安装 Node.js 20.19+ 或 22.12+ 以及 npm：
+安装 Python 3.11，克隆仓库，然后运行。当生产前端需要构建或使用开发模式时，还需安装 Node.js 20.19+ 或 22.12+ 以及 npm：
 
 ```bash
 ./start.sh
@@ -281,7 +282,7 @@ docker run -d --name scai \
 ./start.sh --prod --host 0.0.0.0 --port 3000
 ```
 
-相对于仓库目录 `<REPO>`，启动过程将依赖项存储在 `<REPO>/../dep`，将数据存储在 `<REPO>/../data`，并将进程元数据存储在 `<REPO>/.scai.pid`。它使用 `python3.12 -m venv` 创建环境、更新 pip、安装后端 requirements，然后在应用端口上启动 Uvicorn。如果任一前端构建输入比 `dist/index.html` 更新，脚本会先在 checkout 之外使用 `npm ci` 安装与 `package-lock.json` 严格一致的依赖图，然后重新构建。开发模式则同时记录 Uvicorn 和 Vite PID。
+相对于仓库目录 `<REPO>`，启动过程将依赖项存储在 `<REPO>/../dep`，将数据存储在 `<REPO>/../data`，并将进程元数据存储在 `<REPO>/.scai.pid`。它使用 Python 3.11（`python3.11` 或 uv 管理的 3.11）创建 `<REPO>/../dep/venv-py311`、更新 pip、安装后端 requirements，然后在应用端口上启动 Uvicorn。如果任一前端构建输入比 `dist/index.html` 更新，脚本会先在 checkout 之外使用 `npm ci` 安装与 `package-lock.json` 严格一致的依赖图，然后重新构建。开发模式则同时记录 Uvicorn 和 Vite PID。
 
 直接运行的环境控制项包括 `SCAI_DATA_DIR`（覆盖后端数据根目录）、`SCAI_JWT_SECRET`、`SCAI_CONFIG_SECRET`、`SCAI_ENABLE_REPRODUCIBILITY`、`SCAI_AUTO_FETCH_MARKERS=1` 和 `SCAI_AUTO_FETCH_CELLTYPIST=1`。两个获取选项会在可选资源缺失时下载它们，失败不会阻止启动：前者是注释先验用的标记数据库，后者是 CellTypist 模型库（每个模型几 MB），缓存到 `$SCAI_DATA_DIR/celltypist`，每个分析内核通过其 `CELLTYPIST_FOLDER` 看到该缓存。没有缓存时内核会按需下载模型，因此需要网络访问。容器部署可运行一次 `docker exec <container> /dep/venv/bin/python /app/scripts/fetch_celltypist_models.py`；缓存保存在数据卷上。设置 `SCAI_DATA_DIR` 后，`start.sh` 仍会创建并打印 `<REPO>/../data`，但后端实际读写覆盖后的路径；请监控和备份覆盖路径，而不是打印出的同级目录。
 
@@ -316,8 +317,8 @@ docker build -t ghcr.io/minzhangcheng/scai:latest .
 ```
 
 ```bash
-./build.sh --version 0.65.91
-./build.sh --version 0.65.91 --push
+./build.sh --version 0.65.92
+./build.sh --version 0.65.92 --push
 ```
 
 如果未指定 `--version`，辅助脚本使用 `git describe --tags --abbrev=0` 返回的最新 Git 标签；如果不存在标签，则使用 `latest`。`--push` 会将两个标签推送到 `ghcr.io/minzhangcheng/scai`；使用前请先向该注册表进行 Docker 身份验证。该辅助脚本不接受注册表、镜像名称、平台或构建参数 flags。
@@ -354,7 +355,18 @@ Docker 使用 `/data`；直接启动通常使用同级 `data` 目录，除非 `S
 | `logs/`                                               | 服务日志；Docker 写入`logs/scai.log`                  |
 | `upload_temp/`                                        | 正在进行的上传数据                                      |
 
-Docker `/dep` 仅需持久化 `/dep/venv`，前端产物已编译进镜像。直接启动使用 `<REPO>/../dep/venv` 和 `<REPO>/../dep/frontend/node_modules`。依赖项可重现并可重新构建，但持久化可缩短重启时间。
+Docker `/dep` 仅需持久化 `/dep/venv`，前端产物已编译进镜像。直接启动使用 `<REPO>/../dep/venv-py311` 和 `<REPO>/../dep/frontend/node_modules`。依赖项可重现并可重新构建，但持久化可缩短重启时间。
+
+### 会话控制状态：研究委托、决策记录与审查器
+
+每个会话把控制状态与其余分析状态一起保存：
+
+- **研究委托**：目标、约束、红线、保留决策、自主模式（默认 `legacy`）、判断超时、运行预算和队列授权。委托带版本号；修改从下一个决策点生效，无需重启服务。
+- **决策记录**：已应用答复的只追加记录，包含决策点、轮次、操作者（`user`、`co_pi` 或 `timer`）、委托版本和可选快照引用。界面中的决策记录面板即这些记录的视图。
+- **决策问题（escalation）**：未决和已结束的问题，包括服务端持有的截止时间和暂停后的剩余时间。
+- **独立审查**：会话级开关以及每次审查结果（`agree`、`disagree`、`unavailable`、`failed` 或 `malformed`）。
+
+只能通过界面或 API 修改，不要手工编辑 `session.json` 或序列化状态。会话文件的备份会保留这些记录；服务日志无法重建它们。独立审查使用会话配置的 Supervisor 模型，并走与其他智能体相同的出站模型端点。未配置 Supervisor 模型时结果记为 `unavailable`，决策交由用户；这不是服务错误。
 
 ## 8. 决策快照
 
@@ -392,7 +404,7 @@ Docker `/dep` 仅需持久化 `/dep/venv`，前端产物已编译进镜像。直
 | 验收本轮结果 | 其余每一轮结束时 |
 
 错误或异常类弹窗（LLM 失败、智能体被禁用、marker 数据库缺失）不属于上述决策，不会
-产生快照。跳过时间设为 0、由 PI 代替用户决策的运行**属于**上述情形：在快照这一层，那
+产生快照。跳过时间设为 0、由 Co-PI 代替用户决策的运行**属于**上述情形：在快照这一层，那
 只是换了一方来做同一个决策，而回过头来查看无人值守运行的用户，正是回退功能面向的人。
 
 捕获期间分析会被暂停，暂停时长仅取决于复制该会话 **workspace** 所需的时间。内核 dump
@@ -443,19 +455,14 @@ Docker `/dep` 仅需持久化 `/dep/venv`，前端产物已编译进镜像。直
 - **既有快照数据保持原样，不做迁移。** `sessions/<id>/v2/` 与
   `sessions/<id>/snapshots/` 不再被读写，但仍占用磁盘；删除会话会一并删除它们。确认
   不再需要旧版本后，可以直接删除这两个目录以回收空间。本版本无法从中恢复。
-
-- **既有快照数据保持原样，不做迁移。** `sessions/<id>/v2/` 与
-  `sessions/<id>/snapshots/` 不再被读写，但仍占用磁盘；删除会话会一并删除它们。确认
-  不再需要旧版本后，可以直接删除这两个目录以回收空间。本版本无法从中恢复。
 - **恢复过程中被中断的会话将拒绝启动。** 若旧版本在执行恢复（apply）时崩溃，该会话
   的各个文件描述的是同一次运行中的不同时点，本版本既无法完成也无法回滚。启动日志会
   列出这些会话 ID。修复办法是再运行一次旧版本、让其恢复流程走完，然后重新升级。其余
   只是停在快照失败门禁上的会话可以正常启动 —— 该阻塞会在加载时清除。
 - **旧版本导出的归档仍可导入。** 其中的快照成员会被跳过，会话内容照常导入。若某归档
   只含快照数据而没有会话状态，导入会被拒绝并给出说明。
-- **内存规划不受本功能影响。** [内存规划](#内存规划)中“启用快照”那一列属于旧子系统
-  （它通过内核捕获），请使用另一列。决策快照完全不占用内核内存 —— 它只复制普通保存
-  已经写好的文件。
+- **内存规划不受本功能影响。** 决策快照完全不占用内核内存 —— 它只复制普通保存已经
+  写好的文件，因此[内存容量规划](#内存容量规划)照常适用。
 
 **运行中的分析靠什么保护。** 内核运行时会在每个持久化边界写入
 `sessions/<id>/states/<id>_session.pkl`，采用可崩溃恢复的事务，并用本实例的完整性密钥
@@ -726,7 +733,7 @@ python3 session_manager.py --url http://localhost:3000 --api-key '<API_KEY>' \
 | 前端可打开但 API 调用失败    | 生产模式下检查单一进程并运行 `curl http://127.0.0.1:3000/api/health`；开发模式下检查后端端口与 Vite 代理变量。同时查看浏览器/服务器日志。 |
 | 直接启动提示实例正在运行     | 读取`.scai.pid` 并验证每个 PID。在专用主机上运行 `./stop.sh`；在共享主机上仅停止已验证的 PID。只有全部记录的服务均已停止时才能删除 PID 文件。                                    |
 | 地址已被占用                 | 使用`lsof -i:<PORT>`，识别所有者，仅停止目标进程，或选择 `--port`/开发模式的 `--backport`。`stop.sh` 会清理已记录的自定义端口，但也可能终止占用这些端口的无关进程。 |
-| 未找到`python3.12`         | 安装 Python 3.12 及其 venv 支持；`start.sh` 会先检查通用 `python3`，但首次创建环境时会明确调用 `python3.12`。                                                                  |
+| 未找到 `python3.11` | 安装 Python 3.11 及其 venv 支持，或安装 `uv`。`start.sh` 会查找 `python3.11`，否则通过 uv 提供 Python 3.11，并拒绝其他次版本。 |
 | Node/npm 或软件包安装失败    | 已打包的运行时不使用 Node。对源码构建或开发模式，请验证 Node.js 20.19+ 或 22.12+、npm、注册表访问、代理/index 设置、可用空间及依赖项目录所有权。重试前保留日志。 |
 | 模型配置已保存但分析失败     | 保存不会验证凭据。使用验证操作，确认 base URL/代理/密钥、模型可用性、配额和出站连接。                                                                                                |
 | 存储的模型密钥消失或无法解密 | 从受保护备份恢复原始`SCAI_CONFIG_SECRET` 或 `.config_secret`，然后重启。诊断期间不要覆盖数据库。                                                                                 |
@@ -778,6 +785,9 @@ python3 session_manager.py --url http://localhost:3000 --api-key '<API_KEY>' \
 | `PIP_INDEX_URL`                       | pip environment/default     | Docker Python 软件包 index                                                                                 |
 | `SCAI_AUTO_FETCH_MARKERS`             | `0`                       | 直接启动；`1` 尝试下载标记数据库                                                                         |
 | `SCAI_AUTO_FETCH_CELLTYPIST`          | `0`                       | 直接启动；`1` 将 CellTypist 模型缓存到 `$SCAI_DATA_DIR/celltypist`                                        |
+| `SCAI_CONTEXT_WINDOW_DEFAULT`         | `200000`                  | 新分析的默认上下文窗口预算；整数且 ≥ `8192`，无效值会阻止启动。见第 10 节 |
+| `SCAI_ENABLE_METHOD_DECISION_GUIDANCE` | 关闭                     | 取 `1`、`true` 或 `yes` 时启用实验性、非约束性的方法决策卡 |
+| `SCAI_PAUSE_LOCK_TIMEOUT_SECONDS`     | `30`                      | 获取暂停锁的时限（秒）；无效值或非正数会告警并回退。获取锁之后的内核保存不受此限制 |
 | `SCAI_HOST`                           | Set internally              | Vite 代理主机；脚本根据启动上下文设置                                                                      |
 | `SCAI_BACKPORT`                       | Set internally              | Vite 代理后端端口；脚本根据启动上下文设置                                                                  |
 
