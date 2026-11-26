@@ -21,6 +21,7 @@ from fastapi.responses import Response
 
 from backend.services.session_save_receipt import require_session_write
 from backend.config import WORKSPACE_DIR, UPLOAD_DIR, get_session_workspace
+from backend.models.api_requests import PartialReportApprovalRequest
 from backend.models.schemas import (
     AnalysisState,
     APIResponse,
@@ -829,13 +830,13 @@ async def get_report(session_id: str, request: Request):
         "final_summary": state.final_summary
     }
 
-def _partial_report_approved_response(generation: Any, report_status: str):
+def _partial_report_approved_response(generation: Any, report_status: str, *, reconnect: bool = True):
     """The unchanged external shape plus the durable generation it refers to."""
     return APIResponse(
         success=True,
         message="Partial report approved",
         data={
-            "needs_reconnect": True,
+            "needs_reconnect": reconnect,
             "report_generation_id": str(generation or ""),
             "report_status": report_status,
         },
@@ -847,15 +848,18 @@ async def approve_partial_report(
     session_id: str,
     request: Request,
     user_id: str = Depends(require_auth),
+    body: Optional[PartialReportApprovalRequest] = None,
 ):
     validate_session_id(session_id)
     from backend.state import get_receipt_lock
 
     async with get_receipt_lock(session_id):
-        return await _approve_partial_report_locked(session_id, user_id)
+        return await _approve_partial_report_locked(
+            session_id, user_id, body.client_request_id if body else None,
+        )
 
 
-async def _approve_partial_report_locked(session_id, user_id):
+async def _approve_partial_report_locked(session_id, user_id, request_id):
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
     from backend.services.workflow_runner import (
         SessionWorkflowConflictError,
@@ -869,14 +873,27 @@ async def _approve_partial_report_locked(session_id, user_id):
         begin_report_generation,
         intent_is_suspended,
         partial_report_generation_record,
+        settle_partial_report_receipt,
     )
 
+    receipt = state.partial_report_receipts.get(request_id) if request_id else None
+    if receipt:
+        if receipt["status"] == REPORT_STATUS_COMPLETED:
+            return _partial_report_approved_response(receipt["generation"], REPORT_STATUS_COMPLETED, reconnect=False)
+        if receipt["status"] == "cancelled":
+            raise HTTPException(409, "This partial report was stopped.")
+        if receipt["generation"] != state.report_generation_id:
+            raise HTTPException(409, "This approval belongs to a previous report.")
     if active_restart_intent(state) or intent_is_suspended(state):
         raise HTTPException(409, "A pending decision already owns this session.")
     # The generation this approval owns, if this is a replay rather than a new
     # request.  A completed one is the real result: answer it without touching
     # the session and without starting a second report.
     owned = partial_report_generation_record(state)
+    if request_id and not receipt and owned:
+        if owned["status"] == REPORT_STATUS_RUNNING:
+            raise HTTPException(409, "Another approval already owns the running report.")
+        owned = None
     if owned is not None and str(owned.get("status") or "") == REPORT_STATUS_COMPLETED:
         return _partial_report_approved_response(
             getattr(state, "report_generation_id", None), REPORT_STATUS_COMPLETED,
@@ -909,6 +926,9 @@ async def _approve_partial_report_locked(session_id, user_id):
                         source=PARTIAL_REPORT_SOURCE,
                         generation_id=generation,
                     )
+                    if request_id:
+                        candidate.report_generation["client_request_id"] = request_id
+                        settle_partial_report_receipt(candidate, candidate.report_generation)
 
                 # Publish durable state before exposing the candidate in cache.
                 # A failed save leaves the original object completely untouched.

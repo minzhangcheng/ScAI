@@ -552,10 +552,11 @@ async def test_t6_03e_running_report_record_is_adopted_after_a_crash(
 
 
 @pytest.mark.asyncio
-async def test_pointer_published_before_terminal_session_save(monkeypatch, session_disk):
+@pytest.mark.parametrize("kind", ["legacy_cold_metadata", "ordinary", "partial_report_approval"])
+async def test_pointer_published_before_terminal_session_save(monkeypatch, session_disk, kind):
     from backend.services.report import paths
     from backend.services.report.output_generation import (
-        ReportGenerationTransaction, cold_report_publication, resolve_current_report_dir,
+        ReportGenerationTransaction, report_publication_owner, resolve_current_report_dir,
     )
     from backend.tests.test_report_generation_transaction import _fill_generation
     from backend.workflow.core import SingleCellAnalysisWorkflow
@@ -563,13 +564,16 @@ async def test_pointer_published_before_terminal_session_save(monkeypatch, sessi
     path, _ = session_disk
     state, _ = _integration_state("t6-artifact")
     state.final_report_requested = True
-    await arm_restart_intent(state, "cold_report", decision_id="decision-a")
-    begin_report_generation(state)
+    if kind == "legacy_cold_metadata":
+        await arm_restart_intent(state, "cold_report", decision_id="decision-a")
+    state.status = TaskStatus.GENERATING_REPORT
+    begin_report_generation(state, source=kind)
     await session_store.async_save_session(state.id, state, force=True)
     output = path.parent / "report"
     transaction = ReportGenerationTransaction(output)
     report = _fill_generation(transaction, "final")
-    report["cold_report_publication"] = cold_report_publication(state)
+    metadata_key = "cold_report_publication" if kind == "legacy_cold_metadata" else "report_publication"
+    report[metadata_key] = report_publication_owner(state)
     published = transaction.commit_report(report)
 
     reloaded = _reload(path)
@@ -583,7 +587,8 @@ async def test_pointer_published_before_terminal_session_save(monkeypatch, sessi
     owner.initialize.assert_not_awaited()
     assert resolve_current_report_dir(output) == published
     assert _reload(path).report_generation["status"] == REPORT_STATUS_COMPLETED
-    assert _reload(path).restart_intent.consumed_at
+    if kind == "legacy_cold_metadata":
+        assert _reload(path).restart_intent.consumed_at
     assert not _reload(path).final_report_requested
 
 

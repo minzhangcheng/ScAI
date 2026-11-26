@@ -259,7 +259,7 @@ def pending_run_budget_answer(state):
 
 def needs_cold_gate_owner(state, checkpoint) -> bool:
     from backend.services.restart_intent import (
-        AUTH_GRANTED, active_restart_intent, restart_authorization,
+        AUTH_GRANTED, active_restart_intent, restart_authorization, waiting_gate_start_action,
     )
 
     intent = active_restart_intent(state)
@@ -313,6 +313,9 @@ def needs_cold_gate_owner(state, checkpoint) -> bool:
                 or not checkpoint.next
             )
         )
+    from backend.services.gate_presentation import unpublished_final_round_gate
+    if unpublished_final_round_gate(state) and waiting_gate_start_action(state) == "resume":
+        return True
     gate, context = active_gate_context(state)
     if (
         gate not in {
@@ -584,6 +587,17 @@ async def resume_cold_gate_owner(workflow, state, checkpoint, config):
             raise
         final = await _ainvoke_durably(workflow.compiled_graph, None, config)
         return final["analysis_state"]
+    from backend.services.gate_presentation import unpublished_final_round_gate
+    owed_gate = unpublished_final_round_gate(state)
+    if owed_gate and cold_intent is None:
+        from backend.constants import GATE_DIRECTION_SELECTION, GATE_INTEGRATION_SELECTION, GATE_ROUND_WAIT
+        seed["semantic_gate"] = {
+            "direction": GATE_DIRECTION_SELECTION,
+            "integration": GATE_INTEGRATION_SELECTION,
+            "round_acceptance": GATE_ROUND_WAIT,
+        }[owed_gate]
+        seed["current_round"] = state.current_round
+        return await _resume_bound_graph_owner(workflow, state, seed, config, "wait_for_user_input")
     if any(
         row.gate == gate
         and row.gate_instance_id == context.get("instance_id")

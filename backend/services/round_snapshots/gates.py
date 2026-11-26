@@ -74,6 +74,15 @@ def round_boundary_gate(analysis_state: Any, workflow_state: Mapping | None = No
     return GATE_ROUND_WAIT
 
 
+def round_boundary_stage(analysis_state, gate_kind: str) -> str:
+    """Stage that the eventual DirectionSelectionRecord will carry."""
+    if gate_kind == "direction":
+        return "exploration"
+    if gate_kind == "integration":
+        return "integration"
+    return str(getattr(analysis_state.analysis_phase, "value", "") or "")
+
+
 def next_node_for(gate: str) -> str:
     """The node a restored session continues into once the decision is made."""
     node = SEMANTIC_GATE_ACTION_NEXT_NODES.get(str(gate))

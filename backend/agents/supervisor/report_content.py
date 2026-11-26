@@ -86,10 +86,11 @@ class ReportContentMixin:
         report_llm_client: Optional["OpenAICompatibleClient"] = None,
         chat_messages: Optional[List[Dict]] = None,
         force_fallback: bool = False,
+        publication_owner: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Generate privately and atomically publish one complete report tree."""
         transaction = ReportGenerationTransaction(output_dir)
-        owner = cold_report_publication(analysis_state)
+        owner = publication_owner or cold_report_publication(analysis_state)
         try:
             report = await self._generate_detailed_report_staged(
                 analysis_state=analysis_state,

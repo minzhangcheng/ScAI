@@ -388,6 +388,8 @@ class FinalReportMixin:
         if not await _start_report_phase(self, analysis_state, "generate_detailed_report"):
             return {**state, "analysis_state": analysis_state}
 
+        from ...services.report.output_generation import report_publication_owner
+        publication_owner = report_publication_owner(analysis_state)
         target_lineage_id = current_lineage_id(analysis_state)
         branch_id = None if target_lineage_id == "main" else target_lineage_id
         output_dir = str(resolve_report_output_dir(self.session_id, branch_id))
@@ -444,6 +446,7 @@ class FinalReportMixin:
                         report_llm_client=llm_client,
                         chat_messages=None,
                         force_fallback=force_fallback,
+                        publication_owner=publication_owner,
                     )
                 else:
                     supervisor_model = self._settings_provider.get_model("supervisor")
@@ -468,6 +471,7 @@ class FinalReportMixin:
                     report = await generator.generate_report(
                         report_state,
                         force_fallback=force_fallback,
+                        publication_owner=publication_owner,
                     )
 
                 await self._send_message(

@@ -887,28 +887,6 @@ def plan_decision_successor(state: Any, action: Any) -> Optional[str]:
     return None
 
 
-def _hitl_hold(state: Any) -> bool:
-    """The existing HITL-hold branch, expressed for the shared decision."""
-    from backend.services.gate_decisions import (
-        active_gate_context, effective_gate_mode,
-    )
-
-    gate, context = active_gate_context(state)
-    nonlegacy_parked = bool(
-        gate
-        and context
-        and not context.get("terminal_recorded")
-        and not context.get("stop_recorded")
-    )
-    if nonlegacy_parked:
-        nonlegacy_parked = effective_gate_mode(state, gate) != "legacy"
-    return bool(
-        getattr(state, "status", None)
-        in (TaskStatus.WAITING_ANNOTATION, TaskStatus.WAITING_INPUT)
-        and not nonlegacy_parked
-    )
-
-
 def species_resume_node(state: Any) -> Optional[str]:
     """The workflow node that owns this round's saved species question."""
     info = getattr(state, "species_input_info", None)
@@ -923,28 +901,39 @@ def species_resume_node(state: Any) -> Optional[str]:
     return None
 
 
-def _open_gate_start_action(state: Any) -> Optional[str]:
-    """Keep a waiting gate ahead of round-count report inference on reconnect."""
+def waiting_gate_start_action(state: Any) -> Optional[str]:
+    """Keep a waiting gate ahead of round-count report inference on reconnect.
+
+    A human wait owns the reconnect decision even when its presentation
+    pointer is absent, stale, completed, or names a gate belonging to a
+    different kind of wait.  Only a genuinely open gate may lend its frozen
+    mandate; every other waiting case uses the mandate in force now.
+    """
     from backend.services.gate_decisions import active_gate_context, effective_gate_mode
 
-    if state.status not in (TaskStatus.WAITING_INPUT, TaskStatus.WAITING_ANNOTATION):
-        return None
-    gate, context = active_gate_context(state)
-    if not gate:
-        # Older native waits have no presentation pointer.
-        if state.research_mandate.autonomy == "legacy":
+    status = state.status
+    if status == TaskStatus.WAITING_INPUT:
+        # Exceptional waits (for example LLM failure) have their own recovery dialog.
+        from backend.constants import WaitInputReason
+        if getattr(state, "wait_input_reason", None) in tuple(WaitInputReason):
             return START_HOLD
+        allowed_gates = {"direction", "round_acceptance", "integration"}
+    elif status == TaskStatus.WAITING_ANNOTATION:
+        allowed_gates = {"annotation"}
+    else:
         return None
+
+    mode = getattr(getattr(state, "research_mandate", None), "autonomy", "legacy")
+    gate, context = active_gate_context(state)
     if (
-        context.get("round_number") != state.current_round
-        or context.get("terminal_recorded")
-        or context.get("stop_recorded")
-        or (context.get("presentation_resolved") and not context.get("retired_for_supplement"))
+        gate in allowed_gates
+        and context.get("round_number") == state.current_round
+        and not context.get("terminal_recorded")
+        and not context.get("stop_recorded")
+        and (not context.get("presentation_resolved") or context.get("retired_for_supplement"))
     ):
-        return None
-    # The automatic /resume call arms the consumer for an accepted native
-    # answer. A bare page attach must not independently start a second owner.
-    return START_HOLD if effective_gate_mode(state, gate) == "legacy" else START_RESUME
+        mode = effective_gate_mode(state, gate)
+    return START_HOLD if mode == "legacy" else START_RESUME
 
 
 def connection_start_action(state: Any, *, config: Any = None) -> str:
@@ -958,10 +947,9 @@ def connection_start_action(state: Any, *, config: Any = None) -> str:
     2. PAUSED → ``hold``: nobody runs (user pause, or a suspended intent).
     3. an explicit "write the report" decision → ``report_only``; a saved
        species question resumes its original owner.
-    4. an unfinished gate is handled *before* the round-count report
-       inference, so a final-round gate is never bypassed by a fabricated
-       report (§6.4.2).  Completed/stopped/replaced instances fall through.
-    5. the existing logic: report-only inference, HITL-hold, resume, run.
+    4. a waiting native gate holds or resumes its owner, even before it has
+       published an instance for this round.
+    5. otherwise use report-only inference, resume, or run.
     """
     intent = active_restart_intent(state)
     if intent is not None:
@@ -986,7 +974,7 @@ def connection_start_action(state: Any, *, config: Any = None) -> str:
         and species_resume_node(state)
     ):
         return START_RESUME
-    gate_action = _open_gate_start_action(state)
+    gate_action = waiting_gate_start_action(state)
     if gate_action is not None:
         return gate_action
     max_rounds = int(getattr(state, "max_rounds", 0) or 0)
@@ -996,8 +984,6 @@ def connection_start_action(state: Any, *, config: Any = None) -> str:
         max_rounds = 1
     if _needs_report_only(state, max_rounds, _in_integration_loop(state)):
         return START_REPORT_ONLY
-    if _hitl_hold(state):
-        return START_HOLD
     return START_RESUME if should_resume_workflow(state) else START_RUN
 
 
@@ -1246,6 +1232,9 @@ def report_generation_is_stopped(state: Any) -> bool:
     if not generation:
         return False
     current = sessions.get(_state_id(state)) or state
+    if current is not state and report_generation_id(current) != generation:
+        # A detached worker cannot complete a later generation after Stop / Resume.
+        return True
     record = report_generation_record(current) or {}
     intent = restart_intent_of(current)
     return (
@@ -1267,7 +1256,7 @@ def partial_report_generation_record(state: Any) -> Optional[Dict[str, Any]]:
     record = report_generation_record(state)
     if record is None:
         return None
-    if str(record.get("source") or "") != PARTIAL_REPORT_SOURCE:
+    if record.get("source") not in {PARTIAL_REPORT_SOURCE, "explicit_report_resume"}:
         return None
     if not bool(getattr(state, "allow_partial_report", False)):
         return None
@@ -1275,6 +1264,14 @@ def partial_report_generation_record(state: Any) -> Optional[Dict[str, Any]]:
     if not generation or str(record.get("id") or "") != generation:
         return None
     return record
+
+
+def settle_partial_report_receipt(state: Any, record: dict) -> None:
+    request_id = record.get("client_request_id")
+    if request_id:
+        state.partial_report_receipts[request_id] = {
+            "generation": record["id"], "status": record["status"],
+        }
 
 
 def reset_report_generation_for_new_analysis(state: Any) -> bool:
@@ -1417,6 +1414,7 @@ def publish_report_generation(
         if str(record.get("status") or "") != REPORT_STATUS_COMPLETED:
             record["status"] = REPORT_STATUS_COMPLETED
             record["completed_at"] = _utcnow().isoformat()
+            settle_partial_report_receipt(state, record)
             changed = True
     intent = restart_intent_of(state)
     if (

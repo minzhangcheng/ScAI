@@ -157,6 +157,10 @@ class StopAnalysisRequest(BaseModel):
     action: Literal["immediate", "summarize"]
 
 
+class PartialReportApprovalRequest(BaseModel):
+    client_request_id: Optional[str] = Field(default=None, min_length=1, max_length=200, pattern=r"\S")
+
+
 class RetryNodeRequest(BaseModel):
     """Request to retry or skip a failed node"""
     node_name: str

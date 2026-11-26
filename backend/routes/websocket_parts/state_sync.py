@@ -76,8 +76,7 @@ def _needs_report_only(state, effective_max_rounds: int, in_integration_loop: bo
     if getattr(state, "restore_start_intent", None):
         return False
     return (
-        state.status in (TaskStatus.RUNNING, TaskStatus.WAITING_INPUT,
-                         TaskStatus.FAILED, TaskStatus.GENERATING_REPORT)
+        state.status in (TaskStatus.RUNNING, TaskStatus.FAILED, TaskStatus.GENERATING_REPORT)
         and state.current_round >= effective_max_rounds
         and len(state.round_results) >= effective_max_rounds
         and not in_integration_loop

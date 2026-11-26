@@ -11,6 +11,10 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.91` — Recovers final-round gate waits on reconnects and serializes
+  Stop with report publication; partial report approvals accept a stable
+  client request id.
+
 - `0.65.90` — Serializes report approvals with a new analysis and recovers
   stopped runs.
 

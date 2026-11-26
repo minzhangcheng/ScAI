@@ -163,9 +163,27 @@ def cold_report_publication(state: Any) -> dict | None:
     }
 
 
-def cold_report_already_published(state: Any, output_root: Path) -> bool:
+def report_publication_owner(state: Any) -> dict | None:
+    """Identify a managed report, including the interval before cold registration."""
+    from backend.services.lineage_visibility import current_lineage_id
+    from backend.services.restart_intent import report_generation_record
+
+    cold = cold_report_publication(state)
+    if cold:
+        return cold
+    record = report_generation_record(state)
+    if not record or record.get("status") != "running" or record.get("id") != state.report_generation_id:
+        return None
+    return {
+        "report_generation_id": record["id"],
+        "lineage_id": current_lineage_id(state),
+        "lifecycle_generation": int(state.lifecycle_generation or 0),
+    }
+
+
+def report_already_published(state: Any, output_root: Path) -> bool:
     """Recognize a pointer committed before the terminal session write."""
-    owner = cold_report_publication(state)
+    owner = report_publication_owner(state)
     if owner is None:
         return False
     # A crash can leave the generation directory or sentinel before the
@@ -183,7 +201,7 @@ def cold_report_already_published(state: Any, output_root: Path) -> bool:
     report = json.loads(metadata.read_text(encoding="utf-8"))
     return (
         report_matches_published_dir(report, published)
-        and report.get("cold_report_publication") == owner
+        and (report.get("report_publication") or report.get("cold_report_publication")) == owner
     )
 
 
@@ -191,22 +209,22 @@ async def commit_session_report(
     transaction: ReportGenerationTransaction,
     report: dict[str, Any],
     session_id: str,
-    cold_owner: dict[str, Any] | None,
+    owner: dict[str, Any] | None,
 ) -> Path:
-    """Publish a staged cold report only while its original decision still owns it."""
+    """Commit the pointer under the same lock that Stop uses to read it."""
     from backend.state import get_receipt_lock, sessions
     from backend.utils.asyncio_tasks import run_in_owned_thread
 
-    if cold_owner is None:
+    if owner is None:
         return await run_in_owned_thread(transaction.commit_report, report)
 
     # Stop takes the same lock. Keep it through the joined filesystem write so
     # Stop sees either an unpublished generation it can cancel or the new pointer.
     async with get_receipt_lock(session_id):
         current = sessions.get(session_id)
-        if current is None or cold_report_publication(current) != cold_owner:
-            raise asyncio.CancelledError("Cold report authorization ended before publication")
-        report["cold_report_publication"] = cold_owner
+        if current is None or report_publication_owner(current) != owner:
+            raise asyncio.CancelledError("Report authorization ended before publication")
+        report["report_publication"] = owner
         return await run_in_owned_thread(transaction.commit_report, report)
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
+from backend.models.schemas import TaskStatus
 from backend.services.escalations import escalation_for_gate
 from backend.services.gate_decisions import (
     CLOCK_SKEW_TOLERANCE_SECONDS,
@@ -19,8 +20,35 @@ from backend.services.gate_decisions import (
     gate_presentation_remaining,
     ensure_gate_context,
     gate_context,
+    active_gate_context,
+    gate_kind_for_wait_gate,
     prepare_gate_presentation,
 )
+
+
+def unpublished_final_round_gate(state: Any) -> Optional[str]:
+    """Recover the owed native wait from a retained final round before presentation."""
+    if (state.status != TaskStatus.WAITING_INPUT or state.wait_input_reason
+            or state.current_round <= 0 or state.current_round < state.max_rounds
+            or state.final_report_requested or state.restore_start_intent
+            or any(row.status == "open" for row in state.escalations)):
+        return None
+    from backend.services.lineage_visibility import current_lineage_id
+    from backend.services.round_snapshots.gates import round_boundary_gate
+
+    if not any(row.round_number == state.current_round and row.lineage_id == current_lineage_id(state)
+               for row in state.round_results):
+        return None
+    gate, active = active_gate_context(state)
+    if gate in {"direction", "integration", "round_acceptance"} and active.get("round_number") == state.current_round:
+        if active.get("presentation_revision") or active.get("terminal_recorded") or active.get("stop_recorded"):
+            return None
+        return gate
+    expected = gate_kind_for_wait_gate(round_boundary_gate(state, state.restore_resume_workflow_state))
+    previous = gate_context(state, expected)
+    if previous.get("round_number") == state.current_round:
+        return None
+    return expected
 
 
 def _open_nonlegacy_row(state: Any, gate: str):
@@ -106,7 +134,7 @@ def _bind_stopped_context(
         state,
         gate,
         round_number=current_round,
-        stage=str(context.get("stage") or stage),
+        stage=str(stage or context.get("stage") or ""),
         plan_id=plan_id or None,
     )
 
@@ -170,7 +198,9 @@ def prepare_stopped_gate(
     """Publish (or return) the identity of a cold presentation for any gate."""
     if gate in ("plan_review", "plan_revision"):
         return prepare_stopped_plan_gate(state, gate)
-    _bind_stopped_context(state, gate, plan_id="", stage="")
+    from backend.services.round_snapshots.gates import round_boundary_stage
+    stage = round_boundary_stage(state, gate) if gate != "annotation" else ""
+    _bind_stopped_context(state, gate, plan_id="", stage=stage)
     (
         wait_seconds, hard, reason, trigger, plan_id, question_revision,
     ) = stopped_gate_presentation_spec(state, gate)
