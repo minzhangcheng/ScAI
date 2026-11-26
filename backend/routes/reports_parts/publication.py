@@ -10,6 +10,7 @@ import os
 import asyncio
 import hashlib
 import threading
+import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
@@ -828,6 +829,19 @@ async def get_report(session_id: str, request: Request):
         "final_summary": state.final_summary
     }
 
+def _partial_report_approved_response(generation: Any, report_status: str):
+    """The unchanged external shape plus the durable generation it refers to."""
+    return APIResponse(
+        success=True,
+        message="Partial report approved",
+        data={
+            "needs_reconnect": True,
+            "report_generation_id": str(generation or ""),
+            "report_status": report_status,
+        },
+    )
+
+
 @router.post("/{session_id}/report/partial/approve")
 async def approve_partial_report(
     session_id: str,
@@ -835,12 +849,40 @@ async def approve_partial_report(
     user_id: str = Depends(require_auth),
 ):
     validate_session_id(session_id)
+    from backend.state import get_receipt_lock
+
+    async with get_receipt_lock(session_id):
+        return await _approve_partial_report_locked(session_id, user_id)
+
+
+async def _approve_partial_report_locked(session_id, user_id):
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
     from backend.services.workflow_runner import (
         SessionWorkflowConflictError,
         start_report_generation,
     )
+    from backend.services.restart_intent import (
+        PARTIAL_REPORT_SOURCE,
+        REPORT_STATUS_COMPLETED,
+        REPORT_STATUS_RUNNING,
+        active_restart_intent,
+        begin_report_generation,
+        intent_is_suspended,
+        partial_report_generation_record,
+    )
 
+    if active_restart_intent(state) or intent_is_suspended(state):
+        raise HTTPException(409, "A pending decision already owns this session.")
+    # The generation this approval owns, if this is a replay rather than a new
+    # request.  A completed one is the real result: answer it without touching
+    # the session and without starting a second report.
+    owned = partial_report_generation_record(state)
+    if owned is not None and str(owned.get("status") or "") == REPORT_STATUS_COMPLETED:
+        return _partial_report_approved_response(
+            getattr(state, "report_generation_id", None), REPORT_STATUS_COMPLETED,
+        )
+    if owned is not None and owned.get("status") == "cancelled":
+        raise HTTPException(409, "This partial report was stopped.")
     async def _prepare_partial_report() -> None:
         async def _persist_candidate_and_swap() -> None:
             async with get_lifecycle_lock(session_id):
@@ -853,7 +895,17 @@ async def approve_partial_report(
                     candidate = state.model_copy(deep=True)
                     candidate.allow_partial_report = True
                     candidate.partial_report_requested_at = datetime.now()
-                    candidate.status = TaskStatus.RUNNING
+                    candidate.status = TaskStatus.GENERATING_REPORT
+                    await candidate.increment_version()
+                    # The approval and the generation it authorizes are one
+                    # save.  A crash before the report task starts recovers this
+                    # exact id; a retry replays this exact approval.
+                    generation = uuid.uuid4().hex
+                    begin_report_generation(
+                        candidate,
+                        source=PARTIAL_REPORT_SOURCE,
+                        generation_id=generation,
+                    )
 
                 # Publish durable state before exposing the candidate in cache.
                 # A failed save leaves the original object completely untouched.
@@ -872,10 +924,11 @@ async def approve_partial_report(
         await await_with_deferred_cancellation(transaction)
 
     try:
-        await start_report_generation(
+        started = await start_report_generation(
             session_id,
             expected_state=state,
-            prepare=_prepare_partial_report,
+            prepare=None if owned else _prepare_partial_report,
+            force_new_generation=owned is None,
         )
     except SessionWorkflowConflictError as exc:
         raise HTTPException(
@@ -885,8 +938,33 @@ async def approve_partial_report(
                 "for this session"
             ),
         ) from exc
-    return APIResponse(
-        success=True,
-        message="Partial report approved",
-        data={"needs_reconnect": True},
+    except (SessionGoneError, SessionGenerationError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="The session changed before the partial report was approved",
+        ) from exc
+
+    if not started and owned is None:
+        # Neither this request's approval nor a matching report generation was
+        # committed, so it must not be reported as accepted.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The partial report was not approved: its report generation "
+                "could not be started"
+            ),
+        )
+
+    current = sessions.get(session_id) or state
+    generation = str(getattr(current, "report_generation_id", None) or "")
+    record = partial_report_generation_record(current)
+    if not generation or record is None:
+        # The task started, but the durable approval/generation did not land:
+        # this is not an approval the caller may act on.
+        raise HTTPException(
+            status_code=409,
+            detail="The partial report approval was not persisted",
+        )
+    return _partial_report_approved_response(
+        generation, str(record.get("status") or REPORT_STATUS_RUNNING),
     )

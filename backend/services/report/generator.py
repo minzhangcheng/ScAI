@@ -57,7 +57,7 @@ from backend.services.report.interaction_records import (
 )
 from backend.services.report.output_cleanup import reset_report_asset_directories
 from backend.services.report.output_generation import (
-    ReportGenerationTransaction, cold_report_publication,
+    ReportGenerationTransaction, cold_report_publication, commit_session_report,
 )
 from backend.utils.asyncio_tasks import run_in_owned_thread
 from backend.workflow.direction_coverage import normalize_legacy_round_result
@@ -198,6 +198,7 @@ class DetailedReportGenerator(AnalysisLogMixin, FiguresMixin, ScoringMixin, LLMC
         """Generate and publish a report, optionally without any LLM calls."""
         output_root = self._output_root
         transaction = ReportGenerationTransaction(output_root)
+        owner = cold_report_publication(state)
         self.output_dir = transaction.staging_dir
         self.figures_dir = self.output_dir / "figures"
         self.tables_dir = self.output_dir / "tables"
@@ -214,13 +215,7 @@ class DetailedReportGenerator(AnalysisLogMixin, FiguresMixin, ScoringMixin, LLMC
                 state,
                 **staged_kwargs,
             )
-            owner = cold_report_publication(state)
-            if owner is not None:
-                report["cold_report_publication"] = owner
-            published_dir = await run_in_owned_thread(
-                transaction.commit_report,
-                report,
-            )
+            published_dir = await commit_session_report(transaction, report, state.id, owner)
             self.output_dir = published_dir
             self.figures_dir = published_dir / "figures"
             self.tables_dir = published_dir / "tables"

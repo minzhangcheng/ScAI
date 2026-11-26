@@ -432,7 +432,11 @@ async def generate_report(
         begin_report_generation,
         publish_report_generation,
         report_generation_start_decision,
+        report_generation_is_stopped,
     )
+
+    if report_generation_is_stopped(initial_state):
+        return initial_state
 
     cold_report_intent = active_restart_intent(initial_state)
     expected_report_generation = ""

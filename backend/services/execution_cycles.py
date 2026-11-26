@@ -448,11 +448,14 @@ def record_budget_extension(
     return extension
 
 
-def record_user_summary_request(analysis_state: Any, *, reason: str = "") -> None:
-    """Persist a user stop before cancelling runtime work and routing to report."""
+def _cancel_runnable_work(analysis_state: Any, *, reason: str = "") -> None:
+    """Close dispatches, parks, batch reviews and supplementary continuations.
+
+    Shared by Stop and Stop & Summarize: both withdraw every still-executable
+    continuation in the same durable save, while their own audit records keep
+    the history and cancellation reason.
+    """
     loop = _loop(analysis_state)
-    loop.user_summary_requested = True
-    loop.summary_request_origin = "user"
     current_round = int(analysis_state.current_round or 0)
     now = datetime.now(timezone.utc).isoformat()
     for record in loop.additional_execution_dispatches:
@@ -486,6 +489,14 @@ def record_user_summary_request(analysis_state: Any, *, reason: str = "") -> Non
     loop.pending_mid_batch_park_id = None
     loop.pending_text_revision_dispatch = None
     loop.pending_execution_review = None
+
+
+def record_user_summary_request(analysis_state: Any, *, reason: str = "") -> None:
+    """Persist a user stop before cancelling runtime work and routing to report."""
+    loop = _loop(analysis_state)
+    loop.user_summary_requested = True
+    loop.summary_request_origin = "user"
+    _cancel_runnable_work(analysis_state, reason=reason)
     loop.phase = "stopped"
     loop.execution_review_continuation = ReviewContinuation(
         action="end_analysis",
@@ -494,6 +505,39 @@ def record_user_summary_request(analysis_state: Any, *, reason: str = "") -> Non
         review_available=False,
     )
     analysis_state.final_report_requested = True
+
+
+def record_user_stop(analysis_state: Any, *, reason: str = "user_stop") -> None:
+    """Persist an immediate Stop: close runnable work, authorize no report.
+
+    This is the durable half of Stop.  It never sets ``user_summary_requested``
+    or ``final_report_requested``; a Stop & Summarize uses
+    :func:`record_user_summary_request` instead.
+    """
+    loop = _loop(analysis_state)
+    _cancel_runnable_work(analysis_state, reason=reason)
+    loop.user_summary_requested = False
+    loop.summary_request_origin = None
+    continuation = loop.execution_review_continuation
+    if continuation is not None and str(continuation.action or "") == "end_analysis":
+        loop.execution_review_continuation = None
+    stop = loop.round_stop_recommendation
+    if stop is not None and str(stop.action or "") == "end_analysis":
+        loop.round_stop_recommendation = None
+    analysis_state.final_report_requested = False
+
+
+def record_stop_audit(analysis_state: Any, entry: Dict[str, Any], *, limit: int = 40) -> Dict[str, Any]:
+    """Append one explicit Stop decision to the durable session audit."""
+    payload = {
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        **dict(entry or {}),
+    }
+    analysis_state.stop_decisions = [
+        *(getattr(analysis_state, "stop_decisions", None) or []),
+        payload,
+    ][-max(1, int(limit)):]
+    return payload
 
 
 def clear_user_summary_stop(analysis_state: Any) -> bool:

@@ -166,6 +166,8 @@ def active_restart_intent(state: Any) -> Optional[RestartIntent]:
         return None
     if intent.consumed_at is not None or intent.consumed_by:
         return None
+    if intent.revoked_at is not None or intent.revoked_by:
+        return None
     if not _generation_matches(state, intent):
         return None
     if not _lineage_matches(state, intent):
@@ -273,6 +275,8 @@ async def arm_restart_intent(
         existing is not None
         and existing.consumed_at is None
         and not existing.consumed_by
+        and existing.revoked_at is None
+        and not existing.revoked_by
         and _binding_snapshot(existing) == _binding_snapshot(candidate)
     ):
         if existing.suspended:
@@ -304,7 +308,11 @@ def suspend_restart_intent(state: Any) -> bool:
     generation accepts Stop only), and a consumed intent has nothing to guard.
     """
     intent = restart_intent_of(state)
-    if intent is None or intent.consumed_at is not None:
+    if (
+        intent is None
+        or intent.consumed_at is not None
+        or intent.revoked_at is not None
+    ):
         return False
     if intent.kind == "cold_report":
         return False
@@ -328,7 +336,11 @@ def resume_restart_intent(state: Any) -> bool:
     caller still reports ``needs_reconnect`` for a cold session either way.
     """
     intent = restart_intent_of(state)
-    if intent is None or intent.consumed_at is not None:
+    if (
+        intent is None
+        or intent.consumed_at is not None
+        or intent.revoked_at is not None
+    ):
         return False
     if not intent.suspended:
         return False
@@ -337,6 +349,34 @@ def resume_restart_intent(state: Any) -> bool:
     intent.suspended = False
     intent.suspended_at = None
     intent.suspended_by = None
+    intent.revision = int(intent.revision or 0) + 1
+    return True
+
+
+def revoke_restart_intent(
+    state: Any, *, reason: str = "", revoked_by: str = "user",
+) -> bool:
+    """Close an unconsumed intent in the caller's Stop save.
+
+    Stop is not a handoff: nothing consumed the authority, the user withdrew
+    it.  The intent keeps its binding and decision ids so the audit trail can
+    still name the work that was stopped, but it can never authorize a target
+    again.  A consumed intent has already handed its work over; Stop closes
+    that work through its own records instead and does not rewrite history
+    here.  Returns True when this call revoked something.
+    """
+    intent = restart_intent_of(state)
+    if intent is None:
+        return False
+    if intent.revoked_at is not None or intent.revoked_by:
+        return False
+    if intent.consumed_at is not None or intent.consumed_by:
+        return False
+    if not (owner_is_current(state) and _generation_matches(state, intent) and _lineage_matches(state, intent)):
+        return False
+    intent.revoked_at = _utcnow()
+    intent.revoked_by = str(revoked_by or "user")
+    intent.revoke_reason = str(reason or "stop")[:2000]
     intent.revision = int(intent.revision or 0) + 1
     return True
 
@@ -352,6 +392,8 @@ def intent_is_suspended(state: Any) -> bool:
         intent is not None
         and intent.consumed_at is None
         and not intent.consumed_by
+        and intent.revoked_at is None
+        and not intent.revoked_by
         and intent.suspended
     )
 
@@ -374,6 +416,10 @@ def restart_authorization(
     if intent is None:
         return AUTH_NONE
     if intent.consumed_at is not None or intent.consumed_by:
+        return AUTH_NONE
+    if intent.revoked_at is not None or intent.revoked_by:
+        # Stop withdrew the authority.  This is not a hold: nothing may wait
+        # for a Resume to lift a revocation.
         return AUTH_NONE
     active = active_restart_intent(state)
     if active is None:
@@ -433,7 +479,11 @@ def consume_restart_intent(
     owner never writes.
     """
     intent = restart_intent_of(state)
-    if intent is None or intent.consumed_at is not None:
+    if (
+        intent is None
+        or intent.consumed_at is not None
+        or intent.revoked_at is not None
+    ):
         return None
     if kinds is not None:
         wanted = {kinds} if isinstance(kinds, str) else set(kinds)
@@ -740,6 +790,10 @@ def reconcile_restart_intent_handoff(state: Any) -> bool:
     intent = restart_intent_of(state)
     if intent is None:
         return False
+    if intent.revoked_at is not None or intent.revoked_by:
+        # Stop withdrew this authority; a target's old commit evidence must
+        # not turn the revoked intent back into a completed handoff.
+        return False
     if intent.consumed_at is not None:
         return True
     # A user Pause owns this intent.  Repairing it would silently remove the
@@ -869,6 +923,30 @@ def species_resume_node(state: Any) -> Optional[str]:
     return None
 
 
+def _open_gate_start_action(state: Any) -> Optional[str]:
+    """Keep a waiting gate ahead of round-count report inference on reconnect."""
+    from backend.services.gate_decisions import active_gate_context, effective_gate_mode
+
+    if state.status not in (TaskStatus.WAITING_INPUT, TaskStatus.WAITING_ANNOTATION):
+        return None
+    gate, context = active_gate_context(state)
+    if not gate:
+        # Older native waits have no presentation pointer.
+        if state.research_mandate.autonomy == "legacy":
+            return START_HOLD
+        return None
+    if (
+        context.get("round_number") != state.current_round
+        or context.get("terminal_recorded")
+        or context.get("stop_recorded")
+        or (context.get("presentation_resolved") and not context.get("retired_for_supplement"))
+    ):
+        return None
+    # The automatic /resume call arms the consumer for an accepted native
+    # answer. A bare page attach must not independently start a second owner.
+    return START_HOLD if effective_gate_mode(state, gate) == "legacy" else START_RESUME
+
+
 def connection_start_action(state: Any, *, config: Any = None) -> str:
     """What a *new connection* must do for this session (§6.4.2).
 
@@ -878,7 +956,12 @@ def connection_start_action(state: Any, *, config: Any = None) -> str:
        everything else → ``resume``.  The status is deliberately ignored: a
        save between arming and consuming must not strand the intent.
     2. PAUSED → ``hold``: nobody runs (user pause, or a suspended intent).
-    3. the existing logic: report-only, HITL-hold, resume, run.
+    3. an explicit "write the report" decision → ``report_only``; a saved
+       species question resumes its original owner.
+    4. an unfinished gate is handled *before* the round-count report
+       inference, so a final-round gate is never bypassed by a fabricated
+       report (§6.4.2).  Completed/stopped/replaced instances fall through.
+    5. the existing logic: report-only inference, HITL-hold, resume, run.
     """
     intent = active_restart_intent(state)
     if intent is not None:
@@ -891,12 +974,21 @@ def connection_start_action(state: Any, *, config: Any = None) -> str:
         should_resume_workflow,
     )
 
+    if not (getattr(state, "sandbox_state", None) or {}).get("node_retry"):
+        if state.final_report_requested or (
+            state.status == TaskStatus.GENERATING_REPORT
+            and report_generation_start_decision(state) == REPORT_START_ADOPT
+        ):
+            return START_REPORT_ONLY
     if (
         getattr(state, "status", None) in {TaskStatus.RUNNING, TaskStatus.WAITING_SPECIES_INPUT}
         and not getattr(state, "final_report_requested", False)
         and species_resume_node(state)
     ):
         return START_RESUME
+    gate_action = _open_gate_start_action(state)
+    if gate_action is not None:
+        return gate_action
     max_rounds = int(getattr(state, "max_rounds", 0) or 0)
     if max_rounds <= 0 and config is not None:
         max_rounds = int(getattr(config, "max_rounds", 0) or 0)
@@ -1110,6 +1202,13 @@ def dispatch_is_quarantined(state: Any, dispatch_id: Any) -> bool:
 
 REPORT_STATUS_RUNNING = "running"
 REPORT_STATUS_COMPLETED = "completed"
+REPORT_STATUS_CANCELLED = "cancelled"
+
+#: A report generation accepted by a partial-report approval.  The approval
+#: owns exactly one generation: a retry, an adoption after a crash and the
+#: completed replay all keep this id, while a new analysis (or a genuinely new
+#: approval) must mint another one.
+PARTIAL_REPORT_SOURCE = "partial_report_approval"
 
 #: ``report_generation_start_decision`` results (§6.8.3).
 REPORT_START_COMPLETED = "completed"
@@ -1139,6 +1238,71 @@ def report_generation_id(state: Any) -> str:
     return str(getattr(state, "report_generation_id", None) or "").strip()
 
 
+def report_generation_is_stopped(state: Any) -> bool:
+    """Check the generation held by this worker against its durable owner."""
+    from backend.state import sessions
+
+    generation = report_generation_id(state)
+    if not generation:
+        return False
+    current = sessions.get(_state_id(state)) or state
+    record = report_generation_record(current) or {}
+    intent = restart_intent_of(current)
+    return (
+        (record.get("id") == generation and record.get("status") == REPORT_STATUS_CANCELLED)
+        or (intent is not None and intent.kind == "cold_report"
+            and intent.decision_id == generation and intent.revoked_at is not None)
+    )
+
+
+def partial_report_generation_record(state: Any) -> Optional[Dict[str, Any]]:
+    """The generation owned by this session's *current* partial approval.
+
+    ``None`` means the approval that would start now is a new request: either
+    no partial report was ever approved, or the last one belongs to a report
+    generation the session no longer points at (a new analysis reset it).
+    A running record is the same request after a crash; a completed record is
+    the same request whose report is already published.
+    """
+    record = report_generation_record(state)
+    if record is None:
+        return None
+    if str(record.get("source") or "") != PARTIAL_REPORT_SOURCE:
+        return None
+    if not bool(getattr(state, "allow_partial_report", False)):
+        return None
+    generation = str(getattr(state, "report_generation_id", None) or "").strip()
+    if not generation or str(record.get("id") or "") != generation:
+        return None
+    return record
+
+
+def reset_report_generation_for_new_analysis(state: Any) -> bool:
+    """Detach the previous report request when a new analysis starts.
+
+    A report generation id describes one report, not the session.  Re-analysis
+    (and an explicit new Start) must not inherit the completed record of the
+    previous run, or the next report start would be replayed as "already
+    published" and no new report would ever be produced.  Published artifacts
+    stay on disk; only the session's pointer to the finished generation is
+    retired.  Pure mutation, the caller owns the save.
+
+    A ``cold_report`` intent still owns the session while it is unconsumed, so
+    nothing is cleared under it: that intent names the report the session owes.
+    """
+    intent = active_restart_intent(state)
+    if intent is not None and intent.kind == "cold_report":
+        return False
+    changed = bool(state.report_generation_id or state.report_generation or state.allow_partial_report
+                   or state.partial_report_requested_at or state.final_report_requested)
+    state.report_generation_id = None
+    state.report_generation = None
+    state.allow_partial_report = False
+    state.partial_report_requested_at = None
+    state.final_report_requested = False
+    return changed
+
+
 def report_generation_start_decision(state: Any) -> str:
     """What a report start entry must do for the generation it would publish.
 
@@ -1153,6 +1317,12 @@ def report_generation_start_decision(state: Any) -> str:
         return REPORT_START_FRESH
     status = str(record.get("status") or "")
     if status == REPORT_STATUS_COMPLETED:
+        if (
+            record.get("round_number") is not None
+            and record["round_number"] != state.current_round
+            and active_restart_intent(state) is None
+        ):
+            return REPORT_START_FRESH
         return REPORT_START_COMPLETED
     if status == REPORT_STATUS_RUNNING:
         return REPORT_START_ADOPT
@@ -1160,7 +1330,11 @@ def report_generation_start_decision(state: Any) -> str:
 
 
 def begin_report_generation(
-    state: Any, *, source: str = "", lifecycle_generation: Optional[int] = None,
+    state: Any,
+    *,
+    source: str = "",
+    lifecycle_generation: Optional[int] = None,
+    generation_id: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Register the running generation in the caller's forced save (§6.8.2).
 
@@ -1168,8 +1342,21 @@ def begin_report_generation(
     record must be written: a restarted run that adopts the same generation is
     not a new record and does not rewrite ``started_at``; it only counts the
     attempt.  The intent is deliberately **not** consumed here.
+
+    ``generation_id`` lets an acceptance boundary (a partial-report approval)
+    stamp exactly the generation it accepted instead of inheriting whatever id
+    an old completed report left on the session.
     """
-    generation = report_generation_id(state)
+    previous = report_generation_record(state)
+    generation = str(generation_id or "").strip() or report_generation_id(state)
+    if (
+        generation_id is None
+        and previous and previous.get("id") == generation
+        and previous.get("status") == REPORT_STATUS_COMPLETED
+        and active_restart_intent(state) is None
+        and report_generation_start_decision(state) == REPORT_START_FRESH
+    ):
+        generation = uuid.uuid4().hex
     if not generation:
         generation = str(
             getattr(state, "report_generation_id", None) or uuid.uuid4()
@@ -1200,6 +1387,7 @@ def begin_report_generation(
         "lifecycle_generation": generation_number,
         "attempts": 1,
         "source": str(source or ""),
+        "round_number": state.current_round,
     }
     state.report_generation = record
     return dict(record), True
@@ -1215,6 +1403,8 @@ def publish_report_generation(
     authorized and a crashed publication can never be mistaken for a finished
     one.  Returns True when anything changed and therefore must be persisted.
     """
+    if report_generation_is_stopped(state):
+        return False
     record = report_generation_record(state)
     generation = str(
         generation_id

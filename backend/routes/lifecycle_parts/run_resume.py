@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from uuid import uuid4
 
 from fastapi import HTTPException
 
@@ -14,6 +15,9 @@ from backend.services.restart_intent import (
     active_restart_intent,
     arm_restart_intent,
     migrate_legacy_cold_approval,
+    revoke_restart_intent,
+    intent_is_suspended,
+    reset_report_generation_for_new_analysis,
     resume_restart_intent,
     suspend_restart_intent,
 )
@@ -352,6 +356,7 @@ async def _run_analysis_locked(session_id: str, user_id: str):
             session_id, state, target, workflow,
         )
     else:
+        reset_report_generation_for_new_analysis(state)
         _clear_pause_markers(state)
         state.status = TaskStatus.RUNNING
         # /run is a visible transition: the same forced save that persists
@@ -1665,6 +1670,10 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
         if state.original_max_rounds is not None:
             state.max_rounds = state.original_max_rounds
             state.original_max_rounds = None
+        # Re-analysis is a new analysis and therefore a new report request.
+        # Keeping the completed generation would make the next report start
+        # replay "already published" and silently produce no report at all.
+        reset_report_generation_for_new_analysis(state)
         state.status = TaskStatus.RUNNING
         state.max_rounds = state.current_round + 1
         # Every completed re-analysis is a fresh start. Without this, a
@@ -2034,57 +2043,49 @@ def _consume_round_stop_recommendation(state) -> None:
     consume_round_stop_recommendation(state, "stop")
 
 
+def _cancel_stopped_tasks(session_id: str) -> None:
+    from backend.services.workflow_runner import _report_tasks
+
+    for registry in (_run_tasks, _report_tasks):
+        task = registry.get(session_id)
+        if task is not None and not task.done():
+            task.cancel()
+    # Owners may need this session lock to finish. Leave the join to their runner.
+
+
 async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysisRequest):
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
-
-    if state.status not in ({TaskStatus.RUNNING, TaskStatus.GENERATING_REPORT} | WAITING_HITL_STATUSES):
-        if state.status == TaskStatus.PAUSED:
-            if state.escalations or (
-                (state.sandbox_state or {}).get("supplementary_requests_v1")
-            ):
-                withdraw_escalations(state, reason="stop")
-                await state.increment_version()
-                await bindings._update_session_cache(session_id, state)
-                await require_session_write(bindings.async_save_session(session_id, state, force=True))
-                return APIResponse(
-                    success=True,
-                    message="Analysis is already paused; open decision withdrawn",
-                    data=_versioned(
-                        {"status": state.status.value}, state,
-                    ),
-                )
-            return APIResponse(
-                success=True, message="Analysis is already paused",
-                data=_versioned({"status": state.status.value}, state),
-            )
-        return APIResponse(
-            success=True, message=f"Analysis is {state.status.value}",
-            data=_versioned({"status": state.status.value}, state),
-        )
-
-    # Handle GENERATING_REPORT state
-    if state.status == TaskStatus.GENERATING_REPORT:
-        if req.action == "immediate":
+    if state.status == TaskStatus.PAUSED:
+        technical = active_restart_intent(state) is not None or intent_is_suspended(state)
+        if technical:
             return await _terminate_analysis(
-                session_id, state,
-                message="Report generation cancelled", notify=False,
+                session_id, state, message="Analysis stopped", notify=False,
+                summarize=req.action != "immediate",
             )
-        return APIResponse(
-            success=True, message="Report generation already in progress",
-            data=_versioned({"status": state.status.value}, state),
+        # Preserve the historical withdrawal of open questions from a user pause.
+        return await _terminate_analysis(
+            session_id, state, message="Analysis is already paused", notify=False,
+            already_paused=True,
         )
-
+    if state.status not in ({TaskStatus.RUNNING, TaskStatus.GENERATING_REPORT} | WAITING_HITL_STATUSES):
+        return APIResponse(success=True, message=f"Analysis is {state.status.value}",
+                           data=_versioned({"status": state.status.value}, state))
     if req.action == "immediate":
         return await _terminate_analysis(
-            session_id, state,
-            message="Analysis terminated", notify=True,
+            session_id, state, message="Analysis stopped",
+            notify=state.status != TaskStatus.GENERATING_REPORT,
         )
+    if state.status == TaskStatus.GENERATING_REPORT:
+        return APIResponse(success=True, message="Report generation already in progress",
+                           data=_versioned({"status": state.status.value}, state))
 
     transaction = StateTransaction(state)
     withdraw_escalations(state, reason="stop")
     try:
         return await _summarize_stop(session_id, state)
     except BaseException as exc:
+        if durable_state_commit_confirmed(exc):
+            raise
         transaction.rollback(exc)
         await bindings._update_session_cache(session_id, state)
         try:
@@ -2099,61 +2100,134 @@ async def _stop_analysis_locked(session_id: str, user_id: str, req: StopAnalysis
         raise
 
 
-async def _terminate_analysis(session_id, state, *, message: str, notify: bool):
-    """Pause and cancel one running analysis as a single durable owner action.
+async def _terminate_analysis(
+    session_id, state, *, message: str, notify: bool, summarize=False, already_paused=False,
+):
+    from backend.services.execution_cycles import record_stop_audit, record_user_stop, record_user_summary_request
+    from backend.services.gate_receipts import withdraw_pending_answers
+    from backend.services.report.output_generation import cold_report_already_published
+    from backend.services.report.paths import resolve_report_output_dir
+    from backend.services.restart_intent import publish_report_generation, restart_intent_of
 
-    The withdrawal of open/queued questions is part of the same transaction:
-    a refused save rolls the state (and the questions) back instead of leaving
-    a cancellation that the database never received.
-    """
+    intent = restart_intent_of(state)
+    cold_report = active_restart_intent(state)
+    published = False
+    if cold_report and cold_report.kind == "cold_report":
+        branch = cold_report.lineage_id
+        root = resolve_report_output_dir(session_id, None if branch == "main" else branch)
+        published = await asyncio.to_thread(cold_report_already_published, state, root)
+
     transaction = StateTransaction(state)
-    withdraw_escalations(state, reason="stop")
-    state.status = TaskStatus.PAUSED
+    cancellation = None
     try:
-        # Stop is a visible transition and its version is committed in the
-        # same forced save as PAUSED (T5 §8.3).
-        await state.increment_version()
-        await bindings._update_session_cache(session_id, state)
-        saved = await bindings.async_save_session(
-            session_id, state, force=True,
-        )
-        if saved is not True:
-            raise RuntimeError(
-                "Could not persist the stopped analysis; the task was not cancelled"
-            )
-        response_status = state.status.value
-        response_version = int(state.state_version or 0)
-    except BaseException as exc:
-        transaction.rollback(exc)
-        await bindings._update_session_cache(session_id, state)
-        # Mirror the summarize owner: persist the rolled-back projection so a
-        # restart cannot resurrect the uncommitted cancellation.
-        try:
-            await require_session_write(bindings.async_save_session(
-                session_id, state, force=True,
-            ))
-        except BaseException:
-            logger.warning(
-                "[%s] Could not persist the rolled-back stop request",
-                session_id, exc_info=True,
-            )
-        raise
-    task = _run_tasks.get(session_id)
-    if task and not task.done():
-        task.cancel()
-    if notify:
-        await send_analysis_json(session_id, {
-            "type": "status",
-            "agent": None,
-            "content": "Analysis terminated. State saved.",
-            "timestamp": datetime.now().isoformat()
+        if published:
+            state.status = TaskStatus.COMPLETED
+            publish_report_generation(state, generation_id=cold_report.decision_id)
+            state.consume_final_report_request()
+            message = "Report already published"
+        else:
+            rows = withdraw_escalations(state, reason="stop")
+            answers = withdraw_pending_answers(state, reason="stop")
+            revoked = revoke_restart_intent(state, reason="stop_and_summarize" if summarize else "stop")
+            if already_paused and not (revoked or rows or answers):
+                return APIResponse(success=True, message=message, data=_versioned({}, state))
+            if revoked:
+                record_user_stop(state)
+            state.consume_final_report_request()
+            state.status = TaskStatus.PAUSED
+            if revoked:
+                state.pre_pause_status = None
+            record = state.report_generation
+            if record and record.get("id") == state.report_generation_id and record.get("status") == "running":
+                record["status"] = "cancelled"
+            if summarize:
+                record_user_summary_request(state, reason="User requested a stop and summary.")
+                await arm_restart_intent(state, "cold_report", decision_id=uuid4().hex,
+                                         source="stop_and_summarize")
+                message = "Generating report..."
+        record_stop_audit(state, {
+            "action": "stop_and_summarize" if summarize else "stop",
+            "intent_id": intent.id if intent else None,
+            "published_output_wins": published,
         })
-    return APIResponse(
-        success=True, message=message,
-        data=_versioned(
-            {}, status=response_status, version=response_version,
-        ),
-    )
+        if not summarize:
+            await state.increment_version()
+        await bindings._update_session_cache(session_id, state)
+        if await bindings.async_save_session(session_id, state, force=True) is not True:
+            raise RuntimeError("Could not persist the stopped analysis; the task was not cancelled")
+    except BaseException as exc:
+        if not durable_state_commit_confirmed(exc):
+            transaction.rollback(exc)
+            await bindings._update_session_cache(session_id, state)
+            try:
+                await require_session_write(bindings.async_save_session(session_id, state, force=True))
+            except Exception:
+                logger.warning("[%s] Could not persist the rolled-back Stop", session_id, exc_info=True)
+            raise
+        cancellation = exc
+
+    if not published:
+        _cancel_stopped_tasks(session_id)
+    if summarize:
+        await notify_reconnect(session_id)
+    if notify:
+        await send_analysis_json(session_id, {"type": "status", "agent": None,
+            "content": "Analysis terminated. State saved.", "timestamp": datetime.now().isoformat()})
+    if cancellation is not None:
+        raise cancellation
+    return APIResponse(success=True, message=message,
+                       data=_versioned({"needs_reconnect": True} if summarize else {}, state))
+
+
+async def _summarize_species(session_id, state):
+    info = dict(state.species_input_info or {})
+    prompt_id = info.get("prompt_id")
+    request_id = f"stop_and_summarize:{prompt_id}" if prompt_id else None
+    if prompt_id:
+        info.update(answered=True, answer_action="skip", answer_input="", client_request_id=request_id,
+                    stop_and_summarize=True)
+        from backend.services.execution_cycles import record_stop_audit
+        record_stop_audit(state, {"action": "stop_and_summarize", "gate": "species_input",
+                                  "prompt_id": prompt_id, "decision": "skip"})
+        state.species_input_info = info
+    state.wait_input_reason = None
+    if state.original_max_rounds is None:
+        state.original_max_rounds = state.max_rounds
+    state.max_rounds = state.current_round
+    await arm_restart_intent(state, "cold_report", decision_id=uuid4().hex,
+                             source="species_stop_and_summarize")
+    cancellation = None
+    await bindings._update_session_cache(session_id, state)
+    try:
+        await require_session_write(bindings.async_save_session(session_id, state, force=True))
+    except BaseException as exc:
+        if not durable_state_commit_confirmed(exc):
+            raise
+        cancellation = exc
+
+    workflow = bindings.workflows.get(session_id)
+    delivered = False
+    if workflow is not None:
+        try:
+            delivered = workflow.signal_species_input(
+                "", action="skip", prompt_id=prompt_id, client_request_id=request_id,
+            )
+        except Exception:
+            logger.warning("[%s] Species skip saved, but its wake-up failed", session_id, exc_info=True)
+    if not delivered:
+        # The original wait cannot consume the signal. The persisted summary
+        # owns the next attach, including when the signal was lost in a crash.
+        _cancel_stopped_tasks(session_id)
+        try:
+            await notify_reconnect(session_id)
+        except BaseException as exc:
+            from backend.services.state_transaction import mark_state_commit_confirmed
+            mark_state_commit_confirmed(exc)
+            raise
+    if cancellation is not None:
+        raise cancellation
+    return APIResponse(success=True, message="Skipping species input, generating report...",
+                       data=_versioned({"needs_reconnect": not delivered}, state))
 
 
 async def _summarize_stop(session_id, state):
@@ -2178,19 +2252,7 @@ async def _summarize_stop(session_id, state):
         if skip_target is not None:
             node_name, generation = skip_target
             if node_name == "species_input":
-                # Species-input gate — released via signal_species_input
-                if state.original_max_rounds is None:
-                    state.original_max_rounds = state.max_rounds
-                state.max_rounds = state.current_round
-                state.status = TaskStatus.RUNNING
-                await state.increment_version()
-                await _resume_workflow(session_id, state,
-                    signal_fn=lambda w: w.signal_species_input(""))
-                return APIResponse(
-                    success=True,
-                    message="Skipping species input, generating report...",
-                    data=_versioned({"status": state.status.value}, state),
-                )
+                return await _summarize_species(session_id, state)
             # LLM-failure OR disabled-agent gate — both wait on
             # _llm_failure_events[node] and are released by
             # signal_llm_failure_action. Using signal_continue here would
@@ -2288,19 +2350,7 @@ async def _summarize_stop(session_id, state):
             data=_versioned({"status": state.status.value}, state),
         )
     elif state.status == TaskStatus.WAITING_SPECIES_INPUT:
-        # Workflow is blocked at _species_event.wait() inside planning or
-        # gene validation callback. Release via empty signal (auto-skip).
-        if state.original_max_rounds is None:
-            state.original_max_rounds = state.max_rounds
-        state.max_rounds = state.current_round
-        state.status = TaskStatus.RUNNING
-        await state.increment_version()
-        await _resume_workflow(session_id, state,
-            signal_fn=lambda w: w.signal_species_input(""))
-        return APIResponse(
-            success=True, message="Generating report...",
-            data=_versioned({"status": state.status.value}, state),
-        )
+        return await _summarize_species(session_id, state)
     else:
         # RUNNING - mid-agent execution: cancel task, start report generation
         state.status = TaskStatus.GENERATING_REPORT

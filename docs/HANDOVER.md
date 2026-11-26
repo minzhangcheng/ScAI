@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.65.88 · **Last updated**: 2026-11-26
+**Version**: 0.65.89 · **Last updated**: 2026-11-26
 
 ## Architecture and source map
 
@@ -98,6 +98,8 @@ Pause takes locks in this order when they are needed: receipt, batch tail, execu
 | User explicitly resumes a paused analysis | Current session and, where applicable, suspended intent | Rearm the clocks and resume the named work. An unresolved question remains open. |
 | Client requests recovery of an accepted answer or supplement | Matching presentation, revision and receipt or request | Start its consumer once. An intervening user Pause takes priority and returns 409. |
 | Reconnect or headless startup | Saved restart intent or already runnable state | Hold a user-paused session. A technical PAUSED state authorizes only the target recorded in the intent. |
+
+An open decision takes priority over inferring a report from round counts. Legacy holds the presentation on reconnect. Manual and tiered restore the workflow node that owns the question. Immediate Stop withdraws the current cold authorization. Stop and summarize authorizes only the summary. At a species question it records an explicit skip for that prompt. A report whose publication pointer was committed before Stop remains available.
 
 For a pre-intent cold plan approval, explicit Resume first reuses an existing dispatch or budget question uniquely tied to the old dispatch id. A provable approval with no handoff receives a dispatch intent. Ambiguous evidence quarantines the old dispatch and reopens the plan for explicit confirmation under a new identity. A cold report has one generation id. A replacement owner can take over its running record when the original worker has gone. The published report metadata carries the cold decision ID, lineage and lifecycle generation. A reconnect can match those fields to the current report even if the process stopped after publishing its files and before recording completion in the session.
 

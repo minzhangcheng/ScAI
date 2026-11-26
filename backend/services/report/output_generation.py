@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import logging
@@ -167,6 +168,12 @@ def cold_report_already_published(state: Any, output_root: Path) -> bool:
     owner = cold_report_publication(state)
     if owner is None:
         return False
+    # A crash can leave the generation directory or sentinel before the
+    # first pointer. Such an attempt has not published a report.
+    try:
+        (output_root / CURRENT_GENERATION_POINTER).lstat()
+    except FileNotFoundError:
+        return False
     published = resolve_current_report_dir(output_root)
     if published.parent.name != GENERATIONS_DIR_NAME:
         return False
@@ -178,6 +185,29 @@ def cold_report_already_published(state: Any, output_root: Path) -> bool:
         report_matches_published_dir(report, published)
         and report.get("cold_report_publication") == owner
     )
+
+
+async def commit_session_report(
+    transaction: ReportGenerationTransaction,
+    report: dict[str, Any],
+    session_id: str,
+    cold_owner: dict[str, Any] | None,
+) -> Path:
+    """Publish a staged cold report only while its original decision still owns it."""
+    from backend.state import get_receipt_lock, sessions
+    from backend.utils.asyncio_tasks import run_in_owned_thread
+
+    if cold_owner is None:
+        return await run_in_owned_thread(transaction.commit_report, report)
+
+    # Stop takes the same lock. Keep it through the joined filesystem write so
+    # Stop sees either an unpublished generation it can cancel or the new pointer.
+    async with get_receipt_lock(session_id):
+        current = sessions.get(session_id)
+        if current is None or cold_report_publication(current) != cold_owner:
+            raise asyncio.CancelledError("Cold report authorization ended before publication")
+        report["cold_report_publication"] = cold_owner
+        return await run_in_owned_thread(transaction.commit_report, report)
 
 
 def report_matches_published_dir(report: Any, published_dir: Path) -> bool:
