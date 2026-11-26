@@ -1,6 +1,7 @@
 # Final report and detailed report generation nodes.
 # Moved verbatim out of backend/workflow/reporting.py; composed into ReportingMixin.
 """Reporting mixin — final report, graphic abstract, and detailed report generation."""
+import asyncio
 import logging
 import os
 import uuid
@@ -93,6 +94,31 @@ def analysis_completion_message(report: Optional[Dict[str, Any]]) -> str:
     return "Analysis completed"
 
 
+async def _start_report_phase(workflow, state: AnalysisState, source: str) -> bool:
+    from ...services.restart_intent import (
+        REPORT_START_COMPLETED, REPORT_START_FRESH, begin_report_generation,
+        report_generation_is_stopped, report_generation_start_decision,
+    )
+    from ...services.state_transaction import StateTransaction
+
+    if report_generation_is_stopped(state):
+        raise asyncio.CancelledError("Report generation stopped")
+    decision = report_generation_start_decision(state)
+    if decision == REPORT_START_COMPLETED:
+        await workflow._commit_report_publication(state, "report_generation_already_published")
+        return False
+    if decision == REPORT_START_FRESH:
+        transaction = StateTransaction(state)
+        try:
+            workflow._set_status(state, TaskStatus.GENERATING_REPORT)
+            begin_report_generation(state, source=source)
+            await workflow._send_state_sync(state, "report_generation_start", raise_on_save_error=True)
+        except BaseException as exc:
+            transaction.rollback(exc)
+            raise
+    return True
+
+
 class FinalReportMixin:
     """Final report and detailed report generation nodes."""
 
@@ -107,20 +133,23 @@ class FinalReportMixin:
         exactly then, so the authority can neither outlive its report nor be
         consumed before one exists.  Returns whether anything was published.
         """
-        from ...services.restart_intent import publish_report_generation
-
+        from ...services.restart_intent import publish_report_generation, report_generation_is_stopped
         from ...services.state_transaction import StateTransaction
+        from ...state import get_receipt_lock
 
-        transaction = StateTransaction(analysis_state)
-        try:
-            self._set_status(analysis_state, TaskStatus.COMPLETED)
-            published = publish_report_generation(analysis_state)
-            await self._send_state_sync(
-                analysis_state, change_type, raise_on_save_error=published,
-            )
-        except BaseException as exc:
-            transaction.rollback(exc)
-            raise
+        async with get_receipt_lock(analysis_state.id):
+            if report_generation_is_stopped(analysis_state):
+                raise asyncio.CancelledError("Report generation stopped before terminal save")
+            transaction = StateTransaction(analysis_state)
+            try:
+                self._set_status(analysis_state, TaskStatus.COMPLETED)
+                published = publish_report_generation(analysis_state)
+                await self._send_state_sync(
+                    analysis_state, change_type, raise_on_save_error=published,
+                )
+            except BaseException as exc:
+                transaction.rollback(exc)
+                raise
         return published
 
     async def _generate_final_report(self, state: WorkflowState) -> WorkflowState:
@@ -154,9 +183,8 @@ class FinalReportMixin:
             await self._send_message("completed", {"reason": "stopped_before_execution"}, AgentType.PI)
             return {**state, "analysis_state": analysis_state}
 
-        # Mark status so interrupted report generation can be detected on resume
-        self._set_status(analysis_state, TaskStatus.GENERATING_REPORT)
-        await self._send_state_sync(analysis_state, "report_generation_start")
+        if not await _start_report_phase(self, analysis_state, "generate_final_report"):
+            return {**state, "analysis_state": analysis_state}
 
         logger.info(f"[{self.session_id}] Generating final report after {analysis_state.current_round} rounds")
 
@@ -357,11 +385,8 @@ class FinalReportMixin:
             "status", "Generating detailed report with figures and tables...", AgentType.PI
         )
 
-        # Reuse existing report_generation_id if present (R20 idempotency fix)
-        report_generation_id = getattr(analysis_state, "report_generation_id", None)
-        if not report_generation_id:
-            report_generation_id = str(uuid.uuid4())
-            analysis_state.report_generation_id = report_generation_id
+        if not await _start_report_phase(self, analysis_state, "generate_detailed_report"):
+            return {**state, "analysis_state": analysis_state}
 
         target_lineage_id = current_lineage_id(analysis_state)
         branch_id = None if target_lineage_id == "main" else target_lineage_id

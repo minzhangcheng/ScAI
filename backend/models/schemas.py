@@ -246,6 +246,13 @@ class RestartIntent(BaseModel):
     #: Handoff completed (§6.5).  A consumed intent is never authority again.
     consumed_at: Optional[datetime] = None
     consumed_by: Optional[str] = None
+    #: Revoked by an explicit Stop.  Unlike consumption (the target handed the
+    #: work over), revocation means the user closed the authority before it was
+    #: used.  The reason is retained so a reload can explain why work that was
+    #: once authorized no longer runs.
+    revoked_at: Optional[datetime] = None
+    revoked_by: Optional[str] = None
+    revoke_reason: str = ""
     #: Monotonic revision of this intent's own payload.
     revision: int = 1
 
@@ -355,6 +362,8 @@ class AnalysisState(BaseModel):
     ledger_triggers: List[LedgerTriggerRecord] = Field(default_factory=list)
     budget_usage: RunBudgetUsage = Field(default_factory=RunBudgetUsage)
     escalations: List[EscalationRequest] = Field(default_factory=list)
+    # Keep the Stop decision after its former restart intent has been replaced.
+    stop_decisions: List[Dict[str, Any]] = Field(default_factory=list)
     integration_gate_literature_evidence: List[Dict[str, Any]] = Field(default_factory=list)
     integration_reports: List[str] = Field(default_factory=list)
     final_report_requested: bool = False

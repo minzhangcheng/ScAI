@@ -43,7 +43,7 @@ from ...services.report.report_outline import (
 from ...services.report.output_cleanup import reset_report_asset_directories
 from ...services.report.output_generation import (
     ReportGenerationError,
-    ReportGenerationTransaction, cold_report_publication,
+    ReportGenerationTransaction, cold_report_publication, commit_session_report,
 )
 from ...utils.asyncio_tasks import run_in_owned_thread
 from ...services.report.quality import (
@@ -89,6 +89,7 @@ class ReportContentMixin:
     ) -> Dict[str, Any]:
         """Generate privately and atomically publish one complete report tree."""
         transaction = ReportGenerationTransaction(output_dir)
+        owner = cold_report_publication(analysis_state)
         try:
             report = await self._generate_detailed_report_staged(
                 analysis_state=analysis_state,
@@ -100,10 +101,7 @@ class ReportContentMixin:
                 chat_messages=chat_messages,
                 force_fallback=force_fallback,
             )
-            owner = cold_report_publication(analysis_state)
-            if owner is not None:
-                report["cold_report_publication"] = owner
-            await run_in_owned_thread(transaction.commit_report, report)
+            await commit_session_report(transaction, report, analysis_state.id, owner)
             return report
         except BaseException:
             await run_in_owned_thread(transaction.abort)

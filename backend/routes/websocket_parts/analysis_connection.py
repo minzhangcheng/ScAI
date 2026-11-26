@@ -243,7 +243,6 @@ def make_workflow_state_callback(session_id, current_workflow, session_lock):
 async def _run_owned_analysis_connection(
     websocket, session_id, state, config, connection_ref, *,
     _sess_lock, initializing_token, _discard_captured_initializing,
-    start_action=None,
 ):
     async def message_callback(msg: WebSocketMessage):
         # Save message to realtime_messages for session restoration.
@@ -390,29 +389,25 @@ async def _run_owned_analysis_connection(
 
     # Detect sessions that completed analysis but were interrupted during report generation
     effective_max_rounds = state.max_rounds if state.max_rounds > 0 else config.max_rounds
-    in_integration_loop = _in_integration_loop(state)
-    needs_report_only = _needs_report_only(
-        state, effective_max_rounds, in_integration_loop
-    )
-    # §6.4.2: one shared decision with the headless runner.  It is computed
-    # before the workflow is started so a PAUSED/hold session can never reach
-    # run(), resume() or generate_report() at all.
-    if start_action is None:
-        from backend.services.restart_intent import connection_start_action
-
-        start_action = connection_start_action(state, config=config)
+    from backend.services.restart_intent import connection_start_action
+    from backend.state import get_receipt_lock
 
     try:
         # Creating the task and publishing its handle is a second producer
         # linearization point. Once this lock is released, force-delete either
         # sees the task and cancels it or has already tombstoned the generation
         # and this block refuses to start it.
-        async with get_lifecycle_lock(session_id):
+        async with get_receipt_lock(session_id), get_lifecycle_lock(session_id):
             bindings.assert_generation_writable(session_id, state)
             if workflows.get(session_id) is not workflow:
                 raise SessionGenerationError(
                     "workflow ownership changed before task publication"
                 )
+            # Re-read after construction: a Stop may have won while the
+            # socket was initializing, before there was a task to cancel.
+            start_action = connection_start_action(state, config=config)
+            if start_action == "hold":
+                return
             if start_action == "report_only":
                 logger.info(
                     f"Session {session_id} needs report generation only "
@@ -628,14 +623,11 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
     )
     if handled:
         return
-    from backend.services.restart_intent import connection_start_action
-    start_action = connection_start_action(state, config=config)
     return await _run_owned_analysis_connection(
         websocket, session_id, state, config, connection_ref,
         _sess_lock=_sess_lock,
         initializing_token=initializing_token,
         _discard_captured_initializing=_discard_captured_initializing,
-        start_action=start_action,
     )
 
 async def report_websocket(websocket: WebSocket, session_id: str):

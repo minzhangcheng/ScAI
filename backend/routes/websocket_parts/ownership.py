@@ -34,7 +34,11 @@ async def _publish_stop_summary_task(
     republishing the report task makes a later deletion able to cancel and
     drain it.
     """
-    async with get_lifecycle_lock(session_id):
+    from backend.state import get_receipt_lock
+
+    async with get_receipt_lock(session_id), get_lifecycle_lock(session_id):
+        if state.status != TaskStatus.GENERATING_REPORT:
+            raise SessionGenerationError("Stop withdrew the summary before its worker started")
         bindings.assert_generation_writable(session_id, state)
         async with state_lock:
             if _sessions.get(session_id) is not state:

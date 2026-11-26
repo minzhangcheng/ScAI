@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,8 +75,6 @@ STRUCTURAL_KEYS = (
 )
 
 _CLIENT_UPLOAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
-#: Bound on how many records one claim query reads.
-MAX_RECORD_SCAN = 4096
 
 
 class UploadRecordError(ValueError):
@@ -172,25 +171,33 @@ def delete_record(upload_root: Path, client_upload_id: str) -> None:
         pass
 
 
+def same_final_path(recorded: Any, target: Path) -> bool:
+    """Compare server-derived destination paths without a filesystem lookup."""
+    if not isinstance(recorded, (str, Path)) or not recorded:
+        return False
+    return os.path.abspath(recorded) == os.path.abspath(target)
+
+
 def records_claiming(
     upload_root: Path, final_path: Path,
 ) -> List[Dict[str, Any]]:
-    """Every record that already claims this exact final path.
+    """Every record that already claims this final path.
 
-    A name is claimed from the moment its record exists, i.e. *before* the
-    bytes are published.  That is what lets a competing request be refused
-    even while the owning request is still between steps 2 and 3.
+    The lookup is complete: every record is read, so a name claimed after the
+    4096th record can never be treated as free.  A name is claimed from the
+    moment its record exists, i.e. *before* the bytes are published.  That is
+    what lets a competing request be refused even while the owning request is
+    still between steps 2 and 3.
     """
     directory = record_dir(upload_root)
     if not directory.is_dir():
         return []
-    target = str(Path(final_path))
     claimed: List[Dict[str, Any]] = []
     try:
         entries = sorted(directory.glob("*.json"))
     except OSError:
         return []
-    for entry in entries[:MAX_RECORD_SCAN]:
+    for entry in entries:
         try:
             payload = json.loads(entry.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeDecodeError):
@@ -199,7 +206,7 @@ def records_claiming(
             continue
         if not str(payload.get("client_upload_id") or ""):
             continue
-        if str(payload.get("final_path") or "") == target:
+        if same_final_path(payload.get("final_path"), final_path):
             claimed.append(payload)
     return claimed
 

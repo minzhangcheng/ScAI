@@ -327,6 +327,7 @@ async def start_report_generation(
     *,
     expected_state=None,
     prepare: Callable[[], Awaitable[None]] | None = None,
+    force_new_generation: bool = False,
 ) -> bool:
     """Report start entry: reserve the sole report slot for this generation.
 
@@ -339,11 +340,19 @@ async def start_report_generation(
       exited) → adopt that exact ``report_generation_id`` and continue it;
     * this process already runs that generation → do not start a second one.
 
+    ``force_new_generation`` is the acceptance side of M3: the caller has
+    already decided this is a *new* report request (a new partial-report
+    approval after the previous report was published), so ``prepare`` replaces
+    the completed generation before the task starts.  Any other work that owns
+    the session is then a conflict, never a silent ``False``.
+
     Returns True only when this call actually started a report task.
     """
     from backend.services.restart_intent import (
+        REPORT_START_ADOPT,
         REPORT_START_COMPLETED,
         report_generation_id,
+        report_generation_is_stopped,
         report_generation_start_decision,
     )
 
@@ -385,18 +394,27 @@ async def start_report_generation(
                     f"analysis workflow is already active for {session_id}"
                 )
             if session_id in report_workflows:
+                if force_new_generation:
+                    raise SessionWorkflowConflictError(
+                        f"a different report workflow is already active for "
+                        f"{session_id}"
+                    )
+                return False
+            if not force_new_generation and report_generation_is_stopped(current_state):
                 return False
             generation = report_generation_id(current_state)
             decision = report_generation_start_decision(current_state)
-            if decision == REPORT_START_COMPLETED:
-                logger.info(
-                    "[%s] Report generation %s is already published; not "
-                    "starting another one",
-                    session_id, generation,
-                )
+            if decision == REPORT_START_COMPLETED and not force_new_generation:
                 return False
+            if decision == REPORT_START_ADOPT and force_new_generation:
+                raise SessionWorkflowConflictError(f"report generation {generation} is already running")
             running = _report_tasks.get(session_id)
             if running is not None and not running.done():
+                if force_new_generation:
+                    raise SessionWorkflowConflictError(
+                        f"another report generation is already running for "
+                        f"{session_id}"
+                    )
                 return False
             task = asyncio.create_task(
                 _reserved_runner(), name=f"standalone-report:{session_id}",

@@ -301,6 +301,28 @@ def _client_upload_id_or_400(value: Optional[str]) -> Optional[str]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _check_upload_claim(
+    uploads_root: Path, final_path: Path, client_upload_id: Optional[str] = None,
+) -> None:
+    """Accept a final path only when this id owns (or nobody owns) it.
+
+    The retry of one named upload may reuse its own publication record, but a
+    name registered by any other request -- even one that has not published
+    its bytes yet -- is never silently taken over (§7.3).
+    """
+    for claim in upload_records.records_claiming(uploads_root, final_path):
+        if claim["client_upload_id"] != client_upload_id:
+            raise _conflict("A file with this name already exists")
+
+
+def _check_session_upload_path(state, final_path: Path, own_receipt=None) -> None:
+    """A saved receipt owns its path even if its file is temporarily missing."""
+    for receipts in (state.data_files, state.generic_upload_receipts):
+        for receipt in receipts:
+            if receipt is not own_receipt and upload_records.same_final_path(receipt.file_path, final_path):
+                raise _conflict("A file with this name already exists")
+
+
 def _open_round_presentation(state) -> bool:
     """Whether a round-acceptance display is open and not yet retired.
 
@@ -455,14 +477,17 @@ async def _publish_idempotent_upload(
     is distinguishable from "nothing happened" on the next attempt.
     """
     record = upload_records.read_record(uploads_root, client_upload_id)
-    if record is not None and str(record.get("endpoint") or "") != endpoint:
-        raise _metadata_conflict_error(["endpoint"])
+    if record is not None:
+        if str(record.get("endpoint") or "") != endpoint:
+            raise _metadata_conflict_error(["endpoint"])
+        if not upload_records.same_final_path(record.get("final_path"), file_path):
+            # This id's record owns a different destination; a retry may only
+            # continue the publication it originally claimed.
+            raise _conflict("Upload record conflicts with committed session state")
     # A name is claimed from the moment its record exists, i.e. before its
     # bytes are published.  Another id (or no id at all) can therefore never
     # take the name, even byte-identical content.
-    for claim in upload_records.records_claiming(uploads_root, file_path):
-        if str(claim.get("client_upload_id") or "") != client_upload_id:
-            raise _conflict("A file with this name already exists")
+    await run_in_owned_thread(_check_upload_claim, uploads_root, file_path, client_upload_id)
     if record is None and os.path.lexists(file_path):
         raise _conflict("A file with this name already exists")
 
@@ -593,6 +618,7 @@ async def _upload_data_with_client_id(
         ),
         None,
     )
+    _check_session_upload_path(state, file_path, receipt)
     if receipt is not None:
         requested = upload_records.data_metadata(
             filename=sanitized_name,
@@ -614,6 +640,9 @@ async def _upload_data_with_client_id(
         conflicts = upload_records.structural_conflicts(recorded, requested)
         if conflicts:
             raise _metadata_conflict_error(conflicts)
+        # A replay is still a retry of this one id: it may only reuse the name
+        # its own record owns, never a name claimed by another request.
+        await run_in_owned_thread(_check_upload_claim, uploads_root, file_path, client_upload_id)
 
         received = _upload_staging_path(file_path)
         try:
@@ -758,8 +787,12 @@ async def _upload_generic_with_client_id(
         None,
     )
     received = _upload_staging_path(file_path)
-    if receipt is not None and receipt.filename != sanitized_name:
-        raise _metadata_conflict_error(["filename"])
+    _check_session_upload_path(state, file_path, receipt)
+    if receipt is not None:
+        if receipt.filename != sanitized_name:
+            raise _metadata_conflict_error(["filename"])
+        # Replaying this id may only reuse its own publication claim.
+        await run_in_owned_thread(_check_upload_claim, uploads_root, file_path, client_upload_id)
 
     if receipt is None:
         record = await _publish_idempotent_upload(
@@ -865,20 +898,22 @@ def _begin_chunked_publication(
 ) -> dict:
     """Claim *final_path* for this chunked upload before assembling into it."""
     record = upload_records.read_record(uploads_root, record_key)
-    for claim in upload_records.records_claiming(uploads_root, final_path):
-        if str(claim.get("client_upload_id") or "") != record_key:
-            raise _conflict("A file with this name already exists")
+    _check_upload_claim(uploads_root, final_path, record_key)
     if record is not None:
         recorded = record.get("metadata")
         recorded = recorded if isinstance(recorded, dict) else {}
         if (
             upload_records.metadata_conflicts(recorded, metadata)
-            or str(record.get("final_path") or "") != str(final_path)
+            or not upload_records.same_final_path(record.get("final_path"), final_path)
         ):
             raise _conflict(
                 "Upload record conflicts with committed session state"
             )
         return record
+    if os.path.lexists(final_path):
+        # No record of ours claims this name, so the bytes present belong to
+        # another upload. Preserve the legacy chunk endpoint’s collision response.
+        raise HTTPException(400, "A file with this name already exists")
     return upload_records.write_record(
         uploads_root,
         record_key,
@@ -1062,12 +1097,12 @@ async def upload_data(
             sample_number=sample_number,
             description=description,
         )
-        final_resolved = file_path.resolve()
-        if os.path.lexists(file_path) or any(
-            Path(str(existing.file_path)).resolve() == final_resolved
-            for existing in state.data_files
-            if getattr(existing, "file_path", None)
-        ):
+        # A no-id request has no record of its own, so any durable claim on
+        # this final path, a file already present, or a committed session
+        # receipt means the name belongs to somebody else (§7.3).
+        _check_session_upload_path(state, file_path)
+        await run_in_owned_thread(_check_upload_claim, session_uploads, file_path)
+        if os.path.lexists(file_path):
             raise HTTPException(
                 status_code=409,
                 detail="A file with this name already exists",
@@ -1199,6 +1234,8 @@ async def upload_generic_file(
                 file_path=file_path,
                 request_id=request_id,
             )
+        _check_session_upload_path(state, file_path)
+        await run_in_owned_thread(_check_upload_claim, session_uploads, file_path)
         if os.path.lexists(file_path):
             raise HTTPException(
                 status_code=409,
@@ -1432,6 +1469,8 @@ async def complete_chunked_upload(
                     status_code=409,
                     detail="Upload record conflicts with committed session state",
                 )
+
+        _check_session_upload_path(state, final_path, existing_data_file)
 
         # §7.3: the name is claimed before the bytes are assembled into it, so
         # a concurrent upload (of any kind) is refused rather than overwritten.

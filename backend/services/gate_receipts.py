@@ -665,6 +665,41 @@ def withdraw_pending_answer(
     return withdrawn
 
 
+def withdraw_pending_answers(
+    state: Any, *, reason: str = "stop", actor: str = "user",
+) -> int:
+    """Withdraw every still-runnable answer receipt in the caller's Stop save.
+
+    A Stop (and Stop & Summarize) closes answers that were received but whose
+    consumer had not applied them yet.  The receipt moves to ``withdrawn`` and
+    keeps its decision/audit payload; only the execution authority is removed.
+    """
+    withdrawn = 0
+    for gate in list(_contexts(state).keys()):
+        if str(gate).startswith("_"):
+            continue
+        answer = pending_answer(state, str(gate))
+        if answer is None:
+            continue
+        try:
+            result = withdraw_pending_answer(
+                state,
+                str(gate),
+                instance_id=answer.get("instance_id"),
+                presentation_revision=answer.get("presentation_revision"),
+                client_request_id=answer.get("client_request_id"),
+                reason=reason,
+                actor=actor,
+            )
+        except ValueError:
+            # A receipt whose stored scope no longer matches its own context is
+            # not executable authority; leave it untouched for review.
+            continue
+        if result is not None:
+            withdrawn += 1
+    return withdrawn
+
+
 def answer_projection(state: Any, gate: str) -> Dict[str, Any]:
     """Public answer state for the gate protocol projection."""
     context = gate_context(state, gate)
