@@ -187,6 +187,12 @@ async def run_analysis(session_id: str, request: Request):
 async def _run_analysis_locked(session_id: str, user_id: str):
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
     reject_pause_landing(bindings.workflows.get(session_id))
+    from backend.services.restart_intent import REPORT_START_ADOPT, report_generation_start_decision
+    intent = active_restart_intent(state)
+    if ((intent is not None and intent.kind == "cold_report") or
+            (state.status == TaskStatus.GENERATING_REPORT and
+             report_generation_start_decision(state) == REPORT_START_ADOPT)):
+        raise HTTPException(409, "A report generation already owns this session.")
     from backend.utils.runtime_pairing import refresh_runtime_availability
     refresh_runtime_availability(state)
 
@@ -353,7 +359,7 @@ async def _run_analysis_locked(session_id: str, user_id: str):
             else TaskStatus.RUNNING
         )
         committed = await _commit_pause_exit(
-            session_id, state, target, workflow,
+            session_id, state, target, workflow, explicit_start=True,
         )
     else:
         reset_report_generation_for_new_analysis(state)
@@ -383,7 +389,7 @@ async def _run_analysis_locked(session_id: str, user_id: str):
         )
     )
 
-async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gate=None):
+async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gate=None, explicit_start=False):
     """Save the destination and both clocks before a live waiter can start."""
     from backend.services.run_budget import resume as resume_budget
     from backend.services.state_transaction import durable_state_commit_confirmed
@@ -392,6 +398,11 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
     committed_after_cancel: BaseException | None = None
     committed_snapshot: dict | None = None
     try:
+        if explicit_start:
+            from backend.services.restart_intent import report_generation_is_stopped
+            if report_generation_is_stopped(state):
+                reset_report_generation_for_new_analysis(state)
+                state.restore_start_intent = "explicit_start"
         if receipt_gate:
             from backend.services.gate_receipts import mark_pending_answer_resume
             mark_pending_answer_resume(state, receipt_gate)

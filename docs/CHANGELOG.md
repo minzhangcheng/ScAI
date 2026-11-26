@@ -11,6 +11,9 @@ some early versions are summarized together.
 
 ## 0.65.x — (2026-11-12 onward)
 
+- `0.65.90` — Serializes report approvals with a new analysis and recovers
+  stopped runs.
+
 - `0.65.89` — Preserves gate and report decisions across reconnects and
   stop.
 
