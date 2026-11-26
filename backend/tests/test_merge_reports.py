@@ -261,6 +261,14 @@ async def test_new_analysis_allows_the_next_partial_approval_to_be_new(
     assert committed.restore_start_intent == "completed_reanalysis"
     assert committed.report_generation_id is None
 
+    with pytest.raises(HTTPException) as conflict:
+        await publication.approve_partial_report(session_id, _request(), "owner")
+    assert conflict.value.status_code == 409
+    # The started analysis finishes the next round and reaches report approval.
+    committed.restore_start_intent = None
+    committed.current_round += 1
+    committed.status = TaskStatus.COMPLETED
+
     second = await publication.approve_partial_report(
         session_id, _request(), "owner",
     )
@@ -378,3 +386,18 @@ async def test_cold_finalize_keeps_its_decision_id_after_earlier_report():
     await arm_restart_intent(state, "cold_report", decision_id="new-finalize")
     record, created = begin_report_generation(state)
     assert created and record["id"] == state.report_generation_id == "new-finalize"
+
+@pytest.mark.asyncio
+async def test_partial_approval_replays_while_cold_graph_owns_its_report(monkeypatch):
+    state = _completed_report_state("partial-cold-owner")
+    state.status = TaskStatus.GENERATING_REPORT
+    state.allow_partial_report = True
+    state.report_generation.update(source=PARTIAL_REPORT_SOURCE, status=REPORT_STATUS_RUNNING)
+    sessions[state.id] = state
+    workflows[state.id] = SimpleNamespace(_state=state)
+    probe = _BlockingReportProbe()
+    _bind_report_path(monkeypatch, state.id, probe)
+    result = await publication.approve_partial_report(state.id, _request(), "owner")
+    assert result.data["report_generation_id"] == state.report_generation_id
+    assert result.data["report_status"] == "running"
+    assert not probe.calls

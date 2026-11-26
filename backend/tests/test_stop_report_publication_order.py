@@ -131,3 +131,27 @@ async def test_species_summary_survives_lost_wakeup(monkeypatch, session_disk, s
     assert saved.species_input_info["answer_action"] == "skip"
     assert saved.round_loop.user_summary_requested
     assert connection_start_action(saved) == "report_only"
+
+@pytest.mark.asyncio
+async def test_explicit_new_start_after_cancelled_report_uses_new_generation(monkeypatch, session_disk):
+    from backend.services.restart_intent import report_generation_is_stopped
+
+    disk, _ = session_disk
+    st, _ = _integration_state("new-start-after-stop")
+    await arm_restart_intent(st, "cold_report", decision_id="old-report")
+    begin_report_generation(st)
+    monkeypatch.setitem(sessions, st.id, st)
+    _bind_lifecycle(monkeypatch, st)
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as conflict:
+        await lifecycle.run_analysis(st.id, _request(st))
+    assert conflict.value.status_code == 409
+    assert (await lifecycle.stop_analysis(st.id, _request(st), StopAnalysisRequest(action="immediate"))).success
+    assert report_generation_is_stopped(st)
+    monkeypatch.setattr(lifecycle, "assert_recovery_clear", lambda *_a, **_kw: None)
+    assert (await lifecycle.run_analysis(st.id, _request(st))).success
+    saved = AnalysisState.model_validate_json(disk.read_bytes())
+    assert saved.restore_start_intent == "explicit_start"
+    assert not report_generation_is_stopped(saved)
+    generation, created = begin_report_generation(saved)
+    assert created and generation["id"] != "old-report"

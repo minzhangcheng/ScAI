@@ -885,13 +885,16 @@ async def _approve_partial_report_locked(session_id, user_id):
         raise HTTPException(409, "This partial report was stopped.")
     async def _prepare_partial_report() -> None:
         async def _persist_candidate_and_swap() -> None:
-            async with get_lifecycle_lock(session_id):
+            from backend.state import get_session_lock
+            async with get_session_lock(session_id), get_lifecycle_lock(session_id):
                 assert_generation_writable(session_id, state)
                 async with state_lock:
                     if sessions.get(session_id) is not state:
                         raise SessionGenerationError(
                             "session state changed before partial-report approval"
                         )
+                    if state.restore_start_intent:
+                        raise SessionWorkflowConflictError("A new analysis already owns this session")
                     candidate = state.model_copy(deep=True)
                     candidate.allow_partial_report = True
                     candidate.partial_report_requested_at = datetime.now()
@@ -931,6 +934,14 @@ async def _approve_partial_report_locked(session_id, user_id):
             force_new_generation=owned is None,
         )
     except SessionWorkflowConflictError as exc:
+        # A cold WebSocket/headless report takes the analysis worker slot.
+        # A retry of the approval it is currently executing may replay it.
+        from backend.state import workflows
+        worker_state = getattr(workflows.get(session_id), "_state", None)
+        if (owned and worker_state is not None and sessions.get(session_id) is state
+                and worker_state.status == TaskStatus.GENERATING_REPORT
+                and worker_state.report_generation_id == owned.get("id")):
+            return _partial_report_approved_response(owned["id"], owned["status"])
         raise HTTPException(
             status_code=409,
             detail=(
