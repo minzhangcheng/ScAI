@@ -194,11 +194,12 @@ class DetailedReportGenerator(AnalysisLogMixin, FiguresMixin, ScoringMixin, LLMC
         state: AnalysisState,
         resume_from_checkpoint: bool = True,
         force_fallback: bool = False,
+        publication_owner: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Generate and publish a report, optionally without any LLM calls."""
         output_root = self._output_root
         transaction = ReportGenerationTransaction(output_root)
-        owner = cold_report_publication(state)
+        owner = publication_owner or cold_report_publication(state)
         self.output_dir = transaction.staging_dir
         self.figures_dir = self.output_dir / "figures"
         self.tables_dir = self.output_dir / "tables"

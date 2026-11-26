@@ -451,14 +451,16 @@ async def generate_report(
         initial_state.report_generation_id = uuid.uuid4().hex
 
     output_committed = False
-    if expected_report_generation:
-        from backend.services.report.output_generation import cold_report_already_published
+    from backend.services.report.output_generation import report_publication_owner
+    owner = report_publication_owner(initial_state)
+    if owner:
+        from backend.services.report.output_generation import report_already_published
         from backend.services.report.paths import resolve_report_output_dir
 
-        lineage = cold_report_intent.lineage_id
+        lineage = owner["lineage_id"]
         output_dir = resolve_report_output_dir(self.session_id, None if lineage == "main" else lineage)
         output_committed = await asyncio.to_thread(
-            cold_report_already_published, initial_state, output_dir,
+            report_already_published, initial_state, output_dir,
         )
     if output_committed or report_generation_start_decision(initial_state) == REPORT_START_COMPLETED:
         # The generation this connection would publish already has a completed

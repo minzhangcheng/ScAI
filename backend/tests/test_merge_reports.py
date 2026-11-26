@@ -401,3 +401,51 @@ async def test_partial_approval_replays_while_cold_graph_owns_its_report(monkeyp
     assert result.data["report_generation_id"] == state.report_generation_id
     assert result.data["report_status"] == "running"
     assert not probe.calls
+
+
+@pytest.mark.asyncio
+async def test_partial_click_after_stop_and_late_retries(monkeypatch, session_disk):
+    from backend.models.api_requests import PartialReportApprovalRequest, StopAnalysisRequest
+    from backend.routes import lifecycle
+    from backend.tests.test_t3_handoff import _bind_lifecycle
+
+    sid = "partial-reapproval"
+    disk, _ = session_disk
+    release = asyncio.Event()
+    probe = _BlockingReportProbe(release)
+    _bind_report_path(monkeypatch, sid, probe)
+    sessions[sid] = _completed_report_state(sid)
+    _bind_lifecycle(monkeypatch, sessions[sid])
+    monkeypatch.setattr(publication, "_async_save_session_under_lifecycle", session_store._async_save_session_under_lifecycle)
+    monkeypatch.setattr(wr, "async_save_session", session_store.async_save_session)
+
+    async def click(key):
+        body = PartialReportApprovalRequest(client_request_id=key) if key else None
+        return await publication.approve_partial_report(sid, _request(), "owner", body)
+
+    first, replay = await asyncio.gather(click("click-1"), click("click-1"))
+    assert first.data["report_generation_id"] == replay.data["report_generation_id"]
+    with pytest.raises(HTTPException) as busy:
+        await click("click-2")
+    assert busy.value.status_code == 409
+    await lifecycle.stop_analysis(sid, _request(), StopAnalysisRequest(action="immediate"))
+    await _drain(sid)
+    sessions[sid] = AnalysisState.model_validate_json(disk.read_bytes())
+    for key in (None, "click-1"):
+        with pytest.raises(HTTPException) as cancelled:
+            await click(key)
+        assert cancelled.value.status_code == 409
+    second = await click("click-2")
+    generation = second.data["report_generation_id"]
+    assert generation != first.data["report_generation_id"]
+    release.set()
+    await _drain(sid)
+    sessions[sid] = AnalysisState.model_validate_json(disk.read_bytes())
+    completed = await click("click-2")
+    assert completed.data["report_status"] == REPORT_STATUS_COMPLETED
+    assert not completed.data["needs_reconnect"]
+    with pytest.raises(HTTPException) as late:
+        await click("click-1")
+    assert late.value.status_code == 409
+    assert probe.published == [generation]
+    assert len(probe.calls) == 2

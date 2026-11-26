@@ -4389,6 +4389,15 @@ async def _prepare_gate_presentation_locked(
         workflow = workflows.get(session_id)
         live = workflow_consumer_is_active(workflow)
         gate = _prepare_gate_for_state(state)
+        # A persisted answer identifies its own gate even if the active pointer moved.
+        owner_gate = pending_gate(state)
+        if owner_gate in _WAIT_STATUS_BY_GATE and _WAIT_STATUS_BY_GATE[owner_gate] == state.status:
+            gate = owner_gate
+        elif not live and state.status == TaskStatus.WAITING_INPUT:
+            from backend.services.gate_presentation import unpublished_final_round_gate
+            from backend.services.restart_intent import waiting_gate_start_action
+            if waiting_gate_start_action(state) == "hold":
+                gate = unpublished_final_round_gate(state) or gate
         if not gate or live:
             projection = state.public_gate_protocol(live=live)
             if projection.get("supplementary_request_id"):
@@ -4409,17 +4418,6 @@ async def _prepare_gate_presentation_locked(
                     ),
                 },
             )
-        # The gate that owns a durable receipt is the presentation the page
-        # must show, even if the active pointer moved to a sibling boundary
-        # with the same wait status.
-        owner_gate = pending_gate(state)
-        if (
-            owner_gate
-            and owner_gate != gate
-            and owner_gate in _WAIT_STATUS_BY_GATE
-            and _WAIT_STATUS_BY_GATE[owner_gate] == state.status
-        ):
-            gate = owner_gate
         pending = pending_gate_answer(state, gate)
 
         if live:

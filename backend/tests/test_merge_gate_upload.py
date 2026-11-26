@@ -34,6 +34,7 @@ from backend.services.gate_decisions import (
     publish_gate_presentation,
 )
 from backend.services.restart_intent import connection_start_action
+from backend.tests.test_round3_batch_serialization import session_disk  # noqa: F401
 from backend.tests.test_upload_idempotency_records import (
     _configure,
     _crashed_record,
@@ -150,7 +151,7 @@ async def test_final_round_legacy_receipt_holds_until_resume_arms_the_consumer()
     assert connection_start_action(state) == "resume"
 
 
-def test_completed_final_gate_falls_back_to_the_current_status():
+def test_completed_final_gate_in_waiting_session_resumes_checkpoint():
     state, row = _final_round_state(
         autonomy="manual", state_id="m1-completed-gate",
     )
@@ -158,7 +159,28 @@ def test_completed_final_gate_falls_back_to_the_current_status():
     context.update(terminal_recorded=True, presentation_resolved=True)
     row.status = "answered"
     row.resolution_phase = "consumed"
-    assert connection_start_action(state) == "report_only"
+    assert connection_start_action(state) == "resume"
+
+
+@pytest.mark.parametrize('live_autonomy,expected', (
+    ('legacy', 'hold'),
+    ('manual', 'resume'),
+    ('tiered', 'resume'),
+))
+@pytest.mark.parametrize('status', (
+    TaskStatus.WAITING_INPUT,
+    TaskStatus.WAITING_ANNOTATION,
+))
+def test_absent_gate_pointer_falls_back_to_the_current_mandate(
+    status, live_autonomy, expected,
+):
+    state, _row = _final_round_state(
+        autonomy=live_autonomy,
+        state_id=f'm1-absent-{status.name}-{live_autonomy}',
+        status=status,
+        with_gate=False,
+    )
+    assert connection_start_action(state) == expected
 
 
 def test_final_round_without_an_open_gate_generates_the_report():
@@ -494,3 +516,45 @@ async def test_chunked_completion_refuses_a_legacy_file_without_a_record(
     assert raised.value.status_code == 400
     assert final.read_bytes() == b"legacy"
     assert upload_records.read_record(uploads, f"chunk:{upload_id}") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_gate,old_round", [("plan_review", 3), ("round_acceptance", 2)])
+@pytest.mark.parametrize("mode", ["legacy", "manual", "tiered"])
+async def test_unpublished_final_round_reaches_its_gate(monkeypatch, session_disk, mode, stale_gate, old_round):
+    from backend.routes import interaction
+    from backend.tests.test_phase1_cold_gate_recovery import _compile, _workflow
+    from backend.tests.test_t6_route_receipts_cold_report import _bind_routes, _request
+    from backend.state import sessions
+
+    state, _ = _final_round_state(autonomy=mode, state_id="missing-final-display", with_gate=False)
+    context = begin_gate_context(state, stale_gate, round_number=old_round, stage="innovation")
+    context.update(presentation_resolved=True, terminal_recorded=True)
+    state = AnalysisState.model_validate_json(state.model_dump_json())
+    monkeypatch.setitem(sessions, state.id, state)
+    if mode == "legacy":
+        from backend.models.api_requests import HumanInputRequest
+        assert connection_start_action(state) == "hold"
+        _bind_routes(monkeypatch, state.id)
+        response = await interaction.prepare_gate_presentation_route(state.id, _request(state))
+        assert response.data["gate"] == "round_acceptance" and response.data["prepared"]
+        current = gate_context(state, "round_acceptance")
+        assert current["instance_id"] != context["instance_id"]
+        answer = await interaction.send_human_input(state.id, _request(state), HumanInputRequest(
+            origin="user", message="Extend the round", gate_instance_id=current["instance_id"],
+            presentation_revision=current["presentation_revision"], client_request_id="next-round",
+        ))
+        assert answer.data["resume_required"]
+        assert gate_context(state, "round_acceptance")["pending_answer"]["client_request_id"] == "next-round"
+        return
+
+    assert connection_start_action(state) == "resume"
+    wf, _ = _workflow(monkeypatch, state)
+    entered = []
+    async def gate(gs):
+        entered.append(gs["analysis_state"].current_round)
+        return gs
+
+    _compile(wf, gate, "wait_for_user_input", "after_wait", [])
+    await wf.resume(state.id, state)
+    assert entered == [3]

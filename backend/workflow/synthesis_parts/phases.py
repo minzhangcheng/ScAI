@@ -8,7 +8,7 @@ from backend.constants import (
     CONTINUE_SIGNAL, PI_DECIDE_SIGNAL, GATE_ROUND_WAIT,
     GATE_INTEGRATION_SELECTION,
 )
-from backend.services.round_snapshots.gates import round_boundary_gate
+from backend.services.round_snapshots.gates import round_boundary_gate, round_boundary_stage
 from backend.services.round_snapshots.writer import capture_decision_snapshot
 from backend.services.gate_decisions import (
     active_gate_context,
@@ -89,15 +89,6 @@ async def _validate_reviewed_gate_decision(
         gate=gate_kind,
         gate_instance_id=gate_instance_id,
     )
-
-
-def _round_boundary_stage(analysis_state, gate_kind: str) -> str:
-    """Stage that the eventual DirectionSelectionRecord will carry."""
-    if gate_kind == "direction":
-        return "exploration"
-    if gate_kind == "integration":
-        return "integration"
-    return str(getattr(analysis_state.analysis_phase, "value", "") or "")
 
 
 def _active_boundary_context(analysis_state, workflow_state):
@@ -1121,7 +1112,7 @@ async def finalize_synthesis(self, ctx):
             analysis_state,
             boundary_kind,
             round_number=analysis_state.current_round,
-            stage=_round_boundary_stage(analysis_state, boundary_kind),
+            stage=round_boundary_stage(analysis_state, boundary_kind),
         )
 
     await self._send_message(
@@ -3122,7 +3113,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             analysis_state,
             gate_kind,
             round_number=analysis_state.current_round,
-            stage=_round_boundary_stage(analysis_state, gate_kind),
+            stage=round_boundary_stage(analysis_state, gate_kind),
         )
         active_gate, active_context = gate_kind, context
     instance_id = context.get("instance_id") if active_gate == gate_kind else None
@@ -3514,7 +3505,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     ),
                     stage=str(
                         _supp_context.get("stage")
-                        or _round_boundary_stage(analysis_state, _supp_gate)
+                        or round_boundary_stage(analysis_state, _supp_gate)
                     ),
                     decision_id=_supplementary_decision_id(
                         analysis_state, _supp_gate, req,
@@ -3574,7 +3565,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     ),
                     stage=str(
                         _supp_context.get("stage")
-                        or _round_boundary_stage(
+                        or round_boundary_stage(
                             analysis_state, _supp_gate,
                         )
                     ),

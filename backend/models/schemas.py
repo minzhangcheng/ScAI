@@ -453,6 +453,8 @@ class AnalysisState(BaseModel):
     # second id) or already completed (publish nothing).  Internal bookkeeping;
     # not part of _API_KEY_MAP.
     report_generation: Optional[Dict[str, Any]] = None
+    # Keep terminal results across subsequent approvals and re-analysis.
+    partial_report_receipts: Dict[str, Dict[str, str]] = Field(default_factory=dict)
     # Also a retired-subsystem blocker; see snapshot_failure above.
     pending_required_snapshot: Optional[Dict[str, Any]] = None
     # Durable handoff from a bounded detailed-report LLM intervention. Once

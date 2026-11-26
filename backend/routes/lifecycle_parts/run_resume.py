@@ -17,6 +17,8 @@ from backend.services.restart_intent import (
     migrate_legacy_cold_approval,
     revoke_restart_intent,
     intent_is_suspended,
+    begin_report_generation,
+    report_generation_is_stopped,
     reset_report_generation_for_new_analysis,
     resume_restart_intent,
     suspend_restart_intent,
@@ -389,7 +391,8 @@ async def _run_analysis_locked(session_id: str, user_id: str):
         )
     )
 
-async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gate=None, explicit_start=False):
+async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gate=None, explicit_start=False,
+                             resume_stopped_report=False):
     """Save the destination and both clocks before a live waiter can start."""
     from backend.services.run_budget import resume as resume_budget
     from backend.services.state_transaction import durable_state_commit_confirmed
@@ -398,8 +401,13 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
     committed_after_cancel: BaseException | None = None
     committed_snapshot: dict | None = None
     try:
-        if explicit_start:
-            from backend.services.restart_intent import report_generation_is_stopped
+        if resume_stopped_report:
+            stopped_generation = state.report_generation_id
+            begin_report_generation(
+                state, source="explicit_report_resume", generation_id=uuid4().hex,
+            )
+            state.report_generation["resumed_from"] = stopped_generation
+        elif explicit_start:
             if report_generation_is_stopped(state):
                 reset_report_generation_for_new_analysis(state)
                 state.restore_start_intent = "explicit_start"
@@ -447,6 +455,9 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
         result = workflow.signal_resume()
         if inspect.isawaitable(result):
             await result
+    if resume_stopped_report:
+        await bindings._update_session_cache(session_id, state)
+        await notify_reconnect(session_id)
     if committed_after_cancel is not None:
         raise committed_after_cancel
     return committed_snapshot
@@ -1236,11 +1247,32 @@ async def resume_analysis(session_id: str, request: Request, body=None):
     # A Resume may grant a pending receipt's consumer; the receipt lock keeps
     # that grant, its durable save and any withdrawal/application exclusive.
     from backend.state import get_receipt_lock
+    from backend.services.workflow_runner import _report_tasks
+
+    stopped_generation = None
+    if not _resume_body_names_target(body):
+        retiring = [task for task in (_run_tasks.get(session_id), _report_tasks.get(session_id))
+                    if task and not task.done() and task.cancelling()]
+        if retiring:
+            stopped = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+            if stopped.status == TaskStatus.PAUSED and report_generation_is_stopped(stopped):
+                stopped_generation = stopped.report_generation_id
+                # Worker shutdown may acquire the session lock. Join outside both locks.
+                await asyncio.wait(retiring)
 
     async with get_receipt_lock(session_id):
         # P1-9: serialize with concurrent pause/stop/llm-failure mutators.
         sess_lock = get_session_lock(session_id)
         async with sess_lock:
+            if stopped_generation:
+                current = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
+                if current.report_generation_id != stopped_generation:
+                    if (current.report_generation or {}).get("resumed_from") == stopped_generation:
+                        return APIResponse(
+                            success=True, message="Report generation already resumed",
+                            data=_versioned({"needs_reconnect": current.status == TaskStatus.GENERATING_REPORT}, current),
+                        )
+                    raise HTTPException(409, "The report changed while its previous task was closing.")
             return await _resume_analysis_locked(session_id, user_id, body)
 
 def _why_the_runtime_cannot_be_continued(coherence: str, state) -> str:
@@ -1378,6 +1410,24 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
 
     state = await bindings.require_session_ownership(session_id=session_id, user_id=user_id)
 
+    explicit = not _resume_body_names_target(body)
+    if (explicit and state.status in (TaskStatus.PAUSED, TaskStatus.RUNNING)
+            and not active_restart_intent(state) and not intent_is_suspended(state)
+            and report_generation_is_stopped(state)):
+        # RUNNING also covers a pre-fix Resume that stranded a cancelled report.
+        from backend.services.workflow_runner import _report_tasks
+        if any(task and not task.done() for task in (_run_tasks.get(session_id), _report_tasks.get(session_id))):
+            raise HTTPException(409, "The stopped report is still closing. Retry Resume.")
+        await _commit_pause_exit(
+            session_id, state, TaskStatus.GENERATING_REPORT, None, resume_stopped_report=True,
+        )
+        return APIResponse(success=True, message="Resuming report generation",
+                           data=_versioned({"needs_reconnect": True}, state))
+    if (explicit and state.status == TaskStatus.GENERATING_REPORT
+            and (state.report_generation or {}).get("source") == "explicit_report_resume"):
+        return APIResponse(success=True, message="Report generation already resumed",
+                           data=_versioned({"needs_reconnect": True}, state))
+
     # Status validation is deliberately first and side-effect free. A stale
     # /resume while the analysis is RUNNING must not refresh limits, sanitize
     # state, replace workflow callbacks, or consume original_max_rounds: Stop &
@@ -1393,7 +1443,7 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
     # An explicit Resume is the button: it names neither an expected identity
     # nor a target.  Anything else is an automatic Resume bound to what the
     # page observed.
-    automatic_resume = _resume_body_names_target(body)
+    automatic_resume = not explicit
 
     if state.status == TaskStatus.PAUSED and automatic_resume:
         # An automatic Resume never unpauses the user's hold.  A missing
@@ -2116,27 +2166,28 @@ async def _terminate_analysis(
 ):
     from backend.services.execution_cycles import record_stop_audit, record_user_stop, record_user_summary_request
     from backend.services.gate_receipts import withdraw_pending_answers
-    from backend.services.report.output_generation import cold_report_already_published
+    from backend.services.report.output_generation import report_already_published, report_publication_owner
     from backend.services.report.paths import resolve_report_output_dir
-    from backend.services.restart_intent import publish_report_generation, restart_intent_of
+    from backend.services.restart_intent import publish_report_generation, restart_intent_of, settle_partial_report_receipt
 
     intent = restart_intent_of(state)
-    cold_report = active_restart_intent(state)
+    owner = report_publication_owner(state)
     published = False
-    if cold_report and cold_report.kind == "cold_report":
-        branch = cold_report.lineage_id
+    if owner:
+        branch = owner["lineage_id"]
         root = resolve_report_output_dir(session_id, None if branch == "main" else branch)
-        published = await asyncio.to_thread(cold_report_already_published, state, root)
+        published = await asyncio.to_thread(report_already_published, state, root)
 
     transaction = StateTransaction(state)
     cancellation = None
     try:
         if published:
             state.status = TaskStatus.COMPLETED
-            publish_report_generation(state, generation_id=cold_report.decision_id)
+            publish_report_generation(state)
             state.consume_final_report_request()
             message = "Report already published"
         else:
+            was_generating = state.status == TaskStatus.GENERATING_REPORT
             rows = withdraw_escalations(state, reason="stop")
             answers = withdraw_pending_answers(state, reason="stop")
             revoked = revoke_restart_intent(state, reason="stop_and_summarize" if summarize else "stop")
@@ -2149,8 +2200,16 @@ async def _terminate_analysis(
             if revoked:
                 state.pre_pause_status = None
             record = state.report_generation
+            if was_generating and (not record or record.get("id") != state.report_generation_id
+                                   or record.get("status") != "running"):
+                # Stop can arrive before the report worker registers its generation.
+                begin_report_generation(state, source="report_start", generation_id=(
+                    owner["decision_id"] if owner and "decision_id" in owner else uuid4().hex
+                ))
+                record = state.report_generation
             if record and record.get("id") == state.report_generation_id and record.get("status") == "running":
                 record["status"] = "cancelled"
+                settle_partial_report_receipt(state, record)
             if summarize:
                 record_user_summary_request(state, reason="User requested a stop and summary.")
                 await arm_restart_intent(state, "cold_report", decision_id=uuid4().hex,
