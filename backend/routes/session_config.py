@@ -34,9 +34,14 @@ from backend.utils.auth import (
     require_session_ownership,
     require_session_read_ownership,
 )
+from backend.utils.agent_config_resolution import (
+    resolve_agent_model,
+    resolve_agent_transport,
+    snapshot_agent_pair,
+)
 from backend.utils.config_resolver import resolve_config_for_user
 from backend.utils.files import validate_session_id
-from backend.utils.secret_redaction import mask_api_key
+from backend.utils.secret_redaction import mask_api_key, sanitize_url_credentials
 from backend.utils.settings_provider import AgentSettingsProvider, resolve_context_window
 from backend.utils.url_validation import validated_http_url
 
@@ -67,19 +72,29 @@ def _copy_context_sidecar(source: dict, target: dict) -> None:
             target[key] = source[key]
 
 
+def _copy_agent_proxy(source: dict, target: dict) -> None:
+    """Keep an explicitly configured proxy when replacing server fields.
+
+    The Agent settings request has no proxy field, so every save used to drop
+    one that had been configured for the Agent and silently fall back to the
+    installation proxy.
+    """
+    if source.get("proxy_url"):
+        target["proxy_url"] = source["proxy_url"]
+
+
 def _has_context_state(entry: dict) -> bool:
     return bool(set(entry).intersection(("context_window", *_CONTEXT_SIDECAR_KEYS)))
 
 
 def _effective_agent_model(state: AnalysisState, config: SystemConfig, agent: str) -> str:
-    custom_models = state.custom_models or {}
-    if agent in custom_models:
-        return str(custom_models[agent] or "").strip()
-    return str(getattr(config.models, f"{agent}_model", "") or "").strip()
+    return resolve_agent_model(state, config, agent)
 
 
-def _effective_agent_endpoint(server: dict, config: SystemConfig) -> str:
-    return server.get("llm_base_url") or config.api.llm_base_url
+def _effective_agent_endpoint(
+    state: AnalysisState, config: SystemConfig, agent: str
+) -> str:
+    return resolve_agent_transport(state, config, agent).llm_base_url
 
 
 def _validated_optional_url(value: str, field_name: str) -> str:
@@ -87,6 +102,87 @@ def _validated_optional_url(value: str, field_name: str) -> str:
         return validated_http_url(value, field_name, allow_empty=True)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+def _inherit_url(
+    url: str,
+    key: str,
+    state: AnalysisState,
+    config: SystemConfig,
+    agent: str,
+) -> str:
+    """Map an endpoint that is exactly the inherited group back to ``""``.
+
+    An endpoint carrying an agent-specific key is not the inherited group even
+    when the address matches; keeping the address makes the resolver pair the
+    key with the host it was entered for.
+    """
+    if not url:
+        return ""
+    template_url, template_key = snapshot_agent_pair(state, agent)
+    if url == config.api.llm_base_url and (not key or key == config.api.api_key):
+        return ""
+    if template_url and url == template_url and (
+        not key or key == template_key
+    ):
+        return ""
+    return url
+
+
+def _inherit_key(
+    url: str, key: str, state: AnalysisState, config: SystemConfig, agent: str
+) -> str:
+    """Drop a key that is identical to the inherited one."""
+    if not key:
+        return ""
+    template_url, template_key = snapshot_agent_pair(state, agent)
+    if not url and key == config.api.api_key:
+        return ""
+    if not url and template_url and key == template_key:
+        return ""
+    return key
+
+
+def _update_server_values(
+    state: AnalysisState,
+    config: SystemConfig,
+    agent: str,
+    existing: dict,
+    body_url: str,
+    body_key: str,
+    fields_set: set[str],
+) -> tuple[str, str, bool]:
+    """Resolve one Agent settings update without crossing key groups.
+
+    An omitted field keeps the stored value.  An explicitly empty field is an
+    active clear.  When the endpoint changes and no new key is supplied, the
+    old key is not carried to the new host; the runtime then falls back to the
+    next complete group (template, then installation).
+    """
+    existing_url = existing.get("llm_base_url") or existing.get("base_url") or ""
+    existing_key = existing.get("api_key", "")
+    url_explicit = "llm_base_url" in fields_set
+    key_explicit = "api_key" in fields_set and not (
+        body_key and existing_key and body_key == mask_api_key(existing_key)
+    )
+
+    url = body_url if url_explicit else existing_url
+    if key_explicit:
+        key = body_key
+    else:
+        key = existing_key
+
+    old_effective = resolve_agent_transport(state, config, agent).llm_base_url
+    template_url, _ = snapshot_agent_pair(state, agent)
+    new_effective = url or template_url or config.api.llm_base_url
+    endpoint_changed = old_effective != new_effective
+    if endpoint_changed and not key_explicit:
+        # Do not move a key to a host it was not configured for.
+        key = ""
+
+    url = _inherit_url(url, key, state, config, agent)
+    key = _inherit_key(url, key, state, config, agent)
+    return url, key, endpoint_changed
 
 
 def _invalidate_active_agent_config(session_id: str, agent_name: str) -> None:
@@ -115,8 +211,12 @@ def _masked_agent_server_configs(state, config: SystemConfig | None = None) -> d
         value = dict(server_config) if server_config else {}
         for key in _CONTEXT_SIDECAR_KEYS:
             value.pop(key, None)
-        if value.get("api_key"):
-            value["api_key"] = mask_api_key(value["api_key"])
+        # Credentials and proxy authentication are operational secrets; the
+        # browser only receives a display preview.  Endpoints remain visible
+        # so an Agent form can show inheritance without being able to use it.
+        for key in ("api_key", "proxy_url"):
+            if value.get(key):
+                value[key] = mask_api_key(value[key])
         raw_window = value.get("context_window")
         value["context_window"] = (
             raw_window
@@ -126,6 +226,9 @@ def _masked_agent_server_configs(state, config: SystemConfig | None = None) -> d
             else None
         )
         if config is not None:
+            transport = resolve_agent_transport(state, config, agent)
+            if transport.used_pair_fallback:
+                value["fallback_base_url"] = sanitize_url_credentials(transport.llm_base_url)[0]
             value["effective_context_window"] = resolve_context_window(
                 state.agent_server_configs,
                 config,
@@ -146,9 +249,7 @@ def _agent_settings_payload(state, config: SystemConfig) -> dict:
             for agent in _AGENT_NAMES
         },
         "models": {
-            agent: state.custom_models.get(
-                agent, getattr(config.models, f"{agent}_model", "")
-            )
+            agent: resolve_agent_model(state, config, agent)
             for agent in _AGENT_NAMES
         },
         "temperatures": {
@@ -276,17 +377,11 @@ async def get_models(session_id: str, request: Request):
     cfg = await resolve_config_for_user(user_id)
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
 
-    models = {
-        PI_AGENT_NAME: state.custom_models.get(PI_AGENT_NAME, cfg.models.pi_model if cfg else "gpt-5.6-sol"),
-        "pathology": state.custom_models.get("pathology", cfg.models.pathology_model if cfg else "gemini-3.1-pro-preview"),
-        "bioinformatics": state.custom_models.get("bioinformatics", cfg.models.bioinformatics_model if cfg else "gpt-5.6-sol"),
-        "biochemistry": state.custom_models.get("biochemistry", cfg.models.biochemistry_model if cfg else "gemini-3.1-pro-preview"),
-        "literature": state.custom_models.get("literature", cfg.models.literature_model if cfg else "gpt-5.4-mini"),
-        "painter": state.custom_models.get("painter", cfg.models.painter_model if cfg else "gpt-image-2"),
-        "supervisor": state.custom_models.get("supervisor", cfg.models.supervisor_model if cfg else "gpt-5.4-mini"),
-        "technique": state.custom_models.get("technique", cfg.models.technique_model if cfg else "gpt-5.4-mini"),
+    resolved_config = cfg or SystemConfig()
+    return {
+        agent: resolve_agent_model(state, resolved_config, agent)
+        for agent in _AGENT_NAMES
     }
-    return models
 
 
 @router.post("/session/{session_id}/temperatures")
@@ -452,17 +547,28 @@ async def update_agent_server_config(session_id: str, request: Request, body: Ag
     user_id = getattr(request.state, "user_id", "")
     async with get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        config = await resolve_config_for_user(user_id) or SystemConfig()
         existing = (state.agent_server_configs or {}).get(body.agent, {}) or {}
-        new_url = _validated_optional_url(body.llm_base_url, "llm_base_url")
-        old_url = existing.get("llm_base_url") or existing.get("base_url") or ""
-        endpoint_changed = new_url != old_url
-        incoming_key = body.api_key
-        if incoming_key and incoming_key == mask_api_key(existing.get("api_key", "")):
-            incoming_key = existing.get("api_key", "")
+        fields_set = body.model_fields_set
+        body_url = (
+            _validated_optional_url(body.llm_base_url, "llm_base_url")
+            if "llm_base_url" in fields_set
+            else (existing.get("llm_base_url") or existing.get("base_url") or "")
+        )
+        new_url, incoming_key, endpoint_changed = _update_server_values(
+            state,
+            config,
+            body.agent,
+            existing,
+            body_url,
+            body.api_key,
+            fields_set,
+        )
         new_config = {
             "llm_base_url": new_url,
             "api_key": incoming_key,
         }
+        _copy_agent_proxy(existing, new_config)
         _copy_context_sidecar(existing, new_config)
         if "context_window" not in body.model_fields_set:
             if "context_window" in existing:
@@ -517,17 +623,25 @@ async def update_agent_settings(
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         config = await resolve_config_for_user(user_id) or SystemConfig()
         existing_server = (state.agent_server_configs or {}).get(body.agent, {}) or {}
-        validated_url = _validated_optional_url(body.llm_base_url, "llm_base_url")
+        fields_set = body.model_fields_set
+        body_url = (
+            _validated_optional_url(body.llm_base_url, "llm_base_url")
+            if "llm_base_url" in fields_set
+            else (existing_server.get("llm_base_url") or existing_server.get("base_url") or "")
+        )
         model_changed = _effective_agent_model(state, config, body.agent) != (
             body.model or ""
         ).strip()
-        endpoint_changed = _effective_agent_endpoint(existing_server, config) != (
-            validated_url or config.api.llm_base_url
+        validated_url, incoming_key, endpoint_changed = _update_server_values(
+            state,
+            config,
+            body.agent,
+            existing_server,
+            body_url,
+            body.api_key,
+            fields_set,
         )
-        context_window_explicit = "context_window" in body.model_fields_set
-        incoming_key = body.api_key
-        if incoming_key and incoming_key == mask_api_key(existing_server.get("api_key", "")):
-            incoming_key = existing_server.get("api_key", "")
+        context_window_explicit = "context_window" in fields_set
 
         state.custom_prompts[body.agent] = body.prompt
         state.custom_models[body.agent] = body.model
@@ -536,6 +650,7 @@ async def update_agent_settings(
             "llm_base_url": validated_url,
             "api_key": incoming_key,
         }
+        _copy_agent_proxy(existing_server, new_server)
         if not model_changed and not endpoint_changed:
             _copy_context_sidecar(existing_server, new_server)
         elif _has_context_state(existing_server):

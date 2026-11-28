@@ -100,3 +100,26 @@ async def test_all_rounds_exhausted_raises():
 
 
 # _images_api_attempt internals (b64 -> URL response_format fallback preserved)
+
+
+@pytest.mark.asyncio
+async def test_native_image_creation_and_poll_use_the_configured_region(monkeypatch):
+    import asyncio
+
+    host = "https://dashscope-intl.aliyuncs.com"
+    painter = _make_painter(host + "/compatible-mode/v1")
+    runtime = painter._capture_runtime()
+    assert painter._protocol_order(runtime) == ["dashscope"]
+    http = runtime.llm_client.http_client
+    posted, polled = MagicMock(), MagicMock()
+    posted.json.return_value = {"output": {"task_id": "fixture"}}
+    polled.json.return_value = {"output": {"task_status": "SUCCEEDED",
+                                           "results": [{"url": "https://assets.example/image.png"}]}}
+    http.post = AsyncMock(return_value=posted)
+    http.get = AsyncMock(return_value=polled)
+    painter._download_image_as_base64 = AsyncMock(return_value="fixture-image")
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    assert await painter._generate_image_dashscope("test", runtime=runtime) == "fixture-image"
+    assert http.post.await_args.args == (host + "/api/v1/services/aigc/text2image/image-synthesis",)
+    assert http.get.await_args.args == (host + "/api/v1/tasks/fixture",)
+    assert "dashscope" not in _make_painter("https://gateway.example/dashscope.aliyuncs.com")._protocol_order()

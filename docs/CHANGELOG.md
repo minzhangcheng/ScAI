@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.66.x — (2026-11-28 onward)
 
+- `0.66.2` — Portable templates and session archives strip managed credentials, preserve user files and rebuild referenced state blobs. Agent settings resolve model, endpoint, key and proxy together, preserve per-agent edits, expose fallback routing, and keep native Painter requests on the configured regional origin.
+
 - `0.66.1` — Requires an active account and session ownership for report and file
   reads. The browser fetches report assets with authentication, renders
   structured reports in the app, and isolates legacy HTML previews. Uploaded

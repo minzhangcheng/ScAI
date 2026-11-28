@@ -324,6 +324,7 @@ export interface AgentTemperatures {
 }
 
 export interface AgentServerConfig {
+  fallbackBaseUrl?: string
   llmBaseUrl: string
   apiKey: string
   contextWindow?: number

@@ -2,10 +2,70 @@
 from __future__ import annotations
 
 import re
+from typing import Optional, Tuple
+from urllib.parse import urlsplit
 
 from ...utils.llm_client_parts.retry import llm_timeout_seconds
 
 _MAX_RETRY_ROUNDS = 5
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_DASHSCOPE_NATIVE_HOSTS = frozenset({
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+})
+
+
+def _parsed_origin(url: str) -> Optional[Tuple[str, str, Optional[int], str]]:
+    """Return (scheme, hostname, effective port, path) for an endpoint."""
+    text = str(url or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text if "://" in text else f"//{text}")
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        explicit_port = parsed.port
+    except ValueError:
+        return None
+    if scheme not in _DEFAULT_PORTS or not host:
+        return None
+    return scheme, host, explicit_port if explicit_port is not None else _DEFAULT_PORTS[scheme], parsed.path or "/"
+
+
+def _is_native_dashscope(url: str) -> bool:
+    """Whether *url* names DashScope's native task API, not its compatible mode.
+
+    Substring matching classified ``https://dashscope.aliyuncs.com.evil/v1``
+    and a path that merely mentioned the host as native, which would send a
+    custom provider's key to DashScope.  Scheme, host, effective port, and
+    path are all checked instead.
+    """
+    origin = _parsed_origin(url)
+    if origin is None:
+        return False
+    scheme, host, port, path = origin
+    if scheme != "https" or port != 443 or host not in _DASHSCOPE_NATIVE_HOSTS:
+        return False
+    return (path.rstrip("/") or "/") in {"/", "/api/v1", "/compatible-mode/v1"}
+
+
+def _host_is(url: str, expected: str) -> bool:
+    origin = _parsed_origin(url)
+    if origin is None:
+        return False
+    scheme, host, port, _path = origin
+    if port != _DEFAULT_PORTS[scheme]:
+        return False
+    return host == expected or host.endswith(f".{expected}")
+
+
+def _is_openrouter_endpoint(url: str) -> bool:
+    return _host_is(url, "openrouter.ai")
+
+
+def _is_zhipu_endpoint(url: str) -> bool:
+    return _host_is(url, "open.bigmodel.cn")
 
 
 def bind_facade(facade) -> None:
@@ -67,6 +127,10 @@ async def _generate_image_dashscope(
     2. Poll  GET /api/v1/tasks/{task_id}                      → until SUCCEEDED
     3. Download the result URL and return as base64.
     """
+    base_url = runtime.llm_client.base_url
+    if not _is_native_dashscope(base_url):
+        raise ValueError("The configured endpoint does not provide the native DashScope task route")
+    origin = f"https://{urlsplit(base_url).hostname}"
     api_key = runtime.llm_client.api_key
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -78,7 +142,7 @@ async def _generate_image_dashscope(
         "input": {"prompt": prompt},
         "parameters": {"size": "1024*1024", "n": 1},
     }
-    create_url = f"{_DASHSCOPE_BASE_URL}/api/v1/services/aigc/text2image/image-synthesis"
+    create_url = f"{origin}/api/v1/services/aigc/text2image/image-synthesis"
 
     logger.info(
         f"[{self.session_id}][Painter] DashScope: submitting image task "
@@ -95,7 +159,7 @@ async def _generate_image_dashscope(
         raise ValueError(f"DashScope image generation: no task_id in response: {data}")
     logger.info(f"[{self.session_id}][Painter] DashScope: task submitted, id={task_id}")
 
-    poll_url = f"{_DASHSCOPE_BASE_URL}/api/v1/tasks/{task_id}"
+    poll_url = f"{origin}/api/v1/tasks/{task_id}"
     for attempt in range(120):  # At least ten minutes for generation (120 × 5 s).
         await asyncio.sleep(5)
         poll_resp = await runtime.llm_client.http_client.get(
@@ -174,7 +238,7 @@ async def _generate_image(self, prompt: str) -> str:
 
     logger.debug(f"[{self.session_id}][Painter] Calling image generation")
 
-    _is_zhipu = _ZHIPU_BASE_URL in (runtime.llm_client.base_url or "")
+    _is_zhipu = _is_zhipu_endpoint(runtime.llm_client.base_url or "")
 
     try:
         async with runtime.llm_client.direct_request_scope():
@@ -212,10 +276,10 @@ def _protocol_order(
       to the DashScope native endpoint.
     """
     llm_client = runtime.llm_client if runtime is not None else self.llm_client
-    base = (llm_client.base_url or "").lower()
-    if _DASHSCOPE_BASE_URL in base:
+    base = llm_client.base_url or ""
+    if _is_native_dashscope(base):
         return ["dashscope"]
-    if "openrouter" in base:
+    if _is_openrouter_endpoint(base):
         return ["chat", "images"]
     return ["images", "chat"]
 

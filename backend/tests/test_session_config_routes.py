@@ -28,7 +28,7 @@ def _state(session_id="route-config-test"):
 async def test_literature_config_route_preserves_masked_key_updates_cache_and_invalidates(monkeypatch):
     session_id = "route-config-test"
     state = _state(session_id)
-    state.literature_config = {"deep_research_api_key": "old-key", "google_api_key": "old-google"}
+    state.literature_config = {"deep_research_llm_base_url": "https://sg.uiuiapi.com/v1", "deep_research_api_key": "old-key", "google_api_key": "old-google"}
     sessions[session_id] = state
     provider = MagicMock()
     workflow = MagicMock()
@@ -69,7 +69,11 @@ async def test_literature_config_route_preserves_masked_key_updates_cache_and_in
 
 
 @pytest.mark.asyncio
-async def test_agent_settings_route_updates_once_and_invalidates_before_next_call(monkeypatch):
+@pytest.mark.parametrize(("submitted", "expected_key"), [
+    (mask_api_key("sk-123456789"), ""),
+    ("fixed-new-key", "fixed-new-key"),
+])
+async def test_agent_settings_route_updates_once_and_invalidates_before_next_call(monkeypatch, submitted, expected_key):
     session_id = "route-agent-settings-test"
     state = _state(session_id)
     state.agent_server_configs["pi"] = {
@@ -112,7 +116,7 @@ async def test_agent_settings_route_updates_once_and_invalidates_before_next_cal
         model="mimo-v2.5",
         temperature=0.3,
         llm_base_url="https://new.example/v1",
-        api_key=mask_api_key("sk-123456789"),
+        api_key=submitted,
         vision_enabled=False,
         save_as_user_default=True,
     )
@@ -127,12 +131,12 @@ async def test_agent_settings_route_updates_once_and_invalidates_before_next_cal
     assert state.custom_temperatures["pi"] == 0.3
     assert state.agent_server_configs["pi"] == {
         "llm_base_url": "https://new.example/v1",
-        "api_key": "sk-123456789",
+        "api_key": expected_key,
     }
     assert state.agent_vision_settings["pi"] is False
     assert response["models"]["pi"] == "mimo-v2.5"
     assert response["default_settings_saved"] is True
-    assert response["agent_server_configs"]["pi"]["api_key"] == mask_api_key("sk-123456789")
+    assert response["agent_server_configs"]["pi"]["api_key"] == mask_api_key(expected_key)
     cache_mock.assert_awaited_once_with(session_id, state)
     save_mock.assert_awaited_once_with(session_id, state)
     provider.clear_agent_client_cache.assert_called_once_with("pi")
@@ -141,5 +145,5 @@ async def test_agent_settings_route_updates_once_and_invalidates_before_next_cal
     save_defaults_mock.assert_awaited_once_with(
         database,
         "user-1",
-        {"agent_api_keys": {"pi": "sk-123456789"}, "literature": {}},
+        {"agent_api_keys": {"pi": expected_key} if expected_key else {}, "literature": {}},
     )

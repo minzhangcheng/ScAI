@@ -36,7 +36,6 @@ from backend.state import (
 )
 from backend.utils.auth import require_active_user
 from backend.utils.files import slugify_session_name, validate_path_within, validate_session_id, temp_file_on_error
-from backend.utils.secret_redaction import strip_analysis_state_secrets
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse
 
@@ -279,9 +278,17 @@ async def import_state(
         # round-7 session is allowed to resume against an empty kernel, which
         # is exactly what that marking exists to prevent.
         from backend.config import DATA_BASE_DIR, get_session_dir
-        from backend.utils.blob_store import inline_blobs
+        from backend.utils.secret_redaction import (
+            prepare_imported_state_payload,
+            replace_blob_store,
+        )
 
         state_data = json.loads(content.decode('utf-8'))
+        if not isinstance(state_data, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="Session state is not a JSON object and cannot be sanitized",
+            )
         archive_session_id = str(state_data.get("id") or "")
         if not archive_session_id:
             raise HTTPException(
@@ -304,9 +311,16 @@ async def import_state(
             # Destination, not archive: a .json import ships no blob sidecars,
             # and on an id collision the archive's directory belongs to a
             # different, live session whose blob store this must never read.
-            state_data = inline_blobs(
-                state_data, get_session_dir(session_id) / "blobs"
-            )
+            # Sanitization happens before AnalysisState is constructed.
+            try:
+                state_data, _redaction_report = prepare_imported_state_payload(
+                    state_data, get_session_dir(session_id) / "blobs"
+                )
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Session state could not be sanitized: {exc}",
+                ) from exc
             if session_id != archive_session_id:
                 state_data = json.loads(
                     _remap_paths_in_text(
@@ -320,6 +334,9 @@ async def import_state(
                 state_data = _rebind_session_id_values(
                     state_data, archive_session_id, session_id
                 )
+            replace_blob_store(
+                state_data, get_session_dir(session_id) / "blobs"
+            )
             state_data["id"] = session_id
             state_data["user_id"] = user_id
             state = AnalysisState(**state_data)
