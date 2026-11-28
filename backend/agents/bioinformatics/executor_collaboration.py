@@ -335,6 +335,8 @@ async def handle_annotate_clusters(context, tool_call) -> ToolAction:
             workspace_dir, tissue=tissue,
             cluster_markers=cluster_markers)
     database_priors = database_prior_result.priors
+    if not database_priors and database_prior_result.meta:
+        database_priors = {"_meta": database_prior_result.meta}
     await self._notify(
         "status", database_prior_result.realtime_message(n_clusters))
     annotation_result: Dict[str, Any] = {}

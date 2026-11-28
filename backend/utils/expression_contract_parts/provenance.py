@@ -44,7 +44,10 @@ def record_expression_contract(state: Any, contracts: list[dict[str, Any]]) -> N
     safe_contracts = [
         {
             key: contract.get(key)
-            for key in ("name", "layer", "shape", "scale", "dtype_class")
+            for key in (
+                "name", "call", "layer", "use_raw", "source", "axis_source",
+                "shape", "scale", "dtype_class",
+            )
             if key in contract
         }
         for contract in contracts
