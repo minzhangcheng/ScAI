@@ -21,42 +21,131 @@ def _root_name(node: ast.AST | None) -> str | None:
     return node.id if isinstance(node, ast.Name) else None
 
 
-def extract_sensitive_expression_inputs(code: str) -> list[dict[str, str | None]]:
-    """Return global inputs used by DE, gene scoring, or NMF calls."""
+def _static_sensitive_callable(
+    node: ast.AST | None,
+    imported_sensitive: dict[str, str],
+    module_aliases: set[str],
+    user_functions: set[str],
+    shadowed_names: set[str] | None = None,
+) -> str | None:
+    """Resolve an obviously-Scanpy/sklearn callable without guessing.
+
+    A bare name is trusted only when it came from a Scanpy/sklearn import and
+    is not shadowed by a local function or a later rebinding.  Dotted calls are
+    trusted only when their leftmost name is an unshadowed imported module
+    root.
+    """
+    shadowed_names = shadowed_names or set()
+    if isinstance(node, ast.Attribute):
+        name = node.attr
+        root = _root_name(node)
+        if (
+            name in _SENSITIVE_CALLS
+            and root in module_aliases
+            and root not in shadowed_names
+        ):
+            return name
+        return None
+    if isinstance(node, ast.Name):
+        if node.id in user_functions or node.id in shadowed_names:
+            return None
+        return imported_sensitive.get(node.id)
+    return None
+
+
+def extract_sensitive_expression_inputs(code: str) -> list[dict[str, Any]]:
+    """Return global inputs used by DE, gene scoring, or NMF calls.
+
+    Selection arguments that are literals are captured with the call so
+    preflight can resolve the same matrix the library will use.  Dynamic
+    ``layer``/``use_raw`` values are marked ``defer`` instead of being guessed;
+    the runtime dispatcher validates their actual values.
+    """
     try:
         tree = ast.parse(code)
     except SyntaxError:
         return []
 
     aliases: dict[str, str] = {}
+    function_aliases: dict[str, str] = {}
+    imported_sensitive: dict[str, str] = {}
+    module_aliases: set[str] = {"sc", "scanpy", "sklearn", "sk"}
+    user_functions: set[str] = set()
+    shadowed_names: set[str] = set()
     nmf_instances: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            value = node.value
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            source = _root_name(value)
-            if isinstance(value, ast.Call) and value.args:
-                source = _root_name(value.args[0]) or source
-            for target in targets:
-                if isinstance(target, ast.Name) and source:
-                    aliases[target.id] = aliases.get(source, source)
-                if (
-                    isinstance(target, ast.Name)
-                    and isinstance(value, ast.Call)
-                    and (
-                        getattr(value.func, "id", None) == "NMF"
-                        or getattr(value.func, "attr", None) == "NMF"
-                    )
-                ):
-                    nmf_instances.add(target.id)
 
-    specs: dict[tuple[str, str | None], dict[str, str | None]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            user_functions.add(node.name)
+        elif isinstance(node, ast.Import):
+            for imported in node.names:
+                root = imported.name.split(".", 1)[0]
+                if root in {"scanpy", "sklearn"}:
+                    module_aliases.add(imported.asname or root)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module == "scanpy" or module.startswith("scanpy.") \
+                    or module == "sklearn" or module.startswith("sklearn."):
+                for imported in node.names:
+                    local_name = imported.asname or imported.name
+                    if imported.name in _SENSITIVE_CALLS:
+                        imported_sensitive[local_name] = imported.name
+
+    assignments = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+    ]
+    assignments.sort(key=lambda node: (
+        getattr(node, "lineno", 0), getattr(node, "col_offset", 0)
+    ))
+    for node in assignments:
+        value = node.value
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        source = _root_name(value)
+        if isinstance(value, ast.Call) and value.args:
+            source = _root_name(value.args[0]) or source
+        function_source = _static_sensitive_callable(
+            value, imported_sensitive, module_aliases, user_functions,
+            shadowed_names,
+        )
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if source:
+                aliases[target.id] = aliases.get(source, source)
+            if function_source:
+                function_aliases[target.id] = function_source
+                shadowed_names.discard(target.id)
+            else:
+                # Rebinding a name to something not statically known as a
+                # sensitive API drops an earlier alias instead of carrying it
+                # across unrelated code.
+                function_aliases.pop(target.id, None)
+                if (
+                    target.id in imported_sensitive
+                    or target.id in _SENSITIVE_CALLS
+                    or target.id in module_aliases
+                ):
+                    shadowed_names.add(target.id)
+            if (
+                isinstance(value, ast.Call)
+                and (
+                    getattr(value.func, "id", None) == "NMF"
+                    or getattr(value.func, "attr", None) == "NMF"
+                )
+            ):
+                nmf_instances.add(target.id)
+
+    specs: dict[tuple, dict[str, str | None]] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        call_name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+        raw_call_name = (
+            getattr(node.func, "attr", None)
+            or getattr(node.func, "id", None)
+        )
         is_nmf_fit = (
-            call_name == "fit_transform"
+            raw_call_name == "fit_transform"
             and isinstance(node.func, ast.Attribute)
             and (
                 getattr(node.func.value, "id", None) in nmf_instances
@@ -69,8 +158,23 @@ def extract_sensitive_expression_inputs(code: str) -> list[dict[str, str | None]
                 )
             )
         )
-        if call_name not in _SENSITIVE_CALLS and not is_nmf_fit:
+        if raw_call_name in user_functions and not is_nmf_fit:
+            # A local definition shadows the imported name.  Its body is still
+            # walked, so a real Scanpy call inside the wrapper is instrumented
+            # and preflighted on its own.
+            call_name = None
+        else:
+            call_name = function_aliases.get(raw_call_name)
+            if call_name is None:
+                call_name = _static_sensitive_callable(
+                    node.func, imported_sensitive, module_aliases,
+                    user_functions, shadowed_names,
+                )
+        if is_nmf_fit:
+            call_name = "non_negative_factorization"
+        if call_name not in _SENSITIVE_CALLS:
             continue
+
         input_node = node.args[0] if node.args else None
         if input_node is None:
             for keyword in node.keywords:
@@ -82,11 +186,51 @@ def extract_sensitive_expression_inputs(code: str) -> list[dict[str, str | None]
             name = aliases.get(name, name)
         if not name:
             continue
+
         layer = None
+        use_raw = None
+        dynamic = False
         for keyword in node.keywords:
-            if keyword.arg == "layer" and isinstance(keyword.value, ast.Constant):
-                layer = str(keyword.value.value) if keyword.value.value is not None else None
-        specs[(name, layer)] = {"name": name, "layer": layer}
+            if keyword.arg is None:
+                # ``**kwargs`` may carry layer/use_raw; dynamic values are
+                # resolved by the runtime call, never inferred here.
+                dynamic = True
+            elif keyword.arg == "layer":
+                if (
+                    isinstance(keyword.value, ast.Constant)
+                    and (
+                        keyword.value.value is None
+                        or isinstance(keyword.value.value, str)
+                    )
+                ):
+                    layer = keyword.value.value
+                else:
+                    dynamic = True
+            elif keyword.arg == "use_raw":
+                if (
+                    isinstance(keyword.value, ast.Constant)
+                    and (
+                        keyword.value.value is None
+                        or isinstance(keyword.value.value, bool)
+                    )
+                ):
+                    use_raw = keyword.value.value
+                else:
+                    dynamic = True
+        if call_name == "non_negative_factorization":
+            layer = None
+            use_raw = None
+            dynamic = False
+
+        spec = {
+            "name": name,
+            "call": call_name,
+            "layer": layer,
+            "use_raw": use_raw,
+        }
+        if dynamic:
+            spec["defer"] = True
+        specs[(name, call_name, layer, use_raw, dynamic)] = spec
     return list(specs.values())
 
 

@@ -298,7 +298,13 @@ Reply in JSON format (include ALL clusters):
         self.refresh_runtime_config_if_needed()
         import json as _j
         triage = triage or {}; focused_evidence = focused_evidence or {}
-        database_priors = database_priors or {}; metadata_context = metadata_context or {}
+        # ``_meta`` carries counts/provenance, never a cluster.
+        database_priors = {
+            key: value
+            for key, value in (database_priors or {}).items()
+            if isinstance(value, list)
+        }
+        metadata_context = metadata_context or {}
 
         ann_lines = []
         for cid, info in annotations.items():

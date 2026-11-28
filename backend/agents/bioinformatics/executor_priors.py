@@ -38,7 +38,7 @@ async def _compute_database_priors(
             f"_priors = compute_ora_priors({adata_var}, "
             f"'tables/marker_priors_input.tsv', {cluster_key!r}, {rank_key!r}, "
             f"tissue={str(tissue or '')!r}, "
-            f"cluster_markers=_provided_cluster_markers)\n"
+            f"cluster_markers=_provided_cluster_markers, with_metadata=True)\n"
             f"import json as __j; print(__j.dumps(_priors))\n"
         )
         result = await agent.sandbox.execute(src + call, records_history=False,
@@ -70,9 +70,17 @@ async def _compute_database_priors(
             detail = f"sandbox returned {type(priors).__name__}, expected object"
             logger.warning(f"[{agent.session_id}] DB priors computation failed: {detail}")
             return DatabasePriorResult("failed", {}, detail)
+        # Keep counts outside the cluster namespace, which accepts arbitrary labels.
+        meta = {}
+        if isinstance(priors.get("clusters"), dict) and isinstance(priors.get("metadata"), dict):
+            meta = priors["metadata"]
+            priors = priors["clusters"]
         if not priors:
             return DatabasePriorResult(
-                "empty", {}, "no eligible marker-database overlaps passed the ORA threshold")
+                "empty", {},
+                "no eligible marker-database overlaps passed the ORA threshold",
+                meta=meta,
+            )
         marker_sources = {
             str(hit.get("marker_source") or "")
             for hits in priors.values() if isinstance(hits, list)
@@ -80,7 +88,8 @@ async def _compute_database_priors(
         }
         marker_sources.discard("")
         return DatabasePriorResult(
-            "used", priors, marker_source="+".join(sorted(marker_sources)))
+            "used", priors, marker_source="+".join(sorted(marker_sources)),
+            meta=meta)
     except Exception as e:
         detail = _compact_database_prior_error(e)
         logger.warning(

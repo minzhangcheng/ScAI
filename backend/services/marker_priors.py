@@ -284,11 +284,26 @@ def top_up_missing_tables(db) -> bool:
 def summarize_database_priors(database_priors, total_clusters: int) -> Optional[str]:
     if not database_priors:
         return None
-    n = len(database_priors)
-    strong = [f"cluster {cid}→{h['cell_type']}"
-              for cid, hits in database_priors.items()
-              for h in hits if h.get("strong")]
+    cluster_hits = [
+        (cid, hits) for cid, hits in database_priors.items()
+        if isinstance(hits, list)
+    ]
+    if not cluster_hits:
+        return None
+    n = len(cluster_hits)
+    strong = [f"cluster {cid}→{h.get('cell_type', '?')}"
+              for cid, hits in cluster_hits
+              for h in hits
+              if isinstance(h, dict) and h.get("strong")]
+    descriptive = any(
+        isinstance(h, dict)
+        and h.get("p_adj") is None
+        and h.get("p_value") is None
+        for _, hits in cluster_hits for h in hits
+    )
     s = f"{n}/{total_clusters} clusters got DB priors"
     if strong:
         s += "; strong: " + ", ".join(strong[:5])
+    elif descriptive:
+        s += "; descriptive overlap only"
     return s
