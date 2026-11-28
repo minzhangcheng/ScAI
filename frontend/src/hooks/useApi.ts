@@ -2,7 +2,7 @@
 // Re-exported here so the useApi.ts import path — which
 // every consumer and every vi.mock() target uses — keeps working unchanged.
 
-export { ApiError, API_BASE, WS_CONNECT_TIMEOUT_MS, applyStoreUpdates, generateId, authHeaders, apiFetch } from './api/client'
+export { ApiError, API_BASE, WS_CONNECT_TIMEOUT_MS, applyStoreUpdates, generateId, authHeaders, authHeadersForUrl, apiFetch } from './api/client'
 import { useSession as useSessionImplementation } from './api/useSession'
 
 // Keep the public facade (and its established test/mock target) while making

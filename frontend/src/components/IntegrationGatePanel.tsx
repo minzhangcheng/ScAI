@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { useCountdownTimer } from '../hooks/useCountdownTimer'
 import { useTranslation } from '../i18n/translations'
+import { reportPreviewRouteFromUrl } from '../utils/reportPreview'
 import { ErrorBanner } from './shared/ErrorBanner'
 
 export interface IntegrationCandidate {
@@ -151,6 +152,7 @@ export function IntegrationGatePanel({
   }, [onClose])
 
   const titleId = `integration-gate-title-${cycle}`
+  const reportPreviewHref = reportPreviewRouteFromUrl(reportUrl)
 
   if (!open) return null
 
@@ -179,9 +181,9 @@ export function IntegrationGatePanel({
           </button>
         </div>
         <div className="space-y-4 overflow-y-auto px-6 py-5">
-          {reportUrl && (
+          {reportPreviewHref && (
             <a
-              href={reportUrl}
+              href={reportPreviewHref}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex font-medium text-primary-600 hover:text-primary-700 hover:underline"

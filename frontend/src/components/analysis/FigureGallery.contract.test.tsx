@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useAppStore, type PublicationFigure, type Session } from '../../stores/appStore'
 import { fetchAndDownload } from '../../utils/download'
@@ -8,6 +8,10 @@ import { FigureGallery } from './FigureGallery'
 import { IntegratedReport } from './IntegratedReport'
 
 vi.mock('../../utils/download', () => ({ fetchAndDownload: vi.fn() }))
+vi.mock('../../utils/authStorage', () => ({
+  getToken: vi.fn(() => 'test-token'),
+  clearToken: vi.fn(),
+}))
 
 function figure(index: number): PublicationFigure {
   return {
@@ -30,26 +34,48 @@ const session: Session = {
   dataFiles: [], biochemistryIndicators: [], roundResults: [],
 }
 
+function imageResponse() {
+  return {
+    ok: true,
+    status: 200,
+    blob: async () => new Blob(['image'], { type: 'image/png' }),
+  }
+}
+
 describe('FigureGallery contract', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
   beforeEach(() => {
     vi.mocked(fetchAndDownload).mockReset().mockResolvedValue(undefined)
+    fetchMock = vi.fn().mockResolvedValue(imageResponse())
+    vi.stubGlobal('fetch', fetchMock)
+    const NativeURL = URL
+    vi.stubGlobal('URL', class extends NativeURL {
+      static createObjectURL = vi.fn(() => 'blob:figure-preview')
+      static revokeObjectURL = vi.fn()
+    })
     useAppStore.setState({ currentSession: session, language: 'en' })
   })
 
-  it('uses the image endpoint when a persisted sentinel reaches the gallery', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('fetches a persisted sentinel with auth and renders a lifecycle object URL', async () => {
     const persisted = { ...figure(1), pngBase64: '[image]' }
     render(<FigureGallery figures={[persisted]} />)
 
-    expect(screen.getByAltText('Figure 1')).toHaveAttribute(
-      'src',
+    const preview = await screen.findByAltText('Figure 1')
+    expect(preview).toHaveAttribute('src', 'blob:figure-preview')
+    expect(fetchMock).toHaveBeenCalledWith(
       '/api/session/session-gallery/figure/figure-1/png',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+      }),
     )
-    fireEvent.click(screen.getByAltText('Figure 1'))
+    fireEvent.click(preview)
     const previews = screen.getAllByAltText('Figure 1')
-    expect(previews[previews.length - 1]).toHaveAttribute(
-      'src',
-      '/api/session/session-gallery/figure/figure-1/png',
-    )
+    expect(previews[previews.length - 1]).toHaveAttribute('src', 'blob:figure-preview')
   })
 
   it('uses the frozen report endpoint for a numbered figure preview and download', async () => {
@@ -61,9 +87,14 @@ describe('FigureGallery contract', () => {
     }
     render(<FigureGallery figures={[bound]} curatedCount={1} />)
 
-    expect(screen.getByAltText('Figure 1')).toHaveAttribute(
-      'src',
+    expect(await screen.findByAltText('Figure 1')).toHaveAttribute(
+      'src', 'blob:figure-preview',
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
       '/api/session/session-gallery/integrated-report/generation-1/figure/1',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+      }),
     )
     fireEvent.click(screen.getByRole('button', { name: 'JPG' }))
     expect(fetchAndDownload).toHaveBeenCalledWith(
@@ -84,9 +115,12 @@ describe('FigureGallery contract', () => {
     const persisted = { ...figure(1), pngBase64: '[image]' }
     render(<FigureGallery figures={[persisted]} />)
 
-    expect(screen.getByAltText('Figure 1')).toHaveAttribute(
-      'src',
+    expect(await screen.findByAltText('Figure 1')).toHaveAttribute(
+      'src', 'blob:figure-preview',
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
       '/api/session/session-gallery/figure/figure-1/png?branch_id=restore%2Fa%20b',
+      expect.anything(),
     )
     fireEvent.click(screen.getByRole('button', { name: 'JPG' }))
     expect(fetchAndDownload).toHaveBeenCalledWith(

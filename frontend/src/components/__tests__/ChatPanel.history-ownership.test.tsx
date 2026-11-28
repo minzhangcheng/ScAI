@@ -3,11 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ChatPanel } from '../ChatPanel'
 import { useAppStore, type Session } from '../../stores/appStore'
+import { fetchAndDownload } from '../../utils/download'
 
 vi.mock('../../utils/authStorage', () => ({
   getToken: vi.fn(() => 'test-token'),
   clearToken: vi.fn(),
 }))
+vi.mock('../../utils/download', async () => {
+  const actual = await vi.importActual<typeof import('../../utils/download')>(
+    '../../utils/download',
+  )
+  return { ...actual, fetchAndDownload: vi.fn() }
+})
 
 function session(id: string, restoreBranchId?: string): Session {
   return {
@@ -61,8 +68,21 @@ describe('ChatPanel history response ownership', () => {
 
   beforeEach(() => {
     pending.length = 0
-    vi.stubGlobal('fetch', vi.fn((url: string, options?: RequestInit) => (
-      new Promise<Response>((resolve, reject) => {
+    vi.mocked(fetchAndDownload).mockReset().mockResolvedValue(undefined)
+    const NativeURL = URL
+    vi.stubGlobal('URL', class extends NativeURL {
+      static createObjectURL = vi.fn(() => 'blob:chat-figure')
+      static revokeObjectURL = vi.fn()
+    })
+    vi.stubGlobal('fetch', vi.fn((url: string, options?: RequestInit) => {
+      if (url.startsWith('/api/file?path=')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          blob: async () => new Blob(['image'], { type: 'image/png' }),
+        } as Response)
+      }
+      return new Promise<Response>((resolve, reject) => {
         pending.push({
           url,
           body: options?.body,
@@ -71,7 +91,7 @@ describe('ChatPanel history response ownership', () => {
           reject,
         })
       })
-    )))
+    }))
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
       configurable: true,
       value: vi.fn(),
@@ -101,11 +121,15 @@ describe('ChatPanel history response ownership', () => {
       figures: [{ name: 'panel', figure_role: 'publication', pdfPath,
         ...(hasPreview ? { path: previewPath } : {}) }],
     }] })
-    expect(view.getByRole('link', { name: 'PDF' })).toHaveAttribute(
-      'href', `/api/file?path=${encodeURIComponent(pdfPath)}`,
-    )
-    expect(view.queryByAltText('panel') !== null).toBe(hasPreview)
-    expect(view.queryByRole('link', { name: 'PNG' }) !== null).toBe(hasPreview)
+    expect(view.getByRole('button', { name: 'PDF' })).toBeInTheDocument()
+    if (hasPreview) {
+      const image = await view.findByAltText('panel')
+      expect(image).toHaveAttribute('src', 'blob:chat-figure')
+      expect(view.getByRole('button', { name: 'PNG' })).toBeInTheDocument()
+    } else {
+      expect(view.queryByAltText('panel')).not.toBeInTheDocument()
+      expect(view.queryByRole('button', { name: 'PNG' })).not.toBeInTheDocument()
+    }
     view.unmount()
   })
 

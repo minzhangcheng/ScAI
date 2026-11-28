@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import BackgroundTasks, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse
 
 from backend.config import get_session_dir, PI_AGENT_NAME
 from backend.models.schemas import AnalysisState
@@ -32,7 +31,13 @@ from backend.services.session_lifecycle import (
 )
 from backend.utils.websocket_delivery import send_report_json
 from backend.utils.config_resolver import resolve_config_for_user
-from backend.utils.files import validate_path_within, validate_session_id
+from backend.utils.files import (
+    STATIC_HTML_CSP,
+    secure_file_response,
+    secure_html_response,
+    validate_path_within,
+    validate_session_id,
+)
 from backend.utils.auth import require_session_ownership
 from backend.utils.asyncio_tasks import (
     consume_current_cancellation_request,
@@ -73,10 +78,12 @@ async def get_stage_review_report_html(
                    and item.lineage_id == lineage), None)
     if report is None or report.status == "failed" or not report.html:
         raise HTTPException(status_code=404, detail="Stage review report not found")
-    return HTMLResponse(report.html, headers={
-        "Content-Disposition": f'attachment; filename="{report.stage}_review_v{report.revision}.html"',
-        "Cache-Control": "no-store",
-    })
+    return secure_html_response(
+        report.html,
+        filename=f"{report.stage}_review_v{report.revision}.html",
+        csp=STATIC_HTML_CSP,
+        extra_headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/{session_id}/exploration-report/html")
@@ -106,7 +113,12 @@ async def get_exploration_report_html(
     session_dir = get_session_dir(session_id)
     validate_path_within(Path(html_path), session_dir)
 
-    return FileResponse(html_path, media_type="text/html", filename="exploration_report.html")
+    return secure_file_response(
+        html_path,
+        filename="exploration_report.html",
+        media_type="text/html",
+        csp=STATIC_HTML_CSP,
+    )
 
 @router.get("/{session_id}/annotation-report/html")
 async def get_annotation_report_html(
@@ -135,7 +147,12 @@ async def get_annotation_report_html(
     session_dir = get_session_dir(session_id)
     validate_path_within(Path(html_path), session_dir)
 
-    return FileResponse(html_path, media_type="text/html", filename="annotation_context_report.html")
+    return secure_file_response(
+        html_path,
+        filename="annotation_context_report.html",
+        media_type="text/html",
+        csp=STATIC_HTML_CSP,
+    )
 
 @router.get("/{session_id}/integration-report/html")
 async def get_integration_report_html(
@@ -163,7 +180,12 @@ async def get_integration_report_html(
     session_dir = get_session_dir(session_id)
     validate_path_within(Path(html_path), session_dir)
 
-    return FileResponse(html_path, media_type="text/html", filename="integration_report.html")
+    return secure_file_response(
+        html_path,
+        filename="integration_report.html",
+        media_type="text/html",
+        csp=STATIC_HTML_CSP,
+    )
 
 @router.get("/{session_id}/round-report/{segment_id}/html")
 async def get_round_report_html(
@@ -185,12 +207,11 @@ async def get_round_report_html(
     content = render_round_report(state, result) if result else None
     if content is None:
         raise HTTPException(status_code=404, detail="Round report not available for this branch")
-    return HTMLResponse(
+    return secure_html_response(
         content,
-        headers={
-            "Content-Disposition": f'attachment; filename="round_{result.round_number}_report.html"',
-            "Cache-Control": "no-store",
-        },
+        filename=f"round_{result.round_number}_report.html",
+        csp=STATIC_HTML_CSP,
+        extra_headers={"Cache-Control": "no-store"},
     )
 
 
@@ -231,7 +252,12 @@ async def get_detailed_report_html(session_id: str, request: Request, branch_id:
     session_dir = get_session_dir(session_id)
     validate_path_within(html_path, session_dir)
 
-    return FileResponse(str(html_path), media_type="text/html", filename="detailed_report.html")
+    return secure_file_response(
+        html_path,
+        filename="detailed_report.html",
+        media_type="text/html",
+        csp=STATIC_HTML_CSP,
+    )
 
 @router.get("/{session_id}/detailed-report")
 async def get_detailed_report(session_id: str, request: Request, branch_id: Optional[str] = None):

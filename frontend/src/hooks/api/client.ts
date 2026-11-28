@@ -1,10 +1,14 @@
 // HTTP client primitives: error type, auth headers, fetch wrapper, store updates.
 // Split out of frontend/src/hooks/useApi.ts verbatim.
 
+import { API_BASE } from '../../constants/api'
 import { useAppStore, type AppState } from '../../stores/appStore'
 import { type StoreUpdates } from '../../utils/transformLoadResponse'
 import { isMaskedSecret } from '../../utils/literatureConfig'
 import { getToken, clearToken } from '../../utils/authStorage'
+import { isTrustedApiUrl } from '../../utils/urlSafety'
+
+export { API_BASE }
 
 export class ApiError extends Error {
   status: number
@@ -28,7 +32,6 @@ export class ApiError extends Error {
   }
 }
 
-export const API_BASE = '/api'
 export const WS_CONNECT_TIMEOUT_MS = 10_000
 
 function sessionLifecycleTarget(endpoint: string): string | null {
@@ -141,10 +144,26 @@ function getAuthToken(): string | null {
   return getToken()
 }
 
-// Build headers with auth token (exported for raw fetch calls that need auth)
+// Build headers with auth token (exported for raw same-origin API fetch calls)
 export function authHeaders(extra?: Record<string, string>): Record<string, string> {
   const token = getAuthToken()
   const headers: Record<string, string> = { ...extra }
+  if (token) headers['Authorization'] = `Bearer ${token}`
+  return headers
+}
+
+/**
+ * Attach the bearer token only when *url* is a permitted same-origin /api
+ * path.  This is the boundary used by downloads and image previews so an
+ * imported or model-authored URL can never receive the credential.
+ */
+export function authHeadersForUrl(
+  url: string,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...extra }
+  if (!isTrustedApiUrl(url)) return headers
+  const token = getAuthToken()
   if (token) headers['Authorization'] = `Bearer ${token}`
   return headers
 }

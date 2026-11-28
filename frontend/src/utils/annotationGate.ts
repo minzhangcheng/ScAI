@@ -1,5 +1,6 @@
 import type { RawAnnotationState, RawClusterAnnotation } from '../types'
 import type { ClusterAnnotation } from '../components/AnnotationConfirmationDialog'
+import { normalizeTrustedApiUrl } from './urlSafety'
 
 /** Payload the annotation confirmation dialog renders. */
 export interface AnnotationData {
@@ -79,6 +80,9 @@ export function buildAnnotationDataFromState(
 ): AnnotationData | null {
   if (!state) return null
 
+  const annotationReportUrl = normalizeTrustedApiUrl(urls.annotation_report_url)
+  const detailedReportUrl = normalizeTrustedApiUrl(urls.detailed_report_url)
+
   return {
     annotations: (state.cluster_annotations ?? []).map(toClusterAnnotation),
     tissue: state.tissue ?? '',
@@ -86,8 +90,8 @@ export function buildAnnotationDataFromState(
     tissue_summary: state.tissue_summary ?? '',
     proportion_group_labels: state.proportion_group_labels ?? [],
     proportion_dimension: state.proportion_dimension ?? 'group',
-    ...(urls.annotation_report_url ? { report_html_url: urls.annotation_report_url } : {}),
-    ...(urls.detailed_report_url ? { detailed_report_url: urls.detailed_report_url } : {}),
+    ...(annotationReportUrl ? { report_html_url: annotationReportUrl } : {}),
+    ...(detailedReportUrl ? { detailed_report_url: detailedReportUrl } : {}),
     ...(state.validation_status != null ? { validation_status: state.validation_status } : {}),
     ...(state.validation_summary != null ? { validation_summary: state.validation_summary } : {}),
     ...(state.validation_text_summary != null

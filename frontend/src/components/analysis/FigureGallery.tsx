@@ -1,11 +1,11 @@
 import { useEffect } from 'react'
 import { ChevronDown, ChevronRight, Download, FileImage, X } from 'lucide-react'
 
+import { API_BASE } from '../../constants/api'
 import { FigureCard, getStatusColor, getStatusIcon, getStatusLabel } from './FigureCard'
 import { useFigureGallery, type FigureGalleryProps } from './useFigureGallery'
+import { useAuthorizedObjectUrl } from '../../hooks/useAuthorizedObjectUrl'
 import { normalizeImageBase64 } from '../../utils/image'
-
-const API_BASE = '/api'
 
 export function FigureGallery(props: FigureGalleryProps) {
   const controller = useFigureGallery(props)
@@ -15,6 +15,15 @@ export function FigureGallery(props: FigureGalleryProps) {
     selectedFigure, setCollapsed, setSelectedFigure, setShowAll, showAll, t, visibleFigures,
   } = controller
   const selectedBase64 = normalizeImageBase64(selectedFigure?.pngBase64)
+  const selectedApiUrl = selectedFigure && !selectedBase64 && currentSession?.id
+    ? selectedFigure.reportNumber && selectedFigure.reportGenerationId
+      ? `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/integrated-report/${encodeURIComponent(selectedFigure.reportGenerationId)}/figure/${encodeURIComponent(String(selectedFigure.reportNumber))}${branchQuery}`
+      : `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/figure/${encodeURIComponent(selectedFigure.id)}/png${branchQuery}`
+    : null
+  const selectedObjectUrl = useAuthorizedObjectUrl(
+    selectedApiUrl,
+    currentSession?.id ? `${currentSession.id}|${branchQuery}` : null,
+  )
   useEffect(() => {
     if (props.targetReportNumber == null || collapsed) return
     if (!visibleFigures.some(
@@ -124,11 +133,9 @@ export function FigureGallery(props: FigureGalleryProps) {
                   alt={selectedFigure.name}
                   className="max-w-full h-auto mx-auto"
                 />
-              ) : currentSession?.id ? (
+              ) : selectedObjectUrl ? (
                 <img
-                  src={selectedFigure.reportNumber && selectedFigure.reportGenerationId
-                    ? `${API_BASE}/session/${currentSession.id}/integrated-report/${selectedFigure.reportGenerationId}/figure/${selectedFigure.reportNumber}${branchQuery}`
-                    : `${API_BASE}/session/${currentSession.id}/figure/${selectedFigure.id}/png${branchQuery}`}
+                  src={selectedObjectUrl}
                   alt={selectedFigure.name}
                   className="max-w-full h-auto mx-auto"
                   onError={(e) => {

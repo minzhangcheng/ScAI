@@ -3,6 +3,9 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 
+import { safeReportMarkdownHref } from '../utils/reportPreview'
+import { safeMarkdownImageSrc } from '../utils/urlSafety'
+
 export function MarkdownContent({ content }: { content: string }) {
   return (
     <div className="min-w-0 max-w-full text-sm leading-relaxed break-words
@@ -26,6 +29,20 @@ export function MarkdownContent({ content }: { content: string }) {
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[[rehypeKatex, { output: 'mathml', trust: false }]]}
         components={{
+          a: ({ href, children }) => {
+            const safeHref = safeReportMarkdownHref(href)
+            if (!safeHref) return <span>{children}</span>
+            return (
+              <a href={safeHref} target="_blank" rel="noopener noreferrer">
+                {children}
+              </a>
+            )
+          },
+          img: ({ src, alt }) => {
+            const safeSrc = safeMarkdownImageSrc(src)
+            if (!safeSrc) return <span className="text-slate-400">{alt || ''}</span>
+            return <img src={safeSrc} alt={alt || ''} className="max-w-full" />
+          },
           table: ({ children }) => (
             <div className="my-3 max-w-full overflow-x-auto">
               <table className="min-w-full border-collapse text-left">{children}</table>

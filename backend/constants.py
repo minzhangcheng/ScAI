@@ -5,7 +5,7 @@ action enums, and LLM failure intervention constants.
 """
 from enum import Enum
 
-VERSION = "0.64.10"
+VERSION = "0.66.1"
 
 
 # ── Authoritative graph node registry — single source of truth ─────
