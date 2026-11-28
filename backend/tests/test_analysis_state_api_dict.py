@@ -112,6 +112,7 @@ class TestAnalysisStateApiDictRoundTrip:
                 round_number=1, pi_summary="summary",
                 pathology_findings=["f1"], bioinformatics_findings=["f2"],
                 biochemistry_findings=["f3"], literature_findings=["f4"],
+                literature_source_types=["body_text_url"],
                 next_steps=["next"], conflicts=[{"agent": "bioinfo", "reason": "none"}],
             ),
         ]
@@ -129,6 +130,7 @@ class TestAnalysisStateApiDictRoundTrip:
         assert len(api["messages"]) == 1
         assert api["messages"][0]["agent"] == "pi"
         assert len(api["round_results"]) == 1
+        assert api["round_results"][0]["literature_source_types"] == ["body_text_url"]
         assert api["round_results"][0]["round"] == 1
 
     def test_restored_state_exposes_branch_and_only_its_round_results(self):

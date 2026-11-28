@@ -235,6 +235,7 @@ export interface RoundResult {
   bioinformaticsFindings: string[]
   biochemistryFindings: string[]
   literatureFindings: string[]
+  literatureSourceTypes?: string[]
   crossModalCandidates: import('../types').CrossModalCandidate[]
   integrationCandidates: { direction: string; score?: number; notes?: string; [key: string]: unknown }[]
   integrationReportSummary?: string

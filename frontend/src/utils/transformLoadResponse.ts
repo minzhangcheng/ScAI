@@ -63,6 +63,7 @@ export function transformRoundResults(raw: (RawRoundResult | null)[] | undefined
       bioinformaticsFindings: Array.isArray(r.bioinformatics_findings) ? r.bioinformatics_findings : [],
       biochemistryFindings: Array.isArray(r.biochemistry_findings) ? r.biochemistry_findings : [],
       literatureFindings: Array.isArray(r.literature_findings) ? r.literature_findings : [],
+      literatureSourceTypes: Array.isArray(r.literature_source_types) ? r.literature_source_types : [],
       crossModalCandidates: Array.isArray(r.cross_modal_candidates) ? r.cross_modal_candidates : [],
       integrationCandidates: Array.isArray(r.integration_candidates) ? r.integration_candidates : [],
       roundStatus: r.round_status || 'completed',

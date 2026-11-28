@@ -545,6 +545,10 @@ class LiteratureReport(BaseModel):
     report: str
     references: List[Dict[str, str]] = Field(default_factory=list)
     mechanism_signals: Optional[List[LiteratureMechanismSignal]] = None
+    # Additive source provenance. Old reports load with empty values and are
+    # rendered as explicitly "not recorded".
+    source_types: List[str] = Field(default_factory=list)
+    retrieval_activity: Dict[str, Any] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=datetime.now)
 
 class CrossModalEvidenceItem(BaseModel):

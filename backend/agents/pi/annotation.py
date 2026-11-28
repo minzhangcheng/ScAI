@@ -728,8 +728,17 @@ IMPORTANT:
 
         response = await self.chat_without_history(prompt, temperature=0.3)
         result = self._safe_parse_json(response, default={})
-        if not result or "sufficient" not in result:
-            result = {"sufficient": True}
+        if not isinstance(result, dict) or not isinstance(result.get("sufficient"), bool):
+            # An unreadable reply is an unavailable evaluation, not evidence
+            # that the retrieved literature is sufficient.
+            result = {
+                "sufficient": False,
+                "evaluation_failed": True,
+                "reasoning": (
+                    "The annotation search evaluation could not be read; retrieval "
+                    "stopped with the evidence left unassessed."
+                ),
+            }
         for key in ("covered", "rare_unresolved", "suspected_contamination", "context_dependent_state"):
             result.setdefault(key, [])
 

@@ -991,6 +991,7 @@ class AnalysisState(BaseModel):
              "bioinformatics_findings": r["bioinformatics_findings"],
              "biochemistry_findings": r["biochemistry_findings"],
              "literature_findings": r["literature_findings"],
+             "literature_source_types": r.get("literature_source_types", []),
              "next_steps": r["next_steps"], "conflicts": r["conflicts"],
              "cross_modal_candidates": _simplify_candidates(r.get("cross_modal_synthesis")),
              "integration_report_summary": r.get("integration_report_summary", ""),

@@ -25,11 +25,79 @@ from .shared import (  # noqa: F401
     _sanitize_synonyms,
     status_from_judge,
     build_focused_query,
+    SOURCE_PUBMED_RECORD,
+    SOURCE_PROVIDER_CITATION,
+    SOURCE_BODY_TEXT_URL,
+    SOURCE_MODEL_KNOWLEDGE,
+    SOURCE_RETRIEVAL_UNCONFIRMED,
+    normalize_source_text,
 )
 
 
 class SynthesisMixin:
     """Finding extraction, reference selection, and report synthesis."""
+
+    @staticmethod
+    def _annotate_reference_records(
+        references: List[Dict[str, str]],
+        *,
+        source_type: str,
+        protocol: str = "",
+        retrieval_confirmed: Any = None,
+        verification_scope: str = "",
+        external_verified: str = "false",
+        only_missing: bool = False,
+    ) -> List[Dict[str, str]]:
+        """Copy references and attach the source category that produced them."""
+        annotated: List[Dict[str, str]] = []
+        for raw in references or []:
+            if not isinstance(raw, dict):
+                continue
+            record = dict(raw)
+            if only_missing and record.get("source_type"):
+                annotated.append(record)
+                continue
+            record["source_type"] = source_type
+            if protocol:
+                record["protocol"] = protocol
+            confirmed = retrieval_confirmed
+            if confirmed is None:
+                confirmed = source_type in {
+                    SOURCE_PUBMED_RECORD, SOURCE_PROVIDER_CITATION,
+                }
+            elif isinstance(confirmed, str):
+                confirmed = confirmed.strip().lower() in {"true", "yes", "1"}
+            record["retrieval_confirmed"] = str(bool(confirmed)).lower()
+            record["external_verified"] = str(external_verified).lower()
+            if verification_scope:
+                record["verification_scope"] = verification_scope
+            annotated.append(record)
+        return annotated
+
+    @classmethod
+    def _select_references_with_source(cls, response, report_text: str):
+        """Return (references, source_type, origin) with provenance attached."""
+        citations = getattr(response, "citations", None)
+        if citations:
+            refs = cls._annotate_reference_records(
+                citations,
+                source_type=SOURCE_PROVIDER_CITATION,
+                protocol="responses",
+                retrieval_confirmed="true",
+                verification_scope="provider_returned_source",
+            )
+            return refs, SOURCE_PROVIDER_CITATION, "provider_citations"
+        extracted = cls._extract_references_from_text(report_text)
+        if extracted:
+            refs = cls._annotate_reference_records(
+                extracted,
+                source_type=SOURCE_BODY_TEXT_URL,
+                protocol="body_text",
+                retrieval_confirmed="false",
+                verification_scope="report_text",
+            )
+            return refs, SOURCE_BODY_TEXT_URL, "report_body"
+        return [], "", "none"
 
     def _build_research_context(
         self,
@@ -151,7 +219,16 @@ Please list 3-5 most important findings, one per line.
             url = _norm(url)
             if url and url not in seen:
                 seen.add(url)
-                refs.append({"title": title.strip(' .-,'), "url": url})
+                refs.append({
+                    "title": title.strip(' .-,'),
+                    "url": url,
+                    # A URL found in the answer text proves only that the text
+                    # contained it; it is not a retrieval record.
+                    "source_type": SOURCE_BODY_TEXT_URL,
+                    "retrieval_confirmed": "false",
+                    "external_verified": "false",
+                    "verification_scope": "report_text",
+                })
 
         # 1. End-of-text numbered list: [N] Title... URL
         for m in re.finditer(r'\[(\d+)\]\s*(.{5,300}?)\s*(https?://[^\s\)\]]+)', text):
@@ -178,8 +255,29 @@ Please list 3-5 most important findings, one per line.
         search_rounds: int,
         existing_report: Optional[LiteratureReport] = None,
         partial_source_provenance: str = "retrieved_source_partial",
+        source_type: str = "",
+        protocol: str = "",
+        retrieval_activity: Optional[Dict[str, Any]] = None,
+        source_types: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Update the retained source report, then extract findings."""
+        """Update the retained source report, then extract findings.
+
+        Source provenance travels with the references and the report; it is
+        never inferred from a successful text response alone.
+        """
+        references = list(references or [])
+        if source_type:
+            references = self._annotate_reference_records(
+                references, source_type=source_type, protocol=protocol,
+                only_missing=True,
+            )
+        derived_types = list(dict.fromkeys(
+            str(ref.get("source_type"))
+            for ref in references
+            if isinstance(ref, dict) and ref.get("source_type")
+        ))
+        if not derived_types and source_types:
+            derived_types = [str(value) for value in source_types if value]
         report = existing_report
         if report is None:
             report = LiteratureReport(
@@ -193,6 +291,10 @@ Please list 3-5 most important findings, one per line.
         else:
             report.report = report_text
             report.references = references
+        if derived_types:
+            report.source_types = list(derived_types)
+        if retrieval_activity is not None:
+            report.retrieval_activity = dict(retrieval_activity)
 
         extraction_error = None
         try:
@@ -213,7 +315,11 @@ Please list 3-5 most important findings, one per line.
             "findings": findings,
             "report_id": report.id,
             "search_rounds": search_rounds,
+            "source_types": list(derived_types),
+            "retrieval_activity": dict(retrieval_activity or {}),
         }
+        if protocol:
+            result["protocol"] = protocol
         if extraction_error:
             result.update({
                 "status": "partial",
@@ -226,11 +332,12 @@ Please list 3-5 most important findings, one per line.
     @staticmethod
     def _select_references(response, report_text: str):
         """Prefer structured citations from the Responses API; fall back to
-        regex extraction over the report text."""
-        citations = getattr(response, "citations", None)
-        if citations:
-            return citations
-        return SynthesisMixin._extract_references_from_text(report_text)
+        regex extraction over the report text.  Provenance travels with each
+        record so a body URL is not presented as a provider citation."""
+        references, _source_type, _origin = (
+            SynthesisMixin._select_references_with_source(response, report_text)
+        )
+        return references
 
     async def _synthesize_multiple_reports(
         self,
@@ -341,6 +448,17 @@ If no mechanisms clearly co-occur with the observed data, return {{"mechanism_si
         state: Optional[AnalysisState] = None
     ) -> Dict[str, Any]:
         """Search for molecular mechanisms underlying a phenotype."""
+        if self.is_literature_disabled(state=state):
+            disabled = self.disabled_literature_result(phenotype)
+            return {
+                "phenotype": phenotype,
+                "report": disabled["report"],
+                "references": [],
+                "findings": [],
+                "status": "disabled",
+                "source_types": [],
+                "retrieval_activity": disabled["retrieval_activity"],
+            }
         self.refresh_runtime_config_if_needed()
         query_parts = [phenotype, "molecular mechanism"]
         if genes:

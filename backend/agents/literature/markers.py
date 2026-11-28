@@ -64,10 +64,16 @@ class MarkersMixin:
         Returns:
             Dict with annotations per cluster, literature_report, references, status
         """
-        self.refresh_runtime_config_if_needed()
-        if self.literature_mode == "disabled":
+        if self.is_literature_disabled(state=state):
             logger.info("[Literature] Literature agent is disabled, skipping annotate_clusters")
-            return {"annotations": {}, "literature_report": "", "references": [], "status": "disabled"}
+            return {
+                **self.disabled_literature_result(topic="annotation"),
+                "annotations": {},
+                "literature_report": "",
+                "references": [],
+                "status": "disabled",
+            }
+        self.refresh_runtime_config_if_needed()
 
         # --- Cache check: avoid redundant Deep Research calls ---
         all_genes_for_key: set = set()
@@ -319,6 +325,14 @@ Return a JSON object with this EXACT structure:
         state: Optional[AnalysisState] = None
     ) -> Dict[str, Any]:
         """Get marker genes for a specific cell type via literature search."""
+        if self.is_literature_disabled(state=state):
+            return {
+                "cell_type": cell_type,
+                "positive_markers": [],
+                "negative_markers": [],
+                "confidence": "low",
+                "status": "disabled",
+            }
         self.refresh_runtime_config_if_needed()
         tissue_context = f" {tissue}" if tissue else ""
         topic = f"{cell_type} marker genes {organism}{tissue_context} single cell RNA sequencing"
@@ -366,6 +380,12 @@ Please return in JSON format:
         state: Optional[AnalysisState] = None
     ) -> Dict[str, Any]:
         """Validate pathway enrichment with literature evidence."""
+        if self.is_literature_disabled(state=state):
+            return {
+                "pathway": pathway_name,
+                "confidence": "low",
+                "status": "disabled",
+            }
         self.refresh_runtime_config_if_needed()
         topic = (
             f"{pathway_name} pathway {' '.join(genes[:10])} "

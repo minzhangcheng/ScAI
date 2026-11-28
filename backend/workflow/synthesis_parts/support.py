@@ -254,6 +254,11 @@ def derive_round_completion_status(state: Dict[str, Any], result: RoundResult) -
     # Older persisted RoundResult objects contain the same field defaults but no
     # evidence that those defaults were ever derived from node execution.
     result.evidence_schema_version = 1
+    literature = state.get("literature_result")
+    if isinstance(literature, dict) and isinstance(literature.get("source_types"), list):
+        result.literature_source_types = list(dict.fromkeys(
+            value for value in literature["source_types"] if isinstance(value, str) and value
+        ))
 
     # Integration is a first-class evidence-producing phase, but it deliberately
     # does not execute the ordinary bioinformatics/literature nodes.  Judge it by
@@ -670,6 +675,7 @@ def build_round_summary_payload(
         "bioinformatics_findings": round_result.bioinformatics_findings,
         "biochemistry_findings": round_result.biochemistry_findings,
         "literature_findings": round_result.literature_findings,
+        "literature_source_types": round_result.literature_source_types,
         "findings": [
             *round_result.pathology_findings,
             *round_result.bioinformatics_findings,

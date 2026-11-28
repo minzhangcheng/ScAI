@@ -31,6 +31,7 @@ export interface RoundSummaryContent {
   bioinformatics_findings?: string[]
   biochemistry_findings?: string[]
   literature_findings?: string[]
+  literature_source_types?: string[]
   phase?: string
   integration_candidates?: {
     direction: string
