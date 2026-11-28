@@ -9,6 +9,14 @@ for the current architecture, maintenance guidance, and supported workflows.
 Version groups, release entries, and dates follow the original release record;
 some early versions are summarized together.
 
+## 0.66.x — (2026-11-28 onward)
+
+- `0.66.1` — Requires an active account and session ownership for report and file
+  reads. The browser fetches report assets with authentication, renders
+  structured reports in the app, and isolates legacy HTML previews. Uploaded
+  files and existing archives retain native streaming downloads through
+  single-use, time-limited tickets.
+
 ## 0.64.x — (2026-10-10 onward)
 
 - `0.64.10` — Adds a bilingual login-page hint for the demo account

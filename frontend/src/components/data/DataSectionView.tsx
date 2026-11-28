@@ -1,5 +1,8 @@
 import { ChevronDown, ChevronUp, Download, File, Trash2, Upload, X } from 'lucide-react'
 
+import { API_BASE } from '../../constants/api'
+import { useAppStore } from '../../stores/appStore'
+import { authorizedNativeDownload } from '../../utils/download'
 import type { DataSectionController } from './useDataUploadQueue'
 
 interface DataSectionViewProps {
@@ -7,6 +10,7 @@ interface DataSectionViewProps {
 }
 
 export function DataSectionView({ controller }: DataSectionViewProps) {
+  const sessionId = useAppStore(state => state.currentSession?.id)
   const {
     acceptAttr, allowedExts, children, collapsed, customType, description, getGroupName,
     getInputProps, getRootProps, groups, icon: Icon, iconColor, isDragActive, isNoGroup,
@@ -202,14 +206,24 @@ export function DataSectionView({ controller }: DataSectionViewProps) {
                       <td className="px-3 py-2 text-right">
                         <div className="flex items-center justify-end gap-1">
                           {file.filePath && (
-                            <a
-                              href={`/api/download?path=${encodeURIComponent(file.filePath)}`}
-                              download={file.filename}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!sessionId || !file.filePath) return
+                                const ticketUrl = (
+                                  `${API_BASE}/session/${encodeURIComponent(sessionId)}`
+                                  + `/file-delivery/ticket?path=${encodeURIComponent(file.filePath)}`
+                                )
+                                void authorizedNativeDownload(ticketUrl, file.filename)
+                                  .catch((error) => {
+                                    console.error('Failed to download data file:', error)
+                                  })
+                              }}
                               className="p-1 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded transition-colors"
                               title={language === 'zh' ? '下载' : 'Download'}
                             >
                               <Download className="w-3.5 h-3.5" />
-                            </a>
+                            </button>
                           )}
                           <button
                             onClick={() => onDelete(file.id)}

@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { API_BASE } from '../../constants/api'
 import { useTranslation } from '../../i18n/translations'
 import { useAppStore, type PublicationFigure } from '../../stores/appStore'
 import { chatOwnerKey } from '../../utils/chatOwnership'
 import { fetchAndDownload } from '../../utils/download'
 import { reportBranchQuery } from '../../utils/reportBranch'
-
-const API_BASE = '/api'
 
 // How many figures the gallery shows before "show all". A completed run can
 // produce dozens; leading with a readable handful keeps the page browsable.
@@ -121,8 +120,8 @@ export function useFigureGallery({
     try {
       await fetchAndDownload(
         figure.reportNumber && figure.reportGenerationId
-          ? `${API_BASE}/session/${currentSession.id}/integrated-report/${figure.reportGenerationId}/figure/${figure.reportNumber}${branchQuery ? `${branchQuery}&` : '?'}kind=pdf`
-          : `${API_BASE}/session/${currentSession.id}/figure/${figure.id}/pdf${branchQuery}`,
+          ? `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/integrated-report/${encodeURIComponent(figure.reportGenerationId)}/figure/${encodeURIComponent(String(figure.reportNumber))}${branchQuery ? `${branchQuery}&` : '?'}kind=pdf`
+          : `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/figure/${encodeURIComponent(figure.id)}/pdf${branchQuery}`,
         `${figure.name}.pdf`
       )
     } catch (e) {
@@ -135,8 +134,8 @@ export function useFigureGallery({
     try {
       await fetchAndDownload(
         figure.reportNumber && figure.reportGenerationId
-          ? `${API_BASE}/session/${currentSession.id}/integrated-report/${figure.reportGenerationId}/figure/${figure.reportNumber}${branchQuery}`
-          : `${API_BASE}/session/${currentSession.id}/figure/${figure.id}/png${branchQuery}`,
+          ? `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/integrated-report/${encodeURIComponent(figure.reportGenerationId)}/figure/${encodeURIComponent(String(figure.reportNumber))}${branchQuery}`
+          : `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/figure/${encodeURIComponent(figure.id)}/png${branchQuery}`,
         `${figure.name}.jpg`
       )
     } catch (e) {

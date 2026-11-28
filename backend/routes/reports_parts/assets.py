@@ -11,11 +11,16 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, HTTPException, Request
-from fastapi.responses import FileResponse
 
 from backend.models.schemas import AnalysisState
 
-from backend.utils.files import safe_filename, validate_path_within, validate_session_id
+from backend.utils.files import (
+    STATIC_HTML_CSP,
+    safe_filename,
+    secure_file_response,
+    validate_path_within,
+    validate_session_id,
+)
 from backend.utils.auth import require_session_ownership
 from backend.services.report.paths import (
     resolve_published_report_dir,
@@ -39,13 +44,17 @@ async def get_report_html(session_id: str, request: Request, branch_id: Optional
     report_dir = resolve_published_report_dir(session_id, branch_id_resolved)
     html_path = report_dir / "report.html"
 
-    if not html_path.exists():
+    if not html_path.is_file():
         raise HTTPException(status_code=404, detail="HTML report not found")
 
-    # Don't set filename to avoid triggering download
-    return FileResponse(
+    # Raw generated HTML is never rendered inline.  The application shows a
+    # static, script-free preview from preview JSON; this endpoint remains the
+    # attachment/download surface and carries a sandbox CSP for defence in depth.
+    return secure_file_response(
         html_path,
-        media_type="text/html"
+        filename="report.html",
+        media_type="text/html",
+        csp=STATIC_HTML_CSP,
     )
 
 @router.get("/{session_id}/report/preview")
@@ -67,12 +76,12 @@ async def preview_report(session_id: str, request: Request, branch_id: Optional[
     html_path = report_dir / "report.html"
 
     report_data = None
-    if report_json_path.exists():
+    if report_json_path.is_file():
         with open(report_json_path, "r", encoding="utf-8") as f:
             report_data = json.load(f)
 
     html_content = None
-    if html_path.exists():
+    if html_path.is_file():
         with open(html_path, "r", encoding="utf-8") as f:
             html_content = f.read()
 
@@ -83,7 +92,7 @@ async def preview_report(session_id: str, request: Request, branch_id: Optional[
     figures = []
     if figures_dir.exists():
         for f in figures_dir.glob("*"):
-            if f.suffix.lower() in ['.png', '.jpg', '.jpeg']:
+            if f.is_file() and f.suffix.lower() in ['.png', '.jpg', '.jpeg']:
                 pdf_path = f.with_suffix('.pdf')
                 figures.append({
                     "name": f.stem,
@@ -97,6 +106,8 @@ async def preview_report(session_id: str, request: Request, branch_id: Optional[
     tables = []
     if tables_dir.exists():
         for f in tables_dir.glob("*.csv"):
+            if not f.is_file():
+                continue
             tables.append({
                 "name": f.stem,
                 "csv_url": f"/api/session/{session_id}/report/table/{f.name}{branch_query}"
@@ -104,13 +115,14 @@ async def preview_report(session_id: str, request: Request, branch_id: Optional[
 
     return {
         "session_id": session_id,
+        "branch_id": target_lineage_id,
         "html_url": f"/api/session/{session_id}/report/html{branch_query}",
         "download_url": f"/api/session/{session_id}/report/download-full{branch_query}",
         "report": report_data,
         "html_content": html_content,
         "figures": figures,
         "tables": tables,
-        "has_html": html_path.exists()
+        "has_html": html_path.is_file()
     }
 
 @router.get("/{session_id}/report/figure/{filename}")
@@ -130,7 +142,7 @@ async def get_report_figure(
     figure_path = figure_parent / safe_name
     validate_path_within(figure_path, figure_parent)
 
-    if not figure_path.exists():
+    if not figure_path.is_file():
         raise HTTPException(status_code=404, detail="Figure not found")
 
     # Determine media type based on extension
@@ -143,10 +155,11 @@ async def get_report_figure(
     }
     media_type = media_types.get(ext, 'application/octet-stream')
 
-    return FileResponse(
+    return secure_file_response(
         figure_path,
+        filename=filename,
         media_type=media_type,
-        filename=filename
+        allow_inline=ext in ('.png', '.jpg', '.jpeg'),
     )
 
 @router.get("/{session_id}/report/figures/{filename}")
@@ -176,13 +189,13 @@ async def get_report_table(
     table_path = table_parent / safe_name
     validate_path_within(table_path, table_parent)
 
-    if not table_path.exists():
+    if not table_path.is_file():
         raise HTTPException(status_code=404, detail="Table not found")
 
-    return FileResponse(
+    return secure_file_response(
         table_path,
+        filename=filename,
         media_type="text/csv",
-        filename=filename
     )
 
 @router.get("/{session_id}/report/tables/{filename}")
@@ -214,7 +227,7 @@ async def get_report_file(
     report_dir = resolve_published_report_dir(session_id, branch_id_resolved)
     file_path = _resolve_report_file(report_dir, filename)
 
-    if not file_path.exists():
+    if not file_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
     ext = file_path.suffix.lower()
@@ -224,8 +237,10 @@ async def get_report_file(
         '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
         '.csv': 'text/csv',
     }
-    return FileResponse(
+    return secure_file_response(
         file_path,
-        media_type=media_types.get(ext, 'application/octet-stream'),
         filename=filename,
+        media_type=media_types.get(ext, 'application/octet-stream'),
+        allow_inline=ext in ('.png', '.jpg', '.jpeg'),
+        csp=STATIC_HTML_CSP if ext in ('.html', '.htm', '.xhtml') else None,
     )

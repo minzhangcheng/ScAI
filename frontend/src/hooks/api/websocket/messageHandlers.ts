@@ -3,6 +3,7 @@ import { chatOwnerKey } from '../../../utils/chatOwnership'
 import { transformRoundResults } from '../../../utils/transformLoadResponse'
 import { devLog } from '../../../utils/logger'
 import { resultIdentityKey } from '../../../utils/roundKey'
+import { normalizeTrustedApiUrl } from '../../../utils/urlSafety'
 import type { ChatMessage } from '../../../types'
 import { reconcileChatHistory, upsertChatMessage } from '../../../utils/chatMessages'
 import { apiFetch, generateId } from '../client'
@@ -200,7 +201,7 @@ function handleStateSync(data: any, context: MessageHandlerContext): void {
 
 function handleExplorationReport(data: any): void {
   useAppStore.getState().updateSession({
-    explorationReportUrl: data.content?.html_url ?? '',
+    explorationReportUrl: normalizeTrustedApiUrl(data.content?.html_url) ?? '',
   })
 }
 

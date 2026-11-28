@@ -2,12 +2,96 @@ import {
   AlertCircle, Bot, Download, FileText, Image as ImageIcon, Loader2, User,
 } from 'lucide-react'
 
+import { API_BASE } from '../constants/api'
+import { useAuthorizedObjectUrl } from '../hooks/useAuthorizedObjectUrl'
 import { base64ToDataUri } from '../utils/image'
+import { fetchAndDownload } from '../utils/download'
 import { ChatAttachments } from './chat/ChatAttachments'
 import { ChatComposer } from './chat/ChatComposer'
 import { ChatMarkdown } from './chat/ChatMarkdown'
 import { isImageFile, useChatHistory } from './chat/useChatHistory'
 import { useChatSend } from './chat/useChatSend'
+
+interface ChatFigure {
+  name: string
+  path?: string
+  pdfPath?: string
+  base64?: string
+  figure_role?: string
+}
+
+function chatFigureApiUrl(path?: string): string | null {
+  return typeof path === 'string' && path
+    ? `${API_BASE}/file?path=${encodeURIComponent(path)}`
+    : null
+}
+
+function ChatFigurePreview({
+  figure, ownerKey,
+}: {
+  figure: ChatFigure
+  ownerKey: string | null
+}) {
+  const imageUrl = figure.base64 ? null : chatFigureApiUrl(figure.path)
+  const objectUrl = useAuthorizedObjectUrl(imageUrl, ownerKey)
+  const pdfUrl = chatFigureApiUrl(figure.pdfPath)
+  const pngUrl = chatFigureApiUrl(figure.path)
+  const download = (url: string | null, filename: string) => {
+    if (!url) return
+    void fetchAndDownload(url, filename).catch((error) => {
+      console.error('Failed to download chat figure:', error)
+    })
+  }
+  return (
+    <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden bg-white dark:bg-surface-900">
+      {figure.base64 ? (
+        <img
+          src={base64ToDataUri(figure.base64)}
+          alt={figure.name}
+          className="publication-canvas w-full h-auto"
+          loading="lazy"
+        />
+      ) : objectUrl ? (
+        <img
+          src={objectUrl}
+          alt={figure.name}
+          className="publication-canvas w-full h-auto"
+          loading="lazy"
+        />
+      ) : null}
+      <div className="px-3 py-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+        <div className="flex min-w-0 items-center gap-2">
+          <p className="truncate text-xs font-medium text-slate-700 dark:text-slate-200">{figure.name}</p>
+          <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            {figure.figure_role === 'publication' ? 'Publication figure' : 'Quick view'}
+          </span>
+        </div>
+        <div className="flex gap-1.5">
+          {pdfUrl && (
+            <button
+              type="button"
+              onClick={() => download(pdfUrl, `${figure.name}.pdf`)}
+              className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-accent-700 dark:text-accent-300 bg-accent-50 dark:bg-accent-900/40 hover:bg-accent-100 dark:hover:bg-accent-900/60 rounded-md transition-colors"
+            >
+              <Download className="w-3 h-3" />
+              PDF
+            </button>
+          )}
+          {pngUrl && (
+            <button
+              type="button"
+              onClick={() => download(pngUrl, `${figure.name}.png`)}
+              className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-md transition-colors"
+            >
+              <Download className="w-3 h-3" />
+              PNG
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
 
 export function ChatPanel() {
   const history = useChatHistory()
@@ -104,47 +188,13 @@ export function ChatPanel() {
                 {msg.figures && msg.figures.length > 0 && (
                   <div className="mt-3 space-y-3">
                     {msg.figures.map((fig, idx) => (
-                      <div key={idx} className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden bg-white dark:bg-surface-900">
-                        {(fig.base64 || fig.path) && <img
-                          src={fig.base64
-                            ? base64ToDataUri(fig.base64)
-                            : `/api/file?path=${encodeURIComponent(fig.path || '')}`}
-                          alt={fig.name}
-                          className="publication-canvas w-full h-auto"
-                          loading="lazy"
-                          onError={(e) => { (e.target as HTMLImageElement).style.display = 'none' }}
-                        />}
-                        <div className="px-3 py-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <p className="truncate text-xs font-medium text-slate-700 dark:text-slate-200">{fig.name}</p>
-                            <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                              {fig.figure_role === 'publication' ? 'Publication figure' : 'Quick view'}
-                            </span>
-                          </div>
-                          <div className="flex gap-1.5">
-                            {fig.pdfPath && (
-                              <a
-                                href={`/api/file?path=${encodeURIComponent(fig.pdfPath)}`}
-                                download={`${fig.name}.pdf`}
-                                className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-accent-700 dark:text-accent-300 bg-accent-50 dark:bg-accent-900/40 hover:bg-accent-100 dark:hover:bg-accent-900/60 rounded-md transition-colors"
-                              >
-                                <Download className="w-3 h-3" />
-                                PDF
-                              </a>
-                            )}
-                            {fig.path && (
-                              <a
-                                href={`/api/file?path=${encodeURIComponent(fig.path)}`}
-                                download={`${fig.name}.png`}
-                                className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-md transition-colors"
-                              >
-                                <Download className="w-3 h-3" />
-                                PNG
-                              </a>
-                            )}
-                          </div>
-                        </div>
-                      </div>
+                      <ChatFigurePreview
+                        key={`${fig.name}-${idx}`}
+                        figure={fig}
+                        ownerKey={currentSession?.id
+                          ? `${currentSession.id}|${currentSession.restoreBranchId ?? ''}`
+                          : null}
+                      />
                     ))}
                   </div>
                 )}

@@ -169,7 +169,7 @@ export function useOwnedDownloads(
     if (!currentSession || !ownsRenderedOwner()) return
     return downloadType(
       'figures',
-      `${API_BASE}/session/${currentSession.id}/report/download-all-figures${branchQuery}`,
+      `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/report/download-all-figures${branchQuery}`,
       `figures_${currentSession.id}.zip`,
       { method: 'POST' },
     )
@@ -179,7 +179,7 @@ export function useOwnedDownloads(
     if (!currentSession || !ownsRenderedOwner()) return
     return downloadType(
       'tables',
-      `${API_BASE}/session/${currentSession.id}/report/download-all-tables${branchQuery}`,
+      `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/report/download-all-tables${branchQuery}`,
       `tables_${currentSession.id}.zip`,
       { method: 'POST' },
     )
@@ -203,7 +203,7 @@ export function useOwnedDownloads(
       if (figures.length > 0) {
         downloads.push(
           fetchAndDownload(
-            `${API_BASE}/session/${currentSession.id}/report/download-all-figures${branchQuery}`,
+            `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/report/download-all-figures${branchQuery}`,
             `figures_${currentSession.id}.zip`,
             { method: 'POST' },
           ),
@@ -213,7 +213,7 @@ export function useOwnedDownloads(
       // when there are no publication tables. Ignore 404 (no tables directory).
       downloads.push(
         fetchAndDownload(
-          `${API_BASE}/session/${currentSession.id}/report/download-all-tables${branchQuery}`,
+          `${API_BASE}/session/${encodeURIComponent(currentSession.id)}/report/download-all-tables${branchQuery}`,
           `tables_${currentSession.id}.zip`,
           { method: 'POST' },
         ).catch((e) => {

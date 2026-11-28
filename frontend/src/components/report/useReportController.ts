@@ -10,6 +10,7 @@ import { fetchAndDownload } from '../../utils/download'
 import { devLog } from '../../utils/logger'
 import { chatOwnerKey, normalizeBranchId } from '../../utils/chatOwnership'
 import { reportBranchQuery } from '../../utils/reportBranch'
+import { reportPreviewRoute } from '../../utils/reportPreview'
 import { useTranslation } from '../../i18n/translations'
 
 export { reportBranchQuery } from '../../utils/reportBranch'
@@ -111,6 +112,15 @@ interface ReportAppendix {
   data_files?: Array<{ filename: string; section: string; data_type: string }>
   human_messages?: string[]
   branch_id?: string | null
+  related_reports?: {
+    annotation_record?: string | null
+    direction_records?: Array<{ filename?: string; label?: string }>
+    stage_reports?: Array<{ filename?: string; label?: string }>
+    round_reports?: Array<{ filename?: string; label?: string }>
+    integration_report?: string | null
+  }
+  notebook_filename?: string
+  literature_report?: string
 }
 
 export interface DetailedReport {
@@ -138,6 +148,7 @@ export interface DetailedReport {
 }
 
 interface ReportPreview {
+  branch_id?: string
   session_id: string
   html_url: string
   download_url: string
@@ -517,7 +528,18 @@ export function useReportController() {
   }
   const openHtmlInNewTab = () => {
     if (!currentSession?.id) return
-    window.open(`${API_BASE}/session/${currentSession.id}/report/html${branchQuery}`, '_blank')
+    // Open the protected application route, which fetches the report with auth
+    // and renders a static sandboxed preview.  A raw API URL in a new tab has
+    // no Authorization header and must not be used as a document.
+    window.open(
+      reportPreviewRoute({
+        sessionId: currentSession.id,
+        kind: 'detailed',
+        branchId: currentSession.restoreBranchId,
+      }),
+      '_blank',
+      'noopener,noreferrer',
+    )
   }
   const continueFollowupInChat = (followup: ReportFollowup) => handoffReportFollowup(
     followup, currentSession, report, reportOwnerKey, reportGenerationRef.current,

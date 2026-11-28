@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from backend.models.config_schema import ConfigV1
 from backend.utils.auth import require_session_ownership, require_session_deletion_ownership
 from backend.utils.config_resolver import resolve_config_for_user
-from backend.utils.files import validate_path_within
+from backend.utils.files import secure_file_response, validate_path_within
 from backend.services.config_io import apply_config_to_session, export_session_to_config
 from backend.services.upload import (
     cleanup_session_uploads,
@@ -313,8 +313,6 @@ async def get_analysis(session_id: str, request: Request):
 @router.get("/analyses/{session_id}/artifacts/{name:path}")
 async def download_artifact(session_id: str, name: str, request: Request):
     """Download a single artifact file."""
-    from fastapi.responses import FileResponse
-
     user_id = getattr(request.state, "user_id", "")
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
 
@@ -330,7 +328,11 @@ async def download_artifact(session_id: str, name: str, request: Request):
     if file_path.is_symlink() or not file_path.exists() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Artifact not found")
 
-    return FileResponse(file_path, filename=file_path.name)
+    return secure_file_response(
+        file_path,
+        filename=file_path.name,
+        allow_inline=False,
+    )
 
 
 @router.get("/analyses/{session_id}/export")

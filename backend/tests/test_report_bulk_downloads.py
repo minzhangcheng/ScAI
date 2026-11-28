@@ -46,7 +46,9 @@ async def _consume_response(response, *, fail_body: bool = False) -> bytes:
 
 
 def test_final_report_stages_retained_stage_and_round_downloads(tmp_path):
-    state = AnalysisState(restore_branch_id="child")
+    # The packaging route is ownership-scoped; this synthetic owner keeps the
+    # fixture valid without inventing a real account or production login.
+    state = AnalysisState(user_id="test-owner", restore_branch_id="child")
     for lineage in ("main", "child"):
         segment = DetailedReportSegment(
             id=f"{lineage}-round",
@@ -267,7 +269,9 @@ def test_report_zip_rejects_parent_directory_swap(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lineage", ["main", "child"])
 async def test_full_download_includes_retained_rounds_and_stage_versions(tmp_path, monkeypatch, lineage):
-    state = AnalysisState(restore_branch_id="child")
+    # Explicit synthetic owner: the packaging fixtures exercise the real
+    # ownership-scoped route without relying on an implicit account.
+    state = AnalysisState(user_id="test-owner", restore_branch_id="child")
     for owner in ("main", "child"):
         directory = tmp_path / owner
         (directory / "figures").mkdir(parents=True)

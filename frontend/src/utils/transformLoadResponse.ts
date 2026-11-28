@@ -25,6 +25,7 @@ import type {
 } from '../stores/appStore'
 import { resultIdentityKey } from './roundKey'
 import { normalizeImageBase64 } from './image'
+import { normalizeTrustedApiUrl } from './urlSafety'
 
 function opt<K extends string, V>(key: K, value: V | null | undefined): Partial<Record<K, V>> {
   return value != null ? { [key]: value } as Partial<Record<K, V>> : {}
@@ -374,8 +375,11 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
         ?? undefined,
     ),
     ...(data.exploration_report_url !== undefined
-      ? { explorationReportUrl: data.exploration_report_url ?? '' } : {}),
-    ...opt('integrationReportUrl', data.integration_report_url),
+      ? { explorationReportUrl: normalizeTrustedApiUrl(data.exploration_report_url) ?? '' } : {}),
+    ...opt(
+      'integrationReportUrl',
+      normalizeTrustedApiUrl(data.integration_report_url),
+    ),
     ...opt('restoreBranchId', data.restore_branch_id ?? undefined),
     ...opt(
       'runtimePersistence',

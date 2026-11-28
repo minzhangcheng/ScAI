@@ -26,7 +26,11 @@ from backend.models.schemas import (
     TaskStatus,
 )
 
-from backend.utils.files import validate_path_within, validate_session_id
+from backend.utils.files import (
+    content_disposition_header,
+    validate_path_within,
+    validate_session_id,
+)
 from backend.utils.auth import require_auth, require_session_ownership
 from ..serialization import serialize_round_results
 from backend.services.session_store import _async_save_session_under_lifecycle
@@ -308,12 +312,12 @@ def _immutable_download_response(
     filename: str,
 ) -> Response:
     """Build a delayed-response-safe download from already verified bytes."""
-    safe_filename = os.path.basename(str(filename)).replace('"', "_")
     response = Response(
         content=payload,
         media_type=media_type,
         headers={
-            "Content-Disposition": f'attachment; filename="{safe_filename}"'
+            "Content-Disposition": content_disposition_header(filename),
+            "X-Content-Type-Options": "nosniff",
         },
     )
     # Preserve the introspection attribute that FileResponse exposed to direct
