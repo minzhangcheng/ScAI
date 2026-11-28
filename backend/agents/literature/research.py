@@ -22,6 +22,7 @@ from .shared import (  # noqa: F401
     _sanitize_synonyms,
     status_from_judge,
     build_focused_query,
+    source_type_label,
 )
 
 
@@ -54,7 +55,7 @@ def literature_provenance_disclosure(result: Dict[str, Any]) -> str:
         key: str(result[key])[:1000]
         for key in (
             "research_status", "status", "search_mode", "source_provenance",
-            "source_processing_error",
+            "source_processing_error", "source_types", "retrieval_activity",
         )
         if key in result
     }
@@ -103,7 +104,10 @@ class ResearchMixin:
             current_round_findings: Findings from current round's other agents
             mode_override: Override self.literature_mode for this call
         """
-        mode = mode_override if mode_override is not None else self.literature_mode
+        mode = self.effective_mode(mode_override, state=state)
+        if mode == "disabled":
+            logger.info("[Literature] Research skipped because literature is disabled")
+            return self.disabled_literature_result(topic)
         actual_mode = mode  # Track which mode actually produced results
         context_parts = [str(research_context or "").strip()]
         if research_brief:
@@ -247,6 +251,7 @@ Search history:
 Respond in JSON format:
 {{
     "search_exhausted": true or false,
+    "sufficient": true or false,
     "evidence_strength": "strong | moderate | sparse | contradictory | insufficient",
     "reasoning": "why the search is or is not exhausted, and how strong the evidence is",
     "refined_query": "suggested refined search query if the search is not exhausted",
@@ -270,6 +275,13 @@ Respond in JSON format:
     async def integration_literature_search(
         self, state, integration_report: str, *, pi_plan_fn=None, pi_review_fn=None
     ) -> str:
+        if self.is_literature_disabled(state=state):
+            logger.info("[Literature] Integration literature search skipped: disabled")
+            return (
+                "本轮文献验证已禁用 (literature verification is disabled for this round). "
+                "No literature source was retrieved or verified; candidate generation "
+                "continues from the existing scientific inputs."
+            )
         balanced_framing = (
             "For each contestable claim below, deliberately search for credible contradicting, "
             "qualifying, null, or non-replicating evidence as well as supporting work. Weight "
@@ -305,7 +317,26 @@ Respond in JSON format:
             evidence = (summary + "\n" + "\n".join(str(f) for f in findings)).strip()
             if not evidence:
                 evidence = str(result.get("report") or "")
+            source_lines = []
+            for ref in (result.get("references") or [])[:20]:
+                if not isinstance(ref, dict):
+                    continue
+                source_lines.append(
+                    "- "
+                    + str(ref.get("title") or ref.get("url") or ref.get("pmid") or "source")
+                    + f" [source: {source_type_label(ref.get('source_type'))}]"
+                    + (
+                        f" (citation: {ref.get('source_passage_status')})"
+                        if ref.get("source_passage_status") else ""
+                    )
+                )
+            source_block = (
+                "Source records:\n" + "\n".join(source_lines)
+                if source_lines else ""
+            )
             return "\n\n".join(
-                part for part in (literature_provenance_disclosure(result), evidence) if part
+                part for part in (
+                    literature_provenance_disclosure(result), evidence, source_block,
+                ) if part
             )
         return str(result)

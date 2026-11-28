@@ -125,6 +125,7 @@ describe('transformRoundResults integration fields', () => {
       phase: 'innovation',
       round_status: 'partial',
       evidence_status: 'substantive',
+      literature_source_types: ['body_text_url'],
       direction_coverage_eligible: false,
       bioinformatics_evidence_verified: false,
       evidence_execution_ids: ['exec-6'],
@@ -140,6 +141,7 @@ describe('transformRoundResults integration fields', () => {
 
     expect(round).toMatchObject({
       roundStatus: 'partial',
+      literatureSourceTypes: ['body_text_url'],
       evidenceStatus: 'substantive',
       directionCoverageEligible: false,
       bioinformaticsEvidenceVerified: false,

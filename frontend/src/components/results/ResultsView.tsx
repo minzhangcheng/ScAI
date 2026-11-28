@@ -19,6 +19,14 @@ interface ResultsRoundProps {
   t: Translate
   toggleRound: (key: string) => void
 }
+const literatureSources: Record<string, [string, string]> = {
+  pubmed_record: ['PubMed 记录', 'PubMed record'],
+  provider_structured_citation: ['供应商结构化引用', 'Provider citation'],
+  body_text_url: ['仅正文链接', 'Link in response text'],
+  model_knowledge: ['仅模型知识', 'Model knowledge only'],
+  retrieval_unconfirmed: ['检索未经确认', 'Retrieval unconfirmed'],
+}
+
 function ResultsRound({ expandedRounds, language, round, t, toggleRound }: ResultsRoundProps) {
             const key = resultIdentityKey(round)
             const isExpanded = expandedRounds.has(key)
@@ -210,6 +218,12 @@ function ResultsRound({ expandedRounds, language, round, t, toggleRound }: Resul
                             <BookOpen className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                             <span className="text-sm font-medium text-blue-900 dark:text-blue-200">{t('literatureFindings')}</span>
                           </div>
+                          <p className="mb-2 text-xs text-slate-600 dark:text-slate-300">
+                            {language === 'zh' ? '本轮文献来源：' : 'Sources for this round: '}
+                            {round.literatureSourceTypes?.length
+                              ? round.literatureSourceTypes.map(source => literatureSources[source]?.[language === 'zh' ? 0 : 1] ?? source).join(', ')
+                              : (language === 'zh' ? '未记录' : 'Not recorded')}
+                          </p>
                           <ul className="text-sm text-blue-800 dark:text-blue-200 space-y-1">
                             {round.literatureFindings.map((f, i) => (
                               <li key={i} className="flex items-start gap-2">

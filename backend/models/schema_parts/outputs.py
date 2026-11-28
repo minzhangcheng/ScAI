@@ -67,6 +67,7 @@ class RoundResult(BaseModel):
     )
     biochemistry_findings: List[str] = Field(default_factory=list)
     literature_findings: List[str] = Field(default_factory=list)
+    literature_source_types: List[str] = Field(default_factory=list)
     pi_summary: str = ""
     report_chapter: Optional[RoundReportChapter] = None
     report_segment_id: Optional[str] = None

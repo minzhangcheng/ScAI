@@ -191,7 +191,14 @@ async def synthesize_agent_results(self, state):
             if status:
                 payload["status"] = status
             if agent_name == "literature":
-                for key in ("source_provenance", "technical_failures"):
+                # Source category and retrieval activity must reach the PI, not
+                # only the report HTML.  The categories say whether a record is
+                # a PubMed record, a provider-returned citation, a body-text URL
+                # or model knowledge; the activity says whether retrieval ran.
+                for key in (
+                    "source_provenance", "technical_failures",
+                    "source_types", "retrieval_activity",
+                ):
                     if result.get(key):
                         payload[key] = result[key]
             for key in (

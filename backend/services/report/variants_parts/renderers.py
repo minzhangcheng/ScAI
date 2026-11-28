@@ -6,6 +6,7 @@ import html as html_module
 from typing import Dict, Any
 
 from backend.utils.formatting import as_list
+from backend.agents.literature.shared import source_type_label
 
 logger = __import__('logging').getLogger(__name__)
 
@@ -63,7 +64,12 @@ def _render_direction_evidence_section_from_lists(
             title = html_module.escape(str(item.get("title", ""))[:120])
             relevance = html_module.escape(str(item.get("relevance", "")))
             why = html_module.escape(str(item.get("why_it_matters", "")))
-            parts.append(f'<li class="ev-pmid">PMID: {pmid} &mdash; {title} <em>({relevance})</em><br/><span class="ev-why">{why}</span></li>')
+            source = html_module.escape(source_type_label(item.get("source_type")))
+            parts.append(
+                f'<li class="ev-pmid">PMID: {pmid} &mdash; {title} <em>({relevance})</em>'
+                f' <span class="source-provenance">[{source}]</span>'
+                f'<br/><span class="ev-why">{why}</span></li>'
+            )
         return "\n".join(parts)
 
     summary_rows = ""
@@ -175,19 +181,47 @@ def _render_direction_evidence_section_from_lists(
                 "<li class=\"ev-pmid\"><strong>Retained PMID:</strong> "
                 + html_module.escape(str(item.get("pmid") or ""))
                 + (" &mdash; " + html_module.escape(str(item.get("title") or "")[:160]) if item.get("title") else "")
-                + "</li>"
+                + ' <span class="source-provenance">['
+                + html_module.escape(source_type_label(item.get("source_type")))
+                + "]</span></li>"
                 for item in (ev.get("article_inventory") or [])
                 if isinstance(item, dict) and item.get("pmid")
             )
-            extraction_html = "".join(
-                "<li><strong>Source passage (PMID "
-                + html_module.escape(str(item.get("pmid") or ""))
-                + "):</strong> "
-                + html_module.escape(str(item.get("source_passage") or item.get("finding") or ""))
-                + "</li>"
-                for item in (ev.get("extractions") or [])
-                if isinstance(item, dict) and (item.get("source_passage") or item.get("finding"))
-            )
+            extraction_items = []
+            for item in (ev.get("extractions") or []):
+                if not isinstance(item, dict):
+                    continue
+                passage = str(item.get("source_passage") or "")
+                finding = str(item.get("finding") or "")
+                if not (passage.strip() or finding.strip()):
+                    continue
+                status = str(item.get("source_passage_status") or "not_provided")
+                checked = str(item.get("source_passage_checked_against") or "")
+                # A blank quotation can never be displayed as verified, even if
+                # a stale or malicious persisted record says it was.  A verified
+                # badge also has to name the field it was checked against.
+                if not passage.strip():
+                    status = "not_provided"
+                    checked = ""
+                elif status == "verified" and (
+                    checked != "abstract"
+                    or item.get("source_passage_match") is not True
+                ):
+                    status = "unknown"
+                extraction_items.append(
+                    "<li><strong>Source passage (PMID "
+                    + html_module.escape(str(item.get("pmid") or ""))
+                    + ", citation: "
+                    + html_module.escape(status)
+                    + (
+                        ", checked against " + html_module.escape(checked)
+                        if checked else ""
+                    )
+                    + "):</strong> "
+                    + html_module.escape(passage or finding)
+                    + "</li>"
+                )
+            extraction_html = "".join(extraction_items)
             execution_html = "".join(
                 "<li><strong>Task "
                 + html_module.escape(str(item.get("task_id") or ""))

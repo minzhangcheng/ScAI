@@ -47,6 +47,10 @@ from .query_builders import (
     compile_direction_search_plan,
     compile_direction_search_task,
 )
+from .pubmed import next_action as _next_action, _normalized_search_text
+
+# Module-level alias so both literature modules expose the same decision API.
+next_action = _next_action
 
 from .shared import (  # noqa: F401
     normalize_candidate_celltype,
@@ -58,11 +62,18 @@ from .shared import (  # noqa: F401
     _sanitize_synonyms,
     status_from_judge,
     build_focused_query,
+    SOURCE_PUBMED_RECORD,
+    SOURCE_RETRIEVAL_UNCONFIRMED,
+    normalize_source_text,
+    source_type_label,
 )
 
 
 class DirectionNoveltyMixin:
     """Novelty/prior-art judging of research-direction candidates."""
+
+    # Shared stopping decision for PI-directed direction searches.
+    next_action = staticmethod(_next_action)
 
     def _aggregate_qualification(self, triage_metadata_list: List[Dict[str, Any]]) -> str:
         priority = {
@@ -125,7 +136,46 @@ class DirectionNoveltyMixin:
             "prior_art_level": "unknown",
             "similar_published_directions": [],
             "knowledge_gap_summary": "",
+            "source_types": [],
+            "retrieval_activity": {},
+            "search_decisions": [],
+            "evidence_sufficient": False,
         }
+
+    def _disabled_direction_results(
+        self,
+        candidates: List[Dict[str, Any]],
+        *,
+        reason: str = (
+            "Literature verification is disabled for this round; no source was "
+            "retrieved or verified. 本轮文献验证已禁用。"
+        ),
+    ) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for candidate in candidates or []:
+            result = self._build_empty_direction_result(
+                str(candidate.get("direction_id") or ""),
+                str(candidate.get("direction") or ""),
+            )
+            result.update({
+                "status": "skipped",
+                "assessment_status": "unavailable",
+                "assessment_limitations": [reason],
+                "limitations": [reason],
+                "source_types": [],
+                "retrieval_activity": {
+                    "protocol": "disabled",
+                    "requested": False,
+                    "executed": False,
+                    "confirmed": False,
+                    "source_record_count": 0,
+                },
+                "search_decisions": [],
+                "novelty_status": "unknown",
+                "literature_novelty": "unknown",
+            })
+            results.append(result)
+        return results
 
     def _build_gap_assessment(
         self,
@@ -253,6 +303,11 @@ class DirectionNoveltyMixin:
             limitations,
             fallback_tier="minimum_attempt",
             scheduler_limitation=scheduler_limitation,
+            executed=(
+                bool(executed_categories)
+                or bool(evidence)
+                or (bool(queries) and not timed_out)
+            ),
         )
 
     async def _triage_cached_articles_once(
@@ -535,6 +590,18 @@ class DirectionNoveltyMixin:
             "prior_art_level": self._prior_art_level(len(direct_ev), len(analogous_ev)),
             "similar_published_directions": [e.model_dump() for e in direct_ev[:5]],
             "knowledge_gap_summary": gap,
+            "source_types": [SOURCE_PUBMED_RECORD] if all_evidence else [],
+            "retrieval_activity": {
+                "protocol": "pubmed",
+                "requested": bool(queries),
+                # Planned queries are not executed queries.  A direction whose
+                # deadline expired before dispatch must not report retrieval.
+                "executed": bool(executed_categories) or bool(all_evidence) or (
+                    bool(queries) and not timed_out_flag
+                ),
+                "confirmed": bool(all_evidence),
+                "source_record_count": len(all_evidence),
+            },
         })
 
         return result
@@ -548,10 +615,12 @@ class DirectionNoveltyMixin:
         *,
         fallback_tier: str,
         scheduler_limitation: str = "",
+        executed: Optional[bool] = None,
     ) -> Dict[str, Any]:
         deduped = self._dedup_evidence(evidence)
         direct_ev, analogous_ev, contradictory_ev, methodological_ev = self._partition_evidence(deduped)
         timed_out = any("timeout" in str(lim).lower() for lim in limitations)
+        executed_retrieval = bool(deduped) if executed is None else bool(executed)
         confidence = "failed" if timed_out and not deduped else ("medium" if deduped else "low")
         novelty = "unknown" if timed_out else ("medium" if (direct_ev or analogous_ev) else "unknown")
         result.update({
@@ -587,6 +656,14 @@ class DirectionNoveltyMixin:
             ),
             "similar_published_directions": [e.model_dump() for e in direct_ev[:5]],
             "knowledge_gap_summary": "Minimum-attempt evidence only; full evidence evaluation was capped or unavailable.",
+            "source_types": [SOURCE_PUBMED_RECORD] if deduped else [],
+            "retrieval_activity": {
+                "protocol": "pubmed",
+                "requested": bool(queries),
+                "executed": executed_retrieval,
+                "confirmed": bool(deduped),
+                "source_record_count": len(deduped),
+            },
         })
         return result
 
@@ -822,6 +899,12 @@ Respond ONLY with valid JSON (no markdown, no code fences):
                 species_context=", ".join(terms["organism"]),
                 tissue_context=", ".join(terms["tissue"]),
                 why_it_matters=str(it.get("why_it_matters", "")),
+                source_type=SOURCE_PUBMED_RECORD,
+                retrieval_activity=(
+                    "session_cache" if (article and article.get("source") == "session_cache")
+                    else "pubmed_search"
+                ),
+                retrieval_confirmed=True,
             ))
 
         metadata = {
@@ -1042,6 +1125,11 @@ Respond ONLY with valid JSON (no markdown, no code fences):
             authors=[str(a) for a in (article.get("authors") or [])] if isinstance(article.get("authors"), list) else [],
             journal=str(article.get("journal") or ""),
             year=(str(article.get("year")) if article.get("year") else None),
+            source_type=str(article.get("source_type") or SOURCE_PUBMED_RECORD),
+            retrieval_activity=(
+                "session_cache" if source == "session_cache" else "pubmed_search"
+            ),
+            retrieval_confirmed=True,
         )
 
     @staticmethod
@@ -1068,7 +1156,7 @@ Respond ONLY with valid JSON (no markdown, no code fences):
 
     @staticmethod
     def _normalised_passage(value: str) -> str:
-        return " ".join(str(value or "").split()).casefold()
+        return normalize_source_text(value)
 
     async def _extract_direction_search_articles(
         self,
@@ -1131,12 +1219,24 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                 continue
             passage = str(raw.get("source_passage") or "")
             abstract = str(article.get("abstract") or "")
-            passage_status = "verified" if passage else "not_provided"
+            # Same normalization on both sides: collapse whitespace and casefold.
+            # Empty (or whitespace-only) quotations are not checked and therefore
+            # cannot be verified.
+            passage_status = "not_provided"
+            passage_match = None
+            checked_against = ""
             passage_limitation = None
-            if passage and self._normalised_passage(passage) not in self._normalised_passage(abstract):
-                passage_status = "unverified"
-                passage_limitation = f"Extraction passage for PMID {pmid} was not found in the retained abstract."
-                limitations.append(passage_limitation)
+            if passage.strip():
+                normalized_passage = self._normalised_passage(passage)
+                normalized_abstract = self._normalised_passage(abstract)
+                checked_against = "abstract"
+                passage_match = bool(normalized_passage) and (
+                    normalized_passage in normalized_abstract
+                )
+                passage_status = "verified" if passage_match else "unverified"
+                if not passage_match:
+                    passage_limitation = f"Extraction passage for PMID {pmid} was not found in the retained abstract."
+                    limitations.append(passage_limitation)
             try:
                 extraction = DirectionLiteratureExtraction.model_validate({
                     **raw,
@@ -1144,6 +1244,8 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                     "task_ids": [task.task_id],
                     "source_passage": passage,
                     "source_passage_status": passage_status,
+                    "source_passage_checked_against": checked_against,
+                    "source_passage_match": passage_match,
                     "limitation": passage_limitation or raw.get("limitation"),
                 })
             except Exception as exc:
@@ -1285,6 +1387,9 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                     "title": article.title,
                     "url": article.url,
                     "source": article.source,
+                    "source_type": article.source_type,
+                    "retrieval_activity": article.retrieval_activity,
+                    "retrieval_confirmed": article.retrieval_confirmed,
                     "task_ids": list(article.task_ids),
                     "query_links": list(article.query_links),
                 }
@@ -1383,6 +1488,24 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
         if existing is not None and existing.status in {
             "completed", "zero_result", "failed", "timeout", "unexecuted"
         }:
+            return
+        if self.is_literature_disabled(state=state):
+            execution = existing or DirectionSearchExecution(
+                task_id=task.task_id,
+                direction_id=task.direction_id,
+                compiled_query=compiled_query,
+                status="unexecuted",
+                batch="followup" if batch == "followup" else "initial",
+            )
+            execution.status = "unexecuted"
+            execution.budget_limitation = (
+                "Literature verification is disabled for this round; task was not dispatched."
+            )
+            if existing is None:
+                checkpoint.task_executions.append(execution)
+            if task.task_id not in checkpoint.unexecuted_task_ids:
+                checkpoint.unexecuted_task_ids.append(task.task_id)
+            self._save_direction_checkpoint(state, checkpoint)
             return
         resume_extraction = existing is not None and existing.status == "partial"
         execution = existing or DirectionSearchExecution(
@@ -1539,6 +1662,9 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
         """Execute one bounded PI-plan/retrieve/extract/review direction gate."""
         if not candidates:
             return []
+        if self.is_literature_disabled(state=state):
+            logger.info("[Literature] Direction literature gate skipped: disabled")
+            return self._disabled_direction_results(candidates)
         candidate_ids = [str(c.get("direction_id") or "").strip() for c in candidates]
         identity_errors: Dict[str, str] = {}
         seen_ids: set[str] = set()
@@ -2375,6 +2501,54 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                     f"PMID {item.pmid}: {item.finding}" for item in extractions[:3] if item.finding
                 ),
                 "gap_assessment": "; ".join(limitations[:3]),
+                "evidence_sufficient": bool(
+                    final_review is not None
+                    and not any(e.status in {"failed", "timeout", "unexecuted"} for e in executions)
+                ),
+                "source_types": [SOURCE_PUBMED_RECORD] if articles else [],
+                "retrieval_activity": {
+                    "protocol": "pubmed",
+                    "requested": bool(executions),
+                    "executed": any(
+                        str(
+                            getattr(execution, "status", "")
+                            or (
+                                execution.get("status")
+                                if isinstance(execution, dict) else ""
+                            )
+                        ) in {
+                            "completed", "zero_result", "partial", "failed", "timeout",
+                        }
+                        for execution in executions
+                    ),
+                    "confirmed": bool(articles),
+                    "source_record_count": len(articles),
+                },
+                "search_decisions": [
+                    {
+                        "task_id": execution.task_id,
+                        "target": next(
+                            (
+                                task.evidence_question
+                                for task in checkpoint.tasks
+                                if task.task_id == execution.task_id
+                            ),
+                            "",
+                        ),
+                        "normalized_query": _normalized_search_text(
+                            execution.compiled_query
+                        ),
+                        "budget_used": execution.elapsed_seconds,
+                        "stop_reason": (
+                            execution.status
+                            if execution.status in {
+                                "failed", "timeout", "unexecuted", "zero_result"
+                            }
+                            else None
+                        ),
+                    }
+                    for execution in executions
+                ],
             })
             if final_review is not None:
                 classifications = final_review.final_scientific_classifications or {}
@@ -2450,6 +2624,19 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                     if any(t.task_id == task_id and t.direction_id == direction_id for t in checkpoint.tasks)
                 ],
                 "limitations": limitations,
+                "source_types": [SOURCE_PUBMED_RECORD] if articles else [],
+                "retrieval_activity": {
+                    "protocol": "pubmed",
+                    "requested": bool(executions),
+                    "executed": any(
+                        str(getattr(execution, "status", "") or "") in {
+                            "completed", "zero_result", "partial", "failed", "timeout",
+                        }
+                        for execution in executions
+                    ),
+                    "confirmed": bool(articles),
+                    "source_record_count": len(articles),
+                },
             })
             results.append(result)
         return results
@@ -2471,6 +2658,9 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
         candidate's direction budget, which is what made a generous budget
         unaffordable and a stingy one useless.
         """
+        if self.is_literature_disabled(state=state):
+            logger.info("[Literature] Direction novelty gate skipped: disabled")
+            return self._disabled_direction_results(candidates)
         cached_articles = self._extract_session_cached_pubmed_articles(state)
         # One study per session and per gate run, so this is set once here and
         # read by the triage step rather than threaded through four call frames.
