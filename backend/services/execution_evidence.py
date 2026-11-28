@@ -51,6 +51,22 @@ def execution_supports_evidence(execution: Any) -> bool:
     )
 
 
+def finding_record_has_current_receipt(record: Any) -> bool:
+    """Whether a reconciled finding is bound to a current receipt identity.
+
+    This is the single counting predicate for the receipt denominator. A
+    finding with an identity conflict cannot contribute a verified receipt.
+    The caller separately selects which round supplies the denominator.
+    """
+    if not isinstance(record, dict):
+        return False
+    if record.get("evidence_status") != "verified":
+        return False
+    if record.get("identity_status") in {"mismatch", "foreign_round"}:
+        return False
+    return bool(record.get("evidence_execution_ids"))
+
+
 def execution_is_current_receipt(
     execution: Any,
     *,

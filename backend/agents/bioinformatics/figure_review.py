@@ -62,8 +62,21 @@ async def _accept_unavailable_review(
     publish_error = await finalize_render(attempt)
     if publish_error:
         return publish_error
+    # No reviewer verdict exists, so no reviewer opinion can be a must-fix or
+    # suggestion on the authoritative event. The raw feedback is retained in
+    # the observation/history above; the event must match the saved record and
+    # the report-eligibility decision.
     await attempt.agent._emit_figure_record(
-        "figure_review", figure, review=review
+        "figure_review",
+        figure,
+        review={
+            "approved": False,
+            "quality_score": review.get("quality_score"),
+            "feedback": feedback,
+            "suggestions": [],
+            "must_fix": [],
+            "requires_reanalysis": False,
+        },
     )
     await attempt.agent._notify(
         "status",
@@ -214,7 +227,7 @@ async def _finish_exhausted_review(attempt: FigureAttemptState) -> str:
         deps.get("normalize_text_list")(selected_must_fix, limit=20)
         + deps.get("_violation_must_fix_items")(remaining_blocking),
     )
-    task = upsert_figure_revision_task(
+    upsert_figure_revision_task(
         attempt.state,
         figure,
         reason=attempt.terminal_revision_reason,
@@ -237,9 +250,6 @@ async def _finish_exhausted_review(attempt: FigureAttemptState) -> str:
                 else ""
             )
         )
-        figure.review_status = FigureReviewStatus.REVISION_REQUESTED
-        figure.pi_degraded_acceptance = False
-        figure.pi_degraded_acceptance_reason = None
         selected_feedback = str(selected_review.get("feedback") or "").strip()
         figure.pi_feedback = (
             f"[AWAITING PI DISPOSITION] {reason}"
@@ -249,47 +259,20 @@ async def _finish_exhausted_review(attempt: FigureAttemptState) -> str:
                 else ""
             )
         )
-    else:
-        figure.review_status = FigureReviewStatus.REVISION_REQUESTED
+    figure.review_status = FigureReviewStatus.REVISION_REQUESTED
+    figure.pi_degraded_acceptance = False
+    figure.pi_degraded_acceptance_reason = None
     publish_error = await finalize_render(attempt)
     if publish_error:
         return publish_error
-    event_type = (
-        "figure_approved"
-        if figure.pi_degraded_acceptance
-        else "figure_revision"
-    )
     await attempt.agent._emit_figure_record(
-        event_type, figure, review=selected_review
+        "figure_revision", figure, review=selected_review
     )
     layout_note = (
         f"\nUnresolved layout defects: {deps.get('summarize_violations')(remaining_blocking)}."
         if remaining_blocking
         else ""
     )
-    if figure.pi_degraded_acceptance:
-        deps.get("logger").warning(
-            "[Bioinformatics] Figure %s accepted with reservations after the "
-            "bounded revision budget was exhausted (selected PI score=%s)",
-            attempt.request.figure_name,
-            selected_score,
-        )
-        await attempt.agent._notify(
-            "status",
-            f"Figure {attempt.request.figure_name} accepted with reservations "
-            "after PI candidate review",
-        )
-        return (
-            f"Figure {attempt.request.figure_name} saved after "
-            f"{attempt.revision_count} revision attempts. Status: accepted with "
-            "reservations; the bounded revision budget is exhausted.\n"
-            f"{figure.pi_feedback}{layout_note}"
-            + (
-                "\nThe highest-scoring prior PI-reviewed render was restored."
-                if restored_best else ""
-            )
-            + (f"\n{attempt.staleness_note}" if attempt.staleness_note else "")
-        )
     deps.get("logger").warning(
         "[Bioinformatics] Figure %s not fully approved after %s revisions",
         attempt.request.figure_name,
@@ -330,12 +313,22 @@ async def run_review_loop(attempt: FigureAttemptState) -> str:
         )
         if review.get("review_unavailable") is True:
             return await _accept_unavailable_review(attempt, review)
+        # A valid verdict now exists; the record must not keep advertising an
+        # earlier unavailable attempt.
+        figure.review_unavailable = False
         quality_score = review.get("quality_score", 5)
         blocking = deps.get("blocking_violations")(figure.layout_violations)
         must_fix = deps.get("normalize_text_list")(
             review.get("must_fix"), limit=20
         )
-        approved = bool(review.get("approved", False)) and not must_fix
+        # The review dict is already normalized by the shared strict parser.
+        # Consume only an actual boolean True: a string or other truthy value
+        # must never bypass must-fix, reanalysis, or measured layout defects.
+        approved = (
+            review.get("approved") is True
+            and not must_fix
+            and review.get("requires_reanalysis") is not True
+        )
         if approved and blocking:
             deps.get("logger").warning(
                 "[Bioinformatics] Figure %s: reviewer approved (score=%s) but "
@@ -367,7 +360,7 @@ async def run_review_loop(attempt: FigureAttemptState) -> str:
         review["must_fix"] = must_fix
         attempt.last_review = review
         attempt.last_must_fix = must_fix
-        if review.get("requires_reanalysis", False):
+        if review.get("requires_reanalysis") is True:
             return await _accept_reanalysis(
                 attempt, review, feedback, must_fix, blocking
             )

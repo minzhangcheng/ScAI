@@ -1,15 +1,221 @@
 """Current execution-evidence linkage and legacy reconciliation helpers."""
 from __future__ import annotations
 
-import uuid
+import hashlib
+import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Iterable, Optional, Tuple
 
-from ...services.execution_evidence import execution_is_current_receipt
+from ...services.execution_evidence import (
+    execution_is_current_receipt,
+    finding_record_has_current_receipt,
+)
 from ...services.report.artifacts import (
     eligible_artifacts,
     verified_artifact_bytes,
 )
+
+
+# Model-context presentation of findings is bounded separately from the
+# evidence denominator. Statistic collection must see every finding; a prompt
+# catalog still has to stay inside a model's context window.
+_MAX_CATALOG_FINDINGS = 40
+# One finding may nominate many execution receipts. This is a per-record
+# candidate cap, not a cap on how many findings take part in reconciliation.
+_MAX_CANDIDATE_EXECUTIONS = 40
+
+# Transient result keys written by earlier builds. The canonical pair is
+# ``evidence_linked_count``/``evidence_total_count``.
+_RECEIPT_STAT_ALIASES = (
+    "bioinformatics_evidence_linked_count",
+    "bioinformatics_evidence_total_count",
+    "linked_finding_count",
+    "valid_finding_count",
+)
+
+
+def _clear_receipt_statistics(result: Dict[str, Any]) -> None:
+    """Record that receipt statistics were not measurable in this pass."""
+    result["evidence_verified"] = None
+    result["evidence_linked_count"] = None
+    result["evidence_total_count"] = None
+    for alias in _RECEIPT_STAT_ALIASES:
+        result.pop(alias, None)
+    # A stale linkage gate would contradict the unknown verdict above. Other
+    # (semantic) gates are independent and stay untouched.
+    result["evidence_gate_findings"] = [
+        item
+        for item in (result.get("evidence_gate_findings") or [])
+        if not (
+            isinstance(item, dict)
+            and item.get("gate") == "execution-evidence-linkage"
+        )
+    ]
+
+
+def _finding_records_present(result: Dict[str, Any]) -> bool:
+    """Whether this result explicitly carries a finding-record collection.
+
+    ``None`` and ``[]`` are different evidence states: the former is an older
+    result with no linkage data (unknown), the latter is an explicit empty
+    collection (0/0, also unknown but visibly measured).
+    """
+    return isinstance(result.get("finding_records"), list)
+
+
+def _finding_fingerprint(record: Dict[str, Any]) -> str:
+    return json.dumps(
+        {
+            "text": str(record.get("text") or "").strip(),
+            "modality": record.get("modality"),
+            "candidates": sorted(
+                candidate_id
+                for value in (
+                    record.get("candidate_evidence_execution_ids")
+                    or record.get("evidence_execution_ids")
+                    or []
+                )
+                if value is not None
+                and (candidate_id := str(value).strip())
+            )[:_MAX_CANDIDATE_EXECUTIONS],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def _stable_finding_id(
+    record: Dict[str, Any],
+    identity: Dict[str, Any],
+    occurrence: int,
+) -> str:
+    """Return a deterministic id, preserving any producer-assigned id.
+
+    Replays must update the same finding rather than appending a new one. A
+    content hash (plus an ordinal for genuinely duplicated records) is stable
+    across process restarts, unlike a time-, random-, or UUID-derived value.
+    """
+    existing = str(record.get("id") or "").strip()
+    if existing:
+        return existing
+    payload = json.dumps(
+        {
+            "round_number": identity.get("round_number"),
+            "lineage_id": identity.get("lineage_id"),
+            "plan_id": identity.get("plan_id"),
+            "adata_source_preparation_id": identity.get(
+                "adata_source_preparation_id"
+            ),
+            "record": json.loads(_finding_fingerprint(record)),
+            "occurrence": int(occurrence),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"finding-{digest[:32]}"
+
+
+def _record_identity_mismatch(
+    record: Dict[str, Any],
+    identity: Dict[str, Any],
+) -> Optional[str]:
+    """Return why a finding's own identity differs from the current round."""
+    lineage = record.get("lineage_id")
+    if lineage and str(lineage) != identity["lineage_id"]:
+        return (
+            f"finding lineage {str(lineage)!r} does not match current lineage "
+            f"{identity['lineage_id']!r}"
+        )
+    plan_id = record.get("plan_id")
+    if plan_id and str(plan_id) != identity["plan_id"]:
+        return (
+            f"finding plan {str(plan_id)!r} does not match current plan "
+            f"{identity['plan_id']!r}"
+        )
+    source_id = record.get("adata_source_preparation_id")
+    current_source = identity.get("adata_source_preparation_id")
+    if (
+        current_source is not None
+        and source_id
+        and str(source_id) != str(current_source)
+    ):
+        return (
+            f"finding source preparation {str(source_id)!r} does not match "
+            f"current source preparation {str(current_source)!r}"
+        )
+    return None
+
+
+def _execution_identity_mismatch(
+    execution: Any,
+    identity: Dict[str, Any],
+) -> str:
+    """Explain why a nominated execution is not a current receipt."""
+    if int(getattr(execution, "round_number", 0) or 0) != identity["round_number"]:
+        return (
+            "execution belongs to round "
+            f"{int(getattr(execution, 'round_number', 0) or 0)}, not "
+            f"{identity['round_number']}"
+        )
+    execution_lineage = getattr(execution, "lineage_id", None) or "main"
+    if execution_lineage != identity["lineage_id"]:
+        return (
+            "execution belongs to lineage "
+            f"{execution_lineage!r}, not {identity['lineage_id']!r}"
+        )
+    if str(getattr(execution, "plan_id", "") or "") != identity["plan_id"]:
+        return (
+            "execution belongs to plan "
+            f"{str(getattr(execution, 'plan_id', '') or '')!r}, not "
+            f"{identity['plan_id']!r}"
+        )
+    current_source = identity.get("adata_source_preparation_id")
+    if current_source is not None and str(
+        getattr(execution, "adata_source_preparation_id", "") or ""
+    ) != str(current_source):
+        return (
+            "execution used source preparation "
+            f"{str(getattr(execution, 'adata_source_preparation_id', '') or '')!r}, "
+            f"not {str(current_source)!r}"
+        )
+    return "execution is not a current successful evidence receipt"
+
+
+def _receipt_counts(
+    finding_records: Iterable[Dict[str, Any]],
+) -> Tuple[int, int]:
+    total = linked = 0
+    for record in finding_records:
+        total += 1
+        linked += finding_record_has_current_receipt(record)
+    return linked, total
+
+
+def _apply_receipt_counts(
+    result: Dict[str, Any],
+    finding_records: Iterable[Dict[str, Any]],
+    *,
+    present: bool,
+) -> Optional[bool]:
+    """Record linked/total counts and the receipt-only verified verdict.
+
+    Returns ``None`` when there was no finding collection or no valid finding
+    to check; an explicit empty collection records ``0/0`` but still has an
+    unknown verdict. Scientific/semantic review remains on its own fields.
+    """
+    if not present:
+        linked = total = None
+    else:
+        linked, total = _receipt_counts(finding_records)
+    result["evidence_linked_count"] = linked
+    result["evidence_total_count"] = total
+    if total is None or total == 0:
+        return None
+    return linked == total
+
 
 def _identity_context(analysis_state, plan) -> Dict[str, Any]:
     # Generation/cohort values remain observations on receipts and artifacts;
@@ -43,7 +249,7 @@ def _collect_current_evidence(
     analysis_state,
     result: Dict[str, Any],
     identity: Dict[str, Any],
-) -> Dict[str, list[Any]]:
+) -> Dict[str, Any]:
     executions = [
         item for item in (getattr(analysis_state, "code_history", None) or [])
         if execution_is_current_receipt(
@@ -83,23 +289,68 @@ def _collect_current_evidence(
     ][-30:]
 
     finding_records = []
-    for raw in (result.get("finding_records") or [])[-40:]:
-        if not isinstance(raw, dict) or not str(raw.get("text") or "").strip():
-            continue
-        record = raw
-        record["id"] = str(record.get("id") or uuid.uuid4())
-        if int(record.get("round_number", identity["round_number"]) or 0) != identity["round_number"]:
-            continue
-        if str(record.get("lineage_id") or identity["lineage_id"]) != identity["lineage_id"]:
-            continue
-        if str(record.get("plan_id") or identity["plan_id"]) != identity["plan_id"]:
-            continue
-        finding_records.append(record)
+    finding_records_present = _finding_records_present(result)
+    occurrence_by_fingerprint: Dict[str, int] = {}
+    if finding_records_present:
+        # One pass over the whole current round. The old ``[-40:]`` slice made
+        # the denominator depend on report order: an early finding that lacked
+        # a receipt disappeared instead of making the round unverified.
+        for raw in result.get("finding_records") or []:
+            if not isinstance(raw, dict) or not str(raw.get("text") or "").strip():
+                continue
+            record = raw
+            fingerprint = _finding_fingerprint(record)
+            occurrence = occurrence_by_fingerprint.get(fingerprint, 0)
+            occurrence_by_fingerprint[fingerprint] = occurrence + 1
+            record["id"] = _stable_finding_id(record, identity, occurrence)
+            # An explicit positive round that differs from the current one is
+            # an older row, not a finding of this round. It cannot enter this
+            # denominator, but is marked in place rather than silently
+            # disappearing. Malformed or non-positive round markers are not
+            # evidence of an older round: keep them in the denominator as
+            # identity conflicts, exactly like a wrong lineage or plan.
+            raw_round = record.get("round_number")
+            if raw_round is not None:
+                try:
+                    record_round = (
+                        None if isinstance(raw_round, bool) else int(raw_round)
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    record_round = None
+                if (
+                    record_round is not None
+                    and record_round == identity["round_number"]
+                ):
+                    mismatch_reason = _record_identity_mismatch(record, identity)
+                elif record_round is not None and record_round > 0:
+                    record["identity_status"] = "foreign_round"
+                    record["identity_reason"] = (
+                        f"finding belongs to round {record_round}, not "
+                        f"{identity['round_number']}"
+                    )
+                    continue
+                else:
+                    mismatch_reason = (
+                        "finding round number "
+                        f"{raw_round!r} is not a current positive round"
+                    )
+            else:
+                mismatch_reason = _record_identity_mismatch(record, identity)
+
+            if mismatch_reason:
+                record["identity_status"] = "mismatch"
+                record["identity_reason"] = mismatch_reason
+            else:
+                record.pop("identity_status", None)
+                record.pop("identity_reason", None)
+            finding_records.append(record)
     return {
         "executions": executions,
         "figures": figures,
         "tables": tables,
         "finding_records": finding_records,
+        "finding_records_present": finding_records_present,
+        "identity": identity,
     }
 
 
@@ -107,7 +358,7 @@ def _build_catalog(
     analysis_state,
     plan,
     identity: Dict[str, Any],
-    evidence: Dict[str, list[Any]],
+    evidence: Dict[str, Any],
 ) -> Dict[str, Any]:
     executions = evidence["executions"]
     finding_records = evidence["finding_records"]
@@ -155,6 +406,9 @@ def _build_catalog(
             }
             for item in executions
         ],
+        # Prompt catalog only. All findings remain in the denominator and in
+        # the persisted reconciliation record; this slice controls the size of
+        # the model-facing evidence block.
         "findings": [
             {
                 "id": record["id"],
@@ -164,9 +418,9 @@ def _build_catalog(
                     record.get("candidate_evidence_execution_ids")
                     or record.get("evidence_execution_ids")
                     or []
-                )[:40],
+                )[:_MAX_CANDIDATE_EXECUTIONS],
             }
-            for record in finding_records
+            for record in finding_records[:_MAX_CATALOG_FINDINGS]
         ],
         "figures": [
             {
@@ -312,7 +566,7 @@ def _normalize_links(
 def _apply_links(
     analysis_state,
     result: Dict[str, Any],
-    evidence: Dict[str, list[Any]],
+    evidence: Dict[str, Any],
     links: list[Dict[str, Any]],
     plan_id: str,
 ) -> None:
@@ -326,7 +580,7 @@ def _apply_links(
             or []
         )
         record.update({
-            "candidate_evidence_execution_ids": candidates[:40],
+            "candidate_evidence_execution_ids": candidates[:_MAX_CANDIDATE_EXECUTIONS],
             "evidence_execution_ids": [],
             "evidence_status": "unverified",
             "confirmed_plan_step_ids": [],
@@ -336,6 +590,10 @@ def _apply_links(
         for finding_id in link["finding_ids"]:
             record = finding_by_id.get(finding_id)
             if record is None:
+                continue
+            if record.get("identity_status") in {"mismatch", "foreign_round"}:
+                # A semantically plausible link cannot repair a finding whose
+                # round/lineage/plan/source identity belongs elsewhere.
                 continue
             if link["status"] == "evidenced":
                 record["confirmed_plan_step_ids"] = sorted(set(
@@ -347,7 +605,7 @@ def _apply_links(
                     record["evidence_execution_ids"] = sorted(set(
                         list(record.get("evidence_execution_ids") or [])
                         + list(link["execution_ids"])
-                    ))[:40]
+                    ))[:_MAX_CANDIDATE_EXECUTIONS]
                     record["evidence_status"] = "verified"
             elif record.get("semantic_status") != "evidenced":
                 record["semantic_status"] = "partial"
@@ -363,7 +621,7 @@ def _apply_links(
     verified_ids = sorted({
         str(value)
         for record in finding_records
-        if record.get("evidence_status") == "verified"
+        if finding_record_has_current_receipt(record)
         and record.get("semantic_status") == "evidenced"
         for value in (record.get("evidence_execution_ids") or [])
         if str(value)
@@ -382,7 +640,17 @@ def _apply_links(
         and item.get("semantic_status") == "evidenced"
         for item in finding_records
     )
-    result["evidence_verified"] = records_verified
+    # Receipt linkage and the semantic plan verdict are independent. The
+    # gate below still reports the semantic result; the public evidence verdict
+    # follows the receipt counts only.
+    finding_records_present = evidence.get("finding_records_present")
+    if finding_records_present is None:
+        finding_records_present = _finding_records_present(result)
+    result["evidence_verified"] = _apply_receipt_counts(
+        result,
+        finding_records,
+        present=finding_records_present,
+    )
     gates = [
         item for item in (result.get("evidence_gate_findings") or [])
         if not (
@@ -422,7 +690,7 @@ def _apply_links(
 def _apply_execution_links(
     analysis_state,
     result: Dict[str, Any],
-    evidence: Dict[str, list[Any]],
+    evidence: Dict[str, Any],
     plan_id: str,
 ) -> None:
     """Verify finding-to-execution identity without making a scientific verdict."""
@@ -430,24 +698,64 @@ def _apply_execution_links(
     eligible_ids = {
         str(item.id) for item in evidence["executions"] if str(item.id)
     }
-    source_records = [
-        item for item in (result.get("finding_records") or [])[-40:]
-        if isinstance(item, dict) and str(item.get("text") or "").strip()
-    ]
+    all_executions_by_id = {
+        str(item.id): item
+        for item in (getattr(analysis_state, "code_history", None) or [])
+        if str(getattr(item, "id", "") or "")
+    }
+    # The presence flag was measured together with the evidence collection.
+    # Reuse it instead of re-deriving the same fact from the result dict.
+    finding_records_present = evidence.get("finding_records_present")
+    if finding_records_present is None:
+        finding_records_present = _finding_records_present(result)
+    identity = evidence.get("identity")
+    if identity is None:
+        identity = _identity_context(
+            analysis_state, getattr(analysis_state, "current_plan", None)
+        )
+        identity["plan_id"] = str(plan_id or "")
 
     for record in finding_records:
         nominated = {
-            str(value)
+            candidate_id
             for value in (
                 record.get("candidate_evidence_execution_ids")
                 or record.get("evidence_execution_ids")
                 or []
             )
-            if str(value)
+            if value is not None
+            and (candidate_id := str(value).strip())
         }
-        linked_ids = sorted(nominated & eligible_ids)[:40]
+        identity_mismatch = record.get("identity_status") in {
+            "mismatch", "foreign_round"
+        }
+        if identity_mismatch:
+            linked_ids = []
+            reasons = [str(record.get("identity_reason") or "finding identity mismatch")]
+        else:
+            linked_ids = sorted(nominated & eligible_ids)[:_MAX_CANDIDATE_EXECUTIONS]
+            reasons = []
+            if not linked_ids:
+                if not nominated:
+                    reasons.append("no execution receipt was nominated")
+                for execution_id in sorted(nominated):
+                    execution = all_executions_by_id.get(execution_id)
+                    if execution is None:
+                        reasons.append(
+                            f"{execution_id}: no current execution receipt"
+                        )
+                    else:
+                        reasons.append(
+                            f"{execution_id}: "
+                            + _execution_identity_mismatch(execution, identity)
+                        )
         record.update({
-            "candidate_evidence_execution_ids": linked_ids,
+            # Keep the producer's nominations separate from the host-verified
+            # receipt ids. Overwriting them with ``linked_ids`` erased the only
+            # evidence a later replay could use to bind a recovered receipt.
+            "candidate_evidence_execution_ids": sorted(nominated)[
+                :_MAX_CANDIDATE_EXECUTIONS
+            ],
             "evidence_execution_ids": linked_ids,
             "evidence_status": "verified" if linked_ids else "unverified",
             # Execution identity is objective. Whether the execution scientifically
@@ -455,11 +763,15 @@ def _apply_execution_links(
             "confirmed_plan_step_ids": [],
             "semantic_status": "unverified",
         })
+        if reasons and not linked_ids:
+            record["evidence_link_reason"] = "; ".join(reasons)[:2000]
+        else:
+            record.pop("evidence_link_reason", None)
 
     verified_ids = sorted({
         str(value)
         for record in finding_records
-        if record.get("evidence_status") == "verified"
+        if finding_record_has_current_receipt(record)
         for value in (record.get("evidence_execution_ids") or [])
         if str(value)
     })
@@ -472,13 +784,10 @@ def _apply_execution_links(
     })
     _sync_analysis_log(analysis_state, finding_records)
 
-    records_verified = None if not source_records else (
-        len(finding_records) == len(source_records)
-        and all(
-            item.get("evidence_status") == "verified"
-            and bool(item.get("evidence_execution_ids"))
-            for item in finding_records
-        )
+    records_verified = _apply_receipt_counts(
+        result,
+        finding_records,
+        present=finding_records_present,
     )
     result["evidence_verified"] = records_verified
 
@@ -492,7 +801,7 @@ def _apply_execution_links(
             }
         )
     ]
-    if source_records and records_verified is False:
+    if finding_records and records_verified is False:
         gates.append({
             "gate": "execution-evidence-linkage",
             "rule_id": "scai-native/execution-evidence-linkage",
@@ -522,14 +831,59 @@ def _sync_analysis_log(analysis_state, finding_records: list[dict]) -> None:
     reconciled = {
         str(record.get("id") or ""): record for record in finding_records
     }
+    # Older report_findings steps may not have stamped ids on their raw copies.
+    # Match those by their stable content tuple so the same deterministic id
+    # reaches the persisted analysis log without guessing across duplicates.
+    by_content: Dict[Tuple[str, Tuple[str, ...]], list[Dict[str, Any]]] = {}
+    by_text: Dict[str, list[Dict[str, Any]]] = {}
+    for record in finding_records:
+        text = str(record.get("text") or "").strip()
+        key = (
+            text,
+            tuple(sorted(
+                candidate_id
+                for value in (
+                    record.get("candidate_evidence_execution_ids")
+                    or record.get("evidence_execution_ids")
+                    or []
+                )
+                if value is not None
+                and (candidate_id := str(value).strip())
+            )),
+        )
+        by_content.setdefault(key, []).append(record)
+        by_text.setdefault(text, []).append(record)
     for step in getattr(analysis_state, "analysis_log", None) or []:
         if getattr(step, "step_type", "") != "report_findings":
             continue
-        updated_records = [
-            reconciled.get(str(raw.get("id") or ""), raw)
-            for raw in (getattr(step, "finding_records", None) or [])
-            if isinstance(raw, dict)
-        ]
+        updated_records = []
+        for raw in (getattr(step, "finding_records", None) or []):
+            if not isinstance(raw, dict):
+                continue
+            resolved = reconciled.get(str(raw.get("id") or ""))
+            if resolved is None:
+                key = (
+                    str(raw.get("text") or "").strip(),
+                    tuple(sorted(
+                        candidate_id
+                        for value in (
+                            raw.get("candidate_evidence_execution_ids")
+                            or raw.get("evidence_execution_ids")
+                            or []
+                        )
+                        if value is not None
+                        and (candidate_id := str(value).strip())
+                    )),
+                )
+                matches = by_content.get(key) or []
+                if not matches:
+                    text_matches = by_text.get(key[0]) or []
+                    if len(text_matches) == 1:
+                        matches = text_matches
+                if len(matches) == 1:
+                    resolved = matches[0]
+                    raw["id"] = resolved.get("id")
+            updated_records.append(resolved or raw)
         if not updated_records:
             continue
         step.finding_records = updated_records
@@ -550,6 +904,10 @@ async def reconcile_plan_evidence(
     """Bind findings to current successful receipts without an LLM verdict."""
     plan = getattr(analysis_state, "current_plan", None)
     if plan is None or not getattr(plan, "steps", None):
+        # No plan means no finding can be checked against a current step.
+        # Clear any statistics inherited from a cached earlier pass instead of
+        # reporting them as this round's measured verdict.
+        _clear_receipt_statistics(result)
         return {}
     identity = _identity_context(analysis_state, plan)
     evidence = _collect_current_evidence(analysis_state, result, identity)

@@ -597,6 +597,8 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
         # because each of those consumers tests `is False` and an absent key
         # reads as None.
         "evidence_verified": result.get("evidence_verified"),
+        "evidence_linked_count": result.get("evidence_linked_count"),
+        "evidence_total_count": result.get("evidence_total_count"),
         "evidence_gate_degraded": bool(
             result.get("evidence_gate_degraded")
             or any(
@@ -646,6 +648,8 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
             "summary": summary,
             "steps_executed": result.get("steps_executed", 0),
             "evidence_verified": final_result["evidence_verified"],
+            "evidence_linked_count": final_result["evidence_linked_count"],
+            "evidence_total_count": final_result["evidence_total_count"],
             "evidence_gate_degraded": final_result["evidence_gate_degraded"],
             "evidence_execution_ids": final_result["evidence_execution_ids"],
             "evidence_gate_findings": final_result["evidence_gate_findings"],

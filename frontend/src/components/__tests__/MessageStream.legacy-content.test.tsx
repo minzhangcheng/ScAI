@@ -45,6 +45,15 @@ describe('MessageStream legacy content resilience', () => {
     useAppStore.setState({ messages: [], language: 'en' })
   })
 
+  it('keeps a rejected legacy verdict out of the approved state', () => {
+    useAppStore.setState({ messages: [baseMsg({
+      type: 'figure_revision', content: { approved: 'false', revision_requested: 'true' },
+    })] })
+    const view = render(<MessageStream />)
+    expect(view.queryByText('Figure Approved')).toBeNull()
+    expect(view.getByText('Figure Revision Requested')).toBeTruthy()
+  })
+
   it('renders string-shaped legacy array fields without crashing', () => {
     useAppStore.setState({ messages: legacyMessages })
     // Would throw "x.map is not a function" before the fix.

@@ -999,6 +999,12 @@ class AnalysisState(BaseModel):
              "evidence_status": r.get("evidence_status", "empty"),
              "direction_coverage_eligible": r.get("direction_coverage_eligible"),
              "bioinformatics_evidence_verified": r.get("bioinformatics_evidence_verified"),
+             "bioinformatics_evidence_linked_count": r.get(
+                 "bioinformatics_evidence_linked_count"
+             ),
+             "bioinformatics_evidence_total_count": r.get(
+                 "bioinformatics_evidence_total_count"
+             ),
              "evidence_gate_degraded": r.get("evidence_gate_degraded", False),
              "evidence_execution_ids": r.get("evidence_execution_ids", []),
              "evidence_notes": r.get("evidence_notes", []),

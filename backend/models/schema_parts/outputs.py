@@ -117,6 +117,11 @@ class RoundResult(BaseModel):
     round_status: Literal["completed", "partial", "failed", "skipped"] = "completed"
     evidence_status: Literal["substantive", "empty", "failed"] = "empty"
     bioinformatics_evidence_verified: Optional[bool] = None
+    # Receipt linkage counts for the structured findings of this round.
+    # ``None`` means the result predates receipt statistics (unknown); 0/0 is a
+    # measured empty collection and is also unknown, but visibly different.
+    bioinformatics_evidence_linked_count: Optional[int] = None
+    bioinformatics_evidence_total_count: Optional[int] = None
     evidence_gate_degraded: bool = False
     evidence_execution_ids: List[str] = Field(default_factory=list)
     evidence_notes: List[str] = Field(default_factory=list)
@@ -128,6 +133,7 @@ class RoundResult(BaseModel):
     # None preserves the legacy interpretation for older persisted results.
     direction_coverage_eligible: Optional[bool] = None
     timestamp: datetime = Field(default_factory=datetime.now)
+
 
 class PublicationFigure(BaseModel):
     """Publication-quality figure with PNG thumbnail and PDF high-res"""
