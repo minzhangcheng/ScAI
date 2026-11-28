@@ -9,10 +9,16 @@ and the final three characters.
 
 from __future__ import annotations
 
+import json
+import hashlib
 import logging
+import os
 import re
 import copy
-from typing import Any, Mapping
+import stat
+from pathlib import Path
+from typing import Any, Callable, Mapping, Optional, Tuple
+from urllib.parse import parse_qsl, urlsplit
 
 from backend.utils.crypto import decrypt_value, encrypt_value
 
@@ -24,6 +30,10 @@ SECRET_FIELD_NAMES = frozenset({
     "api_key",
     "deep_research_api_key",
     "google_api_key",
+    # A proxy URL may carry HTTP Basic authentication in its userinfo.  It is
+    # operational configuration, so it receives the same at-rest sealing and
+    # export treatment as an API key rather than being written in clear text.
+    "proxy_url",
 })
 
 
@@ -143,6 +153,48 @@ def open_analysis_state_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     return _transform_secret_fields(payload, open_secret)
 
 
+def _scrub_known_fields(
+    value: Any,
+    *,
+    clear_endpoints: bool,
+    endpoint_transform: Callable[[Any], Any],
+) -> Any:
+    """Recursively blank recognised credential fields in a portable payload.
+
+    Portable export is a one-way copy, not a hot save path, so this walk is
+    allowed to inspect the whole document.  The earlier section-only helper
+    missed a credential nested in an arbitrary state record or in a history
+    file under ``states/``.
+    """
+    if isinstance(value, dict):
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            key_name = str(key)
+            if key_name in SECRET_FIELD_NAMES:
+                result[key] = "" if item not in (None, "") else item
+            elif clear_endpoints and key_name in ENDPOINT_FIELD_NAMES:
+                result[key] = (
+                    endpoint_transform(item) if item not in (None, "") else item
+                )
+            else:
+                result[key] = _scrub_known_fields(
+                    item,
+                    clear_endpoints=clear_endpoints,
+                    endpoint_transform=endpoint_transform,
+                )
+        return result
+    if isinstance(value, list):
+        return [
+            _scrub_known_fields(
+                item,
+                clear_endpoints=clear_endpoints,
+                endpoint_transform=endpoint_transform,
+            )
+            for item in value
+        ]
+    return value
+
+
 # Endpoint fields are not credentials, but they are just as installation-bound:
 # an archive that keeps them points the destination's agents at a host only the
 # source could reach, and — since the paired api_key is stripped — invites the
@@ -176,16 +228,478 @@ _ENDPOINT_BEARING_SECTIONS = (
 
 
 def strip_analysis_state_secrets(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a portable payload with credentials and endpoints removed entirely."""
-    result = _transform_secret_fields(payload, lambda _value: "")
+    """Return a portable payload with credentials and endpoints removed entirely.
 
-    for key in _ENDPOINT_BEARING_SECTIONS:
-        if key in result:
-            result[key] = _transform_nested_secret_fields(
-                result[key], lambda _value: "", ENDPOINT_FIELD_NAMES
+    Every recognised field is visited, not only the three historically known
+    sections: a state archive may carry historical records under other keys,
+    and a credential left there would otherwise travel with the archive.
+    """
+    return _scrub_known_fields(
+        payload,
+        clear_endpoints=True,
+        endpoint_transform=lambda _value: "",
+    )
+
+
+# Query-parameter names that make a URL credential-bearing even though the
+# credential sits in the query string rather than in the userinfo component.
+_CREDENTIAL_QUERY_KEYS = frozenset({
+    "api_key",
+    "apikey",
+    "access_token",
+    "auth",
+    "authorization",
+    "key",
+    "password",
+    "secret",
+    "sig",
+    "signature",
+    "token",
+})
+
+
+def sanitize_url_credentials(value: Any) -> Tuple[str, bool]:
+    """Return ``(url, dropped)`` for a URL that may embed authentication data.
+
+    A URL carrying userinfo cannot be told apart from the route itself once it
+    leaves the installation: the userinfo component *is* the authentication
+    data.  The same is true for common authentication query parameters.  Such
+    a value is removed entirely rather than guessed at; the caller is expected
+    to log or otherwise surface ``dropped``.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return "", False
+    # A masked placeholder is not routing information; never store or export
+    # it as if it were an endpoint.
+    if set(text) <= {"*", "•"}:
+        return "", True
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return "", True
+    if parsed.username is not None or parsed.password is not None:
+        return "", True
+    try:
+        query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    except ValueError:
+        return "", True
+    for name, query_value in query_pairs:
+        if query_value and name.casefold() in _CREDENTIAL_QUERY_KEYS:
+            return "", True
+    return text, False
+
+
+def _read_blob_text(blob_dir: str | Path, digest: str) -> str:
+    """Read one blob sidecar through a no-follow descriptor inside its store.
+
+    Session directories are writable by the analysis sandbox.  Resolving the
+    sidecar by pathname would let a symlink installed there turn a state export
+    into a read of an arbitrary host file, so the store root and the sidecar
+    are both verified before the bytes are returned.
+    """
+    root = Path(blob_dir)
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(f"{digest}.b64", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("invalid blob store member")
+            return _verified_blob_text(stream.read(), digest)
+    finally:
+        os.close(directory)
+
+
+def _verified_blob_text(raw: bytes, digest: str) -> str:
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise OSError("blob content does not match its recorded digest")
+    return raw.decode("utf-8")
+
+
+def strip_analysis_state_credentials(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a payload with credentials removed but ordinary endpoints kept.
+
+    Imported archives and browser uploads are external input.  Their API keys
+    and other secrets are always dropped before the first ``AnalysisState`` is
+    constructed, because a destination must never inherit a credential the
+    source happened to ship.  Endpoints are retained: they are routing
+    information, not a secret, and the paired-credential fallback in the
+    runtime uses them to decide whether a custom gateway has a credential of
+    its own.  Endpoints that *do* embed a credential are cleared, exactly as
+    the portable export does.
+    """
+    return _scrub_known_fields(
+        payload,
+        clear_endpoints=True,
+        endpoint_transform=lambda value: sanitize_url_credentials(value)[0],
+    )
+
+
+_LOG_REDACT_FIELDS = SECRET_FIELD_NAMES | ENDPOINT_FIELD_NAMES
+
+
+def redact_log_record(value: Any, field_name: str = "") -> Any:
+    """Copy one parsed log record with credentials and endpoints removed."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                ""
+                if key in _LOG_REDACT_FIELDS and item not in (None, "")
+                else redact_log_record(item, str(key))
             )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_log_record(item, field_name) for item in value]
+    if isinstance(value, str):
+        return redact_secrets(value)
+    return value
 
-    return result
+
+def redact_jsonl_text(text: str) -> Tuple[str, int]:
+    """Redact every JSONL record and count unparseable lines.
+
+    Malformed lines are omitted because their structure is unknown.
+    """
+    rendered_lines = []
+    unparseable = 0
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            continue
+        try:
+            record = json.loads(raw_line)
+        except (TypeError, ValueError):
+            unparseable += 1
+            continue
+        rendered_lines.append(
+            json.dumps(redact_log_record(record), ensure_ascii=False)
+        )
+    if not rendered_lines:
+        return "", unparseable
+    return "\n".join(rendered_lines) + "\n", unparseable
+
+
+def redact_log_file_bytes(name: str, raw: bytes) -> Tuple[Optional[bytes], int]:
+    """Return redacted bytes for one known session log, or ``None`` to omit it.
+
+    Only the structured LLM usage log (``.jsonl``) is session data this build
+    understands.  Anything else under ``logs/`` is an operational/admin file
+    whose fields cannot be distinguished from user content, so it is omitted
+    rather than copied through.  The second value is the number of
+    structurally unparseable JSONL lines.
+    """
+    if not name.casefold().endswith(".jsonl"):
+        return None, 0
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, 0
+    redacted, unparseable = redact_jsonl_text(text)
+    return redacted.encode("utf-8"), unparseable
+
+
+def sanitize_session_logs(logs_dir: str | Path) -> dict[str, int]:
+    """Redact imported session logs in place and count what was omitted."""
+    from backend.utils.files import validate_path_within
+
+    root = Path(logs_dir)
+    report = {"unparseable_logs": 0, "binary_logs": 0, "removed_logs": 0}
+    if root.is_symlink() or not root.is_dir():
+        return report
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        directory_path = Path(directory)
+        for name in list(dirnames):
+            candidate = directory_path / name
+            if candidate.is_symlink():
+                candidate.unlink(missing_ok=True)
+                dirnames.remove(name)
+                report["removed_logs"] += 1
+        for name in sorted(filenames):
+            entry = directory_path / name
+            if entry.is_symlink():
+                entry.unlink(missing_ok=True)
+                report["removed_logs"] += 1
+                continue
+            try:
+                validate_path_within(entry, root)
+            except Exception:
+                entry.unlink(missing_ok=True)
+                report["removed_logs"] += 1
+                continue
+            try:
+                raw = entry.read_bytes()
+            except OSError:
+                report["removed_logs"] += 1
+                continue
+            redacted, unparseable = redact_log_file_bytes(entry.name, raw)
+            if redacted is None:
+                entry.unlink(missing_ok=True)
+                report["binary_logs"] += 1
+                continue
+            report["unparseable_logs"] += unparseable
+            if redacted != raw:
+                try:
+                    entry.write_bytes(redacted)
+                except OSError:
+                    report["removed_logs"] += 1
+    return report
+
+
+def _blob_digest(value: str) -> Optional[str]:
+    from backend.utils.blob_store import BLOB_REF_PREFIX
+
+    if not value.startswith(BLOB_REF_PREFIX):
+        return None
+    digest = value[len(BLOB_REF_PREFIX):]
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        return "!" + digest
+    return digest
+
+
+def _referenced_digests(value: Any, found: set[str]) -> None:
+    if isinstance(value, str):
+        digest = _blob_digest(value)
+        if digest and not digest.startswith("!"):
+            found.add(digest)
+        return
+    if isinstance(value, list):
+        for item in value:
+            _referenced_digests(item, found)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _referenced_digests(item, found)
+
+
+def _sanitize_blob_text(text: str) -> str:
+    """Redact credentials in an externalized string before it travels again."""
+    if text and "://" in text and not any(character.isspace() for character in text):
+        sanitized, dropped = sanitize_url_credentials(text)
+        if dropped:
+            return ""
+        text = sanitized
+    return redact_secrets(text)
+
+
+def _count_orphan_blobs(blob_dir: Path, payload: Any) -> int:
+    try:
+        if blob_dir.is_symlink() or not blob_dir.is_dir():
+            return 0
+    except OSError:
+        return 0
+    reachable: set[str] = set()
+    _referenced_digests(payload, reachable)
+    count = 0
+    for entry in blob_dir.iterdir():
+        try:
+            metadata = entry.lstat()
+        except OSError:
+            continue
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or stat.S_ISLNK(metadata.st_mode)
+            or not entry.name.endswith(".b64")
+        ):
+            continue
+        if entry.name[:-4] not in reachable:
+            count += 1
+    return count
+
+
+def _inline_reachable_blobs(value: Any, blob_dir: Path, report: dict[str, int], read_blob=None) -> Any:
+    """Expand blob references, omitting unreadable sidecars instead of failing."""
+    if isinstance(value, str):
+        digest = _blob_digest(value)
+        if digest is None:
+            return value
+        report["blob_refs"] = report.get("blob_refs", 0) + 1
+        if digest.startswith("!"):
+            report["invalid_blobs"] = report.get("invalid_blobs", 0) + 1
+            return ""
+        try:
+            text = read_blob(digest) if read_blob is not None else _read_blob_text(blob_dir, digest)
+        except FileNotFoundError:
+            report["missing_blobs"] = report.get("missing_blobs", 0) + 1
+            return ""
+        except (OSError, UnicodeError):
+            report["invalid_blobs"] = report.get("invalid_blobs", 0) + 1
+            return ""
+        # The sidecar is part of the state, so its content is sanitized while
+        # it is inline.  Doing this after externalizing would leave the secret
+        # inside the rebuilt blob.
+        return _sanitize_blob_text(text)
+    if isinstance(value, list):
+        return [_inline_reachable_blobs(item, blob_dir, report, read_blob) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _inline_reachable_blobs(item, blob_dir, report, read_blob)
+            for key, item in value.items()
+        }
+    return value
+
+
+def scrub_portable_json_payload(
+    payload: Any,
+    blob_dir: str | Path,
+    rebuilt_blob_dir: str | Path,
+    report: Optional[dict[str, int]] = None,
+    *, read_blob=None,
+) -> Any:
+    """Sanitize one historical state document without changing its layout.
+
+    ``session.json`` is loaded through ``inline_blobs``, so it can be expanded
+    and re-externalized freely.  Files under ``states/`` are read directly by
+    their consumers.  They must keep their structure and their blob references;
+    only recognised secret/endpoint fields and the contents behind reachable
+    references are rewritten.
+    """
+    from backend.utils.blob_store import externalize_blobs
+
+    report = report if report is not None else {}
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            result: dict[Any, Any] = {}
+            for key, item in node.items():
+                key_name = str(key)
+                if key_name in SECRET_FIELD_NAMES:
+                    result[key] = "" if item not in (None, "") else item
+                elif key_name in ENDPOINT_FIELD_NAMES:
+                    result[key] = "" if item not in (None, "") else item
+                else:
+                    result[key] = _walk(item)
+            return result
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if not isinstance(node, str):
+            return node
+
+        digest = _blob_digest(node)
+        if digest is None:
+            if "://" in node and not any(character.isspace() for character in node):
+                sanitized, dropped = sanitize_url_credentials(node)
+                return "" if dropped else node
+            return node
+
+        report["blob_refs"] = report.get("blob_refs", 0) + 1
+        if digest.startswith("!"):
+            report["invalid_blobs"] = report.get("invalid_blobs", 0) + 1
+            return ""
+        try:
+            text = read_blob(digest) if read_blob is not None else _read_blob_text(blob_dir, digest)
+        except FileNotFoundError:
+            report["missing_blobs"] = report.get("missing_blobs", 0) + 1
+            return ""
+        except (OSError, UnicodeError):
+            report["invalid_blobs"] = report.get("invalid_blobs", 0) + 1
+            return ""
+        sanitized_text = _sanitize_blob_text(text)
+        return externalize_blobs(
+            {"_": sanitized_text}, Path(rebuilt_blob_dir)
+        )["_"]
+
+    return _walk(payload)
+
+
+def prepare_portable_state_payload(
+    payload: Mapping[str, Any],
+    blob_dir: str | Path,
+    rebuilt_blob_dir: str | Path,
+    *,
+    keep_endpoints: bool,
+    read_blob=None,
+) -> Tuple[dict[str, Any], dict[str, int]]:
+    """Expand blob references, sanitize, then rebuild the reachable blobs.
+
+    The order matters.  Redacting before expanding would miss secrets living
+    inside externalized strings, and rebuilding before redacting would keep
+    blobs that only the removed content referenced.  The returned payload
+    carries references into *rebuilt_blob_dir*, which therefore contains
+    exactly the blobs the payload reaches -- orphan sidecars are never copied.
+    """
+    from backend.utils.blob_store import externalize_blobs
+
+    if not isinstance(payload, Mapping):
+        raise ValueError("session state is not a JSON object")
+    report: dict[str, int] = {}
+    source_blobs = Path(blob_dir)
+    orphans = _count_orphan_blobs(source_blobs, dict(payload)) if read_blob is None else 0
+    if orphans:
+        report["orphan_blobs"] = orphans
+    expanded = _inline_reachable_blobs(dict(payload), source_blobs, report, read_blob)
+    if keep_endpoints:
+        sanitized = strip_analysis_state_credentials(expanded)
+    else:
+        sanitized = strip_analysis_state_secrets(expanded)
+    portable = externalize_blobs(sanitized, Path(rebuilt_blob_dir))
+    return portable, report
+
+
+def replace_blob_store(payload: Mapping[str, Any], blob_dir: str | Path) -> dict[str, int]:
+    """Publish only sanitized blobs reachable from the imported current state and history.
+
+    The caller owns a newly allocated, unpublished session directory. On any
+    failure its import lifecycle removes the entire partial session.
+    """
+    import tempfile
+    import shutil
+    from backend.utils.blob_store import externalize_blobs
+    from backend.routes.export_import_parts.core import is_runtime_generation_name, is_runtime_h5ad_name
+
+    target = Path(blob_dir)
+    report = {"removed_blobs": 0, "unparseable_members": 0}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".import-blobs-") as stage:
+        rebuilt = Path(stage)
+        externalize_blobs(payload, rebuilt)
+        for folder in ("states", "snapshots"):
+            root = target.parent / folder
+            if not root.is_dir():
+                continue
+            for document in sorted(root.rglob("*")):
+                if document.suffix.lower() not in {".json", ".ipynb"} or not document.is_file():
+                    continue
+                if is_runtime_generation_name(document.name) or is_runtime_h5ad_name(document.name):
+                    continue  # immutable runtime manifests have their own validation
+                try:
+                    original = json.loads(document.read_bytes())
+                except (UnicodeError, ValueError):
+                    document.unlink()
+                    report["unparseable_members"] += 1
+                    continue
+                sibling_store = document.with_name(document.stem + "_blobs")
+                local_store = folder == "snapshots" and sibling_store.is_dir()
+                source = sibling_store if local_store else target
+                if local_store:
+                    with tempfile.TemporaryDirectory(dir=document.parent) as snapshot_stage:
+                        cleaned = scrub_portable_json_payload(original, source, snapshot_stage, report)
+                        shutil.rmtree(source)
+                        shutil.copytree(snapshot_stage, source)
+                else:
+                    cleaned = scrub_portable_json_payload(original, source, rebuilt, report)
+                if cleaned != original:
+                    document.write_text(json.dumps(cleaned, ensure_ascii=False), encoding="utf-8")
+        if target.exists():
+            report["removed_blobs"] = sum(1 for item in target.iterdir() if item.is_file())
+            shutil.rmtree(target)
+        if any(rebuilt.iterdir()):
+            rebuilt.rename(target)
+    return report
+
+
+def prepare_imported_state_payload(
+    payload: Mapping[str, Any], blob_dir: str | Path,
+) -> Tuple[dict[str, Any], dict[str, int]]:
+    """Expand and sanitize external state before constructing AnalysisState.
+
+    Final publication follows path remapping, when all historical references
+    can be rebuilt together.
+    """
+    if not isinstance(payload, Mapping):
+        raise ValueError("session state is not a JSON object")
+    report: dict[str, int] = {}
+    expanded = _inline_reachable_blobs(dict(payload), Path(blob_dir), report)
+    return strip_analysis_state_secrets(expanded), report
 
 
 def seal_system_config_payload(payload: Mapping[str, Any]) -> dict[str, Any]:

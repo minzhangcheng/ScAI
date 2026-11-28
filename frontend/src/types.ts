@@ -153,6 +153,7 @@ export interface AgentSettingsResponse {
   temperatures: Record<AgentType, number>
   agent_server_configs: Partial<Record<AgentType, {
     llm_base_url?: string
+    fallback_base_url?: string
     api_key?: string
     context_window?: number | null
     effective_context_window?: number

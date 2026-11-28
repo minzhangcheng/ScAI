@@ -14,7 +14,7 @@ function App() {
     setSidebarOpen, setSidebarWidth, setWsCallbacks, sidebarOpen, sidebarWidth,
     wsConnected,
   } = useAppStore()
-  const { checkStatus } = useConfig()
+  const { checkStatus, getConfig } = useConfig()
   const { getUserConfigStatus, getUserConfig } = useUserConfig()
   const { connect, disconnect } = useWebSocket()
   const [configured, setConfigured] = useState<boolean | null>(null)
@@ -76,6 +76,17 @@ function App() {
         if (!s.configured && authUser.status !== 'readonly') setShowConfig(true)
         setConfigured(s.configured)
         useAppStore.getState().setApiConfigured(s.configured)
+        // Admins read the effective non-secret gateway so an Agent form can
+        // show it while the key stays inherited.  The key itself is never
+        // loaded into the browser.
+        let effectiveUrl = (s as { llm_base_url?: string }).llm_base_url || ''
+        if (!effectiveUrl && typeof getConfig === 'function') {
+          try {
+            const full = await getConfig()
+            effectiveUrl = full.llm_base_url || ''
+          } catch { /* status is still authoritative */ }
+        }
+        if (effectiveUrl) setApiConfig({ llmBaseUrl: effectiveUrl })
       } else if (authUser) {
         const s = await getUserConfigStatus()
         if (!s.configured && authUser.status !== 'readonly') setShowConfig(true)
@@ -90,7 +101,7 @@ function App() {
       }
     }
     run()
-  }, [authUser, checkStatus, getUserConfigStatus, getUserConfig])
+  }, [authUser, checkStatus, getConfig, getUserConfigStatus, getUserConfig])
 
   useEffect(() => {
     setShowConfigPanelCallback(() => setShowConfig(true))

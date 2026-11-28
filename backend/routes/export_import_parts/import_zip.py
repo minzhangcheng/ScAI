@@ -42,9 +42,12 @@ from backend.state import (
     prepared_exports_lock as _prepared_exports_lock,
 )
 from backend.utils.auth import require_session_ownership
-from backend.utils.blob_store import externalize_blobs, inline_blobs
 from backend.utils.files import slugify_session_name, validate_path_within, validate_session_id, temp_file_on_error
-from backend.utils.secret_redaction import strip_analysis_state_secrets
+from backend.utils.secret_redaction import (
+    prepare_imported_state_payload,
+    replace_blob_store,
+    sanitize_session_logs,
+)
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse
 
@@ -115,6 +118,11 @@ def import_zip(
             )
 
             state_data = json.loads(state_json_str)
+            if not isinstance(state_data, dict):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Session state is not a JSON object and cannot be sanitized",
+                )
             state_data = _rebind_session_id_values(state_data, archive_session_id, session_id)
             state_data["id"] = session_id
             state_data["user_id"] = user_id
@@ -177,12 +185,44 @@ def import_zip(
             _extract_tree(f"{archive_session_id}/uploads/", get_session_uploads(session_id))
             _extract_tree(f"{archive_session_id}/reports/", get_session_reports(session_id))
             _extract_tree(f"{archive_session_id}/blobs/", session_dir / "blobs")
+            _extract_tree(f"{archive_session_id}/logs/", get_session_logs(session_id))
 
         validate_and_rebind_imported_reports(get_session_reports(session_id))
         if wrote_sandbox_pkl:
             _resign_imported_live_pkl(session_id)
 
-        state = AnalysisState(**inline_blobs(state_data, get_session_dir(session_id) / "blobs"))
+        # External input: credentials are removed and reachable blobs rebuilt
+        # before the first AnalysisState is constructed.
+        try:
+            inlined, _redaction_report = prepare_imported_state_payload(
+                state_data, get_session_dir(session_id) / "blobs"
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Session state could not be sanitized: {exc}",
+            ) from exc
+        # The first remap ran before sidecars were expanded.  Remap again now
+        # that long strings are inline, then rebuild the final blob set.
+        inlined = json.loads(
+            _remap_paths_in_text(
+                json.dumps(inlined, ensure_ascii=False),
+                "",
+                str(DATA_BASE_DIR),
+                archive_session_id,
+                session_id,
+            )
+        )
+        inlined = _rebind_session_id_values(
+            inlined, archive_session_id, session_id
+        )
+        inlined["id"] = session_id
+        inlined["user_id"] = user_id
+        replace_blob_store(
+            inlined, get_session_dir(session_id) / "blobs"
+        )
+        sanitize_session_logs(get_session_logs(session_id))
+        state = AnalysisState(**inlined)
         _finalize_imported_state(state, imported_runtime=wrote_sandbox_pkl)
         return state
 

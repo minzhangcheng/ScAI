@@ -51,7 +51,12 @@ from backend.utils.files import (
     validate_path_within,
     validate_session_id,
 )
-from backend.utils.secret_redaction import ENDPOINT_FIELD_NAMES, strip_analysis_state_secrets
+from backend.utils.secret_redaction import (
+    prepare_portable_state_payload,
+    redact_log_file_bytes,
+    scrub_portable_json_payload,
+    strip_analysis_state_secrets,
+)
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse
 
@@ -290,6 +295,7 @@ def _add_states_to_tar(
     session_id: str,
     include_runtime: bool = False,
     descriptor: dict | None = None,
+    rebuilt_blob_dir: Path | None = None,
 ):
     """Add files under sessions/<id>/states/ to the tar.
 
@@ -347,6 +353,22 @@ def _add_states_to_tar(
         # shared with the import side rather than restated here.
         if not include_runtime and is_runtime_h5ad_name(state_file.name):
             return
+        if rebuilt_blob_dir is not None and not (
+            is_runtime_generation_name(state_file.name) or is_runtime_h5ad_name(state_file.name)
+            or is_executor_checkpoint_name(state_file.name, session_id=session_id)
+        ):
+            if state_file.suffix.lower() not in {".json", ".ipynb"} or state_file.is_symlink():
+                return
+            try:
+                raw = json.loads(state_file.read_bytes())
+            except (OSError, ValueError, UnicodeError):
+                logger.warning("Export omitted unreadable history member %s", state_file.name)
+                return
+            sanitized = scrub_portable_json_payload(
+                raw, get_session_dir(session_id) / "blobs", rebuilt_blob_dir,
+            )
+            _add_json_bytes(tf, f"{session_id}/states/{state_file.name}", sanitized)
+            return
         _safe_add_file(tf, state_file, f"{session_id}/states/{state_file.name}")
 
     states_dir = get_session_states(session_id)
@@ -394,20 +416,36 @@ def _add_states_to_tar(
             except FileNotFoundError:
                 pass
 
-def _add_session_blobs_to_tar(tf, session_id: str):
+def _add_session_blobs_to_tar(
+    tf, session_id: str, *, reachable_digests: set[str] | None = None
+):
     """Add the session-level externalized blob store to tar archive.
 
     The blob_store offloads any string >= 1024 chars from session.json into
     <session_dir>/blobs/<sha256>.b64 sidecars. Without these files the
     imported session.json contains dangling "@scai-blob:<hash>" tokens that
     surface as raw text in the UI (e.g. inside the messages history).
+
+    When *reachable_digests* is supplied, only sidecars the portable state
+    actually references are copied; an orphan blob is session data that this
+    archive has no way to describe, and a sanitized export must not carry it
+    merely because it happened to sit in the directory.
     """
     blob_dir = get_session_dir(session_id) / "blobs"
     if not blob_dir.exists():
         return
     for blob_file in sorted(blob_dir.iterdir()):
-        if blob_file.is_file():
-            _safe_add_file(tf, blob_file, f"{session_id}/blobs/{blob_file.name}")
+        if not blob_file.is_file():
+            continue
+        if reachable_digests is not None:
+            digest = blob_file.name[:-4] if blob_file.name.endswith(".b64") else blob_file.name
+            if digest not in reachable_digests:
+                logger.warning(
+                    "Export: omitting unreferenced blob %s", blob_file.name
+                )
+                continue
+        _safe_add_file(tf, blob_file, f"{session_id}/blobs/{blob_file.name}")
+
 
 def _add_session_logs_to_tar(tf, session_id: str):
     """Add sessions/<id>/logs/ — the only per-call record of LLM usage.
@@ -429,38 +467,31 @@ def _add_session_logs_to_tar(tf, session_id: str):
     # would additionally be parsed and re-emitted as this session's log.
     for log_file in _contained_files(logs_dir):
         arcname = f"{session_id}/logs/{log_file.relative_to(logs_dir).as_posix()}"
-        if log_file.suffix.casefold() != ".jsonl":
-            _safe_add_file(tf, log_file, arcname)
-            continue
-        buf = io.BytesIO()
         try:
             mtime = log_file.stat().st_mtime
             with open(log_file, "rb") as fh:
-                for raw in fh:
-                    try:
-                        record = json.loads(raw)
-                    except ValueError:
-                        # A torn final line from a concurrent write is still the
-                        # user's data; pass it through rather than dropping it,
-                        # so a truncated file never exports as an empty one.
-                        buf.write(raw if raw.endswith(b"\n") else raw + b"\n")
-                        continue
-                    if isinstance(record, dict):
-                        for key in ENDPOINT_FIELD_NAMES:
-                            if key in record:
-                                record[key] = ""
-                    buf.write(
-                        json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n"
-                    )
+                raw = fh.read()
         except OSError as exc:
             logger.warning("Export: skipping log %s (%s)", log_file, exc)
             continue
+        redacted, unparseable = redact_log_file_bytes(log_file.name, raw)
+        if redacted is None:
+            logger.warning(
+                "Export: omitting non-text session log %s", log_file.name
+            )
+            continue
+        if unparseable:
+            logger.warning(
+                "Export: %s had %d unparseable JSONL line(s); they were "
+                "omitted",
+                log_file.name,
+                unparseable,
+            )
         info = tarfile.TarInfo(name=arcname)
-        info.size = buf.tell()
+        info.size = len(redacted)
         info.mode = 0o600
         info.mtime = int(mtime)
-        buf.seek(0)
-        tf.addfile(info, buf)
+        tf.addfile(info, io.BytesIO(redacted))
 
 def _add_reproducibility_to_tar(tf, session_id: str):
     """Add reproducibility bundle files to tar archive."""

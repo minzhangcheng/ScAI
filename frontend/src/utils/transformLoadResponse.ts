@@ -269,6 +269,7 @@ export function transformAgentSettings(data: AgentSettingsResponse): StoreUpdate
       {
         llmBaseUrl: config?.llm_base_url ?? '',
         apiKey: config?.api_key ?? '',
+        ...(config?.fallback_base_url !== undefined ? { fallbackBaseUrl: config.fallback_base_url } : {}),
         ...(typeof config?.context_window === 'number'
           ? { contextWindow: config.context_window }
           : {}),

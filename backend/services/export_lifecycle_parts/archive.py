@@ -1,12 +1,14 @@
 """Secure archive construction and ownership markers."""
 from __future__ import annotations
 
+import io
 import logging
 import os
 import shutil
 import stat
 import time
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -268,6 +270,38 @@ def _verify_member(
         raise
     except OSError as exc:
         raise SecureArchiveError(409, "Archive member changed during streaming") from exc
+
+
+@contextmanager
+def secure_archive_inputs(root: Path, include: Callable[[Path], bool]):
+    """Read only selected regular inputs using the ZIP writer's identity checks."""
+    directory_flags, file_flags = _secure_capabilities()
+    root_fd, expected_root = _open_root(root, directory_flags)
+    try:
+        members, _ = _select_archive_members(
+            root, recursive=True, include=include, max_files=None, max_source_bytes=None,
+        )
+        selected = {member.relative: member for member in members}
+
+        def read(relative: Path) -> bytes:
+            member = selected.get(relative)
+            if member is None:
+                raise FileNotFoundError(relative)
+            descriptors = _open_member(root_fd, member, directory_flags, file_flags)
+            try:
+                data = io.BytesIO()
+                _write_fd_exact(descriptors[-1], data, member.identity[3])
+                _verify_member(root_fd, descriptors, member)
+                return data.getvalue()
+            finally:
+                for descriptor in reversed(descriptors):
+                    os.close(descriptor)
+
+        _verify_root(root, root_fd, expected_root)
+        yield selected.keys(), read
+        _verify_root(root, root_fd, expected_root)
+    finally:
+        os.close(root_fd)
 
 
 def _reserve_space(

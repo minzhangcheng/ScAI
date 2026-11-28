@@ -117,20 +117,38 @@ async function saveAgentDefaultSecrets(
   })
 }
 
-function resolveServerConfig(
-  llmBaseUrl: string,
-  apiKey: string,
-  globalConfig: { llmBaseUrl: string; apiKey: string },
-) {
-  return llmBaseUrl !== globalConfig.llmBaseUrl || apiKey !== globalConfig.apiKey
-    ? { llmBaseUrl, apiKey }
-    : { llmBaseUrl: '', apiKey: '' }
-}
-
 function defaultSaveError(language: string) {
   return language === 'zh'
     ? '会话设置已保存，但新建分析的默认设置保存失败，请重试。'
     : 'Session settings were saved, but defaults for new analyses could not be saved. Please try again.'
+}
+
+type DraftField =
+  | 'prompt' | 'model' | 'temperature' | 'llmBaseUrl' | 'apiKey' | 'visionEnabled'
+
+interface AgentDraft {
+  prompt: string
+  model: string
+  temperature: number
+  llmBaseUrl: string
+  apiKey: string
+  contextWindow?: number
+  contextWindowTouched: boolean
+  visionEnabled: boolean
+  dirty: Record<DraftField, boolean>
+  /** Increments on every user edit, so a late response cannot clobber it. */
+  version: number
+}
+
+function emptyDirty(): Record<DraftField, boolean> {
+  return {
+    prompt: false,
+    model: false,
+    temperature: false,
+    llmBaseUrl: false,
+    apiKey: false,
+    visionEnabled: false,
+  }
 }
 
 export function usePromptsController() {
@@ -177,6 +195,34 @@ export function usePromptsController() {
   const [saveError, setSaveError] = useState<string | null>(null)
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+  const sessionKey = currentSession?.id ?? 'new'
+  const selectedDraftKey = `${sessionKey}:${selectedAgent}`
+  const draftsRef = useRef<Map<string, AgentDraft>>(new Map())
+  const selectedDraftKeyRef = useRef(selectedDraftKey)
+  selectedDraftKeyRef.current = selectedDraftKey
+
+  const draftFromStore = (agent: AgentType): AgentDraft => ({
+    prompt: prompts[agent] ?? defaultPrompts[agent] ?? '',
+    model: models[agent] ?? DEFAULT_MODELS[agent] ?? '',
+    temperature: temperatures[agent] ?? DEFAULT_TEMPERATURES[agent] ?? 0.5,
+    llmBaseUrl: agentServerConfigs[agent]?.llmBaseUrl || apiConfig.llmBaseUrl,
+    apiKey: agentServerConfigs[agent]?.apiKey || apiConfig.apiKey,
+    contextWindow: agentServerConfigs[agent]?.contextWindow,
+    contextWindowTouched: false,
+    visionEnabled: agentVisionSettings[agent] ?? DEFAULT_VISION_SETTINGS[agent] ?? true,
+    dirty: emptyDirty(),
+    version: 0,
+  })
+
+  const ensureDraft = (key: string, agent: AgentType): AgentDraft => {
+    let draft = draftsRef.current.get(key)
+    if (!draft) {
+      draft = draftFromStore(agent)
+      draftsRef.current.set(key, draft)
+    }
+    return draft
+  }
+
   // Clean up timer on unmount
   useEffect(() => {
     return () => {
@@ -184,21 +230,108 @@ export function usePromptsController() {
     }
   }, [])
 
-  // Update edited prompt, model, temperature, and server config when selected agent changes
+  // Load the draft that belongs to this exact session + Agent pair.  Drafts
+  // are kept per pair so switching away and back does not discard unsaved
+  // edits, and a response for another Agent can never land in this one.
   useEffect(() => {
-    setEditedPrompt(prompts[selectedAgent] ?? defaultPrompts[selectedAgent] ?? '')
-    setEditedModel(models[selectedAgent] ?? DEFAULT_MODELS[selectedAgent] ?? '')
-    setEditedTemperature(temperatures[selectedAgent] ?? DEFAULT_TEMPERATURES[selectedAgent] ?? 0.5)
-    setEditedLlmBaseUrl(agentServerConfigs[selectedAgent]?.llmBaseUrl || apiConfig.llmBaseUrl)
-    setEditedApiKey(agentServerConfigs[selectedAgent]?.apiKey || apiConfig.apiKey)
-    if (!contextWindowTouched) {
-      setEditedContextWindow(agentServerConfigs[selectedAgent]?.contextWindow)
+    const draft = ensureDraft(selectedDraftKey, selectedAgent)
+    setEditedPrompt(draft.prompt)
+    setEditedModel(draft.model)
+    setEditedTemperature(draft.temperature)
+    setEditedLlmBaseUrl(draft.llmBaseUrl)
+    setEditedApiKey(draft.apiKey)
+    setEditedContextWindow(draft.contextWindow)
+    setContextWindowTouched(draft.contextWindowTouched)
+    setEditedVisionEnabled(draft.visionEnabled)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDraftKey, selectedAgent])
+
+  // Store updates only fill fields the user has not edited.  In particular a
+  // context-window refresh must not roll back a model or key the user typed
+  // while the request was in flight.
+  useEffect(() => {
+    const draft = ensureDraft(selectedDraftKey, selectedAgent)
+    if (!draft.dirty.prompt) {
+      draft.prompt = prompts[selectedAgent] ?? defaultPrompts[selectedAgent] ?? ''
     }
-    setEditedVisionEnabled(agentVisionSettings[selectedAgent] ?? DEFAULT_VISION_SETTINGS[selectedAgent] ?? true)
+    if (!draft.dirty.model) {
+      draft.model = models[selectedAgent] ?? DEFAULT_MODELS[selectedAgent] ?? ''
+    }
+    if (!draft.dirty.temperature) {
+      draft.temperature = temperatures[selectedAgent] ?? DEFAULT_TEMPERATURES[selectedAgent] ?? 0.5
+    }
+    if (!draft.dirty.llmBaseUrl) {
+      draft.llmBaseUrl = agentServerConfigs[selectedAgent]?.llmBaseUrl || apiConfig.llmBaseUrl
+    }
+    if (!draft.dirty.apiKey) {
+      draft.apiKey = agentServerConfigs[selectedAgent]?.apiKey || apiConfig.apiKey
+    }
+    if (!draft.dirty.visionEnabled) {
+      draft.visionEnabled = agentVisionSettings[selectedAgent] ?? DEFAULT_VISION_SETTINGS[selectedAgent] ?? true
+    }
+    if (!draft.contextWindowTouched) {
+      draft.contextWindow = agentServerConfigs[selectedAgent]?.contextWindow
+    }
+    if (selectedDraftKeyRef.current === selectedDraftKey) {
+      setEditedPrompt(draft.prompt)
+      setEditedModel(draft.model)
+      setEditedTemperature(draft.temperature)
+      setEditedLlmBaseUrl(draft.llmBaseUrl)
+      setEditedApiKey(draft.apiKey)
+      setEditedVisionEnabled(draft.visionEnabled)
+      if (!draft.contextWindowTouched) {
+        setEditedContextWindow(draft.contextWindow)
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    selectedAgent, prompts, models, temperatures, defaultPrompts,
-    agentServerConfigs, apiConfig, agentVisionSettings, contextWindowTouched,
+    selectedDraftKey, selectedAgent, prompts, models, temperatures, defaultPrompts,
+    agentServerConfigs, apiConfig, agentVisionSettings,
   ])
+
+  const markDraft = <K extends DraftField>(field: K, value: AgentDraft[K]) => {
+    const draft = ensureDraft(selectedDraftKeyRef.current, selectedAgent)
+    ;(draft as unknown as Record<DraftField, unknown>)[field] = value
+    draft.dirty[field] = true
+    draft.version += 1
+  }
+
+  const trackedSetPrompt = (value: string) => {
+    markDraft('prompt', value)
+    setEditedPrompt(value)
+  }
+  const trackedSetModel = (value: string) => {
+    markDraft('model', value)
+    setEditedModel(value)
+  }
+  const trackedSetTemperature = (value: number) => {
+    markDraft('temperature', value)
+    setEditedTemperature(value)
+  }
+  const trackedSetLlmBaseUrl = (value: string) => {
+    markDraft('llmBaseUrl', value)
+    setEditedLlmBaseUrl(value)
+  }
+  const trackedSetApiKey = (value: string) => {
+    markDraft('apiKey', value)
+    setEditedApiKey(value)
+  }
+  const trackedSetVisionEnabled = (value: boolean) => {
+    markDraft('visionEnabled', value)
+    setEditedVisionEnabled(value)
+  }
+  const trackedSetContextWindow = (value: number | undefined) => {
+    const draft = ensureDraft(selectedDraftKeyRef.current, selectedAgent)
+    draft.contextWindow = value
+    draft.version += 1
+    setEditedContextWindow(value)
+  }
+  const trackedSetContextWindowTouched = (value: boolean) => {
+    const draft = ensureDraft(selectedDraftKeyRef.current, selectedAgent)
+    draft.contextWindowTouched = value
+    draft.version += 1
+    setContextWindowTouched(value)
+  }
 
   const agentConfig: {
     id: AgentType
@@ -283,74 +416,107 @@ export function usePromptsController() {
   }, [llmModifyPending, llmFailureInfo])
 
   const handleSelectAgent = (agentId: AgentType) => {
+    const nextKey = `${sessionKey}:${agentId}`
+    const draft = ensureDraft(nextKey, agentId)
+    selectedDraftKeyRef.current = nextKey
     setSelectedAgent(agentId)
-    setEditedPrompt(prompts[agentId] ?? defaultPrompts[agentId] ?? '')
-    setEditedModel(models[agentId] ?? DEFAULT_MODELS[agentId] ?? '')
-    setEditedTemperature(temperatures[agentId] ?? DEFAULT_TEMPERATURES[agentId] ?? 0.5)
-    setEditedLlmBaseUrl(agentServerConfigs[agentId]?.llmBaseUrl || apiConfig.llmBaseUrl)
-    setEditedApiKey(agentServerConfigs[agentId]?.apiKey || apiConfig.apiKey)
-    setEditedContextWindow(agentServerConfigs[agentId]?.contextWindow)
-    setContextWindowTouched(false)
+    setEditedPrompt(draft.prompt)
+    setEditedModel(draft.model)
+    setEditedTemperature(draft.temperature)
+    setEditedLlmBaseUrl(draft.llmBaseUrl)
+    setEditedApiKey(draft.apiKey)
+    setEditedContextWindow(draft.contextWindow)
+    setContextWindowTouched(draft.contextWindowTouched)
+    setEditedVisionEnabled(draft.visionEnabled)
     setServerExpanded(false)
     setSaved(false)
   }
   const handleSave = async () => {
     setSaving(true)
     setSaveError(null)
+    // Capture the exact session + Agent this save belongs to.  Store updates
+    // and the response are routed back to that draft even if the user selects
+    // another Agent (or another session) before the request completes.
+    const saveSession = currentSession
+    const saveAgent = selectedAgent
+    const saveKey = `${saveSession?.id ?? 'new'}:${saveAgent}`
+    const draft = ensureDraft(saveKey, saveAgent)
+    const versionAtStart = draft.version
+    const dirtyAtStart = { ...draft.dirty }
+
     try {
-      const serverConfig = resolveServerConfig(editedLlmBaseUrl, editedApiKey, apiConfig)
+      const rawBaseUrl = draft.dirty.llmBaseUrl
+        ? draft.llmBaseUrl
+        : (agentServerConfigs[saveAgent]?.llmBaseUrl || '')
+      const rawApiKey = draft.dirty.apiKey
+        ? draft.apiKey
+        : (agentServerConfigs[saveAgent]?.apiKey || '')
+      const serverConfig = {
+        // A value identical to the installation default is inheritance, not a
+        // per-agent override; storing it would pin the agent to today's value.
+        llmBaseUrl: rawBaseUrl === apiConfig.llmBaseUrl ? '' : rawBaseUrl,
+        apiKey: rawApiKey === apiConfig.apiKey ? '' : rawApiKey,
+      }
 
       let savedSettings: AgentSettingsResponse
-      if (currentSession) {
+      if (saveSession) {
+        const body: Record<string, unknown> = {
+          agent: saveAgent,
+          prompt: draft.prompt,
+          model: draft.model,
+          temperature: draft.temperature,
+          vision_enabled: draft.visionEnabled,
+          save_as_user_default: true,
+        }
+        // Omitted, replaced, and actively cleared are three different
+        // instructions: omitted preserves the stored value, an empty string
+        // clears it, and a value replaces it.
+        if (draft.dirty.llmBaseUrl) body.llm_base_url = draft.llmBaseUrl
+        if (draft.dirty.apiKey) body.api_key = draft.apiKey
+        if (draft.contextWindowTouched) {
+          body.context_window = draft.contextWindow ?? null
+        }
+        if (saveAgent === 'literature') {
+          body.literature_config = buildLiteratureConfigPayload(useAppStore.getState())
+        }
         const response = await apiFetch<AgentSettingsResponse>(
-          `/session/${currentSession.id}/agent-settings`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              agent: selectedAgent,
-              prompt: editedPrompt,
-              model: editedModel,
-              temperature: editedTemperature,
-              llm_base_url: serverConfig.llmBaseUrl,
-              api_key: serverConfig.apiKey,
-              ...(contextWindowTouched
-                ? { context_window: editedContextWindow ?? null }
-                : {}),
-              vision_enabled: editedVisionEnabled,
-              literature_config: selectedAgent === 'literature'
-                ? buildLiteratureConfigPayload(useAppStore.getState())
-                : undefined,
-              save_as_user_default: true,
-            }),
-          },
+          `/session/${saveSession.id}/agent-settings`,
+          { method: 'POST', body: JSON.stringify(body) },
         )
-        applyStoreUpdates(transformAgentSettings(response))
+        // A response for a session the user has already left must update that
+        // session's draft, not the settings currently on screen.
+        if (useAppStore.getState().currentSession?.id === saveSession.id) {
+          applyStoreUpdates(transformAgentSettings(response))
+        }
         if (response.default_settings_saved === false) {
-          setContextWindowTouched(false)
+          if (draft.version === versionAtStart) {
+            draft.contextWindowTouched = false
+            if (selectedDraftKeyRef.current === saveKey) setContextWindowTouched(false)
+          }
           setSaveError(defaultSaveError(language))
           return
         }
         const previousDefaults = await loadPreviousAgentDefaults(authUser?.id)
-        savedSettings = mergeSavedAgentSetting(previousDefaults, response, selectedAgent)
+        savedSettings = mergeSavedAgentSetting(previousDefaults, response, saveAgent)
       } else {
-        setPrompt(selectedAgent, editedPrompt)
-        setModel(selectedAgent, editedModel)
-        setTemperature(selectedAgent, editedTemperature)
-        const storedContextWindow = contextWindowTouched
-          ? editedContextWindow
-          : editedModel !== (models[selectedAgent] ?? DEFAULT_MODELS[selectedAgent] ?? '') ? undefined : agentServerConfigs[selectedAgent]?.contextWindow
-        setAgentServerConfig(selectedAgent, {
+        setPrompt(saveAgent, draft.prompt)
+        setModel(saveAgent, draft.model)
+        setTemperature(saveAgent, draft.temperature)
+        const storedContextWindow = draft.contextWindowTouched
+          ? draft.contextWindow
+          : draft.model !== (models[saveAgent] ?? DEFAULT_MODELS[saveAgent] ?? '') ? undefined : agentServerConfigs[saveAgent]?.contextWindow
+        setAgentServerConfig(saveAgent, {
           ...serverConfig,
           ...(typeof storedContextWindow === 'number'
             ? { contextWindow: storedContextWindow }
             : {}),
         })
-        setAgentVisionSetting(selectedAgent, editedVisionEnabled)
+        setAgentVisionSetting(saveAgent, draft.visionEnabled)
         savedSettings = agentSettingsFromStore()
       }
-      if (!currentSession) {
+      if (!saveSession) {
         await saveAgentDefaultSecrets(
-          selectedAgent,
+          saveAgent,
           serverConfig.apiKey,
           deepResearchApiKey,
           googleApiKey,
@@ -359,17 +525,41 @@ export function usePromptsController() {
       if (authUser) {
         saveLastAgentSettings(authUser.id, savedSettings)
       }
-      setContextWindowTouched(false)
-      setSaved(true)
+
+      // Fold the authoritative response into the captured draft, but keep any
+      // edit the user made while the request was in flight.
+      if (draft.version === versionAtStart) {
+        const savedPayload = savedSettings as unknown as {
+          models?: Record<string, string>
+          agent_server_configs?: Record<string, { llm_base_url?: string; api_key?: string }>
+        }
+        if (savedPayload.models && !dirtyAtStart.model) {
+          draft.model = savedPayload.models[saveAgent] ?? draft.model
+        }
+        const savedServer = savedPayload.agent_server_configs?.[saveAgent]
+        if (savedServer && !dirtyAtStart.llmBaseUrl && typeof savedServer.llm_base_url === 'string') {
+          draft.llmBaseUrl = savedServer.llm_base_url
+        }
+        if (savedServer && !dirtyAtStart.apiKey && typeof savedServer.api_key === 'string') {
+          draft.apiKey = savedServer.api_key
+        }
+        draft.dirty = emptyDirty()
+        draft.contextWindowTouched = false
+      }
+      if (selectedDraftKeyRef.current === saveKey) {
+        setEditedModel(draft.model)
+        if (draft.version === versionAtStart) setContextWindowTouched(false)
+        setSaved(true)
+        if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
+        savedTimerRef.current = setTimeout(() => setSaved(false), 2000)
+      }
       // If this save was triggered from LLM modify flow, mark it as saved only for the failing agent
       if (useAppStore.getState().llmModifyPending) {
         const failureAgent = useAppStore.getState().llmFailureInfo?.agent
-        if (selectedAgent === failureAgent) {
+        if (saveAgent === failureAgent) {
           useAppStore.getState().setLlmModifySaved(true)
         }
       }
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
-      savedTimerRef.current = setTimeout(() => setSaved(false), 2000)
     } catch (e) {
       console.error('Failed to save prompt:', e)
       setSaveError('Failed to save configuration. Please try again.')
@@ -381,21 +571,36 @@ export function usePromptsController() {
   const handleReset = () => {
     // Get the default prompt for the current language
     const defaults = getDefaultPrompts(language)
+    const draft = ensureDraft(selectedDraftKeyRef.current, selectedAgent)
+    draft.prompt = defaults[selectedAgent]
+    draft.model = DEFAULT_MODELS[selectedAgent]
+    draft.temperature = DEFAULT_TEMPERATURES[selectedAgent]
+    draft.llmBaseUrl = apiConfig.llmBaseUrl
+    draft.apiKey = apiConfig.apiKey
+    draft.contextWindow = undefined
+    draft.contextWindowTouched = true
+    draft.visionEnabled = DEFAULT_VISION_SETTINGS[selectedAgent]
+    draft.dirty = {
+      prompt: true,
+      model: true,
+      temperature: true,
+      llmBaseUrl: true,
+      apiKey: true,
+      visionEnabled: true,
+    }
+    draft.version += 1
+
     setEditedPrompt(defaults[selectedAgent])
     setPrompt(selectedAgent, defaults[selectedAgent])
-    // Reset model to default
     setEditedModel(DEFAULT_MODELS[selectedAgent])
     setModel(selectedAgent, DEFAULT_MODELS[selectedAgent])
-    // Reset temperature to default
     setEditedTemperature(DEFAULT_TEMPERATURES[selectedAgent])
     setTemperature(selectedAgent, DEFAULT_TEMPERATURES[selectedAgent])
-    // Reset server config to global defaults
     setEditedLlmBaseUrl(apiConfig.llmBaseUrl)
     setEditedApiKey(apiConfig.apiKey)
     setEditedContextWindow(undefined)
     setContextWindowTouched(true)
     setAgentServerConfig(selectedAgent, { llmBaseUrl: '', apiKey: '' })
-    // Reset vision setting to default
     setEditedVisionEnabled(DEFAULT_VISION_SETTINGS[selectedAgent])
     setAgentVisionSetting(selectedAgent, DEFAULT_VISION_SETTINGS[selectedAgent])
 
@@ -419,11 +624,15 @@ export function usePromptsController() {
 
   return {
     language, t, apiConfig, agentConfig, agentServerConfigs, colorStyles, selectedAgent, handleSelectAgent, selectedConfig, Icon, selectedStyles,
-    editedPrompt, setEditedPrompt, editedModel, setEditedModel,
-    editedTemperature, setEditedTemperature, editedLlmBaseUrl, setEditedLlmBaseUrl,
-    editedApiKey, setEditedApiKey, editedVisionEnabled, setEditedVisionEnabled,
-    editedContextWindow, setEditedContextWindow, contextWindowTouched,
-    setContextWindowTouched,
+    editedPrompt, setEditedPrompt: trackedSetPrompt, editedModel,
+    setEditedModel: trackedSetModel,
+    editedTemperature, setEditedTemperature: trackedSetTemperature,
+    editedLlmBaseUrl, setEditedLlmBaseUrl: trackedSetLlmBaseUrl,
+    editedApiKey, setEditedApiKey: trackedSetApiKey,
+    editedVisionEnabled, setEditedVisionEnabled: trackedSetVisionEnabled,
+    editedContextWindow, setEditedContextWindow: trackedSetContextWindow,
+    contextWindowTouched,
+    setContextWindowTouched: trackedSetContextWindowTouched,
     showAgentApiKey, setShowAgentApiKey, showGoogleKey, setShowGoogleKey,
     showDeepResearchApiKey, setShowDeepResearchApiKey, serverExpanded, setServerExpanded,
     saving, saved, saveError, setSaved, handleSave, handleReset,
