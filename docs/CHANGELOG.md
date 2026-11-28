@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.66.x — (2026-11-28 onward)
 
+- `0.66.4` — Parse PI and fallback figure verdicts consistently and preserve explicit rejection, blocking observations, and unavailable reviews through publication and display. Count execution receipts across all current-round structured findings and carry linked and total counts through synthesis, cold report reads, and detailed reports.
+
 - `0.66.3` — Marker-prior enrichment uses the ranking-time measured gene universe and corrects over the full cluster–cell-type family before display. Legacy or explicit markers without a recorded universe remain descriptive. Expression checks follow the actual raw, layer or X input and preserve callable and Scanpy copy behavior.
 
 - `0.66.2` — Portable templates and session archives strip managed credentials, preserve user files and rebuild referenced state blobs. Agent settings resolve model, endpoint, key and proxy together, preserve per-agent edits, expose fallback routing, and keep native Painter requests on the configured regional origin.

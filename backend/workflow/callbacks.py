@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 from ..constants import PLAN_REVISION_NEEDED_TAG, NO_OUTPUT_TOKEN_CAP, StateSyncChangeType, WaitInputReason
 from ..models.schemas import AgentType, AnalysisState, ClusterAnnotation, PublicationFigure, TaskStatus
 from ..utils.formatting import safe_parse_json
+from ..agents.pi.figure_text import parse_figure_review_response
 from ..services.report.artifacts import has_blocking_layout_defects
 from .helpers import (
     wait_with_skip_time, reset_unattended_gate_budget,
@@ -26,6 +27,7 @@ def _unavailable_figure_review(reason: str) -> Dict[str, Any]:
         "feedback": feedback or "Figure review unavailable",
         "suggestions": [],
         "must_fix": [],
+        "requires_reanalysis": False,
     }
 
 
@@ -533,24 +535,14 @@ QUESTION: {question}"""
             data = agent._parse_supervisor_response(response_text) if response_text else {}
         else:
             data = {}
-        if data and ("approved" in data or "quality_score" in data):
-            try:
-                score = int(data.get("quality_score", 7))
-            except (TypeError, ValueError):
-                return _unavailable_figure_review(
-                    "Figure review response could not be parsed"
-                )
-            return {
-                "approved": data.get("approved", score >= 7),
-                "quality_score": score,
-                "feedback": data.get("feedback", ""),
-                "suggestions": data.get("suggestions", []),
-                "must_fix": data.get("must_fix", []),
-                "requires_reanalysis": data.get("requires_reanalysis", False),
-            }
-        return _unavailable_figure_review(
-            "Figure review response could not be parsed"
+        result, parse_error = parse_figure_review_response(
+            data, default_quality_score=7
         )
+        if result is None:
+            return _unavailable_figure_review(
+                parse_error or "Figure review response could not be parsed"
+            )
+        return result
 
     async def _bio_self_figure_review(self, figure: PublicationFigure) -> Dict[str, Any]:
         """Bioinformatics agent self-reviews its own figure using vision."""
@@ -592,10 +584,11 @@ Be strict but fair. Approve if quality_score >= 7."""
     async def _supervisor_figure_review(self, figure: PublicationFigure) -> Dict[str, Any]:
         """Supervisor agent reviews figure using vision.
 
-        When the supervisor is the *only* reviewer (PI and bio both lack vision),
-        it uses a relaxed approval threshold (score >= 5) instead of the normal 7,
-        since a small model shouldn't block the pipeline.  Suggestions are still
-        forwarded as non-blocking feedback.
+        The supervisor's explicit verdict is binding even when it is the sole
+        reviewer (PI and bio both lack vision). A score never overrides that
+        verdict: an explicit rejection stays a rejection, and feedback plus
+        suggestions travel to the producer unchanged. Only the producer's loop
+        owns revision attempts and the eventual report-eligibility decision.
 
         Retry exhaustion is NOT decided here.  The producer's own review loop
         (``figures.py``: ``revision_count = 0`` then ``while revision_count <= 3``)
@@ -644,24 +637,21 @@ Approve if quality_score >= 7."""
         if review.get("review_unavailable") is True:
             return review
 
-        # --- Supervisor-as-sole-reviewer degradation logic ---
-        if supervisor_is_sole_reviewer and not review.get("approved", False):
-            score = review.get("quality_score", 0)
-
-            # Relaxed threshold: score >= 5 is acceptable when supervisor is the
-            # only reviewer, since the small model's judgment is less reliable.
-            if score >= 5:
-                logger.info(
-                    f"[{self.session_id}] Supervisor-only mode: accepting figure "
-                    f"{figure.name} at score={score} (relaxed threshold)"
-                )
-                review["approved"] = True
-                review["feedback"] = (
-                    f"[Accepted with relaxed threshold (supervisor-only mode, score={score}/10)] "
-                    + review.get("feedback", "")
-                )
-            # Below the relaxed threshold the review stays an ordinary
-            # rejection and the producer loop decides what to do with it.
+        # --- Supervisor-as-sole-reviewer disclosure ---
+        # A score is not a verdict. It used to overwrite an explicit
+        # ``approved: false`` with ``True``, which let a rejection pass every
+        # downstream gate. The reviewer's feedback and suggestions are retained
+        # unchanged; the producer's loop owns revision attempts, and any
+        # must-fix, reanalysis, or measured layout defect remains binding.
+        if supervisor_is_sole_reviewer:
+            logger.info(
+                "[%s] Supervisor-only mode: %s verdict retained for %s "
+                "(score=%s); feedback remains attached",
+                self.session_id,
+                "approval" if review.get("approved") is True else "rejection",
+                figure.name,
+                review.get("quality_score"),
+            )
 
         return review
 

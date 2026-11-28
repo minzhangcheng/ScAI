@@ -119,6 +119,8 @@ async def synthesize_agent_results(self, state):
             # as verified is what told the PI its findings were bound to
             # successful executions on every round, whatever actually happened.
             evidence_verified = result.get("evidence_verified")
+            evidence_linked_count = result.get("evidence_linked_count")
+            evidence_total_count = result.get("evidence_total_count")
             if evidence_verified is True:
                 evidence_note = "Findings are linked to successful execution records."
             elif evidence_verified is False:
@@ -129,14 +131,26 @@ async def synthesize_agent_results(self, state):
                 )
             else:
                 evidence_note = (
-                    "Execution linkage was not recorded for these findings; do not "
-                    "upgrade them to validated, confirmed, or dominant wording."
+                    "Execution linkage is unknown for these findings (not recorded); "
+                    "do not upgrade them to validated, confirmed, or dominant wording."
+                )
+            if (
+                isinstance(evidence_linked_count, int)
+                and not isinstance(evidence_linked_count, bool)
+                and isinstance(evidence_total_count, int)
+                and not isinstance(evidence_total_count, bool)
+            ):
+                evidence_note += (
+                    f" Linked findings: {evidence_linked_count}/"
+                    f"{evidence_total_count}."
                 )
             agent_results[agent_name] = json.dumps(
                 {
                     "status": status or "completed",
                     "findings": findings,
                     "evidence_verified": evidence_verified,
+                    "evidence_linked_count": evidence_linked_count,
+                    "evidence_total_count": evidence_total_count,
                     "evidence_execution_ids": result.get("evidence_execution_ids", []),
                     "cohort_identity": result.get("cohort_identity") or (
                         (analysis_state.sandbox_state or {}).get(
@@ -361,6 +375,34 @@ async def build_exploration_result(self, ctx):
 
     bioinformatics_result = state.get("bioinformatics_result") or {}
 
+
+def _apply_bioinformatics_evidence_fields(round_result, bioinformatics_result):
+    """Copy receipt statistics from the node result onto the persisted round.
+
+    ``evidence_linked_count``/``evidence_total_count`` are the node's canonical
+    transient names; the RoundResult keeps its existing persisted field names.
+    Missing intermediate keys stay ``None`` (unknown), never zero.
+    """
+    bioinformatics_result = bioinformatics_result or {}
+    verified = bioinformatics_result.get("evidence_verified")
+    linked = bioinformatics_result.get("evidence_linked_count")
+    total = bioinformatics_result.get("evidence_total_count")
+    round_result.bioinformatics_evidence_verified = (
+        verified if isinstance(verified, bool) else None
+    )
+    round_result.bioinformatics_evidence_linked_count = (
+        linked
+        if isinstance(linked, int) and not isinstance(linked, bool)
+        else None
+    )
+    round_result.bioinformatics_evidence_total_count = (
+        total
+        if isinstance(total, int) and not isinstance(total, bool)
+        else None
+    )
+    return round_result
+
+
 async def persist_round_result(self, ctx):
     state = ctx["state"]
     analysis_state = ctx["analysis_state"]
@@ -376,7 +418,7 @@ async def persist_round_result(self, ctx):
         else "manual" if wait_seconds < 0
         else "countdown"
     )
-    round_result.bioinformatics_evidence_verified = bioinformatics_result.get("evidence_verified")
+    _apply_bioinformatics_evidence_fields(round_result, bioinformatics_result)
     round_result.evidence_gate_degraded = bool(
         bioinformatics_result.get("evidence_gate_degraded")
         or any(

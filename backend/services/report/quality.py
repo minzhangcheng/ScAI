@@ -106,6 +106,12 @@ def _round_disclosures(state: Any) -> tuple[List[Dict[str, Any]], List[str], Lis
             "evidence_schema_version": evidence_schema_version,
             "direction_coverage_eligible": coverage,
             "bioinformatics_evidence_verified": verified,
+            "bioinformatics_evidence_linked_count": _value(
+                result, "bioinformatics_evidence_linked_count", None
+            ),
+            "bioinformatics_evidence_total_count": _value(
+                result, "bioinformatics_evidence_total_count", None
+            ),
             "evidence_execution_ids": _texts(
                 _value(result, "evidence_execution_ids", []), limit=100
             ),

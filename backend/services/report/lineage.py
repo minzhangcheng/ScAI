@@ -16,7 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from backend.models.schemas import AnalysisState
-from backend.services.execution_evidence import execution_is_current_receipt
+from backend.services.execution_evidence import (
+    execution_is_current_receipt,
+    finding_record_has_current_receipt,
+)
 from backend.services.report.artifacts import (
     artifact_stems,
     description_with_data_drift_warning,
@@ -836,7 +839,50 @@ def build_lineage_report_state(
             ]
             if records:
                 retained_records = []
+                foreign_round_count = 0
+                hidden_identity_conflicts = 0
+                result_round = int(round_result.round_number or 0)
                 for record in records:
+                    # A finding explicitly stamped with another round belongs
+                    # to that round's audit history. It must not re-enter this
+                    # round's report denominator through the projection pass,
+                    # even when the persisted record predates the live
+                    # reconciliation marker.
+                    raw_round = record.get("round_number")
+                    try:
+                        record_round = (
+                            None
+                            if raw_round is None
+                            or isinstance(raw_round, bool)
+                            else int(raw_round)
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        record_round = None
+                    if (
+                        record.get("identity_status") == "foreign_round"
+                        or (
+                            record_round is not None
+                            and record_round > 0
+                            and record_round != result_round
+                        )
+                    ):
+                        foreign_round_count += 1
+                        continue
+                    if raw_round is not None and (
+                        record_round is None
+                        or (
+                            record_round <= 0
+                            and record_round != result_round
+                        )
+                    ):
+                        # Malformed/non-positive round markers stay in the
+                        # denominator as identity conflicts, but can never be
+                        # reported as linked receipts.
+                        record["identity_status"] = "mismatch"
+                        record["identity_reason"] = (
+                            "finding round number "
+                            f"{raw_round!r} is not a current positive round"
+                        )
                     record_lineage = str(record.get("lineage_id") or "main")
                     allowed_record_lineages = {target}
                     if round_result.inherited_from_lineage_id:
@@ -909,6 +955,10 @@ def build_lineage_report_state(
                             retained["evidence_status"] = "unverified"
                             retained["semantic_status"] = "unverified"
                         retained_records.append(retained)
+                    elif record.get("identity_status") == "mismatch":
+                        # Count this round's failed link without exposing another
+                        # lineage's finding text or execution identifiers.
+                        hidden_identity_conflicts += 1
                 excluded_count = len(records) - len(retained_records)
                 round_result.bioinformatics_finding_records = retained_records
                 round_result.bioinformatics_findings = [
@@ -919,29 +969,52 @@ def build_lineage_report_state(
                 round_result.evidence_execution_ids = sorted({
                     str(value)
                     for record in retained_records
-                    if record.get("evidence_status") == "verified"
+                    if finding_record_has_current_receipt(record)
                     for value in (record.get("evidence_execution_ids") or [])
                     if str(value)
                 })
-                round_result.bioinformatics_evidence_verified = (
-                    None if not retained_records else all(
-                        record.get("evidence_status") == "verified"
-                        and bool(record.get("evidence_execution_ids"))
+                # Only recompute the receipt statistics when the persisted
+                # round actually carried them. A legacy record with finding
+                # prose but no receipt fields stays visibly unknown instead of
+                # being converted into a measured 0/N failure by the report
+                # projection.
+                if (
+                    round_result.bioinformatics_evidence_linked_count is not None
+                    or round_result.bioinformatics_evidence_total_count is not None
+                ):
+                    linked_count = sum(
+                        1
                         for record in retained_records
+                        if finding_record_has_current_receipt(record)
                     )
-                )
-                if excluded_count:
+                    total_count = len(retained_records) + hidden_identity_conflicts
+                    round_result.bioinformatics_evidence_linked_count = linked_count
+                    round_result.bioinformatics_evidence_total_count = total_count
+                    round_result.bioinformatics_evidence_verified = (
+                        None if total_count == 0 else linked_count == total_count
+                    )
+                else:
+                    round_result.bioinformatics_evidence_verified = None
+                lineage_excluded_count = excluded_count - foreign_round_count
+                if lineage_excluded_count:
                     round_result.evidence_notes = list(
                         round_result.evidence_notes
                     ) + [
-                        f"{excluded_count} bioinformatics finding(s) belonged to a "
-                        "different lineage and remain only in source-session audit "
-                        "history."
+                        f"{lineage_excluded_count} bioinformatics finding(s) belonged "
+                        "to a different lineage and remain only in source-session "
+                        "audit history."
+                    ]
+                if foreign_round_count:
+                    round_result.evidence_notes = list(
+                        round_result.evidence_notes
+                    ) + [
+                        f"{foreign_round_count} bioinformatics finding(s) belonged "
+                        "to a different round and remain only in source-session "
+                        "audit history."
                     ]
                 unlinked_count = sum(
                     1 for record in retained_records
-                    if record.get("evidence_status") != "verified"
-                    or not record.get("evidence_execution_ids")
+                    if not finding_record_has_current_receipt(record)
                 )
                 if unlinked_count:
                     round_result.evidence_notes = list(
@@ -952,8 +1025,12 @@ def build_lineage_report_state(
                         "plan; they remain available for PI review."
                     ]
             else:
-                if round_result.bioinformatics_findings:
+                if (
+                    round_result.bioinformatics_evidence_linked_count is None
+                    and round_result.bioinformatics_evidence_total_count is None
+                ):
                     round_result.bioinformatics_evidence_verified = None
+                if round_result.bioinformatics_findings:
                     round_result.evidence_execution_ids = []
                     round_result.evidence_notes = list(round_result.evidence_notes) + [
                         "Execution linkage was not recorded for these historical "

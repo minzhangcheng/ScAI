@@ -146,11 +146,38 @@ def _technical_evidence_observations_html(
     verified = _record_value(
         round_result, "bioinformatics_evidence_verified", None
     )
-    linkage_label = {
-        True: "all structured findings have current successful execution receipts",
-        False: "one or more findings lack a current successful execution receipt",
-        None: "execution linkage was not recorded for this historical round",
-    }[verified]
+    if verified is True:
+        linkage_label = (
+            "all structured findings have current successful execution receipts"
+        )
+    elif verified is False:
+        linkage_label = (
+            "one or more findings lack a current successful execution receipt"
+        )
+    else:
+        linkage_label = (
+            "unknown — execution linkage was not recorded for this historical round"
+        )
+    linked_count = _record_value(
+        round_result, "bioinformatics_evidence_linked_count", None
+    )
+    total_count = _record_value(
+        round_result, "bioinformatics_evidence_total_count", None
+    )
+    if (
+        isinstance(linked_count, int)
+        and not isinstance(linked_count, bool)
+        and isinstance(total_count, int)
+        and not isinstance(total_count, bool)
+    ):
+        linked_text = f"{linked_count}/{total_count}"
+        if total_count == 0:
+            linkage_label = "unknown — no structured findings to check"
+            linked_text += " (no findings to check)"
+    elif verified is None:
+        linked_text = "unknown (not recorded for this historical round)"
+    else:
+        linked_text = "count not recorded"
     execution_ids = list(
         _record_value(round_result, "evidence_execution_ids", []) or []
     )
@@ -172,6 +199,10 @@ def _technical_evidence_observations_html(
         (
             '<li><strong>Execution linkage:</strong> '
             f'{html_module.escape(linkage_label)}</li>'
+        ),
+        (
+            '<li><strong>Linked findings:</strong> '
+            f'{html_module.escape(linked_text)}</li>'
         ),
         (
             '<li><strong>Confirmed execution receipts:</strong> '

@@ -34,6 +34,12 @@ def build_round_summaries(state):
             "round_status": r.round_status,
             "evidence_status": r.evidence_status,
             "bioinformatics_evidence_verified": r.bioinformatics_evidence_verified,
+            "bioinformatics_evidence_linked_count": (
+                r.bioinformatics_evidence_linked_count
+            ),
+            "bioinformatics_evidence_total_count": (
+                r.bioinformatics_evidence_total_count
+            ),
             "evidence_gate_degraded": r.evidence_gate_degraded,
             "evidence_notes": list(r.evidence_notes or []),
             "evidence_execution_ids": list(r.evidence_execution_ids or []),

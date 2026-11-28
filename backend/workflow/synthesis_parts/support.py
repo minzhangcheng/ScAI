@@ -518,10 +518,23 @@ def _direction_result_evidence_gaps(
     if not _direction_result_is_coverage_eligible(result):
         add("The attempt did not satisfy direction-coverage eligibility.")
     if result.bioinformatics_evidence_verified is False:
-        add(
-            "One or more bioinformatics findings lack a current successful "
-            "execution receipt."
-        )
+        linked = getattr(result, "bioinformatics_evidence_linked_count", None)
+        total = getattr(result, "bioinformatics_evidence_total_count", None)
+        if (
+            isinstance(linked, int)
+            and not isinstance(linked, bool)
+            and isinstance(total, int)
+            and not isinstance(total, bool)
+        ):
+            add(
+                f"{linked}/{total} bioinformatics findings are linked to a "
+                "current successful execution receipt."
+            )
+        else:
+            add(
+                "One or more bioinformatics findings lack a current successful "
+                "execution receipt."
+            )
 
     for program in result.data_driven_mechanism_programs or []:
         missing = (
@@ -674,6 +687,12 @@ def build_round_summary_payload(
         "evidence_status": round_result.evidence_status,
         "direction_coverage_eligible": round_result.direction_coverage_eligible,
         "bioinformatics_evidence_verified": round_result.bioinformatics_evidence_verified,
+        "bioinformatics_evidence_linked_count": (
+            round_result.bioinformatics_evidence_linked_count
+        ),
+        "bioinformatics_evidence_total_count": (
+            round_result.bioinformatics_evidence_total_count
+        ),
         "evidence_gate_degraded": round_result.evidence_gate_degraded,
         "evidence_execution_ids": list(round_result.evidence_execution_ids or []),
         "evidence_notes": list(round_result.evidence_notes or []),
