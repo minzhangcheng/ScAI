@@ -23,6 +23,7 @@ import {
   partialize,
   quotaSafeLocalStorage,
   scrubAgentServerConfigs,
+  scrubApiConfig,
 } from './persistence'
 
 const createAppState: StateCreator<AppState> = (set, get) => ({
@@ -52,6 +53,7 @@ export const useAppStore = create<AppState>()(
     },
     merge: (persistedState: unknown, currentState) => {
       const persisted = persistedState && typeof persistedState === 'object'
+        && !Array.isArray(persistedState)
         ? { ...(persistedState as Record<string, any>) }
         : {}
       if (persisted.models && (typeof persisted.models !== 'object' || Array.isArray(persisted.models))) {
@@ -87,7 +89,17 @@ export const useAppStore = create<AppState>()(
           delete persisted.chatMessages
         }
       }
-      if (persisted.apiConfig) persisted.apiConfig = { ...persisted.apiConfig, apiKey: '' }
+      if (Object.prototype.hasOwnProperty.call(persisted, 'apiConfig')) {
+        const persistedApiConfig = scrubApiConfig(persisted.apiConfig)
+        if (persistedApiConfig === null) {
+          delete persisted.apiConfig
+        } else {
+          // Layer only the persisted (non-secret) shape over the runtime slice.
+          // Credentials currently held in memory are retained; legacy copies
+          // on disk are never hydrated.
+          persisted.apiConfig = { ...currentState.apiConfig, ...persistedApiConfig }
+        }
+      }
       delete persisted.deepResearchApiKey
       delete persisted.googleApiKey
       return { ...currentState, ...persisted }

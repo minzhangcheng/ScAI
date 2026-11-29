@@ -34,6 +34,7 @@ function seedSecrets() {
     apiConfig: {
       ...useAppStore.getState().apiConfig,
       apiKey: 'global-installation-secret',
+      proxyUrl: 'http://proxy-user:{{PASSWORD_7ftc1zgs}}@proxy.example:8080',
     },
     deepResearchApiKey: 'deep-research-secret',
     googleApiKey: 'google-secret',
@@ -55,6 +56,7 @@ function expectNoCanaries(value: unknown) {
     expect(serialized).not.toContain(`agent-secret-${agent}`)
   }
   expect(serialized).not.toContain('global-installation-secret')
+  expect(serialized).not.toContain('{{PASSWORD_7ftc1zgs}}')
   expect(serialized).not.toContain('deep-research-secret')
   expect(serialized).not.toContain('google-secret')
 }
@@ -83,6 +85,7 @@ async function expectSignedOutSecretsCleared(action: () => void | Promise<void>)
   const state = useAppStore.getState()
   expect(state.agentServerConfigs).toEqual({})
   expect(state.apiConfig.apiKey).toBe('')
+  expect(state.apiConfig.proxyUrl).toBe('')
   expect(state.deepResearchApiKey).toBe('')
   expect(state.googleApiKey).toBe('')
   expectNoCanaries(state)
@@ -95,7 +98,11 @@ beforeEach(() => {
   clearToken()
   useAppStore.setState({
     agentServerConfigs: {},
-    apiConfig: { ...useAppStore.getState().apiConfig, apiKey: '' },
+    apiConfig: {
+      ...useAppStore.getState().apiConfig,
+      apiKey: '',
+      proxyUrl: '',
+    },
     deepResearchApiKey: '',
     googleApiKey: '',
     authReady: false,
@@ -134,7 +141,7 @@ describe('agent server credential persistence boundaries', () => {
     expectEndpointHints(migrated.agentServerConfigs)
   })
 
-  it('scrubs malformed migration input and uses persisted version 2', () => {
+  it('scrubs malformed migration input and uses persisted version 3', () => {
     const migrated = migratePersistedState(
       {
         agentServerConfigs: {
@@ -146,7 +153,7 @@ describe('agent server credential persistence boundaries', () => {
       1,
     ) as Record<string, any>
 
-    expect(PERSIST_VERSION).toBe(2)
+    expect(PERSIST_VERSION).toBe(3)
     expect(migrated.agentServerConfigs).toEqual({})
     expectNoCanaries(migrated)
   })
@@ -166,6 +173,48 @@ describe('agent server credential persistence boundaries', () => {
     expectNoCanaries(useAppStore.getState())
     expectEndpointHints(readPersistedState().agentServerConfigs)
     expectNoCanaries(readPersistedState())
+  })
+
+  it('never hydrates legacy api/proxy credentials and retains the runtime slice', async () => {
+    useAppStore.setState({
+      apiConfig: {
+        apiKey: 'runtime-only-secret',
+        llmBaseUrl: 'https://runtime.example.test/v1',
+        proxyUrl: 'http://runtime-proxy.example:8080',
+      },
+    })
+    writeEnvelope(2, {
+      _persistedAt: Date.now(),
+      apiConfig: {
+        llmBaseUrl: 'https://persisted.example.test/v1',
+        apiKey: 'disk-installation-secret',
+        proxyUrl: 'http://disk-user:disk-password@proxy.example:8080',
+        persistedNote: 'keep-me',
+      },
+    })
+
+    await useAppStore.persist.rehydrate()
+
+    const state = useAppStore.getState()
+    // The runtime slice keeps credentials held in memory; disk copies are not
+    // loaded into it or into the next versioned write.
+    expect(state.apiConfig.apiKey).toBe('runtime-only-secret')
+    expect(state.apiConfig.proxyUrl).toBe('http://runtime-proxy.example:8080')
+    expect(state.apiConfig.llmBaseUrl).toBe('https://persisted.example.test/v1')
+    expect((state.apiConfig as any).persistedNote).toBe('keep-me')
+    expectNoCanaries(state)
+    expect(JSON.stringify(state)).not.toContain('disk-installation-secret')
+    expect(JSON.stringify(state)).not.toContain('disk-password')
+
+    const rawEnvelope = JSON.parse(localStorage.getItem(PERSIST_STORAGE_KEY)!)
+    expect(rawEnvelope.version).toBe(PERSIST_VERSION)
+    const persisted = readPersistedState()
+    expect(persisted.apiConfig).toEqual({
+      llmBaseUrl: 'https://persisted.example.test/v1',
+      persistedNote: 'keep-me',
+    })
+    expect(JSON.stringify(persisted)).not.toContain('disk-installation-secret')
+    expect(JSON.stringify(persisted)).not.toContain('disk-password')
   })
 
   it('clears all secrets on explicit logout', async () => {

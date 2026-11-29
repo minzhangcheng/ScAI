@@ -1175,6 +1175,35 @@ _MAX_TOKEN_REJECTION_MARKERS = (
 _MAX_TOKEN_REPLACEMENT_RE = re.compile(
     r"use\s+\W{0,2}(max_completion_tokens|max_tokens)\W{0,2}\s*instead"
 )
+_MAX_TOKEN_USE_RE = re.compile(
+    r"\buse\s+\W{0,2}(max_completion_tokens|max_tokens)\b"
+)
+
+
+def max_tokens_field_from_text(text: str) -> Optional[str]:
+    """Return the alternate cap field named by a provider rejection message.
+
+    This is the single pure parser shared by SDK error handling and the HTTP
+    probe.  It only answers when the text explicitly identifies the completion
+    cap field (or names the one replacement field), never for unrelated prose
+    that merely mentions a max-token parameter.
+    """
+    normalized = str(text or "").lower()
+    if not any(marker in normalized for marker in _MAX_TOKEN_REJECTION_MARKERS):
+        return None
+    replacement = _MAX_TOKEN_REPLACEMENT_RE.search(normalized)
+    if replacement is None:
+        replacement = _MAX_TOKEN_USE_RE.search(normalized)
+    if replacement:
+        return replacement.group(1)
+    mentioned = [field for field in _MAX_TOKEN_FIELDS if field in normalized]
+    if len(mentioned) != 1:
+        return None
+    return (
+        "max_tokens"
+        if mentioned[0] == "max_completion_tokens"
+        else "max_completion_tokens"
+    )
 
 
 def max_tokens_field_from_error(error: Exception) -> Optional[str]:
@@ -1194,19 +1223,7 @@ def max_tokens_field_from_error(error: Exception) -> Optional[str]:
                 [text]
                 + [str(err.get(key, "")).lower() for key in ("message", "param", "code", "type")]
             )
-    if not any(marker in text for marker in _MAX_TOKEN_REJECTION_MARKERS):
-        return None
-    replacement = _MAX_TOKEN_REPLACEMENT_RE.search(text)
-    if replacement:
-        return replacement.group(1)
-    mentioned = [field for field in _MAX_TOKEN_FIELDS if field in text]
-    if len(mentioned) != 1:
-        return None
-    return (
-        "max_tokens"
-        if mentioned[0] == "max_completion_tokens"
-        else "max_completion_tokens"
-    )
+    return max_tokens_field_from_text(text)
 
 
 def is_max_tokens_field_error(error: Exception) -> bool:

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, Optional, Sequence
+from urllib.parse import quote
 
 import httpx
 
@@ -422,7 +423,11 @@ class Client:
         headers = {
             "Content-Type": "application/octet-stream",
             "Content-Length": str(size),
-            "X-Filename": archive_path.name,
+            # Percent-encode the original basename exactly once.  Slashes
+            # cannot occur in a basename; encoding everything (including the
+            # literal '%' character) keeps unicode names header-safe without
+            # double-quoting names that already contain percent signs.
+            "X-Filename": quote(archive_path.name, safe=""),
         }
         if trust:
             headers["X-Trust"] = "true"

@@ -420,3 +420,115 @@ async def test_provider_error_does_not_echo_credentials_or_gateway_query():
     assert len(seen) == 1
     assert "synthetic-echo-value" not in json.dumps(result)
     assert "synthetic-query-value" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_local_probe_without_an_explicit_proxy_ignores_the_environment(monkeypatch):
+    import backend.utils.llm_probe as probe_module
+
+    seen_options = {}
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            seen_options.update(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def get(self, *_args, **_kwargs):
+            return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr(probe_module.httpx, "AsyncClient", _FakeClient)
+    result = await probe_module.validate_llm_credentials(
+        "k", "http://localhost:8123/v1",
+    )
+
+    assert result["valid"] is True
+    assert seen_options["proxy"] is None
+    assert seen_options["trust_env"] is False
+
+
+@pytest.mark.asyncio
+async def test_ordinary_user_validation_route_accepts_socks5_not_socks5h(monkeypatch):
+    from fastapi import HTTPException
+    from backend.routes import user_config as routes
+
+    calls = []
+
+    async def fake_validate(api_key, llm_base_url, proxy_url):
+        calls.append((api_key, llm_base_url, proxy_url))
+        return {"valid": True, "uncertain": False, "reason": "valid"}
+
+    monkeypatch.setattr(routes, "validate_llm_credentials", fake_validate)
+    result = await routes.validate_user_config(
+        routes.ValidateUserConfigRequest(
+            api_key="k",
+            llm_base_url="https://gateway.example/v1",
+            proxy_url="socks5://proxy.example:1080",
+        ),
+        user_id="user-1",
+    )
+
+    assert result["valid"] is True
+    assert calls[0][2] == "socks5://proxy.example:1080"
+
+    with pytest.raises(HTTPException) as error:
+        await routes.validate_user_config(
+            routes.ValidateUserConfigRequest(
+                api_key="k",
+                llm_base_url="https://gateway.example/v1",
+                proxy_url="socks5h://proxy.example:1080",
+            ),
+            user_id="user-1",
+        )
+    assert error.value.status_code == 400
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "statuses", "expected_fields"), [
+    ("openai/o3-mini", [200], ["max_completion_tokens"]),
+    ("legacy-chat", [400, 200], ["max_tokens", "max_completion_tokens"]),
+    ("legacy-chat", [400, 400], ["max_tokens", "max_completion_tokens"]),
+    ("legacy-chat", [401], ["max_tokens"]),
+])
+async def test_chat_probe_cap_negotiation(model, statuses, expected_fields):
+    seen = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        field, = body.keys() & {"max_tokens", "max_completion_tokens"}
+        assert body[field] == 1
+        status = statuses[len(seen)]
+        seen.append(field)
+        if status == 400:
+            return httpx.Response(status, json={"error": {
+                "code": "unsupported_parameter", "param": field,
+                "message": f"Unsupported parameter: {field}",
+            }})
+        return httpx.Response(status, json={} if status == 200 else {"error": {"code": "invalid_api_key"}})
+
+    result = await probe_protocol("k", "https://gateway.test/v1", "chat", model,
+                                  transport=httpx.MockTransport(respond))
+    assert result["valid"] == (statuses[-1] == 200)
+    assert seen == expected_fields
+
+
+@pytest.mark.parametrize(("endpoint", "explicit", "expected"), [
+    ("http://localhost:8100/v1", "", None),
+    ("http://localhost:8100/v1", "socks5://proxy.test:1080", "socks5://proxy.test:1080"),
+    ("https://gateway.test/v1", "", "http://install.test:8080"),
+])
+def test_saved_user_endpoint_selects_proxy_by_source(endpoint, explicit, expected):
+    from backend.config import SystemConfig
+    from backend.utils.config_resolver import _overlay_user_api
+
+    base = SystemConfig()
+    base.api.llm_base_url = "https://install.test/v1"
+    base.api.proxy_url = "http://install.test:8080"
+    resolved = _overlay_user_api(base, {"api_key": "fixture", "llm_base_url": endpoint,
+                                       "proxy_url": explicit})
+    assert resolved.api.proxy_url == expected

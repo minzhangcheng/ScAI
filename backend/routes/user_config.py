@@ -13,7 +13,7 @@ from cryptography.fernet import InvalidToken
 from backend.utils import crypto
 from backend.utils.secret_redaction import mask_api_key
 from backend.utils.settings_provider import MASKED_SECRET_VALUE
-from backend.utils.url_validation import validated_http_url
+from backend.utils.url_validation import validated_http_url, validated_proxy_url
 from backend.services.agent_default_secrets import (
     agent_default_secrets_lock,
     load_agent_default_secrets,
@@ -63,6 +63,17 @@ def _validate_url(url: str, field_name: str) -> None:
         return
     try:
         validated_http_url(url, field_name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_proxy(url: str, field_name: str = "proxy_url") -> None:
+    if not url:
+        return
+    try:
+        # Ordinary users share the admin contract: http(s) and socks5 are
+        # supported; socks5h (remote DNS) is deliberately not accepted.
+        validated_proxy_url(url, field_name)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -212,7 +223,7 @@ async def set_user_config(
     if body.llm_base_url:
         _validate_url(body.llm_base_url, "llm_base_url")
     if body.proxy_url and body.proxy_url != MASKED_PROXY_URL:
-        _validate_url(body.proxy_url, "proxy_url")
+        _validate_proxy(body.proxy_url, "proxy_url")
 
     existing = await db.get_user_llm_config(user_id)
     existing_plaintext = ""
@@ -280,7 +291,7 @@ async def validate_user_config(
     """Validate the given api_key against the LLM provider's /models endpoint. Requires active user."""
     _validate_url(body.llm_base_url, "llm_base_url")
     if body.proxy_url:
-        _validate_url(body.proxy_url, "proxy_url")
+        _validate_proxy(body.proxy_url, "proxy_url")
 
     result = await validate_llm_credentials(body.api_key, body.llm_base_url, body.proxy_url)
     return _public_validation_result(result)

@@ -320,14 +320,164 @@ def _with_anthropic_cache_control(content: Any) -> Any:
     return blocks
 
 
+def _validated_system_content(content: Any, index: int) -> Any:
+    """Return system content Anthropic accepts, or reject it clearly.
+
+    Anthropic system prompts are text-only.  A string keeps its ordinary
+    single-system shape; a list must contain text blocks (including their cache
+    metadata), and one bare text block is normalized to a one-block list.
+    Unknown block types are rejected instead of being dropped or coerced.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        blocks: List[Dict[str, Any]] = []
+        for block in content:
+            if not (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                raise ValueError(
+                    f"Anthropic system message at index {index} must contain "
+                    "only text blocks"
+                )
+            blocks.append(dict(block))
+        return blocks
+    if (
+        isinstance(content, dict)
+        and content.get("type") == "text"
+        and isinstance(content.get("text"), str)
+    ):
+        return [dict(content)]
+    raise ValueError(
+        f"Anthropic system message at index {index} must be a string or "
+        "text content blocks"
+    )
+
+
+def _system_content_as_blocks(content: Any, index: int) -> List[Any]:
+    """Expand one system message's content into ordered text blocks."""
+    if content is None:
+        return []
+    validated = _validated_system_content(content, index)
+    if isinstance(validated, str):
+        return [{"type": "text", "text": validated}] if validated else []
+    return validated
+
+
+def _collect_leading_system_content(
+    messages: List[Dict[str, Any]],
+) -> Tuple[int, Any]:
+    """Return (count, system) for the contiguous leading system block.
+
+    A single leading system keeps its original string/list shape.  Multiple
+    leading systems are flattened into one ordered block list so no content
+    block (or its cache metadata) is lost.
+    """
+    count = 0
+    while count < len(messages) and messages[count].get("role") == "system":
+        count += 1
+    if count == 0:
+        return 0, None
+    if count == 1:
+        content = messages[0].get("content")
+        if content is None:
+            return 1, None
+        return 1, _validated_system_content(content, 0)
+    blocks: List[Any] = []
+    for position in range(count):
+        blocks.extend(
+            _system_content_as_blocks(messages[position].get("content"), position)
+        )
+    return count, (blocks or None)
+
+
+def _ordinary_user_turn(message: Dict[str, Any]) -> bool:
+    """True for a canonical user turn, not an Anthropic tool-result turn."""
+    if message.get("role") != "user":
+        return False
+    content = message.get("content")
+    if isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") == "tool_result"
+        for block in content
+    ):
+        return False
+    return True
+
+
+def _tool_result_user_turn(message: Dict[str, Any]) -> bool:
+    """True for one complete tool-result turn (canonical or native form).
+
+    A native user turn may carry its tool_result block alongside ordinary text
+    content.  Both are preserved in order; the provider decides whether it
+    accepts a following system turn.
+    """
+    role = message.get("role")
+    if role == "tool":
+        return True
+    if role != "user":
+        return False
+    content = message.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    has_result = False
+    for block in content:
+        if not isinstance(block, dict):
+            return False
+        block_type = block.get("type")
+        if block_type == "tool_result":
+            has_result = True
+        elif block_type != "text":
+            return False
+    return has_result
+
+
+def _later_system_position_error(
+    messages: List[Dict[str, Any]], index: int
+) -> Optional[str]:
+    """Describe why a later system turn is misplaced, or return None.
+
+    A well-positioned mid-conversation system turn follows a user turn and
+    precedes an assistant turn or the end of the history.  The user turn may be
+    ordinary text or one complete tool-result turn; some models accept the
+    latter pair and some reject it, so the provider decides rather than this
+    adapter silently dropping or moving the result.  Tool-use/result pairing is
+    never rearranged to make a system turn fit.
+    """
+    previous = messages[index - 1] if index > 0 else None
+    following = messages[index + 1] if index + 1 < len(messages) else None
+    if previous is None or not (
+        _ordinary_user_turn(previous) or _tool_result_user_turn(previous)
+    ):
+        return (
+            f"Anthropic history has a system message at index {index} that is "
+            "not immediately after an ordinary user turn or a complete "
+            "tool-result turn"
+        )
+    if following is not None and following.get("role") != "assistant":
+        return (
+            f"Anthropic history has a system message at index {index} that is "
+            "not followed by an assistant turn or the end of the history"
+        )
+    return None
+
+
 def _anthropic_messages_translate(
     messages: List[Dict[str, Any]],
     prompt_cache_plan: Optional[PromptCachePlan] = None,
 ):
     """Translate canonical OpenAI-chat messages -> (system, anthropic_messages).
-    - first system message -> top-level `system`
+
+    - contiguous leading system messages -> ordered top-level `system`
     - assistant.tool_calls -> tool_use content blocks
-    - role 'tool' -> user message with a tool_result block"""
+    - role 'tool' -> user message with a tool_result block
+
+    A later system turn is passed through only in a valid chronological
+    position: immediately after a user turn and before an assistant turn or the
+    end of the history.  Misplaced turns are rejected rather than dropped,
+    coerced to another role, or hoisted into the top-level system prompt.
+    """
     explicit_cache = (
         prompt_cache_plan is not None
         and prompt_cache_plan.mode == "explicit"
@@ -355,14 +505,28 @@ def _anthropic_messages_translate(
             len(tail_indexes),
         )
 
-    system = None
+    leading_system_count, system = _collect_leading_system_content(messages)
+    if explicit_cache and system is not None:
+        # Preserve the existing plan: the system prefix is a cache breakpoint.
+        # For multiple leading systems this marks the last cacheable block while
+        # keeping the earlier blocks in their original order.
+        system = _with_anthropic_cache_control(system)
+
     out: List[Dict[str, Any]] = []
     for message_index, msg in enumerate(messages):
         role = msg.get("role")
-        if role == "system" and system is None:
-            system = msg.get("content")
-            if explicit_cache:
-                system = _with_anthropic_cache_control(system)
+        if role == "system":
+            if message_index < leading_system_count:
+                continue
+            position_error = _later_system_position_error(messages, message_index)
+            if position_error is not None:
+                raise ValueError(position_error)
+            content = _validated_system_content(
+                msg.get("content"), message_index
+            )
+            if explicit_cache and message_index == stable_boundary:
+                content = _with_anthropic_cache_control(content)
+            out.append({"role": "system", "content": content})
             continue
         if role == "tool":
             content = [{
