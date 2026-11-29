@@ -1,6 +1,7 @@
 # Archive member builders for state, snapshots, blobs, and reproducibility.
 # Moved verbatim out of backend/routes/export_import.py.
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -46,6 +47,7 @@ from backend.utils.blob_store import inline_blobs
 from backend.utils.checkpoint import create_checkpoint_export_snapshot
 from backend.utils.files import (
     legacy_session_state_paths,
+    session_notebook_paths,
     slugify_session_name,
     temp_file_on_error,
     validate_path_within,
@@ -360,10 +362,17 @@ def _add_states_to_tar(
             if state_file.suffix.lower() not in {".json", ".ipynb"} or state_file.is_symlink():
                 return
             try:
-                raw = json.loads(state_file.read_bytes())
+                source_bytes = state_file.read_bytes()
+                raw = json.loads(source_bytes)
             except (OSError, ValueError, UnicodeError):
                 logger.warning("Export omitted unreadable history member %s", state_file.name)
                 return
+            if descriptor is not None and state_file.suffix.lower() == ".ipynb":
+                expected = descriptor["notebooks"].get(state_file.name)
+                if hashlib.sha256(source_bytes).hexdigest() != expected:
+                    from backend.services.resumable_export import ResumableExportUnavailable
+
+                    raise ResumableExportUnavailable("capture_unverified", "A frozen runtime notebook changed.")
             sanitized = scrub_portable_json_payload(
                 raw, get_session_dir(session_id) / "blobs", rebuilt_blob_dir,
             )
@@ -401,13 +410,16 @@ def _add_states_to_tar(
                     f"failed to add verified checkpoint snapshot for {session_id}"
                 )
 
+        for notebook in session_notebook_paths(states_dir, STATE_DIR, session_id):
+            if notebook.is_file() and not notebook.is_symlink():
+                _add(notebook)
         if states_dir.exists():
             for sf in sorted(states_dir.iterdir()):
-                if sf.is_file() or sf.is_symlink():
+                if sf.suffix.lower() != ".ipynb" and (sf.is_file() or sf.is_symlink()):
                     _add(sf)
         # Legacy fallback (flat STATE_DIR layout)
         for sf in legacy_session_state_paths(STATE_DIR, session_id):
-            if sf.is_file() or sf.is_symlink():
+            if sf.suffix.lower() != ".ipynb" and (sf.is_file() or sf.is_symlink()):
                 _add(sf)
     finally:
         if checkpoint_snapshot is not None:

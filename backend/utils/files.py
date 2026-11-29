@@ -181,6 +181,15 @@ def legacy_session_state_paths(
     return tuple(root / f"{session_id}{suffix}" for suffix in LEGACY_SESSION_STATE_SUFFIXES)
 
 
+def session_notebook_paths(states_dir: Path, legacy_root: Path, session_id: str) -> list[Path]:
+    """Select one notebook per archive name, preferring the session directory."""
+    by_name = {path.name: path for path in states_dir.glob("*") if path.suffix.lower() == ".ipynb"}
+    for path in legacy_session_state_paths(legacy_root, session_id):
+        if path.suffix == ".ipynb" and (path.is_file() or path.is_symlink()):
+            by_name.setdefault(path.name, path)
+    return [by_name[name] for name in sorted(by_name)]
+
+
 def safe_filename(filename: str) -> str:
     """Extract safe base filename, preventing path traversal.
     Returns empty string for invalid input.

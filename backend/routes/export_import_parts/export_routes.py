@@ -198,14 +198,12 @@ def _build_session_tar(tar_path: str, session_id: str, include_runtime: bool = F
         )
         portable_payload = None
         portable_report: dict[str, int] = {}
-        rebuilt_blob_dir = None
-        if state_payload is not None:
-            import tempfile
+        import tempfile
 
-            UPLOAD_TEMP_DIR.mkdir(parents=True, exist_ok=True)
-            rebuilt_blob_dir = tempfile.TemporaryDirectory(
-                prefix=".portable-state-", dir=str(UPLOAD_TEMP_DIR)
-            )
+        # History notebooks can carry blob references even without session.json.
+        UPLOAD_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        rebuilt_blob_dir = tempfile.TemporaryDirectory(prefix=".portable-state-", dir=str(UPLOAD_TEMP_DIR))
+        if state_payload is not None:
             portable_payload, portable_report = prepare_portable_state_payload(
                 state_payload,
                 get_session_dir(session_id) / "blobs",
@@ -256,7 +254,7 @@ def _build_session_tar(tar_path: str, session_id: str, include_runtime: bool = F
             session_id,
             include_runtime=include_runtime,
             descriptor=descriptor,
-            rebuilt_blob_dir=Path(rebuilt_blob_dir.name) if rebuilt_blob_dir else None,
+            rebuilt_blob_dir=Path(rebuilt_blob_dir.name),
         )
 
         # 2b. immutable AnnData checkpoint blobs are runtime lineage data:
