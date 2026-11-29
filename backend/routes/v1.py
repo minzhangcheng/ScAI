@@ -392,7 +392,7 @@ def _portable_zip_members(session_id, paths, read, rebuilt_dir):
             raise ValueError("session document is not an object")
         # The reader pins original blobs; only rebuilt files are read by path.
         portable, counts = prepare_portable_state_payload(
-            payload, rebuilt_dir, rebuilt_dir, keep_endpoints=False, read_blob=read_blob,
+            payload, rebuilt_dir, rebuilt_dir, read_blob=read_blob,
         )
     except (FileNotFoundError, ValueError, UnicodeError) as exc:
         raise SecureArchiveError(409, "Session state could not be sanitized") from exc

@@ -719,6 +719,11 @@ Respond in JSON format:
 IMPORTANT:
 - Classify ALL clusters; do not omit any cluster from the four buckets.
 - refined_query MUST be valid PubMed (AND/OR), and MUST NOT duplicate any previous query.
+- To request another round, name the concrete evidence gap in missing_aspects or in
+  the evidence_need of a rare_unresolved / suspected_contamination entry. Reusing
+  the existing gap is allowed and a new target is not required each round; the
+  refined_query must still differ from every previous query. Without a concrete
+  gap the host may stop for lack of a target.
 - candidate_celltype MUST be a normalized Cell Ontology term; if you cannot, set it to null — do NOT invent.
 - covered_celltypes SHOULD name the supported cell type for every covered cluster (null when you
   cannot). It is used to retrieve literature specific to that cluster, so a name here is what

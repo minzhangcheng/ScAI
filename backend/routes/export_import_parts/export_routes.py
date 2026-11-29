@@ -188,8 +188,8 @@ def _build_session_tar(tar_path: str, session_id: str, include_runtime: bool = F
                 state_payload = scrub_runtime_dependent_state(state_payload)
             except Exception:
                 logger.exception(
-                    "Results-only export state scrub failed; omitting the "
-                    "portable state rather than leaking continuation state"
+                    "Results-only export state scrub failed; aborting the export "
+                    "rather than shipping continuation state"
                 )
                 raise
 
@@ -208,7 +208,6 @@ def _build_session_tar(tar_path: str, session_id: str, include_runtime: bool = F
                 state_payload,
                 get_session_dir(session_id) / "blobs",
                 rebuilt_blob_dir.name,
-                keep_endpoints=False,
             )
 
         # Manifest first: the importer latches the session id from the first
