@@ -452,6 +452,10 @@ exhausted while the evidence remains thin, and that combination is a useful, hon
 IMPORTANT:
 - The refined_query MUST be a valid PubMed search query using AND/OR operators
 - The refined_query MUST NOT duplicate any previous query listed above
+- To request another round, name the concrete evidence gap in missing_aspects;
+  it may restate the existing unresolved gap and need not be new each round.
+  A continuation also needs a refined_query that differs from every previous
+  query; without a concrete gap the host may stop for lack of a target.
 - If the articles are mostly irrelevant, the query may be wrong — try different
   terminology or a different angle before broadening. If broadening is genuinely the
   right move, keep the query on-topic; do not relax it until unrelated work matches.
@@ -677,8 +681,11 @@ IMPORTANT:
         # produced metadata contradicting its own stop_reason.
         latest_evaluation: Dict[str, Any] = {}
         search_decisions: List[Dict[str, Any]] = []
-        # The topic is the stable unresolved target; a later evaluator may
-        # narrow it, but a new target is not required on every round.
+        # No target exists before the first evaluation. An evaluation that names
+        # no concrete gap (missing_aspects, an explicit target, or a triage
+        # evidence_need) does not add one, so next_action stops with
+        # no_unresolved_target only while no earlier target persists. Once named,
+        # the target carries across rounds and need not be repeated or replaced.
         unresolved_target = ""
         plateau_streak = 0
         evaluation_count = 0

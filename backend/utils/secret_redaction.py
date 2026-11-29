@@ -316,25 +316,6 @@ def _verified_blob_text(raw: bytes, digest: str) -> str:
     return raw.decode("utf-8")
 
 
-def strip_analysis_state_credentials(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a payload with credentials removed but ordinary endpoints kept.
-
-    Imported archives and browser uploads are external input.  Their API keys
-    and other secrets are always dropped before the first ``AnalysisState`` is
-    constructed, because a destination must never inherit a credential the
-    source happened to ship.  Endpoints are retained: they are routing
-    information, not a secret, and the paired-credential fallback in the
-    runtime uses them to decide whether a custom gateway has a credential of
-    its own.  Endpoints that *do* embed a credential are cleared, exactly as
-    the portable export does.
-    """
-    return _scrub_known_fields(
-        payload,
-        clear_endpoints=True,
-        endpoint_transform=lambda value: sanitize_url_credentials(value)[0],
-    )
-
-
 _LOG_REDACT_FIELDS = SECRET_FIELD_NAMES | ENDPOINT_FIELD_NAMES
 
 
@@ -606,7 +587,6 @@ def prepare_portable_state_payload(
     blob_dir: str | Path,
     rebuilt_blob_dir: str | Path,
     *,
-    keep_endpoints: bool,
     read_blob=None,
 ) -> Tuple[dict[str, Any], dict[str, int]]:
     """Expand blob references, sanitize, then rebuild the reachable blobs.
@@ -627,10 +607,7 @@ def prepare_portable_state_payload(
     if orphans:
         report["orphan_blobs"] = orphans
     expanded = _inline_reachable_blobs(dict(payload), source_blobs, report, read_blob)
-    if keep_endpoints:
-        sanitized = strip_analysis_state_credentials(expanded)
-    else:
-        sanitized = strip_analysis_state_secrets(expanded)
+    sanitized = strip_analysis_state_secrets(expanded)
     portable = externalize_blobs(sanitized, Path(rebuilt_blob_dir))
     return portable, report
 

@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.66.x — (2026-11-28 onward)
 
+- `0.66.18` — Clarify the evidence gap required for PubMed refinement and the abort message on failed results-only exports. Remove the unused endpoint-preserving portable-state path and report how many list items were omitted from bounded session logs.
+
 - `0.66.17` — Reuse the global Agent client when the configured transports use the same proxy behavior. Preserve context-window settings on unrelated edits when an incomplete gateway configuration falls back, and invalidate learned settings when the effective gateway changes.
 
 - `0.66.16` — Recognize individual SD specimen labels in image-derived biochemistry counts and retain summary-statistic exclusions. Handle unreadable stage and round report identifiers in preview links.

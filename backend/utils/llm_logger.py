@@ -17,6 +17,7 @@ _MAX_LOG_MESSAGES = 12
 _MAX_LOG_TEXT_CHARS = 20_000
 _MAX_LOG_RESPONSE_CHARS = 40_000
 _MAX_LOG_TOOL_CALL_CHARS = 8_000
+_MAX_LOG_LIST_ITEMS = 50
 _PRIVATE_REASONING_KEYS = frozenset({
     "reasoning",
     "reasoning_content",
@@ -51,6 +52,19 @@ _OPAQUE_FIELD_KEYS = frozenset({
     "encrypted_content_data",
 })
 
+# The count appended when a list is bounded. It is a dict subclass rather than
+# a plain dict or a string so that another sanitization pass recognizes its own
+# marker, while a user-supplied object with the same key stays ordinary data.
+# JSON writes it as a readable record.
+_OMITTED_LIST_ITEMS_KEY = "_scai_log_omitted_list_items"
+
+
+class _OmittedListItems(dict):
+    """The exact number of list entries omitted by sanitization."""
+
+    def __init__(self, omitted: int) -> None:
+        super().__init__({_OMITTED_LIST_ITEMS_KEY: int(omitted)})
+
 
 def _is_private_block(value: Any) -> bool:
     if not isinstance(value, dict):
@@ -64,7 +78,13 @@ def _is_private_block(value: Any) -> bool:
 
 
 def _sanitize_opaque(value: Any, depth: int = 0) -> Any:
-    """Recursively redact opaque/signature fields without dropping other data."""
+    """Recursively redact opaque/signature fields under fixed bounds.
+
+    Lists longer than 50 keep the first 50 and end with the exact number
+    omitted; values nested more than eight levels deep become a placeholder.
+    The omission marker is a private type, so a later pass recognizes its own
+    already-bounded list instead of treating the marker as user data.
+    """
     if depth > 8:
         return "[nested value omitted]"
     if isinstance(value, dict):
@@ -78,7 +98,15 @@ def _sanitize_opaque(value: Any, depth: int = 0) -> Any:
                 cleaned[key] = _sanitize_opaque(nested, depth + 1)
         return cleaned
     if isinstance(value, list):
-        return [_sanitize_opaque(item, depth + 1) for item in value[:50]]
+        # A second pass can see this list deeper in the enclosing log record.
+        # Recheck the retained items at that depth and preserve the original count.
+        kept = [_sanitize_opaque(item, depth + 1) for item in value[:_MAX_LOG_LIST_ITEMS]]
+        if len(value) > _MAX_LOG_LIST_ITEMS:
+            marker = value[-1]
+            if not isinstance(marker, _OmittedListItems):
+                marker = _OmittedListItems(len(value) - _MAX_LOG_LIST_ITEMS)
+            kept.append(marker)
+        return kept
     return value
 
 
