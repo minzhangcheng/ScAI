@@ -242,3 +242,432 @@ _MINIMAL_PLAN_JSON = (
     '{"overview":"ok","steps":[{"id":1,"title":"Verify","method":'
     '"scanpy.read_h5ad","depends_on":[]}]}'
 )
+
+
+# Image observations: the upload's sample number describes the uploaded
+# specimen, not necessarily every bar the picture prints. These tests run the
+# real registration and real count derivation, then check all three outputs the
+# design summary exposes: detected, declared and the conflict evidence.
+
+from backend.agents.biochemistry_agent import BiochemistryAgent
+from backend.agents.biochemistry_parts.image_measurements import register_rows
+from backend.workflow.agent_nodes.modality_nodes import biochemistry_sample_counts
+
+
+class _RegistrationAgent:
+    # add_result is a pure append; the method needs no agent state.
+    add_result = BiochemistryAgent.add_result
+
+
+def _bio_image(filename, *, sample_number=None, group_id=None):
+    return DataFile(
+        filename=filename,
+        file_path=f"/synthetic/{filename}",
+        section="biochemistry",
+        data_type="image",
+        group_id=group_id,
+        sample_number=sample_number,
+    )
+
+
+def _indicator_counts(state):
+    return {
+        record.group_id: record
+        for record in biochemistry_sample_counts(state)
+        if record.data_type == "indicator"
+    }
+
+
+@pytest.mark.asyncio
+async def test_multi_group_mean_image_does_not_turn_an_upload_number_into_a_replicate():
+    """A two-group means figure uploaded as sample 1 must not read as n=1."""
+    state = _state_with(
+        records=[],
+        groups=[
+            TreatmentGroup(id="g1", name="Con", sample_count=3),
+            TreatmentGroup(id="g2", name="DKO", sample_count=3),
+        ],
+    )
+    image = _bio_image("group_means.png", sample_number=1)
+
+    await register_rows(_RegistrationAgent(), image, [
+        {"indicator": "Relative Fe level", "value": 1.0, "group": "Con",
+         "sample": None, "observation_unit": "summary"},
+        {"indicator": "Relative Fe level", "value": 2.2, "group": "DKO",
+         "sample": None, "observation_unit": "summary"},
+    ], state)
+
+    assert [row.sample_number for row in state.biochemistry_indicators] == [None, None]
+    counts = _indicator_counts(state)
+    for group_id in ("g1", "g2"):
+        record = counts[group_id]
+        assert record.detected_count == 0
+        assert record.declared_count == 3
+        assert record.conflicts is False
+        assert "no sample_number" in record.evidence
+    assert all(
+        "several groups" in " ".join(row.provenance_notes)
+        for row in state.biochemistry_indicators
+    )
+
+
+@pytest.mark.asyncio
+async def test_single_group_summary_image_does_not_reuse_the_upload_number():
+    """One group is not proof of one specimen: means/distributions are summaries."""
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=3)],
+    )
+    image = _bio_image("single_group_summary.png", sample_number=2, group_id="g1")
+
+    await register_rows(_RegistrationAgent(), image, [
+        {"indicator": "ALT", "value": 1.0, "group": "Con",
+         "sample": "mean ± SEM", "observation_unit": "summary"},
+        {"indicator": "AST", "value": 2.0, "group": "Con",
+         "sample": None, "observation_unit": "summary",
+         "value_description": "median and interquartile range from a violin plot"},
+    ], state)
+
+    assert [row.sample_number for row in state.biochemistry_indicators] == [None, None]
+    record = _indicator_counts(state)["g1"]
+    assert record.detected_count == 0
+    assert record.declared_count == 3
+    assert record.conflicts is False
+    assert "no sample_number" in record.evidence
+    assert all(
+        "summary" in " ".join(row.provenance_notes)
+        for row in state.biochemistry_indicators
+    )
+
+
+@pytest.mark.asyncio
+async def test_sample_field_repeating_a_group_label_is_not_a_specimen():
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=1)],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("group_label_sample.png", sample_number=1, group_id="g1"),
+        [{"indicator": "ALT", "value": 1.0, "group": "Con", "sample": "Con"}],
+        state,
+    )
+
+    row = state.biochemistry_indicators[0]
+    assert row.sample_number is None
+    assert any("group label" in note for note in row.provenance_notes)
+    assert _indicator_counts(state)["g1"].detected_count == 0
+
+
+@pytest.mark.asyncio
+async def test_two_independent_numbered_images_are_two_detected_samples():
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=3)],
+    )
+    for number in (1, 2):
+        await register_rows(
+            _RegistrationAgent(),
+            _bio_image(f"sample_{number}.png", sample_number=number, group_id="g1"),
+            [{"indicator": "ALT", "value": float(number), "group": None,
+              "sample": None, "observation_unit": "individual"}],
+            state,
+        )
+
+    record = _indicator_counts(state)["g1"]
+    assert record.detected_count == 2
+    assert record.declared_count == 3
+    assert record.conflicts is True
+    assert "2 distinct sample number(s)" in record.evidence
+    assert [row.sample_number for row in state.biochemistry_indicators] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_repeated_sample_number_counts_once():
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=1)],
+    )
+    for filename in ("repeat_a.png", "repeat_b.png"):
+        await register_rows(
+            _RegistrationAgent(),
+            _bio_image(filename, sample_number=1, group_id="g1"),
+            [{"indicator": "ALT", "value": 1.0, "group": None,
+              "sample": None, "observation_unit": "individual"}],
+            state,
+        )
+
+    record = _indicator_counts(state)["g1"]
+    assert record.detected_count == 1
+    assert record.declared_count == 1
+    assert record.conflicts is False
+    assert "1 distinct sample number(s)" in record.evidence
+    assert [row.sample_number for row in state.biochemistry_indicators] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_explicit_per_specimen_labels_are_counted_per_group():
+    state = _state_with(
+        records=[],
+        groups=[
+            TreatmentGroup(id="g1", name="Con", sample_count=3),
+            TreatmentGroup(id="g2", name="DKO", sample_count=3),
+        ],
+    )
+    await register_rows(_RegistrationAgent(), _bio_image("points.png"), [
+        {"indicator": "Fe", "value": 1.0, "group": "Con", "sample": "Con_1",
+         "observation_unit": "individual"},
+        {"indicator": "Fe", "value": 2.0, "group": "Con", "sample": "Con_2",
+         "observation_unit": "individual"},
+        {"indicator": "Fe", "value": 3.0, "group": "DKO", "sample": "DKO_1",
+         "observation_unit": "individual"},
+        {"indicator": "Fe", "value": 4.0, "group": "DKO", "sample": "DKO_2",
+         "observation_unit": "individual"},
+    ], state)
+
+    counts = _indicator_counts(state)
+    assert counts["g1"].detected_count == 2
+    assert counts["g2"].detected_count == 2
+    assert counts["g1"].conflicts is True
+    assert [row.sample_number for row in state.biochemistry_indicators] == [1, 2, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_declared_sample_number_still_wins_and_records_the_conflict():
+    """The shared per-sample rule is unchanged: declared wins, conflict noted."""
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=1)],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("labeled.png", sample_number=1, group_id="g1"),
+        [{"indicator": "ALT", "value": 1.0, "group": "Con", "sample": "2",
+          "observation_unit": "individual"}],
+        state,
+    )
+
+    row = state.biochemistry_indicators[0]
+    assert row.sample_number == 1
+    assert any("sample-number conflict" in note for note in row.provenance_notes)
+
+
+@pytest.mark.asyncio
+async def test_unstated_unit_row_is_not_given_the_uploaded_number():
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=3)],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("mixed.png", sample_number=1, group_id="g1"),
+        [
+            {"indicator": "ALT", "value": 1.0, "group": "Con", "sample": "Con_1",
+             "observation_unit": "individual"},
+            {"indicator": "AST", "value": 2.0, "group": None, "sample": None,
+             "observation_unit": "unknown"},
+        ],
+        state,
+    )
+
+    labeled, unlabeled = state.biochemistry_indicators
+    assert labeled.sample_number == 1
+    assert unlabeled.sample_number is None
+    assert any(
+        "observation unit is not stated" in note
+        for note in unlabeled.provenance_notes
+    )
+    assert _indicator_counts(state)["g1"].detected_count == 1
+
+
+@pytest.mark.asyncio
+async def test_single_group_mean_without_a_specimen_label_does_not_inherit_the_file_number():
+    """A one-group bar chart is still a summary, not the uploaded specimen."""
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=3)],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("one_group_means.png", sample_number=1, group_id="g1"),
+        [
+            {"indicator": "ALT", "value": 1.0, "group": "Con", "sample": None,
+             "observation_unit": "summary",
+             "value_description": "bar height is the group mean"},
+            # A model sometimes writes the bar's number into "sample"; the
+            # explicit summary unit must still win over that token.
+            {"indicator": "AST", "value": 2.0, "group": "Con", "sample": "1",
+             "observation_unit": "summary"},
+        ],
+        state,
+    )
+
+    assert [row.sample_number for row in state.biochemistry_indicators] == [None, None]
+    assert all(
+        any("summary" in note for note in row.provenance_notes)
+        for row in state.biochemistry_indicators
+    )
+    record = _indicator_counts(state)["g1"]
+    assert record.detected_count == 0
+    assert record.conflicts is False
+
+
+@pytest.mark.asyncio
+async def test_single_group_unknown_unit_does_not_inherit_the_file_number():
+    """Missing and explicitly-unknown observation units are both conservative."""
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=3)],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("unknown_unit.png", sample_number=2, group_id="g1"),
+        [
+            {"indicator": "ALT", "value": 1.0, "group": "Con", "sample": None,
+             "observation_unit": "unknown"},
+            {"indicator": "AST", "value": 2.0, "group": "Con", "sample": None},
+        ],
+        state,
+    )
+
+    explicit, missing = state.biochemistry_indicators
+    assert explicit.sample_number is None
+    assert missing.sample_number is None
+    assert any("explicitly unknown" in note for note in explicit.provenance_notes)
+    assert any(
+        "observation unit is not stated" in note
+        for note in missing.provenance_notes
+    )
+    assert _indicator_counts(state)["g1"].detected_count == 0
+
+
+@pytest.mark.asyncio
+async def test_single_group_individual_reading_reuses_the_declared_number():
+    """The explicit individual unit is what makes the single-sample reuse valid."""
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=3)],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("one_specimen.png", sample_number=2, group_id="g1"),
+        [
+            {"indicator": "ALT", "value": 1.0, "group": "Con", "sample": None,
+             "observation_unit": "individual"},
+        ],
+        state,
+    )
+
+    assert [row.sample_number for row in state.biochemistry_indicators] == [2]
+    assert all(
+        any("single-sample image" in note for note in row.provenance_notes)
+        for row in state.biochemistry_indicators
+    )
+    record = _indicator_counts(state)["g1"]
+    assert record.detected_count == 1
+    assert record.declared_count == 3
+    assert record.conflicts is True
+
+
+@pytest.mark.asyncio
+async def test_multi_group_named_replicates_are_not_overwritten_by_the_file_number():
+    """Each named specimen keeps its own label; the upload number is not copied."""
+    state = _state_with(
+        records=[],
+        groups=[
+            TreatmentGroup(id="g1", name="Con", sample_count=3),
+            TreatmentGroup(id="g2", name="DKO", sample_count=3),
+        ],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("two_group_points.png", sample_number=1),
+        [
+            {"indicator": "Fe", "value": 1.0, "group": "Con", "sample": "Con_2",
+             "observation_unit": "individual"},
+            {"indicator": "Fe", "value": 2.0, "group": "DKO", "sample": "DKO_3",
+             "observation_unit": "individual"},
+        ],
+        state,
+    )
+
+    assert [row.sample_number for row in state.biochemistry_indicators] == [2, 3]
+    assert all(
+        any("cannot be copied" in note for note in row.provenance_notes)
+        for row in state.biochemistry_indicators
+    )
+    counts = _indicator_counts(state)
+    assert counts["g1"].detected_count == 1
+    assert counts["g2"].detected_count == 1
+    assert counts["g1"].declared_count == 3
+    assert counts["g1"].conflicts is True
+
+
+@pytest.mark.asyncio
+async def test_one_group_named_individuals_keep_their_own_labels_over_the_file_number():
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=2)],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("one_group_replicates.png", sample_number=1, group_id="g1"),
+        [
+            {"indicator": "ALT", "value": 1.0, "group": "Con", "sample": "rep_2",
+             "observation_unit": "individual"},
+            {"indicator": "ALT", "value": 2.0, "group": "Con", "sample": "rep_4",
+             "observation_unit": "individual"},
+        ],
+        state,
+    )
+
+    assert [row.sample_number for row in state.biochemistry_indicators] == [2, 4]
+    assert _indicator_counts(state)["g1"].detected_count == 2
+
+
+@pytest.mark.asyncio
+async def test_unlabelled_row_in_a_named_figure_gets_no_file_number():
+    """A file number must not bridge a named specimen and an unnamed row."""
+    state = _state_with(
+        records=[],
+        groups=[TreatmentGroup(id="g1", name="Con", sample_count=2)],
+    )
+    await register_rows(
+        _RegistrationAgent(),
+        _bio_image("mixed_individuals.png", sample_number=1, group_id="g1"),
+        [
+            {"indicator": "ALT", "value": 1.0, "group": "Con", "sample": "rep_2",
+             "observation_unit": "individual"},
+            {"indicator": "AST", "value": 2.0, "group": "Con", "sample": None,
+             "observation_unit": "individual"},
+        ],
+        state,
+    )
+
+    assert [row.sample_number for row in state.biochemistry_indicators] == [2, None]
+    unnamed = state.biochemistry_indicators[1]
+    assert any("names other specimens" in note for note in unnamed.provenance_notes)
+
+
+def test_image_extraction_prompt_requires_an_explicit_observation_unit():
+    from backend.agents.biochemistry_parts.prompts import (
+        image_measurement_extraction_prompt,
+    )
+
+    prompt = image_measurement_extraction_prompt("figure.png", "visual analysis")
+    assert "observation_unit" in prompt
+    for unit in ("individual", "summary", "unknown"):
+        assert unit in prompt
+    assert "single bar can be a group mean" in prompt
+
+
+@pytest.mark.asyncio
+async def test_unlabelled_individual_points_do_not_share_the_upload_number():
+    state = _state_with(records=[], groups=[TreatmentGroup(id="g1", name="Con", sample_count=3)])
+    await register_rows(
+        _RegistrationAgent(), _bio_image("points.png", sample_number=2, group_id="g1"),
+        [{"indicator": "ALT", "value": v, "group": "Con", "observation_unit": "individual"}
+         for v in (1.1, 2.3)], state,
+    )
+    assert [r.sample_number for r in state.biochemistry_indicators] == [None, None]
+    assert _indicator_counts(state)["g1"].detected_count == 0

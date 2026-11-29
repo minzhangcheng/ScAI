@@ -96,16 +96,23 @@ For each measurement, record:
 4. group — the experimental group or condition this number belongs to, exactly as the
    figure labels it
 5. sample — the replicate identifier, when the analysis names one for this number
-6. panel — the panel or sub-figure label, if any
-7. readout — "printed_number" when the value appears in the figure as text (a table
+6. observation_unit — exactly one of "individual", "summary" or "unknown":
+   "individual" only when the analysis identifies this number as one observation of
+   one specimen (a plotted point, a lane, a labelled replicate); "summary" for a
+   mean/median, an error-bar value, or any statistic aggregated across observations;
+   "unknown" when the analysis does not say. A number being alone in its group is NOT
+   evidence that it is an individual — a single bar can be a group mean. When
+   unsure, use "unknown"; never label an aggregate as "individual"
+7. panel — the panel or sub-figure label, if any
+8. readout — "printed_number" when the value appears in the figure as text (a table
    cell, a bar label, an axis annotation), "chart_estimate" when it was read off a
    plotted element against an axis. A reader who cannot tell these apart over-trusts
    the second kind
-8. statistical_annotation — the significance marker the figure itself prints for this
+9. statistical_annotation — the significance marker the figure itself prints for this
    comparison (a star notation, "ns", a p-value), verbatim, with what it compares if
    stated; null when the figure prints none. This is the test the authors actually ran
-9. reference_range — the reference interval printed alongside, if any
-10. value_description — preserve the source wording for approximations, ranges,
+10. reference_range — the reference interval printed alongside, if any
+11. value_description — preserve the source wording for approximations, ranges,
     bounds and reading uncertainty, including the group and category/time point
 
 Emit no row for something the analysis describes only in words with no number, and do
@@ -122,6 +129,7 @@ Reply ONLY in JSON format:
     "results": [
         {{"indicator": "<name as written in the figure>", "value": 0.0, "unit": "<as written>",
           "group": "<group label or null>", "sample": "<sample id or null>",
+          "observation_unit": "individual|summary|unknown",
           "panel": "<panel label or null>", "readout": "printed_number|chart_estimate",
           "value_description": "<source wording and reading uncertainty, or null>",
           "statistical_annotation": "<as printed, or null>",
