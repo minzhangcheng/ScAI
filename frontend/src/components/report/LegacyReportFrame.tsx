@@ -13,6 +13,16 @@ type Props = {
   resources: string[]
 }
 
+/** Decode one API path segment, keeping the raw name when it is malformed. */
+function decodedFilename(url: string): string {
+  const raw = url.split(/[?#]/, 1)[0].split('/').pop() || ''
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
 async function inlineRaster(url: string, signal: AbortSignal): Promise<string | undefined> {
   const response = await fetch(url, { headers: authHeadersForUrl(url), credentials: 'same-origin', signal })
   if (!response.ok) return
@@ -38,7 +48,7 @@ export function LegacyReportFrame({ html, title, sessionId, branchId, resources 
     const doc = new DOMParser().parseFromString(content, 'text/html')
     return Array.from(doc.querySelectorAll<HTMLElement>('[data-report-download]')).map(el => ({
       url: el.dataset.reportDownload!,
-      label: el.textContent?.trim() || decodeURIComponent(el.dataset.reportDownload!.split('?')[0].split('/').pop() || ''),
+      label: el.textContent?.trim() || decodedFilename(el.dataset.reportDownload!),
     }))
   }, [content])
 
@@ -70,7 +80,7 @@ export function LegacyReportFrame({ html, title, sessionId, branchId, resources 
       srcDoc={rendered?.source === content ? rendered.html : content} />
     {downloads.length > 0 && <div className="flex flex-wrap gap-3 p-2">
       {downloads.map(({ url, label }, index) => <button key={index} type="button" className="underline"
-        onClick={() => void fetchAndDownload(url, decodeURIComponent(url.split('?')[0].split('/').pop()!), {
+        onClick={() => void fetchAndDownload(url, decodedFilename(url), {
           preferResponseFilename: true,
         }).catch(() => setError('Download failed.'))}>{label}</button>)}
     </div>}

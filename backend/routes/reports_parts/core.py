@@ -27,6 +27,34 @@ logger = logging.getLogger(__name__)
 
 REPORT_ARCHIVE_PREFIX = "previous_report_v"
 
+# An HTML response names the lineage it actually served.  A preview that
+# omitted branch_id needs this to bind its optional asset inventory to the
+# same report tree instead of assuming "main".
+REPORT_BRANCH_RESPONSE_HEADER = "X-Report-Branch-Id"
+
+
+def report_branch_header_value(lineage_id: Optional[str]) -> Optional[str]:
+    """Return one ASCII header value, or ``None`` when no lineage is known.
+
+    Values are always percent-encoded UTF-8, including a literal ``%`` (which
+    becomes ``%25``).  The client decodes exactly once.  A missing lineage is
+    never replaced with a manufactured ``main``.
+    """
+    if not isinstance(lineage_id, str) or not lineage_id:
+        return None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in lineage_id):
+        return None
+    try:
+        return quote(lineage_id, safe="")
+    except UnicodeEncodeError:
+        return None
+
+
+def set_report_branch_header(response, lineage_id: Optional[str]) -> None:
+    value = report_branch_header_value(lineage_id)
+    if value is not None:
+        response.headers[REPORT_BRANCH_RESPONSE_HEADER] = value
+
 
 def _should_skip_in_report_zip(file_path: Path) -> bool:
     """Exclude report archives and leftover partial archive files."""

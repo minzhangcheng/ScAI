@@ -4,8 +4,9 @@ import {
   isTrustedApiUrl, normalizeTrustedApiUrl, safeMarkdownHref, safeMarkdownImageSrc,
 } from './urlSafety'
 import {
-  prepareStaticReportHtml, reportPreviewRoute, reportPreviewRouteFromUrl,
-  safeReportMarkdownHref, targetFromSearchParams,
+  decodeReportBranchHeader, prepareStaticReportHtml, reportPreviewRoute,
+  reportPreviewRouteFromUrl, reportResourcePaths, reportResourcesUrlForTarget,
+  safeReportMarkdownHref, servedReportBranch, targetFromSearchParams,
 } from './reportPreview'
 
 describe('URL safety', () => {
@@ -122,5 +123,72 @@ describe('report preview targets', () => {
     expect(html).toContain('/api/session/s/report/figures/owned.png')
     expect(html).not.toContain('unlisted.png')
     expect(html).toContain('data:image/png;base64,AAAA')
+
+    const pdf = prepareStaticReportHtml(
+      '<body><a href="figures/plot.pdf">PDF</a></body>',
+      { sessionId: 's', branchId: 'restore-a', allowedResources: ['figures/plot.pdf'] },
+    )
+    expect(pdf).toContain(
+      'data-report-download="/api/session/s/report/figures/plot.pdf?branch_id=restore-a"',
+    )
+  })
+
+  it('injects one fixed application style and never report-authored CSS', () => {
+    const html = prepareStaticReportHtml(
+      '<html><head><style>body{background:url(https://evil.invalid/x)}</style></head>'
+      + '<body><p>ok</p></body></html>',
+    )
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    const styles = doc.querySelectorAll('head style')
+    const styleText = styles[0]?.textContent || ''
+    expect(styles).toHaveLength(1)
+    expect(styleText).toContain('table')
+    expect(styleText).toContain('figure')
+    expect(styleText).toContain('.badge-high')
+    expect(styleText).toContain('.badge-medium')
+    expect(styleText).toContain('.badge-low')
+    expect(styleText).not.toContain('.status-approved')
+    expect(styleText).not.toContain('evil.invalid')
+    expect(html).not.toContain('<link')
+  })
+
+  it('binds only matching inventory files and keeps JPG/PDF-only figure paths', () => {
+    expect(reportResourcePaths({
+      session_id: 's', branch_id: 'restore-a',
+      figures: ['plot.png', 'scan.jpg', 'plot.pdf', 'only.pdf', 'nested/plot.png'],
+      tables: ['results.csv'],
+    }, 's', 'restore-a')).toEqual([
+      'figures/plot.png', 'figures/scan.jpg', 'figures/plot.pdf',
+      'figures/only.pdf', 'tables/results.csv',
+    ])
+    expect(reportResourcePaths({
+      session_id: 's', branch_id: 'main', figures: ['plot.png'],
+    }, 's', 'restore-a')).toEqual([])
+    // A missing branch on either side is never treated as main.
+    expect(reportResourcePaths({
+      session_id: 's', figures: ['plot.png'],
+    }, 's', 'main')).toEqual([])
+    expect(reportResourcePaths({
+      session_id: 's', branch_id: 'main', figures: ['plot.png'],
+    }, 's', undefined)).toEqual([])
+    expect(reportResourcesUrlForTarget({
+      sessionId: 's', kind: 'exploration', branchId: 'restore/a',
+    })).toBe('/api/session/s/report/preview?resources_only=1&branch_id=restore%2Fa')
+  })
+
+  it('decodes the single lineage header exactly once and drops disagreement', () => {
+    expect(decodeReportBranchHeader('restore-%CE%B2%20100%25')).toBe('restore-β 100%')
+    expect(decodeReportBranchHeader('a%2525b')).toBe('a%25b')
+    expect(decodeReportBranchHeader('100%')).toBeUndefined()
+    expect(servedReportBranch(undefined, 'restore-%CE%B2%20100%25')).toBe('restore-β 100%')
+    expect(reportResourcesUrlForTarget(
+      { sessionId: 's', kind: 'exploration' }, 'restore-β 100%',
+    )).toBe('/api/session/s/report/preview?resources_only=1&branch_id=restore-%CE%B2+100%25')
+    expect(servedReportBranch('restore-a', 'restore-a')).toBe('restore-a')
+    // An explicit branch that disagrees with the served document keeps the
+    // readable text but binds no assets.
+    expect(servedReportBranch('main', 'restore-a')).toBeUndefined()
+    expect(servedReportBranch(undefined, undefined)).toBeUndefined()
+    expect(servedReportBranch('restore-a', undefined)).toBe('restore-a')
   })
 })

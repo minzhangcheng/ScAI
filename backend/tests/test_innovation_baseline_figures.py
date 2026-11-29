@@ -299,6 +299,7 @@ def test_volcano_maps_zero_only_on_the_plot_copy_and_reports_counts():
     assert "zero-p rows: 2" in caption
     assert "boundary ties omitted: 0" in caption
     assert "original table records zero" in caption
+    assert "原表记录为零" not in caption
 
 
 def test_volcano_all_zero_uses_an_independent_scale_and_still_draws():
@@ -493,6 +494,7 @@ def test_enrichment_rejects_invalid_terms_and_stably_keeps_tied_top_k():
     assert "zero-p rows: 20" in caption
     assert "boundary ties omitted: 5" in caption
     assert "original table records zero" in caption
+    assert "原表记录为零" not in caption
 
 
 def test_enrichment_maps_zero_with_positive_values_and_reports_counts():
