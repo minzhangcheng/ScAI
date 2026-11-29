@@ -2,7 +2,11 @@ import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useAppStore } from '../../../stores/appStore'
-import { defaultAgentSettings, saveLastAgentSettings } from '../../../utils/lastAgentSettings'
+import {
+  defaultAgentSettings,
+  loadLastAgentSettings,
+  saveLastAgentSettings,
+} from '../../../utils/lastAgentSettings'
 import { useSessionData } from './useSessionData'
 
 const { apiFetchMock } = vi.hoisted(() => ({ apiFetchMock: vi.fn() }))
@@ -73,6 +77,70 @@ describe('new-session Agent defaults', () => {
       llm_base_url: 'http://localhost:8000/v1',
     })
     expect(JSON.stringify(body)).not.toContain('must-not-reach-session-start')
+  })
+
+  it('lets a current trimmed PubMed email override the saved default for this request only', async () => {
+    const settings = defaultAgentSettings('en')
+    settings.literature_config.pubmed_email = 'saved@example.test'
+    saveLastAgentSettings('user-1', settings)
+    useAppStore.setState({ pubmedEmail: '  current@example.test  ' })
+    apiFetchMock.mockResolvedValue({
+      success: true,
+      session_id: 'new-session',
+      data: { name: 'New Session' },
+    })
+    const store = {
+      currentSession: null,
+      setCurrentSession: vi.fn(),
+      clearMessages: vi.fn(),
+      setLoading: vi.fn(),
+      setError: vi.fn(),
+    }
+    const { result } = renderHook(() => useSessionData(store))
+
+    await act(async () => {
+      await result.current.createSession('Analyze this')
+    })
+
+    const request = apiFetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(String(request.body))
+    expect(body.agent_settings.literature_config.pubmed_email).toBe(
+      'current@example.test',
+    )
+    // The saved snapshot remains the fallback for a later blank request.
+    expect(
+      loadLastAgentSettings('user-1')?.settings.literature_config.pubmed_email,
+    ).toBe('saved@example.test')
+  })
+
+  it('falls back to the saved PubMed email when the current field is blank', async () => {
+    const settings = defaultAgentSettings('en')
+    settings.literature_config.pubmed_email = 'saved@example.test'
+    saveLastAgentSettings('user-1', settings)
+    useAppStore.setState({ pubmedEmail: '   ' })
+    apiFetchMock.mockResolvedValue({
+      success: true,
+      session_id: 'new-session',
+      data: { name: 'New Session' },
+    })
+    const store = {
+      currentSession: null,
+      setCurrentSession: vi.fn(),
+      clearMessages: vi.fn(),
+      setLoading: vi.fn(),
+      setError: vi.fn(),
+    }
+    const { result } = renderHook(() => useSessionData(store))
+
+    await act(async () => {
+      await result.current.createSession('Analyze this')
+    })
+
+    const request = apiFetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(String(request.body))
+    expect(body.agent_settings.literature_config.pubmed_email).toBe(
+      'saved@example.test',
+    )
   })
 
   it('lets the backend supply effective defaults when no browser snapshot exists', async () => {

@@ -171,6 +171,27 @@ export function mergeAgentDefaultSecrets(
   }
 }
 
+/**
+ * Apply the live PubMed email for one new-session request.
+ *
+ * A non-blank current value overrides whatever was saved; a blank current value
+ * keeps the saved default.  Returns a new settings object so the per-user
+ * snapshot is never mutated.
+ */
+export function applyCurrentPubmedEmail<
+  T extends { literature_config: { pubmed_email?: string } },
+>(settings: T, currentEmail: string): T {
+  const trimmed = (currentEmail || '').trim()
+  if (!trimmed) return settings
+  return {
+    ...settings,
+    literature_config: {
+      ...settings.literature_config,
+      pubmed_email: trimmed,
+    },
+  } as unknown as T
+}
+
 export function newSessionAgentSettingsPayload(settings: AgentSettingsResponse) {
   const sanitized = withoutAgentSecrets(settings)
   return {

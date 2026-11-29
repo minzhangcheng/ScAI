@@ -259,7 +259,8 @@ class _AnthropicAdapter:
                       prompt_cache_plan: Optional[PromptCachePlan] = None) -> Dict[str, Any]:
         prepared = _anthropic_restore_thinking(messages)
         system, anth_messages = _anthropic_messages_translate(
-            prepared, prompt_cache_plan=prompt_cache_plan
+            prepared,
+            prompt_cache_plan=prompt_cache_plan,
         )
         params: Dict[str, Any] = {
             "model": model,

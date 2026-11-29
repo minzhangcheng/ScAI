@@ -9,6 +9,7 @@ import type {
 import { useAppStore, type Session } from '../../../stores/appStore'
 import { devLog } from '../../../utils/logger'
 import {
+  applyCurrentPubmedEmail,
   loadLastAgentSettings,
   newSessionAgentSettingsPayload,
 } from '../../../utils/lastAgentSettings'
@@ -33,6 +34,15 @@ export function useSessionData(store: SessionDataStore) {
       const previousDefaults = authUser
         ? loadLastAgentSettings(authUser.id)?.settings
         : undefined
+      const currentPubmedEmail = (pubmedEmail || '').trim()
+      const agentSettings = previousDefaults
+        ? applyCurrentPubmedEmail(
+            newSessionAgentSettingsPayload(previousDefaults),
+            pubmedEmail,
+          )
+        : currentPubmedEmail
+          ? { literature_config: { pubmed_email: currentPubmedEmail } }
+          : undefined
       const response = await apiFetch<{
         success: boolean
         session_id: string
@@ -43,11 +53,7 @@ export function useSessionData(store: SessionDataStore) {
           instruction,
           session_name: name,
           round_wait_seconds: roundWaitSeconds,
-          ...(previousDefaults
-            ? { agent_settings: newSessionAgentSettingsPayload(previousDefaults) }
-            : pubmedEmail
-              ? { agent_settings: { literature_config: { pubmed_email: pubmedEmail } } }
-              : {}),
+          ...(agentSettings ? { agent_settings: agentSettings } : {}),
         }),
       })
       const session: Session = {
