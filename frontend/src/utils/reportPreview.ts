@@ -463,8 +463,21 @@ type StaticReportRenderOptions = StaticReportPreviewOptions & {
 }
 
 function legacyResource(value: string, options: StaticReportRenderOptions): string | null {
-  const path = normalizeReportAssetPath(value)
-  return path && options.allowedResources.has(path)
+  let path = normalizeReportAssetPath(value)
+  if (!path) return null
+  if (path.includes('%')) {
+    try {
+      const segments = path.split('/').map(decodeURIComponent)
+      const decoded = segments.join('/')
+      if (segments.every(part => part !== '.' && part !== '..' && RESOURCE_FILENAME.test(part))
+          && options.allowedResources.has(decoded)) {
+        path = decoded
+      }
+    } catch {
+      // Historical HTML can also contain an unescaped percent in a filename.
+    }
+  }
+  return options.allowedResources.has(path)
     ? reportAssetUrl(options.sessionId, path, options.branchId)
     : null
 }
