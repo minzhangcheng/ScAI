@@ -510,6 +510,39 @@ class AppDB:
         meta = await self.get_meta("admin_initialized")
         return meta == "1"
 
+    async def initialize_admin(
+        self, *, username: str, password_hash: str, email: Optional[str] = None,
+    ) -> str:
+        """Create the first admin or repair the flag of an existing installation."""
+        async with aiosqlite.connect(self.path, timeout=30) as db:
+            # Competing setup connections must acquire the write lock before
+            # either can observe the flag or select an account for creation.
+            await db.execute("BEGIN IMMEDIATE")
+            initialized = await db.execute_fetchall(
+                "SELECT 1 FROM app_meta WHERE key='admin_initialized' AND value='1'"
+            )
+            if initialized:
+                return "already_initialized"
+            existing_admin = await db.execute_fetchall(
+                "SELECT 1 FROM users WHERE role='admin' LIMIT 1"
+            )
+            if not existing_admin:
+                if await db.execute_fetchall("SELECT 1 FROM users WHERE username=?", (username,)):
+                    return "username_taken"
+                if email and await db.execute_fetchall("SELECT 1 FROM users WHERE email=?", (email,)):
+                    return "email_taken"
+                await db.execute(
+                    "INSERT INTO users(id,email,username,password_hash,created_at,role,status) "
+                    "VALUES(?,?,?,?,?,'admin','active')",
+                    (str(uuid.uuid4()), email, username, password_hash,
+                     datetime.now(timezone.utc).isoformat()),
+                )
+            await db.execute(
+                "INSERT OR REPLACE INTO app_meta(key,value) VALUES('admin_initialized','1')"
+            )
+            await db.commit()
+            return "repaired_legacy" if existing_admin else "created"
+
     async def create_admin_if_missing(self, *, username: str, password_hash: str, email: Optional[str] = None) -> tuple[str, bool]:
         """
         Get existing admin or create a new one if none exists.
