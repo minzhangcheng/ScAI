@@ -68,6 +68,26 @@ describe('report preview targets', () => {
     expect(reportPreviewRouteFromUrl('/api/session/s/report/figure/x.png')).toBeNull()
   })
 
+  // Both dynamic kinds decode their own path segment exactly once, including
+  // an encoded slash and a second escape.
+  it.each([
+    ['/api/session/s/stage-review-report/r%2F1/html',
+      '/report-preview?session_id=s&kind=stage-review&report_id=r%2F1'],
+    ['/api/session/s/round-report/seg%2F1/html',
+      '/report-preview?session_id=s&kind=round&segment_id=seg%2F1'],
+    ['/api/session/s/round-report/a%2525b/html',
+      '/report-preview?session_id=s&kind=round&segment_id=a%2525b'],
+  ])('decodes %s exactly once', (path, expected) => {
+    expect(reportPreviewRouteFromUrl(path)).toBe(expected)
+    expect(safeReportMarkdownHref(path)).toBe(expected)
+  })
+
+  it('treats a malformed dynamic escape as a non-target, not a thrown URL error', () => {
+    expect(reportPreviewRouteFromUrl('/api/session/s/stage-review-report/r%ZZ/html')).toBeNull()
+    expect(reportPreviewRouteFromUrl('/api/session/s/round-report/seg%ZZ/html')).toBeNull()
+    expect(safeReportMarkdownHref('/api/session/s/round-report/seg%ZZ/html')).toBeUndefined()
+  })
+
   it('rejects malformed in-app preview parameters', () => {
     expect(targetFromSearchParams(new URLSearchParams(
       'session_id=s&kind=exploration',

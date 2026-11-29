@@ -28,6 +28,15 @@ const KIND_VALUES: ReportPreviewKind[] = [
   'detailed', 'exploration', 'annotation', 'integration', 'stage-review', 'round',
 ]
 
+/** Decode one already-split path segment exactly once; malformed escapes fail. */
+function decodeReportPathSegment(value: string): string | null {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return null
+  }
+}
+
 function targetFromApiPath(pathname: string): ReportPreviewTarget | null {
   let match = pathname.match(/^\/api\/session\/([A-Za-z0-9_-]+)\/report\/html$/)
   if (match) return { sessionId: match[1], kind: 'detailed' }
@@ -41,18 +50,22 @@ function targetFromApiPath(pathname: string): ReportPreviewTarget | null {
   if (match) return { sessionId: match[1], kind: 'integration' }
   match = pathname.match(/^\/api\/session\/([A-Za-z0-9_-]+)\/stage-review-report\/([^/]+)\/html$/)
   if (match) {
+    const reportId = decodeReportPathSegment(match[2])
+    if (reportId === null) return null
     return {
       sessionId: match[1],
       kind: 'stage-review',
-      reportId: decodeURIComponent(match[2]),
+      reportId,
     }
   }
   match = pathname.match(/^\/api\/session\/([A-Za-z0-9_-]+)\/round-report\/([^/]+)\/html$/)
   if (match) {
+    const segmentId = decodeReportPathSegment(match[2])
+    if (segmentId === null) return null
     return {
       sessionId: match[1],
       kind: 'round',
-      segmentId: decodeURIComponent(match[2]),
+      segmentId,
     }
   }
   return null
