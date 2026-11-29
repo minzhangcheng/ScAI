@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import uuid
+from copy import deepcopy
+from datetime import datetime
 from ..helpers import WorkflowTerminatedError
 
 
@@ -25,6 +27,85 @@ async def prepare_planning_dialogue(self, state):
         skip = await self._require_core_agent(state, agent_name, node)
         if skip is not None:
             return skip
+
+    # Innovation planning starts from Host evidence, not from a model guess.
+    # Check the durable Round 1 record before assembling prompts or sending a
+    # request. Recovery runs once inside foundation_evidence_report.
+    _phase_value = str(
+        getattr(getattr(analysis_state, "analysis_phase", None), "value", "")
+        or ""
+    ).lower()
+    _innovation_planning = _phase_value == "innovation" or int(
+        getattr(analysis_state, "current_round", 0) or 0
+    ) > 1
+    if _innovation_planning:
+        from ...services.plan_scope import (
+            foundation_evidence_report,
+            plan_scope_correction_key,
+        )
+
+        evidence = foundation_evidence_report(analysis_state)
+        if not evidence.get("available"):
+            analysis_state.foundation_evidence_pending = evidence
+            state["plan_scope_status"] = "evidence_missing"
+            state["plan_scope_missing"] = list(evidence.get("missing") or [])
+            state["plan_scope_available_sources"] = list(
+                evidence.get("available_sources") or []
+            )
+            state["plan_scope_next_action"] = "wait_for_input"
+            state["plan_scope_waiting_for_input"] = True
+            state["plan_approved"] = False
+            state["plan_scope_failure"] = evidence
+            state["plan_scope_correction_used"] = False
+            analysis_state.plan_scope_approval_records = (
+                list(analysis_state.plan_scope_approval_records or [])
+                + [{
+                    **evidence,
+                    "budget_context_key": plan_scope_correction_key(
+                        analysis_state,
+                    ),
+                    "recorded_at": datetime.now().isoformat(),
+                }]
+            )[-16:]
+            missing_text = "\n".join(
+                f"- {item}" for item in (
+                    evidence.get("missing") or ["Round 1 evidence"]
+                )
+            )
+            sources_text = "\n".join(
+                f"- {item}" for item in (
+                    evidence.get("available_sources") or []
+                )
+            ) or "- (none recorded)"
+            try:
+                # Budget, cause, sources, and next action are on AnalysisState
+                # before the disclosure leaves this process.
+                await self._send_state_sync(
+                    analysis_state,
+                    "plan_scope_evidence_missing",
+                    raise_on_save_error=True,
+                )
+            except Exception:
+                state["plan_scope_save_failed"] = True
+                state["should_continue"] = False
+                state["failed_node"] = "plan_scope_persistence"
+                return state
+            await self._send_message(
+                "error",
+                "Innovation planning is waiting for real Round 1 evidence.\n"
+                f"Missing:\n{missing_text}\n"
+                f"Available Host sources:\n{sources_text}\n"
+                "No planner model request was sent.",
+                AgentType.PI,
+            )
+            return state
+        # Evidence became available (for example after a real source upload or
+        # a successful Host reconstruction). Clear the previous parking flag so
+        # the conditional edge does not send this planning run back to the wait
+        # node with stale state.
+        state["plan_scope_waiting_for_input"] = False
+        state["plan_scope_failure"] = None
+        analysis_state.foundation_evidence_pending = None
 
     pi_instructions = state.get("pi_instructions", {})
     bioinf_tasks = pi_instructions.get("bioinformatics_tasks", [])
@@ -162,6 +243,140 @@ async def run_planning_dialogue_rounds(self, ctx, state):
                 populate_plan_scope(plan, analysis_state)
                 break  # success, exit inner retry loop
             except (UpstreamExhaustedError, PlanGenerationFailure) as e:
+                # A planning failure in an Innovation context is checked
+                # against the Host's Round 1 record before it is treated as a
+                # model/parse problem. Missing evidence waits for a real source;
+                # no intervention/model retry is offered for invented input.
+                if isinstance(e, PlanGenerationFailure):
+                    _phase = str(
+                        getattr(
+                            getattr(analysis_state, "analysis_phase", None),
+                            "value", "",
+                        ) or ""
+                    ).lower()
+                    _innovation = _phase == "innovation" or int(
+                        getattr(analysis_state, "current_round", 0) or 0
+                    ) > 1
+                    if _innovation:
+                        from ...services.plan_scope import (
+                            foundation_evidence_report,
+                            plan_scope_correction_key,
+                        )
+
+                        evidence = foundation_evidence_report(analysis_state)
+                        if not evidence.get("available"):
+                            evidence_snapshot = {
+                                "foundation_evidence_pending": deepcopy(
+                                    getattr(
+                                        analysis_state,
+                                        "foundation_evidence_pending",
+                                        None,
+                                    )
+                                ),
+                                "plan_scope_approval_records": deepcopy(
+                                    getattr(
+                                        analysis_state,
+                                        "plan_scope_approval_records",
+                                        None,
+                                    )
+                                    or []
+                                ),
+                                "state_version": int(
+                                    getattr(
+                                        analysis_state, "state_version", 0
+                                    ) or 0
+                                ),
+                            }
+                            analysis_state.foundation_evidence_pending = evidence
+                            state["plan_scope_status"] = "evidence_missing"
+                            state["plan_scope_missing"] = list(
+                                evidence.get("missing") or []
+                            )
+                            state["plan_scope_available_sources"] = list(
+                                evidence.get("available_sources") or []
+                            )
+                            state["plan_scope_next_action"] = "wait_for_input"
+                            state["plan_scope_waiting_for_input"] = True
+                            state["plan_scope_failure"] = evidence
+                            state["plan_approved"] = False
+                            state["planning_result"] = {
+                                "error": str(e),
+                                "findings": [],
+                                "status": "waiting_foundation_evidence",
+                            }
+                            evidence_record = {
+                                **evidence,
+                                "budget_context_key": (
+                                    plan_scope_correction_key(
+                                        analysis_state
+                                    )
+                                ),
+                                "recorded_at": datetime.now().isoformat(),
+                            }
+                            analysis_state.plan_scope_approval_records = (
+                                list(
+                                    analysis_state.plan_scope_approval_records
+                                    or []
+                                )
+                                + [evidence_record]
+                            )[-16:]
+                            missing_text = "\n".join(
+                                f"- {item}" for item in (
+                                    evidence.get("missing")
+                                    or ["Round 1 evidence"]
+                                )
+                            )
+                            sources_text = "\n".join(
+                                f"- {item}" for item in (
+                                    evidence.get("available_sources") or []
+                                )
+                            ) or "- (none recorded)"
+                            try:
+                                await self._send_state_sync(
+                                    analysis_state,
+                                    "plan_scope_evidence_missing",
+                                    raise_on_save_error=True,
+                                )
+                            except Exception as exc:
+                                analysis_state.foundation_evidence_pending = (
+                                    evidence_snapshot[
+                                        "foundation_evidence_pending"
+                                    ]
+                                )
+                                analysis_state.plan_scope_approval_records = (
+                                    deepcopy(
+                                        evidence_snapshot[
+                                            "plan_scope_approval_records"
+                                        ]
+                                    )
+                                )
+                                analysis_state.state_version = evidence_snapshot[
+                                    "state_version"
+                                ]
+                                state["plan_scope_save_failed"] = True
+                                state["plan_scope_waiting_for_input"] = False
+                                state["plan_approved"] = False
+                                state["should_continue"] = False
+                                state["failed_node"] = "plan_scope_persistence"
+                                logger.exception(
+                                    "[%s] Evidence-gap decision was not "
+                                    "persisted; no notification or planner "
+                                    "request was scheduled: %s",
+                                    getattr(self, "session_id", "?"),
+                                    exc,
+                                )
+                                return state
+                            await self._send_message(
+                                "error",
+                                "Planning failed before a plan could be "
+                                "validated, and the Host has no complete "
+                                "Round 1 evidence to recover from.\n"
+                                f"Missing:\n{missing_text}\n"
+                                f"Available Host sources:\n{sources_text}\n"
+                                "No planner retry was started.",
+                                AgentType.PI,
+                            )
+                            return state
                 error = e if isinstance(e, UpstreamExhaustedError) else UpstreamExhaustedError(
                     str(e), agent_name="bioinformatics", model=self.bioinformatics_agent.model,
                     failure_kind="parse_error",
@@ -438,23 +653,178 @@ async def finalize_planning_dialogue(self, ctx, state):
                     # Skipping an unavailable finalizer cannot approve its draft.
                     state["plan_approved"] = False
                     raise exc
-            from ...services.plan_scope import validate_innovation_plan_scope
-
-            validate_innovation_plan_scope(analysis_state, final_plan)
-            populate_plan_scope(final_plan, analysis_state)
-            analysis_state.current_plan = final_plan
-            analysis_state.plan_dialogue_history = dialogue_history
-            state["plan_approved"] = True
-            state["planning_result"] = {
-                "plan": final_plan.model_dump(mode="json"),
-                "dialogue": dialogue_history,
-                "finalization_reason": finalization_reason,
-            }
-            await self._send_message(
-                "status",
-                "PI has finalized the plan unilaterally.",
-                AgentType.PI,
+            from ...services.plan_scope import (
+                PlanScopeValidationError,
+                plan_scope_correction_key,
+                validate_plan_scope_for_approval,
             )
+
+            # The finalization path shares the approval path's typed decision,
+            # one-shot correction, and one recovery re-check. It does not use
+            # the executor revision budget.
+            decision_snapshot = {
+                "current_plan": analysis_state.current_plan,
+                "plan_dialogue_history": deepcopy(
+                    getattr(analysis_state, "plan_dialogue_history", None) or []
+                ),
+                "foundation_evidence_pending": deepcopy(
+                    getattr(analysis_state, "foundation_evidence_pending", None)
+                ),
+                "plan_scope_correction_attempts": deepcopy(
+                    getattr(
+                        analysis_state, "plan_scope_correction_attempts", None
+                    ) or {}
+                ),
+                "plan_scope_approval_records": deepcopy(
+                    getattr(
+                        analysis_state, "plan_scope_approval_records", None
+                    ) or []
+                ),
+                "state_version": int(
+                    getattr(analysis_state, "state_version", 0) or 0
+                ),
+            }
+
+            async def _persist_scope_decision(change_type: str) -> bool:
+                try:
+                    await self._send_state_sync(
+                        analysis_state,
+                        change_type,
+                        raise_on_save_error=True,
+                    )
+                    return True
+                except Exception as exc:
+                    analysis_state.current_plan = (
+                        decision_snapshot["current_plan"]
+                    )
+                    analysis_state.plan_dialogue_history = deepcopy(
+                        decision_snapshot["plan_dialogue_history"]
+                    )
+                    analysis_state.foundation_evidence_pending = deepcopy(
+                        decision_snapshot["foundation_evidence_pending"]
+                    )
+                    analysis_state.plan_scope_correction_attempts = deepcopy(
+                        decision_snapshot["plan_scope_correction_attempts"]
+                    )
+                    analysis_state.plan_scope_approval_records = deepcopy(
+                        decision_snapshot["plan_scope_approval_records"]
+                    )
+                    analysis_state.state_version = decision_snapshot[
+                        "state_version"
+                    ]
+                    state["plan_scope_save_failed"] = True
+                    state["plan_scope_waiting_for_input"] = False
+                    state["plan_approved"] = False
+                    state["should_continue"] = False
+                    state["failed_node"] = "plan_scope_persistence"
+                    logger.exception(
+                        "[%s] Finalized plan-scope decision was not persisted; "
+                        "no notification or model request was scheduled: %s",
+                        getattr(self, "session_id", "?"),
+                        exc,
+                    )
+                    return False
+
+            decision = validate_plan_scope_for_approval(
+                analysis_state, final_plan
+            )
+            state["plan_scope_status"] = decision.status.value
+            state["plan_scope_missing"] = list(decision.missing)
+            state["plan_scope_available_sources"] = list(
+                decision.available_sources
+            )
+            state["plan_scope_next_action"] = decision.next_action
+            state["plan_scope_correction_used"] = bool(decision.corrected)
+            analysis_state.plan_scope_approval_records = (
+                list(
+                    getattr(
+                        analysis_state, "plan_scope_approval_records", None
+                    ) or []
+                )
+                + [{
+                    **decision.to_dict(),
+                    "failure_category": (
+                        "plan_scope_evidence_missing"
+                        if decision.evidence_missing
+                        else (
+                            None if decision.valid
+                            else "plan_scope_validation"
+                        )
+                    ),
+                    "sources": list(decision.available_sources),
+                    "budget_context_key": plan_scope_correction_key(
+                        analysis_state, final_plan
+                    ),
+                    "action": "finalized",
+                    "recorded_at": datetime.now().isoformat(),
+                }]
+            )[-16:]
+            if not decision.valid:
+                state["plan_scope_failure"] = decision.to_dict()
+                state["plan_approved"] = False
+                if decision.evidence_missing:
+                    state["plan_scope_waiting_for_input"] = True
+                    analysis_state.foundation_evidence_pending = (
+                        decision.to_dict()
+                    )
+                    analysis_state.current_plan = seed_plan
+                    analysis_state.plan_dialogue_history = dialogue_history
+                    state["planning_result"] = {
+                        "plan": (
+                            seed_plan.model_dump(mode="json")
+                            if seed_plan is not None else None
+                        ),
+                        "dialogue": dialogue_history,
+                        "finalization_reason": finalization_reason,
+                        "status": "waiting_foundation_evidence",
+                    }
+                    missing_text = "\n".join(
+                        f"- {item}" for item in (
+                            decision.missing or ["Round 1 evidence"]
+                        )
+                    )
+                    sources_text = "\n".join(
+                        f"- {item}" for item in decision.available_sources
+                    ) or "- (none recorded)"
+                    if not await _persist_scope_decision(
+                        "plan_scope_evidence_missing"
+                    ):
+                        return state
+                    await self._send_message(
+                        "error",
+                        "The finalized Innovation plan is waiting for real "
+                        "Round 1 evidence; no model correction was attempted.\n"
+                        f"Missing:\n{missing_text}\n"
+                        f"Available Host sources:\n{sources_text}",
+                        AgentType.PI,
+                    )
+                else:
+                    if not await _persist_scope_decision(
+                        "plan_scope_validation_failed"
+                    ):
+                        return state
+                    raise PlanScopeValidationError(
+                        decision.detail or "\n".join(decision.errors)
+                    )
+            else:
+                populate_plan_scope(final_plan, analysis_state)
+                analysis_state.current_plan = final_plan
+                analysis_state.plan_dialogue_history = dialogue_history
+                analysis_state.foundation_evidence_pending = None
+                state["plan_approved"] = True
+                state["plan_scope_waiting_for_input"] = False
+                state["planning_result"] = {
+                    "plan": final_plan.model_dump(mode="json"),
+                    "dialogue": dialogue_history,
+                    "finalization_reason": finalization_reason,
+                }
+                if not await _persist_scope_decision("plan_scope_finalized"):
+                    return state
+                await self._send_message(
+                    "status",
+                    "PI has finalized the plan unilaterally.",
+                    AgentType.PI,
+                )
         except WorkflowTerminatedError:
             raise
         except Exception as e:

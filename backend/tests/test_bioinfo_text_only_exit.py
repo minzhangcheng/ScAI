@@ -6,6 +6,44 @@ from backend.models.schemas import AgentType
 from backend.tests.split_facade import setattr_facade
 
 
+def test_text_only_counter_only_accumulates_consecutively_and_tool_reset_is_live():
+    from types import SimpleNamespace
+
+    from backend.agents.bioinformatics.executor_loop import (
+        _record_text_only_response,
+        _reset_text_response_budget,
+    )
+
+    context = SimpleNamespace(text_response_count=0, max_text_responses=2)
+
+    assert _record_text_only_response(context) is False
+    assert context.text_response_count == 1
+    assert _record_text_only_response(context) is True
+    assert context.text_response_count == 2
+
+    _reset_text_response_budget(
+        context,
+        SimpleNamespace(
+            has_tool_calls=True,
+            tool_calls=[SimpleNamespace(name="unknown_tool")],
+        ),
+        known_tool_names={"execute_code"},
+    )
+    assert context.text_response_count == 2
+
+    _reset_text_response_budget(
+        context,
+        SimpleNamespace(
+            has_tool_calls=True,
+            tool_calls=[SimpleNamespace(name="execute_code")],
+        ),
+        known_tool_names={"execute_code"},
+    )
+    assert context.text_response_count == 0
+    assert _record_text_only_response(context) is False
+    assert _record_text_only_response(context) is True
+
+
 class TestAutonomousLoopBudgetExhaustion:
     """A substantive step without report_findings must remain incomplete."""
 

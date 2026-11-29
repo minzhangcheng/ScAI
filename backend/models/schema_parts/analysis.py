@@ -122,6 +122,21 @@ class CodeExecution(BaseModel):
     input_profile_ids: List[str] = Field(default_factory=list)
     declared_persistent_outputs: List[str] = Field(default_factory=list)
     realized_persistent_outputs: List[str] = Field(default_factory=list)
+    # An agent declaration is separate from the code result. A cell can succeed
+    # while its requested active AnnData name is not a live AnnData; keep both
+    # facts instead of turning either into the other.
+    active_adata_var: Optional[str] = None
+    active_adata_var_validation: Optional[Literal[
+        "valid", "invalid", "not_declared",
+    ]] = None
+    active_adata_var_validation_reason: Optional[str] = None
+    # Readable aliases for the same two facts, kept so audit readers do not
+    # have to know the internal field spelling.
+    declared_active_adata_var: Optional[str] = None
+    active_adata_declaration_status: Optional[Literal[
+        "valid", "invalid", "not_declared",
+    ]] = None
+    active_adata_declaration_error: Optional[str] = None
     timestamp: datetime = Field(default_factory=datetime.now)
 
 

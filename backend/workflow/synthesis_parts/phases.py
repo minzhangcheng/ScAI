@@ -808,6 +808,34 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     """
     analysis_state = state["analysis_state"]
 
+    pending_foundation = getattr(analysis_state, "foundation_evidence_pending", None)
+    if (isinstance(pending_foundation, dict) and pending_foundation) or state.get("plan_scope_waiting_for_input"):
+        from ...services.plan_scope import foundation_evidence_report
+
+        # This is an unfinished planning round. Its normal end-of-round timer,
+        # runtime snapshot and convergence decision do not apply.
+        async def set_evidence_status(status, change):
+            previous = (analysis_state.status, analysis_state.waiting_input_started_at,
+                        analysis_state.state_version, analysis_state.last_sync_timestamp)
+            self._set_status(analysis_state, status)
+            try:
+                await self._send_state_sync(analysis_state, change, raise_on_save_error=True)
+            except Exception:
+                (analysis_state.status, analysis_state.waiting_input_started_at,
+                 analysis_state.state_version, analysis_state.last_sync_timestamp) = previous
+                raise
+
+        while not analysis_state.final_report_requested and not state.get("human_stop_requested"):
+            if foundation_evidence_report(analysis_state)["available"]:
+                await set_evidence_status(TaskStatus.RUNNING, "plan_scope_evidence_available")
+                return {**state, "plan_scope_waiting_for_input": True, "should_continue": True}
+            # The public continue and human-input routes mark RUNNING when they wake us.
+            if analysis_state.status != TaskStatus.WAITING_INPUT:
+                await set_evidence_status(TaskStatus.WAITING_INPUT, "plan_scope_evidence_missing")
+            await self._continue_event.wait()
+            self._continue_event.clear()
+        return {**state, "should_continue": False}
+
     # Spec 6.4's round boundary. The graph runs pi_synthesis -> this gate ->
     # check_convergence, so this is the last point at which a round's work is
     # complete and the next one has not started; an earlier point would skip the

@@ -252,16 +252,50 @@ class ValidationMixin:
                         transcript.append("No code provided; provide `code` or set done=true.")
                         continue
 
+                    # Existing specialised validation checks run first.
                     unsafe = self._validation_code_is_safe(code, var_name)
                     if unsafe:
                         transcript.append(f"[rejected] {unsafe}. Operate only on adata_val with read-only summaries.")
                         continue
 
-                    exec_result = await self.sandbox.execute(
-                        code, records_history=False, skip_safety_check=True
-                    )
+                    # Model-authored mutable text then follows the same general
+                    # static safety path as ordinary executor code. Only the
+                    # platform-fixed copy/signature/cleanup cells above and below
+                    # use the trusted skip path, and they are submitted
+                    # separately from this mutable text.
+                    try:
+                        exec_result = await self.sandbox.execute(
+                            code,
+                            records_history=False,
+                            skip_safety_check=False,
+                        )
+                    except Exception as static_error:
+                        rejection = str(static_error) or "general static check failed"
+                        transcript.append(
+                            f"[rejected] General static check refused the validation "
+                            f"cell: {rejection}. The code did not enter the kernel. "
+                            "Operate only on adata_val with read-only summaries."
+                        )
+                        continue
                     out = (getattr(exec_result, "output", "") or "")[:6000]
                     err = getattr(exec_result, "error", None)
+                    success = getattr(exec_result, "success", None)
+                    reached_kernel = bool(
+                        getattr(
+                            self.sandbox,
+                            "_last_execution_reached_kernel",
+                            False,
+                        )
+                    )
+                    if success is False and err and not reached_kernel:
+                        # sandbox.execute() reports a static refusal as a normal
+                        # failed result. Preserve the reason in the transcript
+                        # and continue within the existing iteration bound.
+                        transcript.append(
+                            f"[rejected] {err}. The code did not enter the kernel. "
+                            "Operate only on adata_val with read-only summaries."
+                        )
+                        continue
                     transcript.append(f"[code]\n{code[:1500]}\n[stdout]\n{out}\n[error]\n{err or 'none'}")
 
                     # Per-iteration invariant check: abort immediately on first mutation.
@@ -292,7 +326,14 @@ class ValidationMixin:
                         "summary": "Validation reached its iteration limit without a final result.",
                         "warnings": ["max_iterations reached"],
                         "execution_observations": list(transcript)}
-            return sanitize_validation_result(final_result)
+            sanitized = sanitize_validation_result(final_result)
+            if transcript:
+                # Preserve what actually happened (including a static refusal
+                # and its reason) beside the model's final verdict.
+                sanitized.setdefault(
+                    "execution_observations", list(transcript)
+                )
+            return sanitized
 
         try:
             return await _run()
