@@ -23,7 +23,7 @@ from backend.utils.agent_config_resolution import (
     resolve_agent_transport,
 )
 
-from backend.utils.llm_client import OpenAICompatibleClient
+from backend.utils.llm_client import OpenAICompatibleClient, _proxy_bypass_for_url
 from backend.state import sessions
 
 logger = logging.getLogger(__name__)
@@ -451,10 +451,16 @@ class AgentSettingsProvider:
             self._get_state(), self._config, agent_name
         )
         live_api = self._live_api_config()
+        # Reuse the shared client only for the same endpoint/key, and only when
+        # the effective proxies agree or the endpoint makes both clients ignore
+        # their proxy configuration.
         if (
             transport.llm_base_url == live_api.llm_base_url
             and transport.api_key == live_api.api_key
-            and (transport.proxy_url or "") == (live_api.proxy_url or "")
+            and (
+                (transport.proxy_url or "") == (live_api.proxy_url or "")
+                or _proxy_bypass_for_url(transport.llm_base_url)
+            )
         ):
             return self._usable_global_client()
 

@@ -155,9 +155,9 @@ def _update_server_values(
     """Resolve one Agent settings update without crossing key groups.
 
     An omitted field keeps the stored value.  An explicitly empty field is an
-    active clear.  When the endpoint changes and no new key is supplied, the
-    old key is not carried to the new host; the runtime then falls back to the
-    next complete group (template, then installation).
+    active clear.  When the stored endpoint moves and no new key is supplied,
+    the old key is not carried to the new host; the runtime then falls back to
+    the next complete group (template, then installation).
     """
     existing_url = existing.get("llm_base_url") or existing.get("base_url") or ""
     existing_key = existing.get("api_key", "")
@@ -172,16 +172,34 @@ def _update_server_values(
     else:
         key = existing_key
 
-    old_effective = resolve_agent_transport(state, config, agent).llm_base_url
+    # An unbound key belongs to the inherited template or installation endpoint.
     template_url, _ = snapshot_agent_pair(state, agent)
-    new_effective = url or template_url or config.api.llm_base_url
-    endpoint_changed = old_effective != new_effective
-    if endpoint_changed and not key_explicit:
+    old_stored_url = existing_url or template_url or config.api.llm_base_url
+    new_stored_url = url or template_url or config.api.llm_base_url
+    if new_stored_url != old_stored_url and not key_explicit:
         # Do not move a key to a host it was not configured for.
         key = ""
 
     url = _inherit_url(url, key, state, config, agent)
     key = _inherit_key(url, key, state, config, agent)
+
+    # A keyless override can fall back, so compare resolved endpoints for the window.
+    if url == existing_url and key == existing_key:
+        return url, key, False
+
+    prospective_entry = dict(existing)
+    prospective_entry.pop("base_url", None)
+    prospective_entry["llm_base_url"] = url
+    prospective_entry["api_key"] = key
+    prospective_configs = dict(state.agent_server_configs or {})
+    prospective_configs[agent] = prospective_entry
+    prospective_state = state.model_copy(
+        update={"agent_server_configs": prospective_configs}
+    )
+    endpoint_changed = (
+        _effective_agent_endpoint(state, config, agent)
+        != _effective_agent_endpoint(prospective_state, config, agent)
+    )
     return url, key, endpoint_changed
 
 

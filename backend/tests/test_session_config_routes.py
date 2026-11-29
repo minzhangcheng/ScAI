@@ -4,6 +4,7 @@ import pytest
 
 from backend.config import SystemConfig
 from backend.models.api_requests import (
+    AgentServerConfigRequest,
     AgentSettingsUpdateRequest,
     LiteratureConfigRequest,
 )
@@ -147,3 +148,47 @@ async def test_agent_settings_route_updates_once_and_invalidates_before_next_cal
         "user-1",
         {"agent_api_keys": {"pi": expected_key} if expected_key else {}, "literature": {}},
     )
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_only", [False, True], ids=["settings", "server"])
+@pytest.mark.parametrize(("old_key", "changes", "saved_key", "switched"), [
+    ("", {}, "", False),
+    ("", {"api_key": "own-key"}, "own-key", True),
+    ("own-key", {"api_key": ""}, "", True),
+    ("own-key", {"llm_base_url": ""}, "", True),
+    ("own-key", {"api_key": "replacement"}, "replacement", False),
+    ("own-key", {"llm_base_url": "https://new.test/v1", "api_key": mask_api_key("own-key")}, "", True),
+    ("", {"llm_base_url": "https://new.test/v1"}, "", False),
+])
+async def test_save_tracks_effective_gateway(monkeypatch, server_only, old_key, changes, saved_key, switched):
+    state = _state()
+    state.custom_models["pi"] = "model-x"
+    template = "https://template.test/v1"
+    gateway = "https://custom.test/v1"
+    state.config_snapshot = {"api_config": {"default_llm": {"llm_base_url": template, "api_key": "template-key"}}}
+    adaptive = {"adaptive_context_window": 32000, "adaptive_context_model": "model-x",
+                "adaptive_context_endpoint": gateway if old_key else template}
+    state.agent_server_configs["pi"] = {
+        "base_url": gateway, "api_key": old_key, "context_window": 64000, "default_context_window": 96000, **adaptive,
+    }
+    monkeypatch.setattr(session_config, "require_session_ownership", AsyncMock(return_value=state))
+    monkeypatch.setattr(session_config, "resolve_config_for_user", AsyncMock(return_value=SystemConfig()))
+    monkeypatch.setattr(session_config, "async_save_session", AsyncMock())
+    monkeypatch.setattr(session_config, "update_session_cache", AsyncMock())
+    if server_only:
+        body = AgentServerConfigRequest(agent="pi", **changes)
+        await session_config.update_agent_server_config(state.id, _Request(), body)
+    else:
+        body = AgentSettingsUpdateRequest(
+            agent="pi", prompt="Updated", model="model-x", temperature=0.3, vision_enabled=True, **changes,
+        )
+        await session_config.update_agent_settings(state.id, _Request(), body)
+    entry = state.agent_server_configs["pi"]
+    assert entry["llm_base_url"] == changes.get("llm_base_url", gateway)
+    assert entry["api_key"] == saved_key
+    if switched:
+        assert adaptive.keys().isdisjoint(entry)
+    else:
+        assert {key: entry[key] for key in adaptive} == adaptive
+        assert entry["default_context_window"] == 96000
+    assert entry.get("context_window") == (64000 if server_only or not switched else None)
