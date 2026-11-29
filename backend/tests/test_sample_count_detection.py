@@ -671,3 +671,33 @@ async def test_unlabelled_individual_points_do_not_share_the_upload_number():
     )
     assert [r.sample_number for r in state.biochemistry_indicators] == [None, None]
     assert _indicator_counts(state)["g1"].detected_count == 0
+
+@pytest.mark.asyncio
+async def test_sd_specimen_labels_and_summary_statistics_in_one_image():
+    state = _state_with(records=[], groups=[TreatmentGroup(id="g1", name="Con", sample_count=5)])
+    cases = [
+        ("SD-1", "Reading for SD-1", "individual", 1),
+        ("SD rat 2", "", "individual", 2),
+        ("Mouse_SD3", "Mouse_SD3", "individual", 3),
+        ("SEM-4", "", "individual", 4),
+        ("STD-5", "", "individual", 5),
+        ("SD-1", "SD-1 mean ± SD", "individual", None),
+        ("Mouse_SD3 n=3", "", "individual", None),
+        ("SD-1", "SD 0.5", "individual", None),
+        ("SD=3", "", "individual", None),
+        ("(SD)", "", "individual", None),
+        ("SD 3", "", "individual", None),
+        ("SD-1.5", "", "individual", None),
+        ("SD.5", "", "individual", None),
+        ("3", "n=3", "individual", None),
+        ("SD-1", "标准差", "individual", None),
+        ("SD-1", "", "summary", None),
+    ]
+    rows = [
+        {"indicator": "ALT", "value": i, "group": "Con", "sample": label,
+         "observation_unit": unit, "value_description": description}
+        for i, (label, description, unit, _) in enumerate(cases, 1)
+    ]
+    await register_rows(_RegistrationAgent(), _bio_image("sd.png", sample_number=1, group_id="g1"), rows, state)
+    assert [r.sample_number for r in state.biochemistry_indicators] == [case[3] for case in cases]
+    assert _indicator_counts(state)["g1"].detected_count == 5

@@ -78,8 +78,10 @@ _OBSERVATION_UNIT_UNKNOWN_NOTE = (
 _OBSERVATION_UNITS = frozenset({"individual", "summary", "unknown"})
 # Values a model sometimes writes into "sample" for a summary statistic. They
 # are not specimen identifiers and must not become a detected replicate count.
+# SD/SEM/STD are not listed here: they also name specimens ("SD-1",
+# "Mouse_SD3") and are separated from summary wording contextually below.
 _NON_IDENTIFIER_SAMPLE_PREFIXES = (
-    "n=", "n =", "mean", "average", "median", "sem", "sd ",
+    "n=", "n =", "mean", "average", "median",
 )
 # A one-group figure is not proof that the figure observes individuals: a bar
 # or violin panel reports a summary, and the extraction's own wording says so
@@ -94,6 +96,22 @@ _SUMMARY_TEXT_PATTERN = re.compile(
     r"均值|平均|中位数|标准差|标准误|误差|分布|箱线|小提琴|柱状|分位",
     re.IGNORECASE,
 )
+# A strain abbreviation followed by an individual index can be a specimen ID.
+# Keep bare statistics and decimal values visible to the summary check.
+_SPECIMEN_STAT_ABBREVIATION_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?:stdev|sem|std|sd)(?:"
+    r"[_-]\s*\d+"                               # SD-1, SEM_2
+    r"|\d+"                                     # Mouse_SD3, SD3
+    r"|\s+(?:rat|mouse|animal)\s*[._-]?\s*\d+"  # SD rat 3
+    r")(?![A-Za-z0-9_]|[.,]\d)",                # not a larger token/decimal
+    re.IGNORECASE,
+)
+
+
+def _summary_text_matches(text: str) -> bool:
+    """Look for summary wording outside the specimen token, e.g. "SD-1 mean"."""
+    masked = _SPECIMEN_STAT_ABBREVIATION_PATTERN.sub(" ", text)
+    return bool(_SUMMARY_TEXT_PATTERN.search(masked))
 
 
 def analysis_fingerprint(bio_file: DataFile, analysis: str) -> str:
@@ -250,7 +268,9 @@ def _explicit_sample_identifier(value: Any) -> Optional[str]:
         return None
     # Summary wording is not a specimen identifier even when it appears in the
     # sample field (for example "mean", "n=3", "distribution" or "box plot").
-    if _SUMMARY_TEXT_PATTERN.search(text):
+    # A specimen-style "SD-1"/"Mouse_SD3" is masked first so it is not read as
+    # the "SD" statistic, while any other summary wording still counts.
+    if _summary_text_matches(text):
         return None
     lowered = text.casefold().replace(" ", "")
     if "±" in text or lowered.startswith(
@@ -292,10 +312,13 @@ def _observation_unit(value: Any) -> Optional[str]:
 def _summary_evidence(row: Dict[str, Any], observation_unit: Optional[str]) -> bool:
     """Whether anything in the row says the number summarises observations."""
     raw_sample = clean_optional_text(row.get("sample"))
+    # Only a label that survives the specimen checks may exempt its own
+    # repetition in value_description; "SD 0.5" and "mean ± SD" never do.
+    verified_sample = _explicit_sample_identifier(raw_sample)
     return bool(
         observation_unit == "summary"
-        or (raw_sample is not None and _describes_summary(raw_sample))
-        or _describes_summary(row.get("value_description"))
+        or (raw_sample is not None and _summary_text_matches(raw_sample))
+        or _describes_summary(row.get("value_description"), verified_sample)
     )
 
 
@@ -327,16 +350,31 @@ def _figure_individual_labels(
     return labels
 
 
-def _describes_summary(value: Any) -> bool:
+def _describes_summary(value: Any, specimen_label: Optional[str] = None) -> bool:
     """Whether free text says this reading summarises more than one observation.
 
-    ``sample`` sometimes carries ``mean`` or ``n=3`` rather than a specimen id;
     ``value_description`` carries the source wording for means, error bars and
-    distributions. In either case the row is not an observation of one named
-    specimen, so a file-level upload number must not become a replicate.
+    distributions. Such a row is not an observation of one named specimen, so
+    a file-level upload number must not become a replicate.
+
+    When this row has a verified specimen label, only an exact occurrence of
+    that label is exempted before the summary pattern runs: a description that
+    merely repeats "SD-1" does not turn that specimen into a summary.  A
+    different label, a bare "SD", a statistical number ("SD 0.5") or
+    "standard error (SEM 3)" stays visible and still withholds the row.
     """
     text = clean_optional_text(value)
-    return bool(text) and bool(_SUMMARY_TEXT_PATTERN.search(text))
+    if not text:
+        return False
+    if specimen_label and _SPECIMEN_STAT_ABBREVIATION_PATTERN.search(specimen_label):
+        own_label = re.compile(
+            r"(?<![A-Za-z0-9_])"
+            + re.escape(specimen_label)
+            + r"(?![A-Za-z0-9_]|[.,]\d)",
+            re.IGNORECASE,
+        )
+        text = own_label.sub(" ", text)
+    return bool(_SUMMARY_TEXT_PATTERN.search(text))
 
 
 def _sample_decision(
@@ -369,7 +407,8 @@ def _sample_decision(
     * a row with no label in a labelled figure has an unclear unit and is
       withheld, as is any unlabelled row in a figure that names specimens;
     * summary evidence (the explicit unit, ``sample`` wording, or
-      ``value_description``) always withholds the number;
+      ``value_description`` other than an exact repetition of the row's own
+      verified specimen label) always withholds the number;
     * only an explicitly individual reading in a genuinely single-sample image
       may reuse its uploaded number.
     """
