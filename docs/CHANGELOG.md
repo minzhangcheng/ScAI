@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.66.x — (2026-11-28 onward)
 
+- `0.66.14` — Resolve percent-encoded relative image and attachment names against the selected report inventory, including names with spaces. Record the follow-up audit, regression results and test-code budget.
+
 - `0.66.13` — Serialize first-admin setup and its completion flag in a single SQLite transaction, retaining existing accounts during legacy repair. Bound legacy ZIP members, aggregate expansion and in-memory state reads before allocation and during extraction.
 
 - `0.66.12` — Migrate browser settings to remove stored proxy credentials, preserve the current PubMed email for new sessions, and percent-encode SDK archive upload filenames. Align user SOCKS5 settings and model probes with the configured transport. Preserve ordered Anthropic system content and validate mid-conversation placement.

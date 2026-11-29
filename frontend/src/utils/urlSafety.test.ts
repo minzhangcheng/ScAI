@@ -114,13 +114,14 @@ describe('report preview targets', () => {
   it('admits only current-report resources into the static preview', () => {
     const html = prepareStaticReportHtml(
       '<body>'
-      + '<img src="figures/owned.png">'
+      + '<img src="figures/owned.png"><img src="figures/Panel%20A.png">'
       + '<img src="figures/unlisted.png">'
       + '<img src="data:image/png;base64,AAAA">'
       + '</body>',
-      { sessionId: 's', allowedResources: ['figures/owned.png'] },
+      { sessionId: 's', allowedResources: ['figures/owned.png', 'figures/Panel A.png'] },
     )
     expect(html).toContain('/api/session/s/report/figures/owned.png')
+    expect(html).toContain('/api/session/s/report/figures/Panel%20A.png')
     expect(html).not.toContain('unlisted.png')
     expect(html).toContain('data:image/png;base64,AAAA')
 
