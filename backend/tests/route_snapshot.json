@@ -49,6 +49,12 @@
     ]
   ],
   [
+    "/api/admin/users/{uid}/username",
+    [
+      "PATCH"
+    ]
+  ],
+  [
     "/api/auth/api-keys",
     [
       "GET"
@@ -98,6 +104,12 @@
   ],
   [
     "/api/auth/profile/password",
+    [
+      "POST"
+    ]
+  ],
+  [
+    "/api/auth/profile/username",
     [
       "POST"
     ]
@@ -333,6 +345,18 @@
   ],
   [
     "/api/session/{session_id}/figure/{figure_id}/png",
+    [
+      "GET"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/file-delivery/download",
+    [
+      "GET"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/file-delivery/ticket",
     [
       "GET"
     ]

@@ -1,6 +1,7 @@
 """Strict route authorization and safe file/HTML delivery (B1)."""
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import unquote
 
 import pytest
 from fastapi import FastAPI, Request
@@ -320,3 +321,139 @@ def test_report_html_is_downloaded_not_rendered_inline(tmp_path, monkeypatch):
     assert response.headers["content-disposition"].startswith("attachment;")
     assert response.headers["x-content-type-options"] == "nosniff"
     assert "sandbox" in response.headers["content-security-policy"]
+
+
+def test_report_resources_only_returns_verified_inventory_without_report_files(
+    tmp_path, monkeypatch,
+):
+    from backend.routes.reports_parts import assets
+
+    user = SimpleNamespace(id="owner", status="active", role="user")
+    monkeypatch.setattr(auth_middleware, "get_db", AsyncMock(return_value=SimpleNamespace(
+        get_user_by_id=AsyncMock(return_value=user),
+        is_admin_initialized=AsyncMock(return_value=True),
+    )))
+    monkeypatch.setattr(
+        assets,
+        "require_session_ownership",
+        AsyncMock(return_value=SimpleNamespace(restore_branch_id="restore-a")),
+    )
+    monkeypatch.setattr(
+        assets, "resolve_report_target_lineage", lambda branch: branch or "main",
+    )
+    monkeypatch.setattr(
+        assets, "resolve_published_report_dir",
+        lambda _session_id, branch: tmp_path / (branch or "main"),
+    )
+    selected = tmp_path / "restore-a"
+    (selected / "figures").mkdir(parents=True)
+    (selected / "figures" / "plot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (selected / "figures" / "scan.jpg").write_bytes(b"\xff\xd8\xff")
+    (selected / "figures" / "plot.pdf").write_bytes(b"%PDF-1.4")
+    (selected / "figures" / "only.pdf").write_bytes(b"%PDF-1.4")
+    (selected / "figures" / "notes.svg").write_text("<svg/>", encoding="utf-8")
+    (selected / "tables").mkdir()
+    (selected / "tables" / "results.csv").write_text("a,b\n", encoding="utf-8")
+    (tmp_path / "main" / "figures").mkdir(parents=True)
+    (tmp_path / "main" / "figures" / "main-only.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.include_router(assets.router)
+    # The figure route's dependency was captured when its router was built.
+    app.dependency_overrides[require_session_ownership] = lambda: SimpleNamespace()
+    response = TestClient(app).get(
+        "/api/session/s/report/preview",
+        params={"resources_only": "1", "branch_id": "restore-a"},
+        headers=_auth_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "session_id": "s",
+        "branch_id": "restore-a",
+        "figures": ["only.pdf", "plot.pdf", "plot.png", "scan.jpg"],
+        "tables": ["results.csv"],
+    }
+    # Deliberately no report.html/report.json exist in this tree.
+
+    # A PDF-only inventory entry resolves through the same figure handler
+    # (the plural route is the one the preview builds for a relative path).
+    pdf = TestClient(app).get(
+        "/api/session/s/report/figures/only.pdf",
+        params={"branch_id": "restore-a"},
+        headers=_auth_headers(),
+    )
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"].startswith("application/pdf")
+
+    # An omitted branch follows the same active lineage as a legacy HTML view.
+    active = TestClient(app).get(
+        "/api/session/s/report/preview",
+        params={"resources_only": "1"},
+        headers=_auth_headers(),
+    )
+    assert active.json()["branch_id"] == "restore-a"
+    assert "main-only.png" not in active.json()["figures"]
+
+    # An explicit main request reads main, not the session's active restore
+    # branch, and an explicit unknown branch never falls back to either.
+    main = TestClient(app).get(
+        "/api/session/s/report/preview",
+        params={"resources_only": "1", "branch_id": "main"},
+        headers=_auth_headers(),
+    )
+    assert main.json() == {
+        "session_id": "s",
+        "branch_id": "main",
+        "figures": ["main-only.png"],
+        "tables": [],
+    }
+    other = TestClient(app).get(
+        "/api/session/s/report/preview",
+        params={"resources_only": "1", "branch_id": "restore-b"},
+        headers=_auth_headers(),
+    )
+    assert other.json() == {
+        "session_id": "s",
+        "branch_id": "restore-b",
+        "figures": [],
+        "tables": [],
+    }
+
+
+def test_legacy_report_html_names_the_lineage_it_actually_served(
+    tmp_path, monkeypatch,
+):
+    from backend.routes.reports_parts import html_views
+
+    user = SimpleNamespace(id="owner", status="active", role="user")
+    monkeypatch.setattr(auth_middleware, "get_db", AsyncMock(return_value=SimpleNamespace(
+        get_user_by_id=AsyncMock(return_value=user),
+        is_admin_initialized=AsyncMock(return_value=True),
+    )))
+    lineage = "restore-β 100%"
+    report_path = tmp_path / "exploration_report.html"
+    report_path.write_text("<html><body>Exploration</body></html>", encoding="utf-8")
+    monkeypatch.setattr(
+        html_views,
+        "require_session_ownership",
+        AsyncMock(return_value=SimpleNamespace(
+            restore_branch_id=lineage,
+            exploration_report_html_path=str(report_path),
+        )),
+    )
+    monkeypatch.setattr(html_views, "get_session_dir", lambda _session_id: tmp_path)
+
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.include_router(html_views.router)
+    response = TestClient(app).get(
+        "/api/session/s/exploration-report/html", headers=_auth_headers(),
+    )
+
+    assert response.status_code == 200
+    # Exactly one lineage header, percent-encoded UTF-8 including a literal %.
+    assert response.headers.get_list("x-report-branch-id") == ["restore-%CE%B2%20100%25"]
+    assert "x-report-branch" not in response.headers
+    assert unquote(response.headers["x-report-branch-id"]) == lineage

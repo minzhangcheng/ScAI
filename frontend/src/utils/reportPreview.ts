@@ -125,6 +125,98 @@ export const STATIC_REPORT_CSP = [
   "base-uri 'none'",
 ].join('; ')
 
+/**
+ * Fixed application-owned presentation for rebuilt legacy reports.  This is
+ * deliberately authored here rather than copied from a generated report, and
+ * it is attached with `textContent` so report markup can never extend it.
+ */
+export const STATIC_REPORT_STYLES = `
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 24px 32px;
+    color: #1f2933;
+    background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 15px;
+    line-height: 1.6;
+    overflow-wrap: break-word;
+  }
+  h1, h2, h3, h4, h5, h6 {
+    margin: 1.25em 0 0.5em;
+    line-height: 1.25;
+    font-weight: 600;
+  }
+  h1 { font-size: 1.75em; padding-bottom: 0.3em; border-bottom: 1px solid #d9dee3; }
+  h2 { font-size: 1.4em; }
+  h3 { font-size: 1.2em; }
+  h4, h5, h6 { font-size: 1em; }
+  p, ul, ol, dl, blockquote, figure, pre, table { margin: 0 0 1em; }
+  a { color: #1d4ed8; text-decoration: underline; }
+  a:hover { color: #1e3a8a; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    padding: 0.45em 0.65em;
+    border: 1px solid #cbd5e1;
+    text-align: left;
+    vertical-align: top;
+  }
+  th { background: #f1f5f9; font-weight: 600; }
+  caption { padding: 0 0 0.4em; font-weight: 600; text-align: left; }
+  figure {
+    padding: 0.75em;
+    border: 1px solid #dbe1e6;
+    border-radius: 8px;
+    background: #fafbfc;
+  }
+  figure img { display: block; margin: 0 auto 0.5em; }
+  img { max-width: 100%; height: auto; }
+  figcaption { color: #52606d; font-size: 0.92em; }
+  pre {
+    padding: 0.75em 0.9em;
+    border: 1px solid #dbe1e6;
+    border-radius: 6px;
+    background: #f6f8fa;
+    overflow-x: auto;
+    white-space: pre-wrap;
+  }
+  code, kbd, samp {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.92em;
+  }
+  :not(pre) > code { padding: 0.15em 0.35em; border-radius: 4px; background: #eef2f6; }
+  blockquote {
+    margin-left: 0;
+    padding: 0.5em 0.9em;
+    border-left: 4px solid #cbd5e1;
+    color: #52606d;
+  }
+  hr { margin: 1.5em 0; border: 0; border-top: 1px solid #d9dee3; }
+  details { margin: 0 0 1em; }
+  summary { cursor: pointer; font-weight: 600; }
+  sub, sup { line-height: 0; }
+  math { font-size: 1.05em; }
+  table figure, table pre { margin: 0; }
+  .badge-high, .badge-medium, .badge-low, .badge-na {
+    display: inline-block;
+    padding: 0.1em 0.55em;
+    border-radius: 999px;
+    font-size: 0.85em;
+    font-weight: 600;
+  }
+  .badge-high { background: #dcfce7; color: #166534; }
+  .badge-medium { background: #fef3c7; color: #92400e; }
+  .badge-low, .ev-failed, .evidence-failed-row, .ann-low {
+    background: #fee2e2;
+    color: #991b1b;
+  }
+  .badge-na { background: #e2e8f0; color: #334155; }
+  .ev-warning { margin: 0 0 1em; padding: 0.5em 0.75em; border-radius: 6px; }
+  .ev-partial, .evidence-partial-row, .ann-medium { background: #fef3c7; }
+`.trim()
+
 const ALLOWED_TAGS = new Set([
   'html', 'head', 'body', 'title', 'style',
   'div', 'span', 'p', 'br', 'hr', 'wbr',
@@ -219,7 +311,9 @@ export function manifestFilename(
   if (!url.pathname.startsWith(prefix)) return null
   try {
     const name = decodeURIComponent(url.pathname.slice(prefix.length))
-    return name && !/[\/\\\u0000-\u001f]/.test(name) ? name : null
+    return name && name !== '.' && name !== '..' && !/[\/\\?#\u0000-\u001f]/.test(name)
+      ? name
+      : null
   } catch {
     return null
   }
@@ -246,6 +340,110 @@ export function legacyReportResources(
   return [...new Set(files)]
 }
 
+/**
+ * The single header a report HTML response carries to name the lineage it
+ * actually served.  Legacy active-lineage views resolve an omitted branch
+ * server-side, so the inventory request must follow the HTML document rather
+ * than assume "main".
+ */
+export const REPORT_BRANCH_RESPONSE_HEADER = 'X-Report-Branch-Id'
+
+/** Decode the server's percent-encoded UTF-8 lineage header exactly once. */
+export function decodeReportBranchHeader(
+  value: string | null | undefined,
+): string | undefined {
+  if (!value || !/^[\x20-\x7e]+$/.test(value)) return undefined
+  try {
+    const decoded = decodeURIComponent(value)
+    if (!decoded || /[\u0000-\u001f\u007f]/.test(decoded)) return undefined
+    return decoded
+  } catch {
+    // A malformed escape is not a lineage: omit assets rather than guess.
+    return undefined
+  }
+}
+
+/**
+ * Bind an inventory to the lineage the selected HTML actually used.
+ *
+ * An explicit request branch is authoritative when the response names the same
+ * lineage (or names none).  If the server names a different lineage, the
+ * document stays readable but no assets are bound.  With no explicit branch,
+ * only a valid response header can supply the binding.
+ */
+export function servedReportBranch(
+  explicitBranch: string | null | undefined,
+  headerValue: string | null | undefined,
+): string | undefined {
+  const explicit = explicitBranch || undefined
+  if (!headerValue) return explicit
+  const served = decodeReportBranchHeader(headerValue)
+  if (!served) return undefined
+  if (explicit && explicit !== served) return undefined
+  return explicit ?? served
+}
+
+export interface ReportResourceInventory {
+  session_id?: string
+  branch_id?: string
+  figures?: unknown
+  tables?: unknown
+}
+
+const RESOURCE_FILENAME = /^[^/\\?#\u0000-\u001f]+$/
+const RESOURCE_EXTENSIONS = {
+  figures: /\.(?:png|jpe?g|pdf)$/i,
+  tables: /\.csv$/i,
+} as const
+
+function inventoryPaths(value: unknown, folder: keyof typeof RESOURCE_EXTENSIONS): string[] {
+  if (!Array.isArray(value)) return []
+  const paths: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !entry) continue
+    if (!RESOURCE_FILENAME.test(entry)) continue
+    if (!RESOURCE_EXTENSIONS[folder].test(entry)) continue
+    const path = normalizeReportAssetPath(`${folder}/${entry}`)
+    if (path) paths.push(path)
+  }
+  return [...new Set(paths)]
+}
+
+/**
+ * Turn a resources-only preview response into the exact report-relative paths
+ * that the media handler can serve.  A response for another session or lineage
+ * is discarded entirely: an inventory is never borrowed from a different
+ * report tree.
+ */
+export function reportResourcePaths(
+  payload: ReportResourceInventory | null | undefined,
+  sessionId: string | undefined,
+  branchId: string | null | undefined,
+): string[] {
+  if (!payload || !sessionId || payload.session_id !== sessionId) return []
+  // Both sides must name the same lineage explicitly; a missing field is not
+  // permission to borrow main's inventory.
+  if (!branchId || typeof payload.branch_id !== 'string' || payload.branch_id !== branchId) {
+    return []
+  }
+  return [
+    ...inventoryPaths(payload.figures, 'figures'),
+    ...inventoryPaths(payload.tables, 'tables'),
+  ]
+}
+
+/** Lightweight inventory query for the HTML document selected for preview. */
+export function reportResourcesUrlForTarget(
+  target: ReportPreviewTarget,
+  branchId?: string | null,
+): string {
+  const base = `${API_BASE}/session/${encodeURIComponent(target.sessionId)}/report/preview`
+  const params = new URLSearchParams({ resources_only: '1' })
+  const effectiveBranch = branchId ?? target.branchId
+  if (effectiveBranch) params.set('branch_id', effectiveBranch)
+  return `${base}?${params.toString()}`
+}
+
 const SAFE_STYLE_PROPERTIES = new Set([
   'color', 'background-color', 'text-align', 'font-weight', 'font-style',
   'font-size', 'line-height', 'vertical-align', 'white-space', 'border-collapse',
@@ -260,9 +458,13 @@ function staticStyle(value: string): string {
   }).join(';')
 }
 
-function legacyResource(value: string, options: StaticReportPreviewOptions): string | null {
+type StaticReportRenderOptions = StaticReportPreviewOptions & {
+  allowedResources: ReadonlySet<string>
+}
+
+function legacyResource(value: string, options: StaticReportRenderOptions): string | null {
   const path = normalizeReportAssetPath(value)
-  return path && new Set(options.allowedResources).has(path)
+  return path && options.allowedResources.has(path)
     ? reportAssetUrl(options.sessionId, path, options.branchId)
     : null
 }
@@ -278,7 +480,7 @@ function copySanitizedChildren(
   source: Node,
   target: Node,
   doc: Document,
-  options: StaticReportPreviewOptions,
+  options: StaticReportRenderOptions,
   depth: number,
 ): void {
   if (depth > 100) return
@@ -291,7 +493,7 @@ function copySanitizedNode(
   node: Node,
   parent: Node,
   doc: Document,
-  options: StaticReportPreviewOptions,
+  options: StaticReportRenderOptions,
   depth: number,
 ): void {
   if (depth > 100) return
@@ -405,7 +607,18 @@ export function prepareStaticReportHtml(
   policy.setAttribute('content', STATIC_REPORT_CSP)
   head.appendChild(policy)
 
-  copySanitizedChildren(source, body, target, options, 0)
+  // Application-owned styling is fixed, not derived from report content, and
+  // is attached as text so nothing in the document can alter its structure.
+  const styles = target.createElement('style')
+  styles.textContent = STATIC_REPORT_STYLES
+  head.appendChild(styles)
+
+  // Normalize once: checking a fresh Set for every link would be quadratic.
+  const scoped: StaticReportRenderOptions = {
+    ...options,
+    allowedResources: new Set(options.allowedResources ?? []),
+  }
+  copySanitizedChildren(source, body, target, scoped, 0)
   renderStaticMath(target)
 
   return `<!DOCTYPE html>${target.documentElement.outerHTML}`

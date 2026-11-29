@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.66.x — (2026-11-28 onward)
 
+- `0.66.11` — Restore application-owned typography, tables and badges in static report previews. Bind relative figures and CSV/PDF downloads to the lineage of the selected HTML report, including reports with no Detailed artifact. Synchronize the four missing route registrations and use English zero-value plot captions.
+
 - `0.66.10` — Verify both frozen notebook bytes and the sanitized archive contents during resumable export. Support notebooks in current and legacy session directories, preserve one member per notebook and sanitize result-only downloads even without session metadata. Reject changed notebook data, missing members and duplicate members.
 
 - `0.66.9` — Bind pilot generation and blind scores to the run, frozen requests and recorded responses. Verify the entire selected set before model calls or publication, lock writers and recover interrupted publication without overwriting conflicting evidence. Read the configuration database in read-only mode.

@@ -58,7 +58,19 @@ logger = logging.getLogger(__name__)
 _REPORT_RESOURCE_CLEANUP_TIMEOUT_SECONDS = 10.0
 
 
-from .core import _create_report_archive, _enforce_archive_retention, _load_report_json, _next_archive_version, _report_cache_key_for_lineage, _report_generation_pending, _sanitize_nan, _try_begin_generation, clear_generation_pending, router
+from .core import (
+    _create_report_archive,
+    _enforce_archive_retention,
+    _load_report_json,
+    _next_archive_version,
+    _report_cache_key_for_lineage,
+    _report_generation_pending,
+    _sanitize_nan,
+    _try_begin_generation,
+    clear_generation_pending,
+    router,
+    set_report_branch_header,
+)
 
 
 @router.get("/{session_id}/stage-review-report/{report_id}/html")
@@ -78,12 +90,14 @@ async def get_stage_review_report_html(
                    and item.lineage_id == lineage), None)
     if report is None or report.status == "failed" or not report.html:
         raise HTTPException(status_code=404, detail="Stage review report not found")
-    return secure_html_response(
+    response = secure_html_response(
         report.html,
         filename=f"{report.stage}_review_v{report.revision}.html",
         csp=STATIC_HTML_CSP,
         extra_headers={"Cache-Control": "no-store"},
     )
+    set_report_branch_header(response, lineage)
+    return response
 
 
 @router.get("/{session_id}/exploration-report/html")
@@ -113,12 +127,14 @@ async def get_exploration_report_html(
     session_dir = get_session_dir(session_id)
     validate_path_within(Path(html_path), session_dir)
 
-    return secure_file_response(
+    response = secure_file_response(
         html_path,
         filename="exploration_report.html",
         media_type="text/html",
         csp=STATIC_HTML_CSP,
     )
+    set_report_branch_header(response, target_lineage)
+    return response
 
 @router.get("/{session_id}/annotation-report/html")
 async def get_annotation_report_html(
@@ -147,12 +163,14 @@ async def get_annotation_report_html(
     session_dir = get_session_dir(session_id)
     validate_path_within(Path(html_path), session_dir)
 
-    return secure_file_response(
+    response = secure_file_response(
         html_path,
         filename="annotation_context_report.html",
         media_type="text/html",
         csp=STATIC_HTML_CSP,
     )
+    set_report_branch_header(response, target_lineage)
+    return response
 
 @router.get("/{session_id}/integration-report/html")
 async def get_integration_report_html(
@@ -180,12 +198,14 @@ async def get_integration_report_html(
     session_dir = get_session_dir(session_id)
     validate_path_within(Path(html_path), session_dir)
 
-    return secure_file_response(
+    response = secure_file_response(
         html_path,
         filename="integration_report.html",
         media_type="text/html",
         csp=STATIC_HTML_CSP,
     )
+    set_report_branch_header(response, target_lineage)
+    return response
 
 @router.get("/{session_id}/round-report/{segment_id}/html")
 async def get_round_report_html(
@@ -207,12 +227,14 @@ async def get_round_report_html(
     content = render_round_report(state, result) if result else None
     if content is None:
         raise HTTPException(status_code=404, detail="Round report not available for this branch")
-    return secure_html_response(
+    response = secure_html_response(
         content,
         filename=f"round_{result.round_number}_report.html",
         csp=STATIC_HTML_CSP,
         extra_headers={"Cache-Control": "no-store"},
     )
+    set_report_branch_header(response, lineage)
+    return response
 
 
 @router.get("/{session_id}/detailed-report/html")
@@ -222,6 +244,7 @@ async def get_detailed_report_html(session_id: str, request: Request, branch_id:
     user_id = getattr(request.state, "user_id", "")
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
 
+    target_lineage_id = resolve_report_target_lineage(branch_id)
     if not branch_id:
         # The published generation is authoritative for the main report.  The
         # session pointer is retained only as the compatibility fallback for
@@ -242,7 +265,6 @@ async def get_detailed_report_html(session_id: str, request: Request, branch_id:
                 raise HTTPException(status_code=404, detail="Detailed report not yet generated")
             html_path = pointer_path
     else:
-        target_lineage_id = resolve_report_target_lineage(branch_id)
         branch_id_resolved = None if target_lineage_id == "main" else target_lineage_id
         report_dir = resolve_published_report_dir(session_id, branch_id_resolved)
         html_path = report_dir / "report.html"
@@ -252,12 +274,16 @@ async def get_detailed_report_html(session_id: str, request: Request, branch_id:
     session_dir = get_session_dir(session_id)
     validate_path_within(html_path, session_dir)
 
-    return secure_file_response(
+    response = secure_file_response(
         html_path,
         filename="detailed_report.html",
         media_type="text/html",
         csp=STATIC_HTML_CSP,
     )
+    # The published main report is the main lineage even when branch_id was
+    # omitted; the compatibility pointer fallback is likewise a main report.
+    set_report_branch_header(response, target_lineage_id)
+    return response
 
 @router.get("/{session_id}/detailed-report")
 async def get_detailed_report(session_id: str, request: Request, branch_id: Optional[str] = None):

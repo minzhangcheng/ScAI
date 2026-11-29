@@ -15,8 +15,13 @@ import {
   legacyReportResources,
   reportApiUrlForTarget,
   reportPreviewJsonUrlForTarget,
+  reportResourcePaths,
+  reportResourcesUrlForTarget,
+  REPORT_BRANCH_RESPONSE_HEADER,
+  servedReportBranch,
   targetFromSearchParams,
   type ReportPreviewTarget,
+  type ReportResourceInventory,
 } from '../utils/reportPreview'
 import { isTrustedApiUrl } from '../utils/urlSafety'
 
@@ -74,16 +79,19 @@ function ReportPreviewBody({ params }: { params: URLSearchParams }) {
   const previewUrl = target ? reportPreviewJsonUrlForTarget(target) : null
   const [payload, setPayload] = useState<ReportPreviewPayload | null>(null)
   const [html, setHtml] = useState<string | null>(null)
+  const [assetResources, setAssetResources] = useState<string[]>([])
+  const [assetBranch, setAssetBranch] = useState<string | undefined>(undefined)
   const [error, setError] = useState<string | null>(null)
   const [downloadError, setDownloadError] = useState<string | null>(null)
   const [loading, setLoading] = useState(Boolean(apiUrl))
 
   useEffect(() => {
-    if (!apiUrl || !isTrustedApiUrl(apiUrl)) {
+    if (!apiUrl || !target || !isTrustedApiUrl(apiUrl)) {
       setLoading(false)
       setError('Report preview target is not permitted.')
       return
     }
+    const reportTarget = target
     let active = true
     const controller = new AbortController()
     setLoading(true)
@@ -91,6 +99,8 @@ function ReportPreviewBody({ params }: { params: URLSearchParams }) {
     setDownloadError(null)
     setHtml(null)
     setPayload(null)
+    setAssetResources([])
+    setAssetBranch(undefined)
 
     const load = async () => {
       if (previewUrl) {
@@ -104,15 +114,17 @@ function ReportPreviewBody({ params }: { params: URLSearchParams }) {
         }
         const data = await response.json() as ReportPreviewPayload
         if (!active) return
-        if (data.session_id && data.session_id !== target?.sessionId) {
+        if (data.session_id && data.session_id !== reportTarget.sessionId) {
           throw new Error('Report preview does not belong to this session')
         }
         const publishedBranch = data.branch_id ?? data.report?.branch_id
-        if (publishedBranch && publishedBranch !== (target?.branchId || 'main')) {
+        if (publishedBranch && publishedBranch !== (reportTarget.branchId || 'main')) {
           throw new Error('Report preview does not belong to this branch')
         }
         setPayload(data)
         setHtml(data.html_content ?? null)
+        // Bind assets only to a lineage the authorized response named.
+        setAssetBranch(publishedBranch ?? reportTarget.branchId)
         if (!data.report && !data.html_content) {
           throw new Error('Report preview is not available.')
         }
@@ -129,7 +141,37 @@ function ReportPreviewBody({ params }: { params: URLSearchParams }) {
       }
       const content = await response.text()
       if (!active) return
+
+      // An explicit branch is authoritative only when the response agrees;
+      // otherwise follow the lineage the server says it used for this exact
+      // HTML document.  If neither exists, leave the report readable and omit
+      // every optional asset.
+      const served = servedReportBranch(
+        reportTarget.branchId,
+        response.headers.get(REPORT_BRANCH_RESPONSE_HEADER),
+      )
       setHtml(content)
+      setAssetBranch(served)
+      // HTML delivery is complete; the optional inventory must never hold the
+      // readable document behind a spinner if its request is slow or fails.
+      setLoading(false)
+      if (!served) return
+
+      try {
+        const inventoryUrl = reportResourcesUrlForTarget(reportTarget, served)
+        const inventoryResponse = await fetch(inventoryUrl, {
+          headers: authHeadersForUrl(inventoryUrl),
+          credentials: 'same-origin',
+          signal: controller.signal,
+        })
+        if (!inventoryResponse.ok || !active) return
+        const inventory = await inventoryResponse.json() as ReportResourceInventory
+        if (!active) return
+        setAssetResources(reportResourcePaths(inventory, reportTarget.sessionId, served))
+      } catch {
+        // HTML delivery and the optional inventory are separate failures; the
+        // report text remains usable when the list is unavailable.
+      }
     }
 
     void load()
@@ -166,6 +208,13 @@ function ReportPreviewBody({ params }: { params: URLSearchParams }) {
     )
     ? payload.report
     : null
+  // Related-report links are only safe once the response named the lineage.
+  const structuredForRender = structuredReport && !assetBranch
+    ? { ...structuredReport, appendix: undefined }
+    : structuredReport
+  const htmlResources = assetBranch
+    ? [...previewResources(payload, assetBranch), ...assetResources]
+    : assetResources
   return (
     <div className="flex h-screen flex-col bg-surface-50 dark:bg-surface-950">
       <header className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-surface-900">
@@ -201,21 +250,21 @@ function ReportPreviewBody({ params }: { params: URLSearchParams }) {
         <div className="flex flex-1 items-center justify-center p-6 text-center text-red-600">
           <p role="alert">{error}</p>
         </div>
-      ) : structuredReport ? (
+      ) : structuredForRender ? (
         <div className="min-h-0 flex-1 overflow-auto bg-white dark:bg-surface-900">
           <StructuredReport
-            report={structuredReport}
-            figures={payload?.figures ?? []}
-            tables={payload?.tables ?? []}
+            report={structuredForRender}
+            figures={assetBranch ? payload?.figures ?? [] : []}
+            tables={assetBranch ? payload?.tables ?? [] : []}
             sessionId={target?.sessionId}
-            branchId={target?.branchId}
+            branchId={assetBranch}
             language="en"
           />
         </div>
       ) : html ? (
         <LegacyReportFrame key={apiUrl} html={html} title="Report preview"
-          sessionId={target?.sessionId} branchId={target?.branchId}
-          resources={previewResources(payload, target?.branchId)} />
+          sessionId={target?.sessionId} branchId={assetBranch}
+          resources={htmlResources} />
       ) : null}
     </div>
   )
