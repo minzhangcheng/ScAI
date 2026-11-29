@@ -86,6 +86,9 @@ describe('report preview targets', () => {
     const html = prepareStaticReportHtml(
       '<html><head><title>R</title></head><body><script></script><p>ok</p></body></html>',
     )
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    expect(doc.head.querySelectorAll('title')).toHaveLength(1)
+    expect(doc.title).toBe('R')
     expect(html).not.toContain('<script')
     expect(html).toContain("script-src 'none'")
     expect(html).toContain('<p>ok</p>')
@@ -143,6 +146,8 @@ describe('report preview targets', () => {
     const styles = doc.querySelectorAll('head style')
     const styleText = styles[0]?.textContent || ''
     expect(styles).toHaveLength(1)
+    expect(styleText).toContain('a[href] {')
+    expect(styleText).toContain('a[href]:hover {')
     expect(styleText).toContain('table')
     expect(styleText).toContain('figure')
     expect(styleText).toContain('.badge-high')

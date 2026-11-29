@@ -154,8 +154,8 @@ export const STATIC_REPORT_STYLES = `
   h3 { font-size: 1.2em; }
   h4, h5, h6 { font-size: 1em; }
   p, ul, ol, dl, blockquote, figure, pre, table { margin: 0 0 1em; }
-  a { color: #1d4ed8; text-decoration: underline; }
-  a:hover { color: #1e3a8a; }
+  a[href] { color: #1d4ed8; text-decoration: underline; }
+  a[href]:hover { color: #1e3a8a; }
   table { width: 100%; border-collapse: collapse; }
   th, td {
     padding: 0.45em 0.65em;
@@ -218,7 +218,7 @@ export const STATIC_REPORT_STYLES = `
 `.trim()
 
 const ALLOWED_TAGS = new Set([
-  'html', 'head', 'body', 'title', 'style',
+  'html', 'head', 'body',
   'div', 'span', 'p', 'br', 'hr', 'wbr',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
   'ul', 'ol', 'li', 'dl', 'dt', 'dd',
@@ -597,16 +597,9 @@ export function prepareStaticReportHtml(
   const template = document.createElement('template')
   template.innerHTML = html
   const source = template.content
-  const target = document.implementation.createHTMLDocument('')
+  const target = document.implementation.createHTMLDocument(source.querySelector('title')?.textContent ?? '')
   const head = target.head
   const body = target.body
-
-  const title = source.querySelector('title')?.textContent
-  if (title) {
-    const titleElement = target.createElement('title')
-    titleElement.textContent = title
-    head.appendChild(titleElement)
-  }
 
   const charset = target.createElement('meta')
   charset.setAttribute('charset', 'utf-8')

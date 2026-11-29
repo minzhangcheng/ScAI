@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.66.x — (2026-11-28 onward)
 
+- `0.66.15` — Apply link styling only to navigable links in static report previews and emit a single document title. Attachment downloads remain available below the preview.
+
 - `0.66.14` — Resolve percent-encoded relative image and attachment names against the selected report inventory, including names with spaces. Record the follow-up audit, regression results and test-code budget.
 
 - `0.66.13` — Serialize first-admin setup and its completion flag in a single SQLite transaction, retaining existing accounts during legacy repair. Bound legacy ZIP members, aggregate expansion and in-memory state reads before allocation and during extraction.
