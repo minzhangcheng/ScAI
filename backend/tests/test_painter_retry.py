@@ -121,5 +121,21 @@ async def test_native_image_creation_and_poll_use_the_configured_region(monkeypa
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     assert await painter._generate_image_dashscope("test", runtime=runtime) == "fixture-image"
     assert http.post.await_args.args == (host + "/api/v1/services/aigc/text2image/image-synthesis",)
+    assert http.post.await_args.kwargs["json"]["input"]["prompt"] == "draw\n\ntest"
     assert http.get.await_args.args == (host + "/api/v1/tasks/fixture",)
     assert "dashscope" not in _make_painter("https://gateway.example/dashscope.aliyuncs.com")._protocol_order()
+
+@pytest.mark.asyncio
+async def test_images_generation_and_edit_send_the_budgeted_system_and_task():
+    painter = _make_painter()
+    runtime = painter._capture_runtime()
+    endpoint = runtime.llm_client.client.images
+    endpoint.generate = AsyncMock()
+    endpoint.edit = AsyncMock()
+    painter._extract_image_from_images_response = AsyncMock(return_value="fixture")
+
+    await painter._images_api_attempt("Study evidence", runtime=runtime)
+    await painter._images_edit_attempt("Required revision", "aW1hZ2U=", runtime=runtime)
+
+    assert endpoint.generate.await_args.kwargs["prompt"] == "draw\n\nStudy evidence"
+    assert endpoint.edit.await_args.kwargs["prompt"] == "draw\n\nRequired revision"

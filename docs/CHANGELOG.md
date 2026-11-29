@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.66.x — (2026-11-28 onward)
 
+- `0.66.8` — Limit protocol switching to explicit route failures and bound transient retries on the original protocol. Preserve ordered native Anthropic tool blocks, omit opaque fields from logs and return credential-safe probe results. Include evidence and required revisions in the prompt actually sent to each Painter endpoint.
+
 - `0.66.7` — Render recorded zero p-values and disclose omissions and ties in baseline figures. Count image-derived replicates by specimen identity, and require concordant nonzero DESeq2 and edgeR effects in the DKO high-confidence table while retaining the full significant-set Venn intersection.
 
 - `0.66.6` — Keep innovation planning in its current round while foundation evidence is missing. Recover approved bulk foundations from recorded execution receipts. Persist execution identities and a shared revision allowance across retries, retain AnnData diagnostics, and validate generated annotation code through the regular executor.

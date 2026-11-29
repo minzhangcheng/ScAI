@@ -84,6 +84,29 @@ def _has_decryptable_value(row: dict, field_name: str) -> bool:
     has, _ = _decrypt_masked(row, field_name)
     return has
 
+
+def _public_validation_result(result: dict) -> dict:
+    """Expose only the typed validation outcome to the authenticated user.
+
+    Probe internals (request URL/headers/body, raw provider text) are never
+    part of this contract: a provider error body can echo the submitted key, a
+    URL query string or a proxy address.  The probe already strips those, and
+    this allow-list keeps the route safe even if a caller passes a richer
+    mapping.
+    """
+    public = {
+        "valid": bool(result.get("valid")),
+        "uncertain": bool(result.get("uncertain")),
+        "reason": str(result.get("reason") or ""),
+    }
+    message = result.get("message")
+    if message:
+        public["message"] = str(message)
+    status_code = result.get("status_code")
+    if isinstance(status_code, int):
+        public["status_code"] = status_code
+    return public
+
 @router.get("/config")
 async def get_user_config(
     user_id: Optional[str] = Depends(optional_require_auth),
@@ -260,7 +283,7 @@ async def validate_user_config(
         _validate_url(body.proxy_url, "proxy_url")
 
     result = await validate_llm_credentials(body.api_key, body.llm_base_url, body.proxy_url)
-    return result
+    return _public_validation_result(result)
 
 
 @router.post("/config/validate-saved")
@@ -278,4 +301,4 @@ async def validate_saved_user_config(
     result = await validate_llm_credentials(
         cfg.api.api_key, cfg.api.llm_base_url, cfg.api.proxy_url
     )
-    return result
+    return _public_validation_result(result)

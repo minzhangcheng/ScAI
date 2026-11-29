@@ -143,6 +143,7 @@ from .shared import (  # noqa: F401
     _parse_anthropic_dump,
     _anthropic_restore_thinking,
     _parse_responses_dump,
+    strip_native_content_blocks,
     _ANTHROPIC_DEFAULT_MAX_TOKENS,
     StreamInterruptedError,
     StreamNotStartedError,
@@ -587,6 +588,10 @@ class ClientChatMixin:
             raise ValueError("chat(stream=True) is not supported; use chat_stream() for streaming responses")
 
         enforced = _inject_english_enforcement(messages)
+        # Native Anthropic blocks are replayed only by the Anthropic adapter,
+        # which receives ``enforced``.  Chat/Responses must never see an
+        # earlier turn's thinking/redacted payload.
+        wire_messages = strip_native_content_blocks(enforced)
         cache_mode: PromptCacheMode = (
             prompt_cache_plan.mode_for_protocol("anthropic")
             if prompt_cache_plan is not None else "auto"
@@ -653,7 +658,7 @@ class ClientChatMixin:
         async def _responses_call(adapter, skip_temperature):
             kwargs = {
                 "model": model,
-                "messages": strip_prompt_cache_metadata(enforced),
+                "messages": strip_prompt_cache_metadata(wire_messages),
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "timeout": timeout,
@@ -678,7 +683,7 @@ class ClientChatMixin:
                              non_retryable_predicate=None):
             kwargs = {
                 "model": model,
-                "messages": strip_prompt_cache_metadata(enforced),
+                "messages": strip_prompt_cache_metadata(wire_messages),
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "timeout": request_timeout,
@@ -957,6 +962,7 @@ class ClientChatMixin:
             LLMToolResponse with potential tool calls
         """
         enforced = _inject_english_enforcement(messages)
+        wire_messages = strip_native_content_blocks(enforced)
         cache_mode: PromptCacheMode = (
             prompt_cache_plan.mode if prompt_cache_plan is not None else "auto"
         )
@@ -984,7 +990,7 @@ class ClientChatMixin:
             nonlocal tool_stream_enabled
             kwargs = {
                 "model": model,
-                "messages": strip_prompt_cache_metadata(enforced),
+                "messages": strip_prompt_cache_metadata(wire_messages),
                 "tools": tools,
                 "tool_choice": choice,
                 "temperature": temperature,
@@ -1024,12 +1030,12 @@ class ClientChatMixin:
                 make_responses_adapter_call=lambda adapter, skip_temperature: _responses_tools_call(
                     adapter, skip_temperature, choice),
                 make_inline_call=lambda max_retries_override=None, non_retryable_predicate=None: self._chat_with_tools_inline(
-                    model, enforced, tools, choice, temperature, max_tokens,
+                    model, wire_messages, tools, choice, temperature, max_tokens,
                     non_retryable_predicate=non_retryable_predicate,
                     max_retries_override=max_retries_override,
                     cache_mode=fallback_cache_mode),
                 make_probe_fallback_call=lambda max_retries_override=None, non_retryable_predicate=None: self._chat_with_tools_inline(
-                    model, enforced, tools, choice, temperature, max_tokens, max_retries=0,
+                    model, wire_messages, tools, choice, temperature, max_tokens, max_retries=0,
                     non_retryable_predicate=non_retryable_predicate,
                     max_retries_override=max_retries_override,
                     cache_mode=fallback_cache_mode),

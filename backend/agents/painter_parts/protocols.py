@@ -6,6 +6,11 @@ from typing import Optional, Tuple
 from urllib.parse import urlsplit
 
 from ...utils.llm_client_parts.retry import llm_timeout_seconds
+from .prompts import (
+    REVISION_IMAGE_TOKEN_ALLOWANCE,
+    PainterPromptBudgetError,
+    ensure_painter_prompt_budget,
+)
 
 _MAX_RETRY_ROUNDS = 5
 
@@ -127,6 +132,11 @@ async def _generate_image_dashscope(
     2. Poll  GET /api/v1/tasks/{task_id}                      → until SUCCEEDED
     3. Download the result URL and return as base64.
     """
+    prompt = ensure_painter_prompt_budget(
+        getattr(runtime, "system_prompt", "") or "",
+        prompt,
+        max_tokens=globals().get("_SAFE_INPUT_TOKEN_LIMIT", 30_000),
+    ).full_text
     base_url = runtime.llm_client.base_url
     if not _is_native_dashscope(base_url):
         raise ValueError("The configured endpoint does not provide the native DashScope task route")
@@ -218,23 +228,22 @@ async def _generate_image(self, prompt: str) -> str:
     self.refresh_runtime_config_if_needed()
     runtime = self._capture_runtime()
 
-    # Validate input token count before calling API
-    system_text = runtime.system_prompt or ""
-    total_input = system_text + prompt
-    est_tokens = _estimate_tokens(total_input)
-    logger.debug(
-        f"[{self.session_id}][Painter] Input token estimate: {est_tokens} "
-        f"(limit: {_SAFE_INPUT_TOKEN_LIMIT})"
+    # Verify the exact text this operation will send.  The prompt assembler
+    # already fits optional paragraphs; this second check guards against a
+    # caller appending text later.  It raises before any model call and never
+    # cuts the tail.
+    input_token_limit = globals().get(
+        "_SAFE_INPUT_TOKEN_LIMIT", 30_000
     )
-    if est_tokens > _SAFE_INPUT_TOKEN_LIMIT:
-        # Truncate prompt to fit within budget, preserving the tail (style instructions)
-        excess_chars = (est_tokens - _SAFE_INPUT_TOKEN_LIMIT) * 3 + 300  # +300 for margin
-        logger.warning(
-            f"[{self.session_id}][Painter] Input exceeds safe limit "
-            f"({est_tokens} > {_SAFE_INPUT_TOKEN_LIMIT} tokens), "
-            f"trimming {excess_chars} chars from prompt"
-        )
-        prompt = prompt[:len(prompt) - excess_chars] + "\n... [trimmed to fit token limit]"
+    plan = ensure_painter_prompt_budget(
+        getattr(runtime, "system_prompt", "") or "",
+        prompt,
+        max_tokens=input_token_limit,
+    )
+    logger.debug(
+        f"[{self.session_id}][Painter] Input token estimate: "
+        f"{plan.estimated_tokens} (limit: {input_token_limit})"
+    )
 
     logger.debug(f"[{self.session_id}][Painter] Calling image generation")
 
@@ -375,6 +384,11 @@ async def _run_protocol_cascade(
                 if timeout:
                     return await asyncio.wait_for(proto["run"](), timeout=timeout)
                 return await proto["run"]()
+            except PainterPromptBudgetError:
+                # An over-budget required prompt is not a provider failure:
+                # do not try another protocol (that would still be a model
+                # call).  The caller reports the limit and over-limit section.
+                raise
             except asyncio.TimeoutError:
                 errors[name] = f"timeout after {timeout}s"
                 logger.warning(
@@ -421,6 +435,17 @@ async def _chat_image_attempt(
     current image is attached so the model can see and modify it; otherwise the
     prompt is sent text-only (the "look at the attached image" line is stripped).
     """
+    ensure_painter_prompt_budget(
+        getattr(runtime, "system_prompt", "") or "",
+        prompt,
+        max_tokens=globals().get("_SAFE_INPUT_TOKEN_LIMIT", 30_000),
+        # A revision request also carries the current image; reserve the same
+        # allowance the revision plan used.
+        reserve_tokens=(
+            REVISION_IMAGE_TOKEN_ALLOWANCE
+            if input_image_b64 is not None else 0
+        ),
+    )
     if input_image_b64 is not None and runtime.has_vision:
         from ...utils.llm_client import _detect_image_mime_type
         mime_type = _detect_image_mime_type(input_image_b64)
@@ -460,6 +485,12 @@ async def _images_edit_attempt(
     ``response_format`` for providers that reject it (e.g. gpt-image-1, which
     always returns b64). Raises on any failure so the cascade can switch.
     """
+    prompt = ensure_painter_prompt_budget(
+        getattr(runtime, "system_prompt", "") or "",
+        prompt,
+        max_tokens=globals().get("_SAFE_INPUT_TOKEN_LIMIT", 30_000),
+        reserve_tokens=REVISION_IMAGE_TOKEN_ALLOWANCE,
+    ).full_text
     from ...utils.llm_client import _detect_image_mime_type
     img_bytes = base64.b64decode(input_image_b64)
     mime = _detect_image_mime_type(input_image_b64)
@@ -512,6 +543,11 @@ async def _images_api_attempt(
 
     Raises on any failure so the caller can decide whether to retry.
     """
+    prompt = ensure_painter_prompt_budget(
+        getattr(runtime, "system_prompt", "") or "",
+        prompt,
+        max_tokens=globals().get("_SAFE_INPUT_TOKEN_LIMIT", 30_000),
+    ).full_text
     # Zhipu AI does not support response_format="b64_json" parameter;
     # skip it and use the default URL response format.
     if is_zhipu:
