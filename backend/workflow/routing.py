@@ -24,6 +24,18 @@ class RoutingMixin:
 
     def _after_planning_dialogue(self, state: "WorkflowState") -> str:
         """Do not turn a planning failure into a successful final report."""
+        if state.get("plan_scope_save_failed"):
+            logger.error(
+                f"[{self.session_id}] Planning scope decision was not persisted; "
+                "ending without a model retry"
+            )
+            return "failed"
+        if state.get("plan_scope_waiting_for_input"):
+            logger.info(
+                f"[{self.session_id}] Planning is waiting for real Round 1 "
+                "evidence; parking at the input boundary"
+            )
+            return "wait_input"
         if state.get("failed_node") == "planning_dialogue":
             logger.error(
                 f"[{self.session_id}] Planning dialogue failed; ending workflow "
@@ -51,6 +63,18 @@ class RoutingMixin:
                 "failure; ending with FAILED status"
             )
             return "failed"
+        if state.get("plan_scope_save_failed"):
+            logger.error(
+                f"[{self.session_id}] Plan scope decision could not be persisted; "
+                "stopping before another model request"
+            )
+            return "failed"
+        if state.get("plan_scope_waiting_for_input"):
+            logger.info(
+                f"[{self.session_id}] Plan scope evidence is missing; waiting for "
+                "real input instead of starting planning again"
+            )
+            return "wait_input"
         if state.get("should_continue") is False and not state.get("plan_approved"):
             logger.info(
                 f"[{self.session_id}] Planning aborted (should_continue=False, no plan), "
@@ -71,6 +95,28 @@ class RoutingMixin:
 
     def _after_bioinformatics(self, state: "WorkflowState") -> str:
         """Route after bioinformatics execution."""
+        if state.get("execution_revision_save_failed"):
+            logger.error(
+                f"[{self.session_id}] Execution revision decision was not "
+                "persisted; ending without scheduling another model request"
+            )
+            return "failed"
+        if state.get("should_continue") is False and state.get("failed_node"):
+            logger.error(
+                f"[{self.session_id}] Bioinformatics stopped at "
+                f"'{state.get('failed_node')}' without a schedulable "
+                "continuation"
+            )
+            return "failed"
+        if (
+            state.get("bioinformatics_early_return")
+            == "execution_revision_budget_exhausted"
+        ):
+            logger.error(
+                f"[{self.session_id}] Bioinformatics ended without a schedulable "
+                "continuation; ending before success synthesis"
+            )
+            return "failed"
         # Check for mid-execution plan revision
         if state.get("plan_revision_needed"):
             return "plan_revision"
@@ -110,6 +156,11 @@ class RoutingMixin:
             logger.info(f"[{self.session_id}] pi_planning: final_report_requested set, routing to finalize")
             return "finalize"
         return "continue"
+
+    def _after_input_wait(self, state: "WorkflowState") -> str:
+        if state.get("plan_scope_waiting_for_input"):
+            return "resume_planning" if state.get("should_continue") else "stop"
+        return self._should_continue(state)
 
     def _should_continue(self, state: "WorkflowState") -> str:
         """Determine if analysis should continue"""

@@ -102,7 +102,24 @@ class TestApprovePlanStatus:
         assert analysis_state.current_plan is None
         assert analysis_state.bioinformatics_settlement_attempt_ids == {}
         wf._send_state_sync.assert_awaited_once_with(
-            analysis_state, "plan_scope_validation_failed"
+            analysis_state, "plan_scope_validation_failed", raise_on_save_error=True
+        )
+
+    @pytest.mark.asyncio
+    async def test_save_failure_restores_the_plan_and_keeps_approval_closed(
+        self, wf, plan, analysis_state, state_dict,
+    ):
+        wf._send_state_sync.side_effect = OSError("synthetic storage failure")
+        approved = await wf._approve_plan(state_dict, plan, analysis_state, "approved")
+
+        assert approved is False
+        assert plan.status == "user_reviewing"
+        assert analysis_state.current_plan is None
+        assert analysis_state.status == TaskStatus.WAITING_PLAN_REVIEW
+        assert state_dict["plan_approved"] is False
+        assert state_dict["should_continue"] is False
+        assert not any(
+            call.args[0] == "plan_approved" for call in wf._send_message.await_args_list
         )
 
     @pytest.mark.asyncio

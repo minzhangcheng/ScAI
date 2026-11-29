@@ -31,6 +31,30 @@ def _supervisor_feedback_key(feedback: str) -> str:
     ).hexdigest()
 
 
+def _reset_text_response_budget(
+    context, response, known_tool_names=None
+) -> None:
+    """A valid tool turn breaks the text-only streak in the live context.
+
+    Unknown tool names are rejected by the dispatcher and do not count as a
+    valid tool turn; they must not erase an ongoing text-only streak.
+    """
+    if not response.has_tool_calls:
+        return
+    if known_tool_names is not None and not any(
+        str(getattr(call, "name", "") or "") in known_tool_names
+        for call in (response.tool_calls or [])
+    ):
+        return
+    context.text_response_count = 0
+
+
+def _record_text_only_response(context) -> bool:
+    """Count one text-only turn; True when the threshold was reached."""
+    context.text_response_count += 1
+    return context.text_response_count >= context.max_text_responses
+
+
 async def _wait_for_pause_gate(context) -> None:
     # Workflow-owned post-execution work may invoke a nested autonomous run.
     # Its tail lock is the pause boundary, so the nested run must finish rather
@@ -376,8 +400,7 @@ async def start_turn(context) -> TurnStart:
             text_content=(response.content or "")[:2000],
         ))
         agent_reasoning = None
-        context.text_response_count += 1
-        if context.text_response_count >= context.max_text_responses:
+        if _record_text_only_response(context):
             logger.error(
                 f"[Bioinformatics] {context.max_text_responses} consecutive text-only "
                 f"responses; escalating to LLM-failure HITL via UpstreamExhaustedError"
@@ -510,6 +533,10 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
     _plan_revision_context = context.plan_revision_context
     _save_executor_checkpoint = context.save_checkpoint
     _supervisor_callback = context.supervisor_callback
+    # A valid tool turn directly resets the consecutive text-only counter here.
+    # The old code zeroed a local in this function and then finish_turn wrote
+    # its stale local back, so the reset never reached the loop context.
+    _reset_text_response_budget(context, response, KNOWN_TOOL_NAMES)
     # Track what kind of work this iteration contains for step budget decisions
     has_substantive_work = False   # execute_code/consult_pi/search_literature/annotate_clusters/report_findings
     has_figure_work = False        # generate_publication_figure actually rendered
@@ -682,9 +709,6 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
     completed = tool_runtime.completed
     # Clear reasoning after all tool calls in this iteration are processed
     agent_reasoning = None
-    # Reset text-only counter when a substantive tool call was made
-    if has_substantive_work and response.has_tool_calls:
-        text_response_count = 0
     context.plan_revision_needed = _plan_revision_needed
     context.plan_revision_context = _plan_revision_context
     context.annotation_completed = annotation_completed
@@ -721,7 +745,6 @@ async def finish_turn(context, effects) -> LoopExit:
     has_figure_work = effects.has_figure_work
     has_register_score = effects.has_register_score
     agent_reasoning = None
-    text_response_count = context.text_response_count
     force_break = context.force_break
     evidence_gate_degraded = context.evidence_gate_degraded
     evidence_gate_findings = context.evidence_gate_findings
@@ -905,7 +928,6 @@ async def finish_turn(context, effects) -> LoopExit:
                     "[Bioinformatics] Free register_score allowance exhausted; "
                     "this successful registration consumes a normal analysis step"
                 )
-    context.text_response_count = text_response_count
     context.force_break = force_break
     context.evidence_gate_degraded = evidence_gate_degraded
     context.evidence_gate_findings = evidence_gate_findings
@@ -1115,11 +1137,69 @@ async def prepare_loop_context(
     ):
         state.bioinformatics_settlement_attempt_ids[_resolved_settlement_scope] = []
         _owner_state_changed = True
+    # Allocate the one durable identity for this execution attempt before any
+    # model/executor request. If the save below fails, the exception propagates
+    # before the request; a replay sees the same in-flight identity and reuses
+    # it instead of spending a second revision credit.
+    _execution_attempt_id = ""
+    _attempt_state_snapshot = None
+    if _run_kind == "ordinary":
+        # Imported lazily so importing the executor module does not initialize
+        # the whole workflow package (the facade owns that lifecycle).
+        from ...workflow.helpers import (
+            begin_execution_request,
+            ensure_execution_attempt_id,
+        )
+        from copy import deepcopy
+
+        _attempt_state_snapshot = {
+            "active": deepcopy(
+                getattr(state, "execution_attempt_active", None) or {}
+            ),
+            "ledger": deepcopy(
+                getattr(state, "execution_attempt_ledger", None) or {}
+            ),
+            "last": deepcopy(
+                getattr(state, "execution_attempt_last", None) or {}
+            ),
+            "attempts": deepcopy(
+                getattr(state, "execution_revision_attempts", None) or {}
+            ),
+            "notes": deepcopy(
+                getattr(state, "execution_revision_notes", None) or []
+            ),
+            "state_version": int(
+                getattr(state, "state_version", 0) or 0
+            ),
+        }
+        _execution_attempt_id, _attempt_allocated = ensure_execution_attempt_id(
+            state, planning_stage, run_kind=_run_kind
+        )
+        if _attempt_allocated:
+            _owner_state_changed = True
+        # Persist the possibly-sent request bit before the first model call.
+        # A recovered `in_flight` attempt is resolved by an explicit user
+        # decision, not by silently replaying the request.
+        if begin_execution_request(state, _execution_attempt_id):
+            _owner_state_changed = True
     if _owner_state_changed:
         await state.increment_version()
         from backend.services.session_store import async_save_session
 
-        await async_save_session(str(state.id), state, force=True)
+        try:
+            await async_save_session(str(state.id), state, force=True)
+        except Exception:
+            # A pre-request identity that was not persisted must not remain in
+            # process state: recovery would otherwise allocate a second identity
+            # for the same request.
+            if _attempt_state_snapshot is not None:
+                state.execution_attempt_active = _attempt_state_snapshot["active"]
+                state.execution_attempt_ledger = _attempt_state_snapshot["ledger"]
+                state.execution_attempt_last = _attempt_state_snapshot["last"]
+                state.execution_revision_attempts = _attempt_state_snapshot["attempts"]
+                state.execution_revision_notes = _attempt_state_snapshot["notes"]
+                state.state_version = _attempt_state_snapshot["state_version"]
+            raise
 
     if _run_kind != "figure_followup":
         await executor_runtime.prepare_sandbox(
@@ -1562,6 +1642,7 @@ async def prepare_loop_context(
         ) if checkpoint_valid else {},
         resolved_adata_source_context=dict(_resolved_source_context),
         adata_source=_source_selection,
+        execution_attempt_id=_execution_attempt_id or None,
     )
 
     if loop_context.pending_dispatch.get("status") == "pending_dispatch":

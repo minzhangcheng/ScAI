@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+from copy import deepcopy
 from ..helpers import WorkflowTerminatedError
 
 
@@ -43,6 +44,158 @@ async def _report_direction_coverage_gaps(self, analysis_state) -> None:
         AgentType.PI,
     )
 
+def _scope_approval_snapshot(analysis_state, plan) -> dict:
+    """Snapshot every field a scope decision may mutate before persistence."""
+    return {
+        "plan": (
+            plan.model_copy(deep=True)
+            if hasattr(plan, "model_copy")
+            else deepcopy(plan)
+        ),
+        "execution_revision_attempts": deepcopy(
+            getattr(analysis_state, "execution_revision_attempts", None) or {}
+        ),
+        "execution_attempt_active": deepcopy(
+            getattr(analysis_state, "execution_attempt_active", None) or {}
+        ),
+        "execution_attempt_ledger": deepcopy(
+            getattr(analysis_state, "execution_attempt_ledger", None) or {}
+        ),
+        "execution_attempt_last": deepcopy(
+            getattr(analysis_state, "execution_attempt_last", None) or {}
+        ),
+        "execution_revision_notes": deepcopy(
+            getattr(analysis_state, "execution_revision_notes", None) or []
+        ),
+        "plan_scope_correction_attempts": deepcopy(
+            getattr(analysis_state, "plan_scope_correction_attempts", None) or {}
+        ),
+        "foundation_evidence_pending": deepcopy(
+            getattr(analysis_state, "foundation_evidence_pending", None)
+        ),
+        "accepted_foundation_inventories": deepcopy(
+            getattr(analysis_state, "accepted_foundation_inventories", None) or []
+        ),
+        "plan_scope_approval_records": deepcopy(
+            getattr(analysis_state, "plan_scope_approval_records", None) or []
+        ),
+        "publication_figures": deepcopy(
+            getattr(analysis_state, "publication_figures", None) or []
+        ),
+        "bioinformatics_settlement_attempt_ids": deepcopy(
+            getattr(
+                analysis_state, "bioinformatics_settlement_attempt_ids", None
+            ) or {}
+        ),
+        "current_plan": getattr(analysis_state, "current_plan", None),
+        "status": getattr(analysis_state, "status", None),
+        "state_version": int(
+            getattr(analysis_state, "state_version", 0) or 0
+        ),
+        "last_sync_timestamp": getattr(
+            analysis_state, "last_sync_timestamp", None
+        ),
+    }
+
+
+def _restore_scope_approval_snapshot(analysis_state, plan, snapshot: dict) -> None:
+    """Roll back in-process state when the save boundary did not commit."""
+    original = snapshot.get("plan")
+    if original is not None:
+        fields = getattr(type(plan), "model_fields", None)
+        if fields:
+            for name in fields:
+                setattr(plan, name, deepcopy(getattr(original, name)))
+        elif hasattr(plan, "__dict__") and hasattr(original, "__dict__"):
+            plan.__dict__.update(deepcopy(original.__dict__))
+    for name in (
+        "execution_revision_attempts", "execution_attempt_active",
+        "execution_attempt_ledger", "execution_attempt_last",
+        "execution_revision_notes",
+        "plan_scope_correction_attempts", "foundation_evidence_pending",
+        "accepted_foundation_inventories", "plan_scope_approval_records",
+        "publication_figures", "bioinformatics_settlement_attempt_ids",
+    ):
+        if name in snapshot:
+            setattr(analysis_state, name, deepcopy(snapshot[name]))
+    if snapshot.get("current_plan") is not None:
+        analysis_state.current_plan = snapshot["current_plan"]
+    elif getattr(analysis_state, "current_plan", None) is plan:
+        analysis_state.current_plan = None
+    if snapshot.get("status") is not None:
+        analysis_state.status = snapshot["status"]
+    if "state_version" in snapshot:
+        analysis_state.state_version = snapshot["state_version"]
+    if snapshot.get("last_sync_timestamp") is not None:
+        analysis_state.last_sync_timestamp = snapshot["last_sync_timestamp"]
+
+
+def _append_scope_approval_record(analysis_state, record: dict) -> None:
+    records = list(
+        getattr(analysis_state, "plan_scope_approval_records", None) or []
+    )
+    identity = (
+        record.get("budget_context_key"),
+        record.get("status"),
+        record.get("inventory_id"),
+    )
+    records = [
+        existing for existing in records
+        if not (
+            isinstance(existing, dict)
+            and (
+                existing.get("budget_context_key"),
+                existing.get("status"),
+                existing.get("inventory_id"),
+            ) == identity
+        )
+    ]
+    analysis_state.plan_scope_approval_records = (records + [record])[-16:]
+
+
+async def _persist_scope_approval(
+    self,
+    state,
+    analysis_state,
+    plan,
+    snapshot,
+    *,
+    change_type: str,
+) -> bool:
+    """Save the decision before notifying; a failure stops scheduling."""
+    try:
+        await self._send_state_sync(
+            analysis_state,
+            change_type,
+            raise_on_save_error=True,
+        )
+        return True
+    except Exception as exc:
+        _restore_scope_approval_snapshot(analysis_state, plan, snapshot)
+        state["plan_scope_save_failed"] = True
+        state["plan_scope_next_action"] = "stop"
+        state["plan_approved"] = False
+        state["should_continue"] = False
+        state["failed_node"] = "plan_scope_persistence"
+        logger.exception(
+            "[%s] Plan-scope decision was not persisted; no model request will "
+            "be scheduled: %s",
+            getattr(self, "session_id", "?"),
+            exc,
+        )
+        try:
+            await self._send_message(
+                "error",
+                "The plan decision could not be saved, so analysis was stopped "
+                "before any further model request. The previous durable scope "
+                "state was restored.",
+                AgentType.PI,
+            )
+        except Exception:
+            pass
+        return False
+
+
 async def _approve_plan(
     self,
     state: WorkflowState,
@@ -52,35 +205,156 @@ async def _approve_plan(
     *,
     allow_legacy_approved: bool = False,
 ) -> bool:
-    """Mark plan as approved and notify frontend."""
+    """Mark plan as approved and notify frontend.
+
+    Manual approval and timeout auto-approval both arrive here. One typed
+    decision distinguishes a repairable Host identity mismatch, missing Round 1
+    evidence, and an executable plan. The auto-correction and recovery paths are
+    each bounded independently of the executor revision budget.
+    """
     from ...services.plan_scope import (
-        PlanScopeValidationError,
-        validate_innovation_plan_scope,
+        PlanScopeStatus,
+        PlanScopeValidationResult,
+        plan_scope_correction_key,
+        validate_plan_scope_for_approval,
     )
 
+    state["plan_scope_save_failed"] = False
+    snapshot = _scope_approval_snapshot(analysis_state, plan)
     try:
-        validate_innovation_plan_scope(
+        decision = validate_plan_scope_for_approval(
             analysis_state,
             plan,
             allow_legacy_approved=allow_legacy_approved,
         )
-    except PlanScopeValidationError as exc:
+    except Exception as exc:
+        # A malformed declaration must produce the same typed rejection path,
+        # not escape into a generic node failure that offers no correction.
         detail = str(exc)[:1200]
+        decision = PlanScopeValidationResult(
+            status=PlanScopeStatus.INVALID,
+            errors=[detail],
+            error_codes=["plan_scope_validation_error"],
+            detail=detail,
+        )
+    state["plan_scope_status"] = decision.status.value
+    state["plan_scope_missing"] = list(decision.missing)
+    state["plan_scope_available_sources"] = list(decision.available_sources)
+    state["plan_scope_next_action"] = decision.next_action
+    state["plan_scope_correction_used"] = bool(decision.corrected)
+
+    if not decision.valid:
+        detail = (decision.detail or "\n".join(decision.errors))[:1200]
+        waiting = decision.evidence_missing
+        state["plan_scope_waiting_for_input"] = waiting
+        state["plan_scope_failure"] = decision.to_dict()
         state["plan_approved"] = False
-        state["user_plan_feedback"] = (
-            "Host technical validation requires a corrected Innovation scope "
-            f"declaration: {detail}"
+        if waiting:
+            missing_text = "\n".join(
+                f"- {item}" for item in (decision.missing or ["Round 1 evidence"])
+            )
+            sources_text = "\n".join(
+                f"- {item}" for item in decision.available_sources
+            ) or "- (none recorded)"
+            feedback = (
+                "Plan approval is waiting for real Round 1 evidence. Missing:\n"
+                f"{missing_text}\nAvailable Host sources:\n{sources_text}"
+            )
+            analysis_state.foundation_evidence_pending = decision.to_dict()
+            notification = (
+                "This Innovation plan cannot be approved because the accepted "
+                "Round 1 foundation evidence is incomplete.\n"
+                f"Missing:\n{missing_text}\n"
+                f"Available sources:\n{sources_text}\n"
+                "No model correction will be attempted; supply one of the "
+                "listed sources and approve again."
+            )
+            change_type = "plan_scope_evidence_missing"
+        else:
+            feedback = (
+                "Host technical validation requires a corrected Innovation scope "
+                f"declaration: {detail}"
+            )
+            notification = (
+                "This Innovation plan was not approved because its structured "
+                f"foundation references are invalid: {detail}. "
+                + (
+                    "The Host applied its one bounded automatic correction; "
+                    "the same validation still failed."
+                    if decision.corrected else
+                    (
+                        "The one-shot automatic scope correction for this "
+                        "lineage/round/stage/task was already spent; revise "
+                        "the declaration before approving again."
+                        if "scope_correction_exhausted"
+                        in (decision.error_codes or [])
+                        else "The planner will make one bounded correction."
+                    )
+                )
+            )
+            change_type = "plan_scope_validation_failed"
+        _append_scope_approval_record(analysis_state, {
+            **decision.to_dict(),
+            "failure_category": (
+                "plan_scope_evidence_missing" if waiting
+                else "plan_scope_validation"
+            ),
+            "sources": list(decision.available_sources),
+            "budget": {
+                "scope_correction_attempts": int(
+                    (
+                        getattr(
+                            analysis_state,
+                            "plan_scope_correction_attempts",
+                            None,
+                        ) or {}
+                    ).get(
+                        plan_scope_correction_key(analysis_state, plan), 0
+                    )
+                ),
+                "scope_correction_limit": 1,
+                "scope_correction_remaining": max(
+                    0,
+                    1 - int(
+                        (
+                            getattr(
+                                analysis_state,
+                                "plan_scope_correction_attempts",
+                                None,
+                            ) or {}
+                        ).get(
+                            plan_scope_correction_key(analysis_state, plan),
+                            0,
+                        )
+                    ),
+                ),
+            },
+            "budget_context_key": plan_scope_correction_key(
+                analysis_state, plan
+            ),
+            "action": action,
+            "recorded_at": datetime.now().isoformat(),
+        })
+        state["user_plan_feedback"] = feedback if not waiting else None
+        self._set_status(
+            analysis_state,
+            TaskStatus.WAITING_INPUT if waiting else TaskStatus.RUNNING,
         )
+        if not await _persist_scope_approval(
+            self,
+            state,
+            analysis_state,
+            plan,
+            snapshot,
+            change_type=change_type,
+        ):
+            return False
         await self._send_message(
-            "error",
-            "This Innovation plan was not approved because its structured foundation "
-            f"references are invalid: {detail}. The planner will make one bounded correction.",
-            AgentType.PI,
+            "error", notification, AgentType.PI
         )
-        self._set_status(analysis_state, TaskStatus.RUNNING)
-        await self._send_state_sync(analysis_state, "plan_scope_validation_failed")
         return False
 
+    analysis_state.foundation_evidence_pending = None
     populate_plan_scope(plan, analysis_state)
     if not getattr(plan, "bioinformatics_run_scope_id", None):
         plan.bioinformatics_run_scope_id = f"run_scope_{uuid.uuid4().hex}"
@@ -98,8 +372,41 @@ async def _approve_plan(
     # naming the plan that actually rendered and reviewed the bytes.
     record_plan_figure_inheritance(analysis_state, plan)
     analysis_state.current_plan = plan
+    _append_scope_approval_record(analysis_state, {
+        **decision.to_dict(),
+        "failure_category": None,
+        "sources": [],
+        "next_action": "execute",
+        "budget": {
+            "scope_correction_attempts": int(
+                (
+                    getattr(
+                        analysis_state,
+                        "plan_scope_correction_attempts",
+                        None,
+                    ) or {}
+                ).get(
+                    plan_scope_correction_key(analysis_state, plan), 0
+                )
+            ),
+            "scope_correction_limit": 1,
+        },
+        "budget_context_key": plan_scope_correction_key(analysis_state, plan),
+        "action": action,
+        "recorded_at": datetime.now().isoformat(),
+    })
+    state["plan_scope_waiting_for_input"] = False
+    state["plan_scope_failure"] = None
     self._set_status(analysis_state, TaskStatus.RUNNING)
-    await self._send_state_sync(analysis_state, "plan_approved")
+    if not await _persist_scope_approval(
+        self,
+        state,
+        analysis_state,
+        plan,
+        snapshot,
+        change_type="plan_approved",
+    ):
+        return False
     await self._send_message("plan_approved", {
         "plan_id": plan.id,
         "action": action,
@@ -145,13 +452,13 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         and getattr(plan, "scope_contract_version", None) is None
     )
 
-    async def approve_reviewed_plan(action: str) -> None:
+    async def approve_reviewed_plan(action: str) -> bool:
         kwargs = (
             {"allow_legacy_approved": True}
             if allow_legacy_approved
             else {}
         )
-        await self._approve_plan(
+        return await self._approve_plan(
             state, plan, analysis_state, action, **kwargs
         )
 
@@ -224,11 +531,25 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
         user_input = action.get("user_input", "")
 
         if action_type == "approve":
-            await approve_reviewed_plan("approved")
+            approved = await approve_reviewed_plan("approved")
+            if approved:
+                break
+            if (
+                state.get("plan_scope_waiting_for_input")
+                or state.get("plan_scope_save_failed")
+            ):
+                return state
             break
 
         elif action_type == "skip":
-            await approve_reviewed_plan("skipped")
+            approved = await approve_reviewed_plan("skipped")
+            if approved:
+                break
+            if (
+                state.get("plan_scope_waiting_for_input")
+                or state.get("plan_scope_save_failed")
+            ):
+                return state
             break
 
         elif action_type == "modify" and user_input:
@@ -262,7 +583,9 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
 
             if pi_judgment["action"] == "proceed_to_execution":
                 state["user_plan_feedback"] = None
-                await approve_reviewed_plan("approved_after_clarification")
+                await approve_reviewed_plan(
+                    "approved_after_clarification"
+                )
                 break
 
             elif pi_judgment["action"] == "clarify_with_user":

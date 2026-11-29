@@ -87,6 +87,7 @@ class ExecutorLoopContext:
     pending_dispatch: dict | None = None
     resolved_adata_source_context: dict | None = None
     adata_source: Any = None
+    execution_attempt_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.evidence_gate_findings is None:

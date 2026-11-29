@@ -22,7 +22,7 @@ from ..agents.bioinformatics.innovation_baseline_figures import (
 )
 from ..services.figure_contract import audit_figure_contract
 from ..services.sample_design import sequencing_design_instruction
-from .helpers import _get_task_text, _has_stage1_keyword, _normalize_tasks, cache_hit, cache_invalidate, cache_store, decide_bioinfo_post_execution, MAX_EXECUTION_REVISION_ATTEMPTS, prepend_species, safe_pi_brief, STAGE1_KEYWORDS, WorkflowSupersededError
+from .helpers import _get_task_text, _has_stage1_keyword, _normalize_tasks, cache_hit, cache_invalidate, cache_store, decide_bioinfo_post_execution, MAX_EXECUTION_REVISION_ATTEMPTS, consume_execution_revision_attempt, ensure_execution_attempt_id, execution_revision_budget, last_execution_attempt_id, mark_execution_attempt_outcome, prepend_species, safe_pi_brief, STAGE1_KEYWORDS, WorkflowSupersededError
 from ..utils.blob_store import BLOB_REF_PREFIX
 from .retry import with_retry
 

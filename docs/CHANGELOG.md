@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.66.x — (2026-11-28 onward)
 
+- `0.66.6` — Keep innovation planning in its current round while foundation evidence is missing. Recover approved bulk foundations from recorded execution receipts. Persist execution identities and a shared revision allowance across retries, retain AnnData diagnostics, and validate generated annotation code through the regular executor.
+
 - `0.66.5` — Honor the disabled literature mode before retrieval, distinguish search stop reasons from scientific sufficiency, and retain observed protocol, retrieval activity, reference provenance, and abstract quotation checks through synthesis, reports, and round results.
 
 - `0.66.4` — Parse PI and fallback figure verdicts consistently and preserve explicit rejection, blocking observations, and unavailable reviews through publication and display. Count execution receipts across all current-round structured findings and carry linked and total counts through synthesis, cold report reads, and detailed reports.

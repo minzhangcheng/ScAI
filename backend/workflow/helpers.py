@@ -1,9 +1,13 @@
 """Pure helper functions for the workflow — no side effects, no class dependencies."""
 import ast
 import asyncio
+import hashlib
 import logging
 import random
-from typing import Dict, List, Optional, Union
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Union
 
 from ..models.schemas import AgentRoundCache, AgentType, AnalysisState
 
@@ -155,7 +159,9 @@ def _has_stage1_keyword(text: str) -> bool:
 #: How many times one round+stage may be sent back through planning because the
 #: executor did not finish cleanly.
 #:
-#: This bound is load-bearing. The "incomplete" cycle runs
+#: The entry is stored in AnalysisState.execution_revision_attempts under a
+#: lineage/round/stage/logical-task key (legacy "<round>:<stage>" keys are
+#: migrated once, conservatively). This bound is load-bearing. The "incomplete" cycle runs
 #: bioinformatics_analysis -> planning_dialogue -> user_review_gate ->
 #: bioinformatics_analysis and never touches check_convergence, so `max_rounds`
 #: cannot end it; the caller holds the only counter. Without one, an execution
@@ -169,6 +175,596 @@ def _has_stage1_keyword(text: str) -> bool:
 #: flake, model nondeterminism); a second identical failure is deterministic
 #: and another attempt buys nothing.
 MAX_EXECUTION_REVISION_ATTEMPTS = 2
+# Bounded ledger of attempt identities. This is audit/identity state, not a
+# second execution budget; the only counter is execution_revision_attempts.
+MAX_EXECUTION_ATTEMPT_RECORDS = 64
+
+
+@dataclass(frozen=True)
+class ExecutionRevisionBudget:
+    """One resolved execution-revision budget context."""
+
+    key: str
+    attempts: int
+    limit: int = MAX_EXECUTION_REVISION_ATTEMPTS
+    source: str = "current"
+    reason: str = ""
+    legacy_key: Optional[str] = None
+    inherited: bool = False
+    attempt_id: Optional[str] = None
+    consumed: bool = False
+
+    @property
+    def remaining(self) -> int:
+        return max(0, int(self.limit) - int(self.attempts))
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining <= 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "key": self.key,
+            "attempts": int(self.attempts),
+            "limit": int(self.limit),
+            "remaining": self.remaining,
+            "exhausted": self.exhausted,
+            "source": self.source,
+            "reason": self.reason,
+            "legacy_key": self.legacy_key,
+            "inherited": bool(self.inherited),
+            "attempt_id": self.attempt_id,
+            "consumed": bool(self.consumed),
+        }
+
+
+def _revision_task_identity(
+    analysis_state: Any,
+    task_key: Optional[str] = None,
+) -> str:
+    """Stable logical-task identity that excludes the plan UUID.
+
+    A replacement plan for the same lineage/round/stage/direction is still the
+    same logical task, so it must not mint a fresh revision budget. An explicit
+    new direction (or caller-supplied task key) is a different task.
+    """
+    explicit = str(task_key or "").strip()
+    if explicit:
+        return explicit
+    declared = str(getattr(analysis_state, "execution_revision_task_key", "") or "").strip()
+    if declared:
+        return declared
+    direction = str(
+        getattr(analysis_state, "current_round_direction", "") or ""
+    ).strip()
+    if direction:
+        return "direction:" + hashlib.sha256(
+            direction.encode("utf-8", errors="replace")
+        ).hexdigest()[:20]
+    return "task"
+
+
+def execution_revision_budget_key(
+    analysis_state: Any,
+    planning_stage: Optional[str] = None,
+    *,
+    task_key: Optional[str] = None,
+) -> str:
+    """Key revision attempts by session branch + round + stage + logical task."""
+    lineage_id = str(
+        getattr(analysis_state, "restore_branch_id", None) or "main"
+    )
+    round_number = int(getattr(analysis_state, "current_round", 0) or 0)
+    stage = str(planning_stage or "full")
+    return (
+        f"{lineage_id}:{round_number}:{stage}:"
+        f"{_revision_task_identity(analysis_state, task_key)}"
+    )
+
+
+def _record_revision_note(
+    analysis_state: Any,
+    *,
+    key: str,
+    reason: str,
+    legacy_key: Optional[str] = None,
+    conservative_attempts: Optional[int] = None,
+) -> None:
+    notes = list(
+        getattr(analysis_state, "execution_revision_notes", None) or []
+    )
+    note = {
+        "key": key,
+        "reason": str(reason),
+        "legacy_key": legacy_key,
+        "conservative_attempts": conservative_attempts,
+        "recorded_at": datetime.now().isoformat(),
+    }
+    # The same migration can be observed on every node retry. Keep one durable
+    # reason per budget key instead of appending a new copy each time.
+    notes = [
+        existing for existing in notes
+        if not (
+            isinstance(existing, dict)
+            and existing.get("key") == key
+            and existing.get("reason") == note["reason"]
+        )
+    ]
+    analysis_state.execution_revision_notes = (notes + [note])[-16:]
+
+
+def execution_revision_budget(
+    analysis_state: Any,
+    planning_stage: Optional[str] = None,
+    *,
+    task_key: Optional[str] = None,
+) -> ExecutionRevisionBudget:
+    """Resolve the current budget and migrate an attributable legacy count.
+
+    Legacy keys were ``"<round>:<stage>"`` and carried no lineage or task. An
+    unambiguous main-lineage/no-direction context inherits the value exactly.
+    Anything else cannot be attributed; the known legacy spend is charged to
+    the current context (the conservative remaining allowance) and the reason
+    is recorded rather than silently granting a fresh budget.
+    """
+    key = execution_revision_budget_key(
+        analysis_state, planning_stage, task_key=task_key
+    )
+    attempts_map = dict(
+        getattr(analysis_state, "execution_revision_attempts", None) or {}
+    )
+    if key in attempts_map:
+        value = max(0, int(attempts_map.get(key, 0) or 0))
+        return ExecutionRevisionBudget(key=key, attempts=value, source="current")
+
+    round_number = int(getattr(analysis_state, "current_round", 0) or 0)
+    stage = str(planning_stage or "full")
+    legacy_key = f"{round_number}:{stage}"
+    if legacy_key not in attempts_map:
+        return ExecutionRevisionBudget(key=key, attempts=0, source="default")
+
+    legacy_attempts = max(0, int(attempts_map.get(legacy_key, 0) or 0))
+    if legacy_attempts == 0:
+        attempts_map[key] = 0
+        attempts_map.pop(legacy_key, None)
+        analysis_state.execution_revision_attempts = attempts_map
+        return ExecutionRevisionBudget(
+            key=key,
+            attempts=0,
+            source="inherited_legacy",
+            legacy_key=legacy_key,
+            inherited=True,
+        )
+
+    lineage_id = str(
+        getattr(analysis_state, "restore_branch_id", None) or "main"
+    )
+    task = _revision_task_identity(analysis_state, task_key)
+    attributable = lineage_id == "main" and task == "task"
+    if attributable:
+        attempts_map[key] = legacy_attempts
+        attempts_map.pop(legacy_key, None)
+        analysis_state.execution_revision_attempts = attempts_map
+        return ExecutionRevisionBudget(
+            key=key,
+            attempts=legacy_attempts,
+            source="inherited_legacy",
+            legacy_key=legacy_key,
+            inherited=True,
+        )
+
+    # The legacy key may hide attempts from another branch or logical task. We
+    # cannot attribute them, so the conservative remaining allowance is the
+    # ceiling minus the known legacy spend; the reason is recorded so a replay
+    # cannot silently receive the full budget again.
+    conservative = min(
+        MAX_EXECUTION_REVISION_ATTEMPTS,
+        max(
+            int(attempts_map.get(key, 0) or 0),
+            legacy_attempts,
+        ),
+    )
+    reason = (
+        "Legacy revision count "
+        f"{legacy_key}={legacy_attempts} cannot be attributed to "
+        f"lineage={lineage_id!r} task={task!r}; using the conservative "
+        f"remaining allowance ({MAX_EXECUTION_REVISION_ATTEMPTS - conservative} "
+        "of "
+        f"{MAX_EXECUTION_REVISION_ATTEMPTS} left)."
+    )
+    attempts_map[key] = conservative
+    analysis_state.execution_revision_attempts = attempts_map
+    _record_revision_note(
+        analysis_state,
+        key=key,
+        reason=reason,
+        legacy_key=legacy_key,
+        conservative_attempts=conservative,
+    )
+    return ExecutionRevisionBudget(
+        key=key,
+        attempts=conservative,
+        source="conservative_legacy",
+        reason=reason,
+        legacy_key=legacy_key,
+    )
+
+
+def _attempt_ledger(analysis_state: Any) -> Dict[str, Dict[str, Any]]:
+    ledger = getattr(analysis_state, "execution_attempt_ledger", None)
+    if not isinstance(ledger, dict):
+        ledger = {}
+        analysis_state.execution_attempt_ledger = ledger
+    return ledger
+
+
+def _active_attempt_map(analysis_state: Any) -> Dict[str, str]:
+    active = getattr(analysis_state, "execution_attempt_active", None)
+    if not isinstance(active, dict):
+        active = {}
+        analysis_state.execution_attempt_active = active
+    return active
+
+
+def _last_attempt_map(analysis_state: Any) -> Dict[str, str]:
+    last = getattr(analysis_state, "execution_attempt_last", None)
+    if not isinstance(last, dict):
+        last = {}
+        analysis_state.execution_attempt_last = last
+    return last
+
+
+def ensure_execution_attempt_id(
+    analysis_state: Any,
+    planning_stage: Optional[str] = None,
+    *,
+    task_key: Optional[str] = None,
+    attempt_id: Optional[str] = None,
+    run_kind: Optional[str] = None,
+) -> tuple[str, bool]:
+    """Return the stable pre-request attempt id and whether it is new.
+
+    Allocation happens before the next model/executor request. A process
+    restart, node retry, or replacement plan sees the in-flight id and reuses
+    it; only after the outcome is durably recorded does the next real attempt
+    get a new identity.
+    """
+    if str(run_kind or "ordinary") != "ordinary":
+        # Supplementary/chat/figure runs own separate settlement scopes and do
+        # not spend the ordinary execution-revision budget.
+        return "", False
+    budget = execution_revision_budget(
+        analysis_state, planning_stage, task_key=task_key
+    )
+    ledger = _attempt_ledger(analysis_state)
+    active = _active_attempt_map(analysis_state)
+    requested = str(attempt_id or "").strip()
+    if requested:
+        record = ledger.get(requested)
+        if isinstance(record, dict):
+            return requested, False
+        ledger[requested] = {
+            "attempt_id": requested,
+            "budget_key": budget.key,
+            "lineage_id": str(
+                getattr(analysis_state, "restore_branch_id", None) or "main"
+            ),
+            "round_number": int(
+                getattr(analysis_state, "current_round", 0) or 0
+            ),
+            "planning_stage": str(planning_stage or "full"),
+            "task_key": _revision_task_identity(analysis_state, task_key),
+            "status": "allocated",
+            "budget_before": budget.attempts,
+            "allocated_at": datetime.now().isoformat(),
+            "updated_at": datetime.now().isoformat(),
+        }
+        active[budget.key] = requested
+        analysis_state.execution_attempt_active = active
+        last = _last_attempt_map(analysis_state)
+        last[budget.key] = requested
+        analysis_state.execution_attempt_last = last
+        return requested, True
+    existing_id = str(active.get(budget.key) or "").strip()
+    record = ledger.get(existing_id) if existing_id else None
+    if existing_id and isinstance(record, dict) and record.get(
+        "status"
+    ) in {"allocated", "in_flight"}:
+        last = _last_attempt_map(analysis_state)
+        last[budget.key] = existing_id
+        analysis_state.execution_attempt_last = last
+        return existing_id, False
+    new_id = f"exec_attempt_{uuid.uuid4().hex}"
+    ledger[new_id] = {
+        "attempt_id": new_id,
+        "budget_key": budget.key,
+        "lineage_id": str(
+            getattr(analysis_state, "restore_branch_id", None) or "main"
+        ),
+        "round_number": int(
+            getattr(analysis_state, "current_round", 0) or 0
+        ),
+        "planning_stage": str(planning_stage or "full"),
+        "task_key": _revision_task_identity(analysis_state, task_key),
+        "status": "allocated",
+        "budget_before": budget.attempts,
+        "allocated_at": datetime.now().isoformat(),
+        "updated_at": datetime.now().isoformat(),
+    }
+    active[budget.key] = new_id
+    analysis_state.execution_attempt_active = active
+    last = _last_attempt_map(analysis_state)
+    last[budget.key] = new_id
+    analysis_state.execution_attempt_last = last
+    # Bound the ledger by insertion order while retaining active identities.
+    if len(ledger) > MAX_EXECUTION_ATTEMPT_RECORDS:
+        active_ids = set(active.values())
+        keep = list(ledger.keys())[-MAX_EXECUTION_ATTEMPT_RECORDS:]
+        ledger = {
+            attempt: record for attempt, record in ledger.items()
+            if attempt in keep or attempt in active_ids
+        }
+        analysis_state.execution_attempt_ledger = ledger
+    return new_id, True
+
+
+def begin_execution_request(
+    analysis_state: Any,
+    attempt_id: Optional[str],
+    *,
+    step_count: Optional[int] = None,
+) -> bool:
+    """Mark the attempt as having a request that may be in flight.
+
+    This is written durably before the model/executor request. A process that
+    recovers an ``in_flight`` attempt cannot tell whether the request reached
+    the provider, so it must ask the user instead of silently resending it.
+    Returns True when the durable record changed.
+    """
+    attempt = str(attempt_id or "").strip()
+    if not attempt:
+        return False
+    ledger = _attempt_ledger(analysis_state)
+    record = dict(ledger.get(attempt) or {})
+    if record.get("revision_consumed"):
+        return False
+    if record.get("status") in {"failed", "completed", "abandoned", "failed_replay"}:
+        return False
+    changed = (
+        record.get("request_status") != "in_flight"
+        or record.get("status") != "in_flight"
+    )
+    record.update({
+        "attempt_id": attempt,
+        "status": "in_flight",
+        "request_status": "in_flight",
+        "request_started_at": datetime.now().isoformat(),
+        "request_step": step_count,
+    })
+    ledger[attempt] = record
+    return changed
+
+
+def acknowledge_execution_request(
+    analysis_state: Any,
+    attempt_id: Optional[str],
+    *,
+    next_action: Optional[str] = None,
+) -> bool:
+    """Record that a response receipt arrived for the in-flight request."""
+    attempt = str(attempt_id or "").strip()
+    if not attempt:
+        return False
+    ledger = _attempt_ledger(analysis_state)
+    record = dict(ledger.get(attempt) or {})
+    if record.get("status") != "in_flight":
+        return False
+    record.update({
+        "status": "allocated",
+        "request_status": "acknowledged",
+        "request_acknowledged_at": datetime.now().isoformat(),
+    })
+    if next_action is not None:
+        record["next_action"] = next_action
+    ledger[attempt] = record
+    return True
+
+
+def pending_execution_request(
+    analysis_state: Any,
+    planning_stage: Optional[str] = None,
+    *,
+    task_key: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the active attempt whose request may have no receipt.
+
+    Only ``in_flight`` is ambiguous. Allocated, acknowledged, and terminal
+    records are safe to resume normally.
+    """
+    key = execution_revision_budget_key(
+        analysis_state, planning_stage, task_key=task_key
+    )
+    attempt = str(
+        (getattr(analysis_state, "execution_attempt_active", None) or {}).get(
+            key
+        )
+        or ""
+    ).strip()
+    if not attempt:
+        return None
+    record = (
+        getattr(analysis_state, "execution_attempt_ledger", None) or {}
+    ).get(attempt)
+    if not isinstance(record, dict):
+        return None
+    if record.get("status") != "in_flight":
+        return None
+    if record.get("revision_consumed"):
+        return None
+    return dict(record)
+
+
+def mark_execution_attempt_outcome(
+    analysis_state: Any,
+    attempt_id: Optional[str],
+    *,
+    status: str,
+    failure_category: Optional[str] = None,
+    sources: Optional[List[str]] = None,
+    next_action: Optional[str] = None,
+    budget: Optional[ExecutionRevisionBudget] = None,
+) -> Optional[Dict[str, Any]]:
+    """Record one attempt outcome without touching the budget counter."""
+    attempt = str(attempt_id or "").strip()
+    if not attempt:
+        return None
+    ledger = _attempt_ledger(analysis_state)
+    record = dict(ledger.get(attempt) or {})
+    record.update({
+        "attempt_id": attempt,
+        "status": str(status),
+        "failure_category": failure_category,
+        "sources": list(dict.fromkeys(str(item) for item in (sources or []))),
+        "next_action": next_action,
+        "request_status": "settled",
+        "updated_at": datetime.now().isoformat(),
+    })
+    if budget is not None:
+        record["budget_key"] = budget.key
+        record["budget_after"] = budget.attempts
+    ledger[attempt] = record
+    return record
+
+
+def consume_execution_revision_attempt(
+    analysis_state: Any,
+    planning_stage: Optional[str] = None,
+    *,
+    task_key: Optional[str] = None,
+    attempt_id: Optional[str] = None,
+    failure_category: Optional[str] = None,
+    sources: Optional[List[str]] = None,
+    next_action: Optional[str] = None,
+) -> ExecutionRevisionBudget:
+    """Spend one execution revision, idempotently per attempt identity.
+
+    This is the only deduction point. A replayed failure reuses its persisted
+    attempt id and returns the existing decision without incrementing; the next
+    real attempt has a new id and can spend the remaining credit.
+    """
+    budget = execution_revision_budget(
+        analysis_state, planning_stage, task_key=task_key
+    )
+    attempt = str(attempt_id or "").strip()
+    ledger = _attempt_ledger(analysis_state)
+    if not attempt:
+        attempt = str(
+            _active_attempt_map(analysis_state).get(budget.key) or ""
+        ).strip()
+    record = dict(ledger.get(attempt) or {}) if attempt else {}
+    if record.get("revision_consumed"):
+        return ExecutionRevisionBudget(
+            key=budget.key,
+            attempts=budget.attempts,
+            source="already_consumed",
+            reason="This attempt already spent its revision credit.",
+            attempt_id=attempt or None,
+            consumed=False,
+        )
+    if budget.exhausted:
+        if attempt:
+            mark_execution_attempt_outcome(
+                analysis_state,
+                attempt,
+                status="budget_exhausted",
+                failure_category=failure_category,
+                sources=sources,
+                next_action=next_action or "settle_degraded",
+                budget=budget,
+            )
+        return ExecutionRevisionBudget(
+            key=budget.key,
+            attempts=budget.attempts,
+            source=budget.source,
+            reason=budget.reason or "Execution revision ceiling reached.",
+            legacy_key=budget.legacy_key,
+            inherited=budget.inherited,
+            attempt_id=attempt or None,
+            consumed=False,
+        )
+    attempts_map = dict(
+        getattr(analysis_state, "execution_revision_attempts", None) or {}
+    )
+    attempts_map[budget.key] = budget.attempts + 1
+    analysis_state.execution_revision_attempts = attempts_map
+    spent = ExecutionRevisionBudget(
+        key=budget.key,
+        attempts=budget.attempts + 1,
+        source=budget.source,
+        reason=budget.reason,
+        legacy_key=budget.legacy_key,
+        inherited=budget.inherited,
+        attempt_id=attempt or None,
+        consumed=True,
+    )
+    if attempt:
+        record.update({
+            "revision_consumed": True,
+            "budget_before": budget.attempts,
+            "budget_after": spent.attempts,
+        })
+        ledger[attempt] = record
+        last = _last_attempt_map(analysis_state)
+        last[budget.key] = attempt
+        analysis_state.execution_attempt_last = last
+        mark_execution_attempt_outcome(
+            analysis_state,
+            attempt,
+            status="failed",
+            failure_category=failure_category,
+            sources=sources,
+            next_action=next_action,
+            budget=spent,
+        )
+        # The old active pointer must not make the next real attempt reuse a
+        # terminal failure identity.
+        active = _active_attempt_map(analysis_state)
+        if active.get(budget.key) == attempt:
+            active.pop(budget.key, None)
+            analysis_state.execution_attempt_active = active
+    return spent
+
+
+def last_execution_attempt_id(
+    analysis_state: Any,
+    planning_stage: Optional[str] = None,
+    *,
+    task_key: Optional[str] = None,
+) -> Optional[str]:
+    """Return the persisted identity for this budget context, if any.
+
+    Used only when a delivered result does not carry its identity (legacy or
+    test payload). Real executor results always carry it; this keeps a replay
+    from allocating a second identity for the same delivery.
+    """
+    key = execution_revision_budget_key(
+        analysis_state, planning_stage, task_key=task_key
+    )
+    active = str(
+        (getattr(analysis_state, "execution_attempt_active", None) or {}).get(
+            key
+        )
+        or ""
+    ).strip()
+    if active:
+        return active
+    last = str(
+        (getattr(analysis_state, "execution_attempt_last", None) or {}).get(
+            key
+        )
+        or ""
+    ).strip()
+    return last or None
 
 
 def decide_bioinfo_post_execution(

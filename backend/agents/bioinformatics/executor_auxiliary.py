@@ -186,6 +186,7 @@ async def finalize_run(context) -> dict:
         "executor_run_scope_id": _run_scope_id or None,
         "executor_settlement_scope_id": _scope_id,
         "attempt_execution_ids": _run_attempt_ids,
+        "execution_attempt_id": getattr(context, "execution_attempt_id", None),
         "settlement_attempt_execution_ids": _settlement_attempt_ids,
         "figure_attempt_execution_ids": _figure_attempt_ids,
         "cohort_identity": dict(

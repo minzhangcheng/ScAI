@@ -1,7 +1,21 @@
 """Bioinformatics workflow-node phases behind AgentNodesMixin."""
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
+
+from ..helpers import (
+    MAX_EXECUTION_REVISION_ATTEMPTS,
+    WorkflowTerminatedError,
+    acknowledge_execution_request,
+    begin_execution_request,
+    consume_execution_revision_attempt,
+    ensure_execution_attempt_id,
+    execution_revision_budget,
+    last_execution_attempt_id,
+    mark_execution_attempt_outcome,
+    pending_execution_request,
+)
 
 
 def _execution_cache_key(analysis_state, planning_stage):
@@ -280,6 +294,208 @@ Call report_findings ONLY after completing ALL assigned tasks above."""
         "max_steps": max_steps,
     }
 
+def _execution_attempt_snapshot(analysis_state) -> dict:
+    """Snapshot every field the pre-request decision may mutate."""
+    defaults = {
+        "execution_revision_attempts": {},
+        "execution_attempt_active": {},
+        "execution_attempt_ledger": {},
+        "execution_attempt_last": {},
+        "execution_revision_notes": [],
+    }
+    snapshot = {
+        name: deepcopy(
+            getattr(analysis_state, name, default)
+            if getattr(analysis_state, name, None) is not None
+            else default
+        )
+        for name, default in defaults.items()
+    }
+    snapshot["state_version"] = int(
+        getattr(analysis_state, "state_version", 0) or 0
+    )
+    snapshot["last_sync_timestamp"] = getattr(
+        analysis_state, "last_sync_timestamp", None
+    )
+    snapshot["status"] = getattr(analysis_state, "status", None)
+    return snapshot
+
+
+def _restore_execution_attempt_snapshot(analysis_state, snapshot: dict) -> None:
+    for name in (
+        "execution_revision_attempts",
+        "execution_attempt_active",
+        "execution_attempt_ledger",
+        "execution_attempt_last",
+        "execution_revision_notes",
+    ):
+        if name in snapshot:
+            setattr(analysis_state, name, deepcopy(snapshot[name]))
+    if "state_version" in snapshot:
+        analysis_state.state_version = snapshot["state_version"]
+    if snapshot.get("last_sync_timestamp") is not None:
+        analysis_state.last_sync_timestamp = snapshot["last_sync_timestamp"]
+    if snapshot.get("status") is not None:
+        analysis_state.status = snapshot["status"]
+
+
+async def _persist_execution_decision(self, analysis_state, change_type: str) -> None:
+    """Persist the budget/failure/source/next-action decision durably."""
+    sync = getattr(self, "_send_state_sync", None)
+    if callable(sync):
+        await sync(analysis_state, change_type, raise_on_save_error=True)
+        return
+    callback = getattr(self, "state_callback", None)
+    if callable(callback):
+        outcome = callback(analysis_state, force=True)
+        if asyncio.iscoroutine(outcome) or hasattr(outcome, "__await__"):
+            outcome = await outcome
+        if outcome is not True:
+            raise RuntimeError("State callback did not acknowledge persistence")
+        return
+    from ...services.session_store import async_save_session
+
+    saved = await async_save_session(
+        str(analysis_state.id), analysis_state, force=True
+    )
+    if saved is False:
+        raise RuntimeError("Session save did not acknowledge persistence")
+
+
+def _stop_after_execution_persistence_failure(self, state, analysis_state, exc) -> None:
+    state["execution_revision_save_failed"] = True
+    state["plan_revision_needed"] = False
+    state["plan_approved"] = False
+    state["should_continue"] = False
+    state["failed_node"] = "bioinformatics_attempt_persistence"
+    logger.exception(
+        "[%s] Execution decision could not be persisted; no model request was "
+        "scheduled: %s",
+        getattr(self, "session_id", "?"),
+        exc,
+    )
+
+
+async def _prepare_execution_attempt(self, state, analysis_state, planning_stage: str) -> str:
+    """Allocate and durably persist the attempt identity before any request."""
+    snapshot = _execution_attempt_snapshot(analysis_state)
+    attempt_id, _allocated = ensure_execution_attempt_id(
+        analysis_state, planning_stage
+    )
+    begin_execution_request(analysis_state, attempt_id)
+    try:
+        await _persist_execution_decision(
+            self, analysis_state, "execution_attempt_in_flight"
+        )
+    except Exception as exc:
+        _restore_execution_attempt_snapshot(analysis_state, snapshot)
+        _stop_after_execution_persistence_failure(
+            self, state, analysis_state, exc
+        )
+        return ""
+    return attempt_id
+
+
+async def _resolve_pending_execution_request(
+    self, state, analysis_state, planning_stage: str
+) -> str:
+    """Never resend a request whose receipt is unknown without a person.
+
+    Returns ``proceed`` only after an explicit retry decision (or when there is
+    no ambiguous request). Missing the intervention surface is a stop, not an
+    implicit retry.
+    """
+    pending = pending_execution_request(analysis_state, planning_stage)
+    if not pending:
+        return "proceed"
+
+    from ...constants import LlmFailureAction
+    from ...utils.llm_client import UpstreamExhaustedError
+
+    error = UpstreamExhaustedError(
+        "A prior execution request may have been sent but no response receipt "
+        "was recorded. It will not be resent automatically. Choose Retry only "
+        "if you intend to start that request again, or Skip to stop.",
+        agent_name="bioinformatics",
+        failure_kind="execution_request_unacknowledged",
+    )
+    wait = getattr(self, "_wait_for_llm_intervention", None)
+    if not callable(wait):
+        _stop_after_execution_persistence_failure(
+            self,
+            state,
+            analysis_state,
+            RuntimeError(
+                "no explicit intervention surface for an unacknowledged "
+                "execution request"
+            ),
+        )
+        return "stop"
+    action = await wait(
+        error,
+        "bioinformatics_analysis",
+        analysis_state,
+        auto_retry=False,
+        require_explicit_resolution=True,
+    )
+    attempt_id = str(pending.get("attempt_id") or "").strip()
+
+    if action == LlmFailureAction.RETRY:
+        snapshot = _execution_attempt_snapshot(analysis_state)
+        acknowledge_execution_request(
+            analysis_state, attempt_id, next_action="explicit_retry"
+        )
+        try:
+            await _persist_execution_decision(
+                self, analysis_state, "execution_request_retry_approved"
+            )
+        except Exception as exc:
+            _restore_execution_attempt_snapshot(analysis_state, snapshot)
+            _stop_after_execution_persistence_failure(
+                self, state, analysis_state, exc
+            )
+            return "stop"
+        return "proceed"
+
+    if action == LlmFailureAction.TERMINATE:
+        raise WorkflowTerminatedError(
+            "User terminated after an unacknowledged execution request"
+        )
+
+    budget = execution_revision_budget(analysis_state, planning_stage)
+    snapshot = _execution_attempt_snapshot(analysis_state)
+    mark_execution_attempt_outcome(
+        analysis_state,
+        attempt_id or None,
+        status="abandoned",
+        failure_category="request_unacknowledged",
+        sources=list(pending.get("sources") or []),
+        next_action="manual_restart",
+        budget=budget,
+    )
+    active = dict(
+        getattr(analysis_state, "execution_attempt_active", None) or {}
+    )
+    active.pop(budget.key, None)
+    analysis_state.execution_attempt_active = active
+    try:
+        await _persist_execution_decision(
+            self, analysis_state, "execution_request_abandoned"
+        )
+    except Exception as exc:
+        _restore_execution_attempt_snapshot(analysis_state, snapshot)
+        _stop_after_execution_persistence_failure(
+            self, state, analysis_state, exc
+        )
+        return "stop"
+    state["execution_revision_save_failed"] = False
+    state["plan_revision_needed"] = False
+    state["plan_approved"] = False
+    state["should_continue"] = False
+    state["failed_node"] = "bioinformatics_request_unacknowledged"
+    return "stop"
+
+
 async def execute_bioinformatics_analysis(self, ctx):
     analysis_state = ctx["analysis_state"]
     planning_stage = ctx["planning_stage"]
@@ -299,6 +515,44 @@ async def execute_bioinformatics_analysis(self, ctx):
         return result
     instruction = ctx["instruction"]
     max_steps = ctx["max_steps"]
+
+    # Real entry: a request recovered from a previous process must not be
+    # blindly resent. Attribution is durable in the attempt ledger, which the
+    # executor also reads before its first model call.
+    state = ctx.setdefault("state", {"analysis_state": analysis_state})
+    decision = await _resolve_pending_execution_request(
+        self, state, analysis_state, planning_stage
+    )
+    if decision != "proceed":
+        ctx["execution_request_blocked"] = True
+        return {
+            "status": "request_unacknowledged",
+            "findings": [],
+            "figures": [],
+            "mechanism_programs": [],
+            "code_history": [],
+            "analysis_log": [],
+            "steps_executed": 0,
+            "evidence_execution_ids": [],
+        }
+
+    attempt_id = await _prepare_execution_attempt(
+        self, state, analysis_state, planning_stage
+    )
+    if not attempt_id:
+        ctx["execution_attempt_persistence_failed"] = True
+        return {
+            "status": "attempt_persistence_failed",
+            "error": "The execution attempt identity could not be persisted",
+            "findings": [],
+            "figures": [],
+            "mechanism_programs": [],
+            "code_history": [],
+            "analysis_log": [],
+            "steps_executed": 0,
+            "evidence_execution_ids": [],
+        }
+
     # No retry loop: a failed runtime save no longer raises for a person to
     # answer (spec 5.1). RuntimeUnavailable still propagates -- there is nothing
     # to retry when nothing was ever saved, and the route offers the re-run.
@@ -329,20 +583,13 @@ async def collect_bioinformatics_results(self, ctx, result):
     # Check result status and log accordingly
     result_status = result.get("status", "unknown")
     if result_status == "adata_source_error":
-        await self._send_message(
-            "error",
-            "AnnData source preparation failed; the plan needs an explicit "
-            "source choice before execution can continue: "
-            + str(result.get("error") or "unknown source error"),
-            AgentType.BIOINFORMATICS,
-        )
+        # The durable revision decision is recorded by finalize before this
+        # failure is announced. Sending it here would cross that save boundary.
         return
     if result_status == "error":
         logger.error(f"[{self.session_id}] Bioinformatics analysis failed: {result.get('error', 'Unknown error')}")
-        await self._send_message("error", f"Bioinformatics analysis encountered an error: {result.get('error', 'Unknown error')}", AgentType.BIOINFORMATICS)
     elif result_status in ("timeout", "max_steps_reached"):
         logger.warning(f"[{self.session_id}] Bioinformatics analysis reached step limit after {result.get('steps_executed', 0)} steps")
-        await self._send_message("status", "Bioinformatics analysis reached step limit, proceeding with partial results", AgentType.BIOINFORMATICS)
 
     # Collect results
     all_findings = result.get("findings", [])
@@ -545,40 +792,518 @@ async def collect_bioinformatics_results(self, ctx, result):
         figure_contract=figure_contract, figure_followup=figure_followup,
     )
 
+def _early_source_identity(result):
+    """Extract objective source facts without parsing the failure message."""
+    context = dict(result.get("plan_revision_context") or {})
+    source_error = context.get("adata_source_error")
+    if isinstance(source_error, dict):
+        context = {**context, **source_error}
+        nested = source_error.get("context")
+        if isinstance(nested, dict):
+            context = {**context, **nested}
+    failed_source = (
+        result.get("failed_source")
+        or context.get("failed_source")
+        or context.get("selection_error")
+        or context.get("active_adata_var")
+        or context.get("binding_name")
+        or context.get("requested_checkpoint_id")
+        or context.get("preparation_id")
+        or result.get("error")
+        or "unknown source"
+    )
+    available = (
+        result.get("available_sources")
+        or context.get("available_sources")
+        or context.get("candidate_names")
+        or context.get("available_variables")
+        or []
+    )
+    if isinstance(available, str):
+        available = [available]
+    return str(failed_source), [
+        str(item) for item in available if str(item)
+    ]
+
+
 async def finalize_bioinformatics_analysis(self, ctx, result):
     state = ctx["state"]
     analysis_state = ctx["analysis_state"]
+    planning_stage = ctx.get("planning_stage", "full")
     if result.get("status") == "adata_source_error":
+        failed_source, available_sources = _early_source_identity(result)
+        if not available_sources:
+            available_sources = [
+                "checkpoint:"
+                + str(getattr(record, "checkpoint_id", "") or "")
+                for record in (
+                    getattr(analysis_state, "adata_checkpoints", None) or []
+                )
+                if str(getattr(record, "status", "") or "") == "available"
+                and str(getattr(record, "checkpoint_id", "") or "")
+            ]
+            active_var = str(
+                (
+                    getattr(analysis_state, "sandbox_state", None) or {}
+                ).get("resolved_adata_source_context_v1", {}).get(
+                    "active_adata_var"
+                )
+                or ""
+            )
+            if active_var:
+                available_sources.append("variable:" + active_var)
+            for preparation in (
+                getattr(analysis_state, "adata_source_preparations", None) or []
+            ):
+                preparation_id = str(
+                    getattr(preparation, "preparation_id", "") or ""
+                )
+                if preparation_id:
+                    available_sources.append(
+                        "preparation:" + preparation_id
+                    )
+            available_sources = list(dict.fromkeys(available_sources))
+        decision_snapshot = _execution_attempt_snapshot(analysis_state)
+        budget = execution_revision_budget(analysis_state, planning_stage)
+        # Adata-source failure is the same bounded planning decision as an
+        # incomplete execution in this round+stage. Passing False avoids the
+        # old unconditional "revision" path, which spent the budget forever.
+        action = decide_bioinfo_post_execution(
+            planning_stage,
+            False,
+            result_status="adata_source_error",
+            incomplete_attempts=budget.attempts,
+        )
+        attempt_id = str(result.get("execution_attempt_id") or "").strip()
+        if not attempt_id:
+            attempt_id = str(
+                last_execution_attempt_id(
+                    analysis_state, planning_stage
+                )
+                or ""
+            ).strip()
+        if not attempt_id:
+            attempt_id, _ = ensure_execution_attempt_id(
+                analysis_state, planning_stage
+            )
+        revision_context = dict(result.get("plan_revision_context") or {})
+        revision_context.update({
+            "technical_invariant": "adata_source_preparation",
+            "reason": result.get("error") or "source preparation failed",
+            "failure_category": "adata_source_preparation",
+            "failed_source": failed_source,
+            "available_sources": available_sources,
+            "execution_attempt_id": attempt_id or None,
+        })
+        may_revise = action == "incomplete"
+        spent = None
+        if may_revise:
+            spent = consume_execution_revision_attempt(
+                analysis_state,
+                planning_stage,
+                attempt_id=attempt_id or None,
+                failure_category="adata_source_preparation",
+                sources=[failed_source, *available_sources],
+                next_action="plan_revision",
+            )
+            may_revise = spent.consumed
+        revision_context.update({
+            "revision_attempt_id": attempt_id or None,
+            "revision_budget_key": (
+                spent.key if spent is not None else budget.key
+            ),
+            "revision_budget": (
+                spent.to_dict() if spent is not None else budget.to_dict()
+            ),
+            "next_action": (
+                "plan_revision" if may_revise else "wait_for_input"
+            ),
+        })
         result_state = {
             **state,
             "analysis_state": analysis_state,
-            "bioinformatics_result": result,
-            "plan_revision_needed": True,
-            "plan_revision_context": result.get("plan_revision_context")
-            or {
-                "technical_invariant": "adata_source_preparation",
-                "reason": result.get("error") or "source preparation failed",
-            },
+            "bioinformatics_result": (
+                result if may_revise else {
+                    **dict(result),
+                    "status": "failed",
+                    "next_action": "wait_for_input",
+                }
+            ),
+            "plan_revision_needed": bool(may_revise),
+            "plan_revision_context": revision_context,
+            "bioinformatics_early_return": (
+                "adata_source_error" if may_revise
+                else "execution_revision_budget_exhausted"
+            ),
+            "bioinformatics_failed_source": failed_source,
+            "bioinformatics_available_sources": available_sources,
+            "execution_revision_attempt_id": attempt_id or None,
+            "execution_revision_budget_key": (
+                spent.key if spent is not None else budget.key
+            ),
+            "execution_revision_budget": (
+                spent.to_dict() if spent is not None else budget.to_dict()
+            ),
         }
+        if not may_revise:
+            # Do not enter the success summary or synthesis for a source that
+            # could not be resolved within the shared revision budget.
+            mark_execution_attempt_outcome(
+                analysis_state,
+                attempt_id or None,
+                status="budget_exhausted",
+                failure_category="adata_source_preparation",
+                sources=[failed_source, *available_sources],
+                next_action="wait_for_input",
+                budget=budget,
+            )
+            result_state["should_continue"] = False
+            result_state["failed_node"] = "bioinformatics_analysis"
+            active = dict(
+                getattr(analysis_state, "execution_attempt_active", None) or {}
+            )
+            if active.get(budget.key) == attempt_id:
+                active.pop(budget.key, None)
+                analysis_state.execution_attempt_active = active
+        try:
+            # Budget, failure category, sources, and next action are durable
+            # before the disclosure is sent and before planning can schedule
+            # another model request.
+            await _persist_execution_decision(
+                self, analysis_state, "adata_source_revision_decision"
+            )
+        except Exception as exc:
+            _restore_execution_attempt_snapshot(
+                analysis_state, decision_snapshot
+            )
+            _stop_after_execution_persistence_failure(
+                self, state, analysis_state, exc
+            )
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "bioinformatics_result": {
+                    **dict(result),
+                    "status": "failed",
+                    "next_action": "wait_for_input",
+                },
+                "plan_revision_needed": False,
+                "should_continue": False,
+                "failed_node": "bioinformatics_attempt_persistence",
+                "execution_revision_save_failed": True,
+            }
+        await self._send_message(
+            "error",
+            "AnnData source preparation failed; the plan needs an explicit "
+            "source choice before execution can continue. Failed source: "
+            + failed_source
+            + ". Available sources: "
+            + (", ".join(available_sources) or "none recorded")
+            + ". Error: "
+            + str(result.get("error") or "unknown source error"),
+            AgentType.BIOINFORMATICS,
+        )
         cache_invalidate(analysis_state, AgentType.BIOINFORMATICS)
         self._current_graph_state = result_state
         return result_state
-    planning_stage = ctx["planning_stage"]
     all_findings = ctx["all_findings"]
     all_figures = ctx["all_figures"]
     audit_summary = ctx["audit_summary"]
     review_meta = ctx["review_meta"]
     figure_contract = ctx["figure_contract"]
     figure_followup = ctx.get("figure_followup") or {}
-    # Step 3: PI summarizes results
+
+    # Mid-execution plan revision is signalled on the raw agent `result`. A
+    # "paused_for_revision" return means the agent stopped partway through the
+    # current plan — NOT a stage completion — so the stage must not advance and
+    # the budget decision must be durable before planning runs.
+    effective_status = result.get("status", "completed")
+    plan_revision_requested = bool(result.get("plan_revision_needed"))
+    settlement_status = (
+        "forced_stop" if result.get("forced_stop") else effective_status
+    )
+    decision_snapshot = _execution_attempt_snapshot(analysis_state)
+    # The counter is keyed by session branch + round + stage + logical task.
+    # It bypasses check_convergence, so the old round+stage key could not
+    # distinguish a restored branch or a second direction in the same stage.
+    budget = execution_revision_budget(analysis_state, planning_stage)
+    revision_key = budget.key
+    prior_attempts = budget.attempts
+    action = decide_bioinfo_post_execution(
+        planning_stage,
+        plan_revision_requested,
+        result_status=settlement_status,
+        incomplete_attempts=prior_attempts,
+    )
+    attempt_id = str(result.get("execution_attempt_id") or "").strip()
+    if not attempt_id:
+        attempt_id = str(
+            last_execution_attempt_id(analysis_state, planning_stage) or ""
+        ).strip()
+    if not attempt_id:
+        attempt_id, _ = ensure_execution_attempt_id(
+            analysis_state, planning_stage
+        )
+    spent = None
+    replay_failure = False
+    failure_sources = [
+        str(item)
+        for item in (result.get("failure_sources") or [])
+        if str(item)
+    ]
+    if action == "incomplete":
+        spent = consume_execution_revision_attempt(
+            analysis_state,
+            planning_stage,
+            attempt_id=attempt_id or None,
+            failure_category=str(settlement_status or "incomplete"),
+            sources=failure_sources,
+            next_action="plan_revision",
+        )
+        # A redelivery of the same persisted attempt must neither charge a
+        # second credit nor be promoted to a successful settlement. It also
+        # must not schedule another model request; a person decides how to
+        # restart it.
+        if not spent.consumed:
+            replay_failure = True
+
+    revision_context = None
+    if action == "revision":
+        revision_context = dict(result.get("plan_revision_context") or {})
+        revision_context.update({
+            "reason": (
+                revision_context.get("reason")
+                or "Bioinformatics execution requested a plan revision."
+            ),
+            "failure_category": str(settlement_status or "revision"),
+            "next_action": "resume_plan",
+            "revision_attempt_id": attempt_id or None,
+            "revision_budget_key": revision_key,
+            "revision_budget": budget.to_dict(),
+        })
+        acknowledge_execution_request(
+            analysis_state, attempt_id, next_action="resume_plan"
+        )
+    elif action == "incomplete" and not replay_failure:
+        record = (
+            getattr(analysis_state, "execution_attempt_ledger", None) or {}
+        ).get(attempt_id or "") or {}
+        revision_context = {
+            "reason": "Bioinformatics execution did not satisfy the completion contract.",
+            "result_status": effective_status,
+            "figure_contract": figure_contract.summary(),
+            "failure_category": str(settlement_status or "incomplete"),
+            "sources": list(record.get("sources") or []),
+            "next_action": "plan_revision",
+            "revision_attempt_id": attempt_id or None,
+            "revision_budget_key": revision_key,
+            "revision_budget": (
+                spent.to_dict() if spent is not None else budget.to_dict()
+            ),
+        }
+    elif replay_failure:
+        record = (
+            getattr(analysis_state, "execution_attempt_ledger", None) or {}
+        ).get(attempt_id or "") or {}
+        revision_context = {
+            "reason": (
+                "The same execution failure was redelivered after its revision "
+                "credit had already been spent."
+            ),
+            "result_status": effective_status,
+            "failure_category": str(
+                record.get("failure_category")
+                or settlement_status
+                or "incomplete"
+            ),
+            "sources": list(record.get("sources") or []),
+            "next_action": "manual_review",
+            "revision_attempt_id": attempt_id or None,
+            "revision_budget_key": revision_key,
+            "revision_budget": (
+                spent.to_dict() if spent is not None else budget.to_dict()
+            ),
+            "replayed_failure": True,
+        }
+        mark_execution_attempt_outcome(
+            analysis_state,
+            attempt_id or None,
+            status="failed",
+            failure_category=revision_context["failure_category"],
+            sources=revision_context["sources"],
+            next_action="manual_review",
+            budget=spent if spent is not None else budget,
+        )
+        ledger = dict(
+            getattr(analysis_state, "execution_attempt_ledger", None) or {}
+        )
+        if attempt_id and isinstance(ledger.get(attempt_id), dict):
+            ledger[attempt_id]["replay_detected"] = True
+            analysis_state.execution_attempt_ledger = ledger
+        active = dict(
+            getattr(analysis_state, "execution_attempt_active", None) or {}
+        )
+        if active.get(revision_key) == attempt_id:
+            active.pop(revision_key, None)
+            analysis_state.execution_attempt_active = active
+
+    status_was_unclean = str(settlement_status or "").strip().lower() not in (
+        "completed",
+        "partial",
+    )
+    if action in ("stage1_complete", "complete") and attempt_id:
+        mark_execution_attempt_outcome(
+            analysis_state,
+            attempt_id,
+            status=(
+                "settled_degraded" if status_was_unclean else "completed"
+            ),
+            failure_category=(
+                str(settlement_status) if status_was_unclean else None
+            ),
+            sources=failure_sources if status_was_unclean else [],
+            next_action="settle",
+            budget=budget,
+        )
+        active = dict(
+            getattr(analysis_state, "execution_attempt_active", None) or {}
+        )
+        if active.get(revision_key) == attempt_id:
+            active.pop(revision_key, None)
+            analysis_state.execution_attempt_active = active
+
+    try:
+        # Save budget, failure category, sources, and next_action before any
+        # notification or model request. A failed save rolls back the
+        # in-process decision and stops scheduling.
+        await _persist_execution_decision(
+            self,
+            analysis_state,
+            (
+                "execution_revision_replayed"
+                if replay_failure else "execution_revision_decision"
+            ),
+        )
+    except Exception as exc:
+        _restore_execution_attempt_snapshot(analysis_state, decision_snapshot)
+        _stop_after_execution_persistence_failure(
+            self, state, analysis_state, exc
+        )
+        return {
+            **state,
+            "analysis_state": analysis_state,
+            "bioinformatics_result": {
+                **dict(result),
+                "status": "failed",
+                "next_action": "wait_for_input",
+            },
+            "plan_revision_needed": False,
+            "should_continue": False,
+            "failed_node": "bioinformatics_attempt_persistence",
+            "execution_revision_attempt_id": attempt_id or None,
+            "execution_revision_budget_key": revision_key,
+            "execution_revision_budget": (
+                spent.to_dict() if spent is not None else budget.to_dict()
+            ),
+            "execution_revision_save_failed": True,
+        }
+
+    if replay_failure:
+        await self._send_message(
+            "error",
+            "The same bioinformatics execution failure was redelivered. Its "
+            "revision credit was already spent and no new model request was "
+            "scheduled. Restart the execution explicitly to make a real new "
+            "attempt.",
+            AgentType.BIOINFORMATICS,
+        )
+        cache_invalidate(
+            analysis_state, _execution_cache_key(analysis_state, planning_stage)
+        )
+        result_state = {
+            **state,
+            "analysis_state": analysis_state,
+            "bioinformatics_result": {
+                **dict(result),
+                "status": "failed",
+                "next_action": "manual_review",
+            },
+            "plan_revision_needed": False,
+            "plan_revision_context": revision_context,
+            "execution_revision_attempt_id": attempt_id or None,
+            "execution_revision_budget_key": revision_key,
+            "execution_revision_budget": (
+                spent.to_dict() if spent is not None else budget.to_dict()
+            ),
+            "should_continue": False,
+            "failed_node": "bioinformatics_execution_replay",
+            "execution_revision_save_failed": False,
+        }
+        self._current_graph_state = result_state
+        return result_state
+
+    if action in ("revision", "incomplete"):
+        # Stay in the current stage and keep current_plan intact: after the
+        # revision is approved the agent resumes this same plan from its
+        # checkpoint. Do NOT cache the partial result and do NOT advance.
+        if action == "incomplete":
+            if str(effective_status or "").lower() == "error":
+                await self._send_message(
+                    "error",
+                    "Bioinformatics analysis encountered an error: "
+                    + str(result.get("error") or "Unknown error"),
+                    AgentType.BIOINFORMATICS,
+                )
+            else:
+                await self._send_message(
+                    "status",
+                    "Bioinformatics execution did not satisfy the completion "
+                    f"contract; scheduling plan revision "
+                    f"{spent.attempts if spent is not None else prior_attempts}"
+                    f"/{MAX_EXECUTION_REVISION_ATTEMPTS}.",
+                    AgentType.BIOINFORMATICS,
+                )
+        cache_invalidate(analysis_state, AgentType.BIOINFORMATICS)
+        # The pre-revision execution result must not be replayed by the next
+        # executor entry. Invalidate the scoped execution key as well as the
+        # round-level agent entry.
+        cache_invalidate(
+            analysis_state,
+            _execution_cache_key(analysis_state, planning_stage),
+        )
+        result_state = {
+            **state,
+            "analysis_state": analysis_state,
+            "bioinformatics_result": result,
+            "plan_revision_needed": True,
+            "plan_revision_context": revision_context,
+            "execution_revision_attempt_id": attempt_id or None,
+            "execution_revision_budget_key": revision_key,
+            "execution_revision_budget": (
+                spent.to_dict() if spent is not None else budget.to_dict()
+            ),
+            "execution_revision_save_failed": False,
+        }
+        self._current_graph_state = result_state
+        return result_state
+
+    # Step 3: PI summarizes results. This is now after the durable revision
+    # decision, so a save failure above cannot trigger a model request.
+    if status_was_unclean:
+        await self._send_message(
+            "status",
+            "Bioinformatics execution settled as degraded after the bounded "
+            f"revision budget was spent ({prior_attempts}/"
+            f"{MAX_EXECUTION_REVISION_ATTEMPTS}); proceeding with partial "
+            "results.",
+            AgentType.BIOINFORMATICS,
+        )
     await self._send_message("status", "PI is reviewing analysis results...", AgentType.PI)
 
     summary = await self.pi_agent.summarize_bioinformatics_analysis(
         analysis_state,
         [{"findings": all_findings, "figures": all_figures}]
     )
-
-    effective_status = result.get("status", "completed")
 
     final_result = {
         "findings": all_findings,
@@ -625,6 +1350,7 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
         "executor_settlement_scope_id": result.get("executor_settlement_scope_id"),
         "supplementary_request_id": result.get("supplementary_request_id"),
         "attempt_execution_ids": list(result.get("attempt_execution_ids") or []),
+        "execution_attempt_id": result.get("execution_attempt_id"),
         "settlement_attempt_execution_ids": list(
             result.get("settlement_attempt_execution_ids") or []
         ),
@@ -667,40 +1393,8 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
         }, ensure_ascii=False)
     )
 
-    # Mid-execution plan revision is signalled on the raw agent `result`, not
-    # on `final_result` (rebuilt above with only a fixed set of keys, so it
-    # never carries plan_revision_needed). A "paused_for_revision" return means
-    # the agent stopped partway through the current plan — NOT a stage
-    # completion — so the stage must not advance here.
-    plan_revision_requested = bool(result.get("plan_revision_needed"))
-    settlement_status = (
-        "forced_stop" if result.get("forced_stop") else effective_status
-    )
-    # The counter is keyed by round+stage because that is the scope the
-    # cycle re-enters: it bypasses check_convergence, so `current_round`
-    # does not move and a fresh key would never be minted.
-    revision_key = f"{analysis_state.current_round}:{planning_stage}"
-    prior_attempts = int(
-        (analysis_state.execution_revision_attempts or {}).get(revision_key, 0)
-    )
-    action = decide_bioinfo_post_execution(
-        planning_stage,
-        plan_revision_requested,
-        result_status=settlement_status,
-        incomplete_attempts=prior_attempts,
-    )
-
     gate_observations = final_result.setdefault("evidence_gate_findings", [])
-    status_was_unclean = str(settlement_status or "").strip().lower() not in (
-        "completed",
-        "partial",
-    )
-    if action == "incomplete":
-        analysis_state.execution_revision_attempts = {
-            **(analysis_state.execution_revision_attempts or {}),
-            revision_key: prior_attempts + 1,
-        }
-    elif status_was_unclean:
+    if status_was_unclean:
         # Released at the ceiling. Recorded as an observation, not as a
         # forced release: `forced_release` is read one frame up as
         # `evidence_gate_degraded`, which withholds direction-coverage
@@ -754,7 +1448,13 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
     result_state = {
         **state,
         "analysis_state": analysis_state,
-        "bioinformatics_result": final_result
+        "bioinformatics_result": final_result,
+        "execution_revision_attempt_id": attempt_id or None,
+        "execution_revision_budget_key": revision_key,
+        "execution_revision_budget": (
+            spent.to_dict() if spent is not None else budget.to_dict()
+        ),
+        "execution_revision_save_failed": False,
     }
 
     # Mandatory Stage 1 boundary capture.  Foundation sealing is retired: a
@@ -852,33 +1552,7 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
             except Exception:
                 logger.warning("could not surface foundation inventory disclosure")
 
-    if action in ("revision", "incomplete"):
-        # Stay in the current stage and keep current_plan intact: after the
-        # revision is approved the agent resumes this same plan from its
-        # checkpoint (e.g. stage1's remaining annotation steps). Do NOT cache
-        # the partial result and do NOT advance the stage.
-        result_state["plan_revision_needed"] = True
-        # P0-8: invalidate cache so post-revision re-execution actually runs
-        # instead of returning the stale (pre-revision) cached result.
-        cache_invalidate(analysis_state, AgentType.BIOINFORMATICS)
-        if action == "revision":
-            revision_context = result.get("plan_revision_context", {})
-        else:
-            revision_context = {
-                "reason": "Bioinformatics execution did not satisfy the completion contract.",
-                "result_status": effective_status,
-                "figure_contract": figure_contract.summary(),
-            }
-        result_state["plan_revision_context"] = revision_context
-        logger.info(
-            f"[{self.session_id}] Execution revision triggered in stage "
-            f"'{planning_stage}' ({action}); staying in stage, bioinfo cache invalidated"
-        )
-        # This revision signal exists only on the node output. LangGraph has
-        # not installed that output yet, so the workflow-level pointer still
-        # names the input; move it forward for everything that reads it.
-        self._current_graph_state = result_state
-    elif action == "stage1_complete":
+    if action == "stage1_complete":
         # Stage transition: stage1 genuinely completed → set up for stage2.
         # Don't cache the stage1 result — stage2 re-enters this node and must
         # run fresh. Biochem/pathology/literature cache survives so stage2
@@ -906,6 +1580,9 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
 
 
 async def run_bioinformatics_analysis(self, state):
+    # A retry re-enters the node; the previous attempt's persistence failure
+    # must not pin the routing decision before this run has made one.
+    state["execution_revision_save_failed"] = False
     started = await start_bioinformatics_analysis(self, state)
     if "_continue" not in started:
         return started
@@ -913,6 +1590,33 @@ async def run_bioinformatics_analysis(self, state):
         self, state, started["_continue"]
     )
     result = await execute_bioinformatics_analysis(self, ctx)
+    if (
+        ctx.get("execution_request_blocked")
+        or ctx.get("execution_attempt_persistence_failed")
+    ):
+        # No executor result exists to summarize. In particular, an ambiguous
+        # request is not retried and a persistence failure never reaches the
+        # PI summary path.
+        blocked = bool(ctx.get("execution_request_blocked"))
+        return {
+            **state,
+            "analysis_state": ctx["analysis_state"],
+            "bioinformatics_result": {
+                **dict(result),
+                "status": "failed",
+                "next_action": "wait_for_input",
+            },
+            "plan_revision_needed": False,
+            "should_continue": False,
+            "failed_node": (
+                "bioinformatics_request_unacknowledged"
+                if blocked else "bioinformatics_attempt_persistence"
+            ),
+            "execution_revision_save_failed": bool(
+                ctx.get("execution_attempt_persistence_failed")
+                or state.get("execution_revision_save_failed")
+            ),
+        }
     tail_lock = getattr(self, "_pause_bioinformatics_tail_lock", None)
     if tail_lock is None:
         await collect_bioinformatics_results(self, ctx, result)
