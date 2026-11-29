@@ -35,6 +35,9 @@ class LLMResponse:
     status: Optional[str] = None
     incomplete_details: Any = None
     error: Any = None
+    # Ordered native Anthropic content blocks (thinking/redacted/text/tool_use)
+    # when the response came from that protocol; None for chat/Responses.
+    native_content_blocks: Optional[List[Dict[str, Any]]] = None
 
 @dataclass
 class ToolCall:
@@ -73,6 +76,7 @@ class LLMToolResponse:
     status: Optional[str] = None
     incomplete_details: Any = None
     error: Any = None
+    native_content_blocks: Optional[List[Dict[str, Any]]] = None
 
     @property
     def has_tool_calls(self) -> bool:

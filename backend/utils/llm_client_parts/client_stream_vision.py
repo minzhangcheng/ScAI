@@ -139,6 +139,7 @@ from .shared import (  # noqa: F401
     _parse_anthropic_dump,
     _anthropic_restore_thinking,
     _parse_responses_dump,
+    strip_native_content_blocks,
     _ANTHROPIC_DEFAULT_MAX_TOKENS,
     ReasoningOnlyStreamError,
     _start_stream,
@@ -239,6 +240,7 @@ class ClientStreamVisionMixin:
         logger.info(f"[{self.agent_name}] Starting stream request to {model}")
 
         enforced = _inject_english_enforcement(messages)
+        wire_messages = strip_native_content_blocks(enforced)
         protocol = _route_protocol(self.base_url, model)
         if protocol == "anthropic":
             async for ch in self._get_anthropic_adapter().stream(
@@ -246,11 +248,11 @@ class ClientStreamVisionMixin:
                 yield ch
             return
         if protocol == "responses":
-            async for ch in self._responses_or_fallback_stream(model, enforced, temperature, max_tokens):
+            async for ch in self._responses_or_fallback_stream(model, wire_messages, temperature, max_tokens):
                 yield ch
             return
         try:
-            stream = self._chat_stream_inline(model, enforced, temperature, max_tokens)
+            stream = self._chat_stream_inline(model, wire_messages, temperature, max_tokens)
             first = await stream.__anext__()
         except StopAsyncIteration:
             return
@@ -260,7 +262,7 @@ class ClientStreamVisionMixin:
                                f"switching chat stream to Responses adapter")
                 _PROBE_CACHE[(self.base_url, model)] = "responses"
                 adapter = self._get_responses_adapter()
-                async for ch in adapter.stream(model=model, messages=enforced,
+                async for ch in adapter.stream(model=model, messages=wire_messages,
                                                temperature=temperature, max_tokens=max_tokens):
                     yield ch
                 return

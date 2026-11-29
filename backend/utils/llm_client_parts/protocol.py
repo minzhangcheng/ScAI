@@ -90,9 +90,8 @@ def _url_path_suffix_protocol(base_url: str):
 # (richer: citations + built-in web_search), then chat, then anthropic.
 _DEFAULT_PROTOCOL_ORDER = ("responses", "chat", "anthropic")
 
-# Per-protocol transient-retry waits (seconds) BEFORE switching to the next
-# protocol in a probe. len() == attempts per protocol on transient errors
-# (429/timeout/5xx). Deterministic "wrong protocol" errors skip these.
+# Transient errors retry the current protocol. The tuple length limits attempts.
+# Only explicit route or protocol rejection permits trying a different protocol.
 PROBE_RETRY_DELAYS = (2.0, 15.0, 10.0)
 
 def _keyword_protocol_hints(base_url: str) -> List[str]:
@@ -375,27 +374,58 @@ def _anthropic_messages_translate(
                 content = _with_anthropic_cache_control(content)
             out.append({"role": "user", "content": content})
             continue
-        if role == "assistant" and msg.get("tool_calls"):
-            blocks = []
+        native_blocks = msg.get(NATIVE_CONTENT_BLOCKS_KEY)
+        if role == "assistant" and (
+            msg.get("tool_calls") or isinstance(native_blocks, list)
+        ):
             content = msg.get("content")
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking"):
-                        blocks.append(block)
-                    elif isinstance(block, dict) and block.get("type") == "text":
-                        blocks.append(block)
-                    elif isinstance(block, str) and block:
-                        blocks.append({"type": "text", "text": block})
-            elif content:
-                blocks.append({"type": "text", "text": content})
-            for tc in msg["tool_calls"]:
-                fn = tc.get("function", {})
-                try:
-                    args = loads_llm_json(fn.get("arguments") or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-                blocks.append({"type": "tool_use", "id": tc.get("id"),
-                               "name": fn.get("name"), "input": args})
+            if isinstance(native_blocks, list) and native_blocks:
+                # Replay the exact ordered native turn: thinking/redacted
+                # blocks, text and tool_use keep their original positions.
+                blocks = [
+                    dict(block) for block in native_blocks
+                    if isinstance(block, dict)
+                ]
+                existing_ids = {
+                    block.get("id")
+                    for block in blocks
+                    if block.get("type") == "tool_use"
+                }
+                for tc in msg.get("tool_calls") or []:
+                    tool_id = tc.get("id")
+                    if tool_id in existing_ids:
+                        # The original tool_use block wins; matching by the
+                        # original ID is what keeps the result associated.
+                        continue
+                    fn = tc.get("function", {})
+                    try:
+                        args = loads_llm_json(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    blocks.append(_tool_use_block(
+                        tool_id, fn.get("name"), args
+                    ))
+            else:
+                blocks = []
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") in _ANTHROPIC_THINKING_BLOCK_TYPES:
+                            blocks.append(dict(block))
+                        elif isinstance(block, dict) and block.get("type") == "text":
+                            blocks.append(dict(block))
+                        elif isinstance(block, str) and block:
+                            blocks.append({"type": "text", "text": block})
+                elif content:
+                    blocks.append({"type": "text", "text": content})
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function", {})
+                    try:
+                        args = loads_llm_json(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    blocks.append(_tool_use_block(
+                        tc.get("id"), fn.get("name"), args
+                    ))
             if explicit_cache and message_index == stable_boundary:
                 blocks = _with_anthropic_cache_control(blocks)
             out.append({"role": "assistant", "content": blocks})
@@ -432,29 +462,253 @@ def _anthropic_translate_tool_choice(tool_choice):
         return {"type": "tool", "name": tool_choice["function"].get("name")}
     return {"type": "auto"}
 
-def _parse_anthropic_dump(dump: Dict[str, Any]):
-    """Parse an Anthropic Messages response (model_dump dict) into
-    (text, tool_calls, thinking_blocks, usage). thinking_blocks is None when
-    absent; when present it is a list of {'type':'thinking','thinking':...,
-    'signature':...} ready to be echoed verbatim on the next tool-call turn."""
-    text_parts: List[str] = []
-    tool_calls: List[ToolCall] = []
-    thinking_blocks: List[Dict[str, Any]] = []
+#: Where a native Anthropic assistant turn keeps its ordered content blocks.
+#: This key is protocol-private: chat/Responses serializers never send it, and
+#: only the Anthropic history serializer replays it.  That is what keeps
+#: thinking/redacted blocks out of non-native wire requests.
+NATIVE_CONTENT_BLOCKS_KEY = "native_content_blocks"
 
+_ANTHROPIC_THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+
+def _block_to_dict(value: Any) -> Dict[str, Any]:
+    """Normalize a streamed SDK block/delta into a plain dictionary."""
+    if isinstance(value, dict):
+        return dict(value)
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        try:
+            data = dump()
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            return data
+    if value is None:
+        return {}
+    keys = (
+        "type", "text", "thinking", "signature", "data", "id", "name",
+        "input", "partial_json", "citation", "url", "title",
+    )
+    return {
+        key: getattr(value, key)
+        for key in keys
+        if hasattr(value, key) and getattr(value, key) is not None
+    }
+
+
+def _tool_use_block(tool_id: Any, name: Any, arguments: Any) -> Dict[str, Any]:
+    return {
+        "type": "tool_use",
+        "id": tool_id or f"anthropic_{uuid4().hex[:8]}",
+        "name": name or "",
+        "input": arguments if isinstance(arguments, dict) else (arguments or {}),
+    }
+
+
+def _normalize_anthropic_blocks(dump: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return the response's content blocks in their original order.
+
+    Text, ordinary thinking (with its original signature), redacted thinking
+    (with its original opaque payload) and tool_use blocks are all retained.
+    Tool IDs are preserved verbatim so a tool result can be associated with the
+    exact call the model made.
+    """
+    blocks: List[Dict[str, Any]] = []
     for block in dump.get("content", []) or []:
         if not isinstance(block, dict):
             continue
         btype = block.get("type")
-        if btype == "text" and isinstance(block.get("text"), str):
-            text_parts.append(block["text"])
+        if btype == "text":
+            if isinstance(block.get("text"), str):
+                normalized = {"type": "text", "text": block["text"]}
+                if "citations" in block:
+                    normalized["citations"] = block.get("citations")
+                blocks.append(normalized)
         elif btype == "thinking":
-            tb = {"type": "thinking", "thinking": block.get("thinking", "")}
-            if block.get("signature"):
-                tb["signature"] = block["signature"]
-            thinking_blocks.append(tb)
+            normalized = {
+                "type": "thinking",
+                "thinking": block.get("thinking", "") or "",
+            }
+            if "signature" in block:
+                normalized["signature"] = block.get("signature")
+            blocks.append(normalized)
+        elif btype == "redacted_thinking":
+            # Opaque provider data must be echoed byte-for-byte; do not inspect
+            # or rewrite it.
+            blocks.append({
+                key: value for key, value in block.items() if key != "type"
+            } | {"type": "redacted_thinking"})
+        elif btype == "tool_use":
+            blocks.append(_tool_use_block(
+                block.get("id"), block.get("name"), block.get("input")
+            ))
+        else:
+            # Preserve unknown/native block types verbatim rather than dropping
+            # data the next Anthropic turn may require.
+            blocks.append(dict(block))
+    return blocks
+
+
+class _AnthropicBlockAssembler:
+    """Assemble streamed Anthropic content blocks by their block index."""
+
+    def __init__(self) -> None:
+        self._blocks: Dict[int, Dict[str, Any]] = {}
+        self._tool_json: Dict[int, str] = {}
+
+    def _ensure(self, index: int, block_type: str) -> Dict[str, Any]:
+        block = self._blocks.get(index)
+        if block is None:
+            block = {"type": block_type}
+            self._blocks[index] = block
+        return block
+
+    def start(self, index: int, block: Any) -> None:
+        data = _block_to_dict(block)
+        btype = str(data.get("type") or "")
+        if btype == "text":
+            normalized = {"type": "text", "text": str(data.get("text") or "")}
+            if "citations" in data:
+                normalized["citations"] = data.get("citations")
+        elif btype == "thinking":
+            normalized = {
+                "type": "thinking",
+                "thinking": str(data.get("thinking") or ""),
+            }
+            if "signature" in data:
+                normalized["signature"] = data.get("signature")
+        elif btype == "redacted_thinking":
+            normalized = {
+                key: value for key, value in data.items() if key != "type"
+            }
+            normalized["type"] = "redacted_thinking"
+        elif btype == "tool_use":
+            normalized = _tool_use_block(
+                data.get("id"), data.get("name"), data.get("input")
+            )
+        else:
+            normalized = dict(data)
+        self._blocks[index] = normalized
+
+    def delta(self, index: int, delta: Any) -> None:
+        data = _block_to_dict(delta)
+        dtype = str(data.get("type") or "")
+        if dtype == "text_delta":
+            block = self._ensure(index, "text")
+            block["text"] = str(block.get("text") or "") + str(
+                data.get("text") or ""
+            )
+        elif dtype == "thinking_delta":
+            block = self._ensure(index, "thinking")
+            block["thinking"] = str(block.get("thinking") or "") + str(
+                data.get("thinking") or ""
+            )
+        elif dtype == "signature_delta":
+            block = self._ensure(index, "thinking")
+            block["signature"] = str(block.get("signature") or "") + str(
+                data.get("signature") or ""
+            )
+        elif dtype in {"input_json_delta", "tool_use_delta"}:
+            self._ensure(index, "tool_use")
+            piece = data.get("partial_json")
+            if piece is None:
+                piece = data.get("input")
+            self._tool_json[index] = self._tool_json.get(index, "") + str(
+                piece or ""
+            )
+        elif dtype == "citations_delta":
+            block = self._ensure(index, "text")
+            existing = block.get("citations")
+            if not isinstance(existing, list):
+                existing = []
+            block["citations"] = existing + [data.get("citation")]
+
+    def stop(self, index: int) -> None:
+        block = self._blocks.get(index)
+        raw = self._tool_json.pop(index, None)
+        if block is not None and block.get("type") == "tool_use" and raw is not None:
+            try:
+                parsed = loads_llm_json(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed = {}
+            block["input"] = parsed if isinstance(parsed, dict) else {}
+
+    def blocks(self) -> List[Dict[str, Any]]:
+        return [self._blocks[index] for index in sorted(self._blocks)]
+
+
+def strip_native_content_blocks(
+    messages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Remove Anthropic-private blocks before a non-native history request.
+
+    Chat Completions and Responses must never receive thinking/redacted blocks
+    merely because an earlier turn was handled by the Anthropic adapter.
+    """
+    out: List[Dict[str, Any]] = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            out.append(message)
+            continue
+        cleaned = {
+            key: value
+            for key, value in message.items()
+            if key != NATIVE_CONTENT_BLOCKS_KEY
+        }
+        content = cleaned.get("content")
+        if isinstance(content, list):
+            filtered = [
+                block
+                for block in content
+                if not (
+                    isinstance(block, dict)
+                    and block.get("type") in _ANTHROPIC_THINKING_BLOCK_TYPES
+                )
+            ]
+            if len(filtered) != len(content):
+                if filtered:
+                    cleaned["content"] = filtered
+                else:
+                    cleaned.pop("content", None)
+        reasoning_details = cleaned.get("reasoning_details")
+        if isinstance(reasoning_details, list):
+            filtered = [
+                block
+                for block in reasoning_details
+                if not (
+                    isinstance(block, dict)
+                    and block.get("type") in _ANTHROPIC_THINKING_BLOCK_TYPES
+                )
+            ]
+            if not filtered:
+                cleaned.pop("reasoning_details", None)
+            elif len(filtered) != len(reasoning_details):
+                cleaned["reasoning_details"] = filtered
+        out.append(cleaned)
+    return out
+
+
+def _parse_anthropic_dump(dump: Dict[str, Any]):
+    """Parse an Anthropic Messages response (model_dump dict) into
+    (text, tool_calls, thinking_blocks, usage).
+
+    ``thinking_blocks`` preserves ordinary thinking signatures and redacted
+    thinking payloads in their original order.  The full ordered content is
+    available separately through :func:`_normalize_anthropic_blocks` and is
+    what the Anthropic history serializer replays."""
+    text_parts: List[str] = []
+    tool_calls: List[ToolCall] = []
+    thinking_blocks: List[Dict[str, Any]] = []
+
+    for block in _normalize_anthropic_blocks(dump):
+        btype = block.get("type")
+        if btype == "text":
+            text_parts.append(block["text"])
+        elif btype in _ANTHROPIC_THINKING_BLOCK_TYPES:
+            thinking_blocks.append(dict(block))
         elif btype == "tool_use":
             tool_calls.append(ToolCall(
-                id=block.get("id") or f"anthropic_{uuid4().hex[:8]}",
+                id=block["id"],
                 name=block.get("name", ""),
                 arguments=block.get("input") or {},
             ))
@@ -483,13 +737,38 @@ def _anthropic_restore_thinking(messages: List[Dict[str, Any]]):
     new list; does not mutate inputs. Operates BEFORE _anthropic_messages_translate."""
     out = []
     for msg in messages:
-        rd = msg.get("reasoning_details") if isinstance(msg, dict) else None
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        native_blocks = msg.get(NATIVE_CONTENT_BLOCKS_KEY)
+        if msg.get("role") == "assistant" and isinstance(native_blocks, list) and native_blocks:
+            # The assembled native turn is already in wire order; the generic
+            # reasoning_details echo must not prepend a duplicate copy.
+            out.append({
+                key: value
+                for key, value in msg.items()
+                if key != "reasoning_details"
+            })
+            continue
+        rd = msg.get("reasoning_details")
         if msg.get("role") == "assistant" and rd:
             new_msg = {k: v for k, v in msg.items() if k != "reasoning_details"}
             content = new_msg.get("content")
             blocks = list(rd)
             if isinstance(content, list):
-                blocks = blocks + content
+                existing = {
+                    (block.get("type"), block.get("signature"), block.get("data"))
+                    for block in content
+                    if isinstance(block, dict)
+                }
+                blocks = [
+                    block for block in blocks
+                    if not (
+                        isinstance(block, dict)
+                        and (block.get("type"), block.get("signature"), block.get("data"))
+                        in existing
+                    )
+                ] + content
             elif content:
                 blocks = blocks + [{"type": "text", "text": content}]
             new_msg["content"] = blocks

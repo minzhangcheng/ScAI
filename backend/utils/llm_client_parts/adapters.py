@@ -28,8 +28,8 @@ from .errors import StreamInterruptedError, StreamNotStartedError
 from .google import _DR_BACKGROUND_MAX_POLL_ERRORS, _DR_BACKGROUND_MAX_WAIT, _DR_BACKGROUND_POLL_INTERVAL, _DR_BACKGROUND_TERMINAL_FAILED
 from .media import _detect_image_mime_type, _inject_english_enforcement
 from .model_traits import _WEB_SEARCH_TOOL_NAMES, _get_effective_temperature, _is_deep_research_model
-from .protocol import _NO_BACKGROUND_ENDPOINT, _anthropic_messages_translate, _anthropic_restore_thinking, _anthropic_translate_tool_choice, _anthropic_translate_tools, _parse_anthropic_dump, _parse_responses_dump, _responses_messages_to_input, _responses_translate_tool_choice, _responses_translate_tools
-from .responses import LLMResponse, LLMToolResponse, _tool_calls_to_raw_assistant
+from .protocol import NATIVE_CONTENT_BLOCKS_KEY, _AnthropicBlockAssembler, _NO_BACKGROUND_ENDPOINT, _anthropic_messages_translate, _anthropic_restore_thinking, _anthropic_translate_tool_choice, _anthropic_translate_tools, _normalize_anthropic_blocks, _parse_anthropic_dump, _parse_responses_dump, _responses_messages_to_input, _responses_translate_tool_choice, _responses_translate_tools
+from .responses import LLMResponse, LLMToolResponse, ToolCall, _tool_calls_to_raw_assistant
 from .retry import DEFAULT_REQUEST_TIMEOUT, llm_timeout_seconds
 from .anthropic_output_tokens import (
     INITIAL_MAX_TOKENS as _ANTHROPIC_DEFAULT_MAX_TOKENS,
@@ -283,13 +283,26 @@ class _AnthropicAdapter:
     def _to_tool_response(self, resp, model) -> LLMToolResponse:
         dump = resp.model_dump()
         text, tool_calls, thinking, usage = _parse_anthropic_dump(dump)
+        native_blocks = _normalize_anthropic_blocks(dump)
         raw_assistant = _tool_calls_to_raw_assistant(text, tool_calls)
+        if native_blocks and tool_calls:
+            # Replayed only by the Anthropic history serializer; generic
+            # chat/Responses serializers strip this key.  A turn without a
+            # tool_use block has no native history to replay, so its opaque
+            # thinking data is not returned.
+            raw_assistant[NATIVE_CONTENT_BLOCKS_KEY] = native_blocks
         if thinking and tool_calls:
             raw_assistant["reasoning_details"] = thinking
-        return LLMToolResponse(content=text or None, tool_calls=tool_calls,
-                               model=getattr(resp, "model", model), usage=usage,
-                               raw_response=resp, raw_assistant_message=raw_assistant,
-                               **self._terminal_metadata(dump.get("stop_reason")))
+        return LLMToolResponse(
+            content=text or None,
+            tool_calls=tool_calls,
+            model=getattr(resp, "model", model),
+            usage=usage,
+            raw_response=resp,
+            raw_assistant_message=raw_assistant,
+            native_content_blocks=native_blocks if tool_calls else None,
+            **self._terminal_metadata(dump.get("stop_reason")),
+        )
 
     @staticmethod
     def _terminal_metadata(stop_reason: Any) -> Dict[str, Any]:
@@ -301,9 +314,10 @@ class _AnthropicAdapter:
         return {"status": "completed"}
 
     async def _complete_stream_response(
-        self, started: _StartedStream, model: str
-    ) -> LLMResponse:
-        text_parts = []
+        self, started: _StartedStream, model: str, *, with_tools: bool = False
+    ):
+        text_parts: List[str] = []
+        assembler = _AnthropicBlockAssembler()
         raw_message = None
         usage_data = {}
         has_cache_telemetry = False
@@ -333,12 +347,22 @@ class _AnthropicAdapter:
                         usage_data["cache_creation_input_tokens"] = cache_creation or 0
                     if cache_read is not None:
                         usage_data["cache_read_input_tokens"] = cache_read or 0
+            elif event_type == "content_block_start":
+                assembler.start(
+                    int(getattr(event, "index", 0) or 0),
+                    getattr(event, "content_block", None),
+                )
             elif event_type == "content_block_delta":
                 delta = getattr(event, "delta", None)
+                assembler.delta(
+                    int(getattr(event, "index", 0) or 0), delta
+                )
                 if delta is not None and getattr(delta, "type", "") == "text_delta":
                     text = getattr(delta, "text", "")
                     if text:
                         text_parts.append(text)
+            elif event_type == "content_block_stop":
+                assembler.stop(int(getattr(event, "index", 0) or 0))
             elif event_type == "message_delta":
                 delta = getattr(event, "delta", None)
                 event_stop_reason = getattr(delta, "stop_reason", None)
@@ -356,6 +380,12 @@ class _AnthropicAdapter:
             raise StreamInterruptedError(
                 "Anthropic text stream ended after the first event without message_stop"
             )
+        native_blocks = assembler.blocks()
+        text = "\n".join(
+            block.get("text", "")
+            for block in native_blocks
+            if block.get("type") == "text" and block.get("text")
+        ) or "".join(text_parts)
         prompt_tokens = sum(
             usage_data.get(key, 0)
             for key in (
@@ -375,12 +405,47 @@ class _AnthropicAdapter:
             usage["cache_write_tokens"] = usage_data.get(
                 "cache_creation_input_tokens", 0
             )
+        metadata = self._terminal_metadata(stop_reason)
+        if with_tools:
+            tool_calls = [
+                ToolCall(
+                    id=block.get("id") or f"anthropic_{uuid4().hex[:8]}",
+                    name=block.get("name", ""),
+                    arguments=block.get("input") or {},
+                )
+                for block in native_blocks
+                if block.get("type") == "tool_use"
+            ]
+            raw_assistant = _tool_calls_to_raw_assistant(text, tool_calls)
+            if native_blocks and tool_calls:
+                raw_assistant[NATIVE_CONTENT_BLOCKS_KEY] = native_blocks
+            thinking = [
+                block for block in native_blocks
+                if block.get("type") in {"thinking", "redacted_thinking"}
+            ]
+            if thinking and tool_calls:
+                raw_assistant["reasoning_details"] = thinking
+            return LLMToolResponse(
+                content=text or None,
+                tool_calls=tool_calls,
+                model=model_name,
+                usage=usage,
+                raw_response=raw_message,
+                raw_assistant_message=raw_assistant,
+                native_content_blocks=native_blocks if tool_calls else None,
+                **metadata,
+            )
+        # A plain text/vision turn has no tool history to replay, so the
+        # ordered native blocks (and any thinking signature they carry) are
+        # used only to assemble the public text and are not returned to
+        # callers.  The tool branch above keeps them in the raw assistant
+        # message, which is the only consumer that needs them.
         return LLMResponse(
-            content="".join(text_parts),
+            content=text,
             model=model_name,
             usage=usage,
             raw_response=raw_message,
-            **self._terminal_metadata(stop_reason),
+            **metadata,
         )
 
     async def complete(self, model, messages, temperature, max_tokens, timeout=None,
@@ -437,11 +502,14 @@ class _AnthropicAdapter:
     async def complete_with_tools(self, model, messages, tools, tool_choice,
                                   temperature, max_tokens, skip_temperature=False,
                                   prompt_cache_plan: Optional[PromptCachePlan] = None,
-                                  cache_mode: PromptCacheMode = "auto") -> LLMToolResponse:
+                                  cache_mode: PromptCacheMode = "auto",
+                                  stream=False, defer_stream=False) -> LLMToolResponse:
         params = self._build_params(model, messages, temperature, max_tokens,
                                     tools=tools, tool_choice=tool_choice,
                                     skip_temperature=skip_temperature,
                                     prompt_cache_plan=prompt_cache_plan)
+        if stream:
+            params["stream"] = True
         fallback_params = None
         if cache_mode == "explicit":
             fallback_params = self._build_params(
@@ -453,6 +521,8 @@ class _AnthropicAdapter:
                 tool_choice=tool_choice,
                 skip_temperature=skip_temperature,
             )
+            if stream:
+                fallback_params["stream"] = True
         resp = await self._create(
             params,
             model=model,
@@ -461,6 +531,16 @@ class _AnthropicAdapter:
             fallback_params=fallback_params,
             negotiate_max_tokens=max_tokens is None,
         )
+        if stream:
+            started = await _start_stream(
+                resp,
+                lambda value: self._complete_stream_response(
+                    value, model, with_tools=True
+                ),
+                timeout=None,
+                label="Anthropic tool stream",
+            )
+            return started if defer_stream else await started.finish()
         return self._to_tool_response(resp, model)
 
     async def complete_vision(self, model, text_prompt, images, temperature,

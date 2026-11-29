@@ -24,6 +24,9 @@ _PRIVATE_REASONING_KEYS = frozenset({
     "thinking",
     "thought",
     "redacted_thinking",
+    # Protocol-private ordered Anthropic blocks; logs keep the public text and
+    # tool-call view instead of copying signatures/opaque payloads.
+    "native_content_blocks",
 })
 _PRIVATE_REASONING_BLOCK_TYPES = frozenset({
     "reasoning",
@@ -34,6 +37,49 @@ _PRIVATE_REASONING_BLOCK_TYPES = frozenset({
     "thought",
     "analysis",
 })
+
+# Opaque provider fields (Anthropic thinking signatures, redacted payloads and
+# similar encrypted reasoning blobs) are never useful in a diagnostic log and
+# must not be copied to disk even when attached to an otherwise public block.
+_OPAQUE_FIELD_KEYS = frozenset({
+    "signature",
+    "signature_delta",
+    "thinking_signature",
+    "redacted_content",
+    "opaque_data",
+    "encrypted_content",
+    "encrypted_content_data",
+})
+
+
+def _is_private_block(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    block_type = str(value.get("type", "") or "").strip().lower()
+    return (
+        block_type in _PRIVATE_REASONING_BLOCK_TYPES
+        or any(marker in block_type for marker in ("reason", "think", "thought"))
+        or any(key in value for key in _PRIVATE_REASONING_KEYS)
+    )
+
+
+def _sanitize_opaque(value: Any, depth: int = 0) -> Any:
+    """Recursively redact opaque/signature fields without dropping other data."""
+    if depth > 8:
+        return "[nested value omitted]"
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, nested in value.items():
+            if key in _PRIVATE_REASONING_KEYS:
+                continue
+            if str(key).strip().lower() in _OPAQUE_FIELD_KEYS:
+                cleaned[key] = "[opaque omitted]"
+            else:
+                cleaned[key] = _sanitize_opaque(nested, depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [_sanitize_opaque(item, depth + 1) for item in value[:50]]
+    return value
 
 
 def _truncate_text(value: Any, limit: int) -> Any:
@@ -54,49 +100,31 @@ def _compact_content(value: Any) -> Any:
             if not isinstance(item, dict):
                 compact.append(_truncate_text(item, _MAX_LOG_TEXT_CHARS))
                 continue
-            block_type = str(item.get("type", "") or "").strip().lower()
-            if (
-                block_type in _PRIVATE_REASONING_BLOCK_TYPES
-                or any(
-                    marker in block_type
-                    for marker in ("reason", "think", "thought")
-                )
-                or any(key in item for key in _PRIVATE_REASONING_KEYS)
-            ):
+            if _is_private_block(item):
                 continue
-            cleaned = {
-                key: nested
-                for key, nested in item.items()
-                if key not in _PRIVATE_REASONING_KEYS
-            }
-            for key in ("text", "content"):
-                if key in cleaned:
-                    cleaned[key] = _compact_content(cleaned[key])
-            image_url = cleaned.get("image_url")
-            if isinstance(image_url, dict):
-                image_url = dict(image_url)
-                url = image_url.get("url")
-                if isinstance(url, str) and url.startswith("data:image/"):
-                    image_url["url"] = f"[inline image omitted: {len(url)} chars]"
-                cleaned["image_url"] = image_url
-            compact.append(cleaned)
+            compact.append(_compact_content(item))
         return compact
     if isinstance(value, dict):
-        block_type = str(value.get("type", "") or "").strip().lower()
-        if (
-            block_type in _PRIVATE_REASONING_BLOCK_TYPES
-            or any(
-                marker in block_type
-                for marker in ("reason", "think", "thought")
-            )
-            or any(key in value for key in _PRIVATE_REASONING_KEYS)
-        ):
+        if _is_private_block(value):
             return "[private reasoning omitted]"
-        return {
-            key: _compact_content(nested) if key in {"text", "content"} else nested
-            for key, nested in value.items()
-            if key not in _PRIVATE_REASONING_KEYS
-        }
+        cleaned = {}
+        for key, nested in value.items():
+            if key in _PRIVATE_REASONING_KEYS:
+                continue
+            if str(key).strip().lower() in _OPAQUE_FIELD_KEYS:
+                cleaned[key] = "[opaque omitted]"
+            elif key in {"text", "content"}:
+                cleaned[key] = _compact_content(nested)
+            else:
+                cleaned[key] = _sanitize_opaque(nested)
+        image_url = cleaned.get("image_url")
+        if isinstance(image_url, dict):
+            image_url = dict(image_url)
+            url = image_url.get("url")
+            if isinstance(url, str) and url.startswith("data:image/"):
+                image_url["url"] = f"[inline image omitted: {len(url)} chars]"
+            cleaned["image_url"] = image_url
+        return cleaned
     return value
 
 
@@ -116,7 +144,7 @@ def _compact_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if key not in _PRIVATE_REASONING_KEYS
         }
         cleaned["content"] = _compact_content(message.get("content"))
-        compact.append(cleaned)
+        compact.append(_sanitize_opaque(cleaned))
     return compact
 
 
@@ -156,7 +184,7 @@ def _compact_tool_calls(calls: Optional[List[Dict[str, Any]]]) -> Optional[List[
                 function.get("arguments"), _MAX_LOG_TOOL_CALL_CHARS
             )
             item["function"] = function
-        compact.append(item)
+        compact.append(_sanitize_opaque(item))
     return compact
 
 # Configure logger
@@ -253,7 +281,7 @@ class LLMLogger:
             # grow on every agent turn, so storing every prior message verbatim
             # would make JSONL size quadratic in conversation length.
             data = asdict(interaction)
-            session_data = {
+            session_data = _sanitize_opaque({
                 **data,
                 "messages": _compact_messages(data["messages"]),
                 "tools": _compact_tools(data.get("tools")),
@@ -262,7 +290,7 @@ class LLMLogger:
                 ),
                 "tool_calls": _compact_tool_calls(data.get("tool_calls")),
                 "message_count": len(data["messages"]),
-            }
+            })
             # Daily logs are an operational index, not a second full copy.
             daily_data = {
                 key: data.get(key)
