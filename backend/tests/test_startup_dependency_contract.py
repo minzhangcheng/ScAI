@@ -244,6 +244,7 @@ def _prepare_checkout(tmp_path: Path, case: StartupCase) -> tuple[Path, Path]:
     helper = checkout / "scripts/link_frontend_node_modules.sh"
     helper.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "scripts/link_frontend_node_modules.sh", helper)
+    helper.chmod(0o644)
     assert stat.S_IMODE(helper.stat().st_mode) == 0o644
     frontend = checkout / "frontend"
     frontend.mkdir(parents=True)
