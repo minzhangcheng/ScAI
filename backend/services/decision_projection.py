@@ -9,7 +9,11 @@ from backend.services.plan_format import is_structured_read_only
 from backend.services.supplementary_authority import presentation_retired
 
 from backend.services.escalations import host_question_ready, open_escalation
-from backend.services.gate_decisions import gate_context
+from backend.services.gate_decisions import (
+    PRESENTATION_EXPIRED, PRESENTATION_NO_WAIT, PRESENTATION_RUNNING,
+    gate_context, native_human_reason, presentation_timing_status,
+)
+from backend.services.unattended_policy import bound_choice, quality_timer_hold
 from backend.services.research_mandate import blocking_reasons
 from backend.services.text_answer_proposal import current_text_proposal
 
@@ -67,7 +71,60 @@ def _native_options(state, gate, base, protocol, context):
     return "Choose the next research direction", endpoint, options
 
 
-def _blocking(state, protocol, *, reason_cache=None):
+def _row_timeout_source(state, row, reasons):
+    """Return the source of the clock currently armed on this published row."""
+    if row.deadline_at is None or row.paused_remaining_seconds is not None:
+        return None
+    summary = row.result_summary or {}
+    if row.timeout_source == "unattended" or "unattended_policy" in summary:
+        return "unattended" if bound_choice(state, row, reasons=reasons) else None
+    if (row.category != "judgement" or row.hard_trigger
+            or row.soft_timeout_seconds is None or row.soft_timeout_seconds < 0
+            or any(reason["requires_human"] for reason in reasons)
+            or quality_timer_hold(state, row, reasons)):
+        return None
+    if row.context == "batch_review":
+        from backend.services.escalations import _batch_recommended_action
+        if row.mode == "manual" or _batch_recommended_action(row.question) is None:
+            return None
+        if row.timeout_source in {"round_wait", "soft"}:
+            return row.timeout_source
+        # Rows that predate the source field still retain the captured mandate.
+        if row.mode == "legacy" and row.mandate_snapshot and row.mandate_snapshot.soft_escalation_timeout_seconds < 0:
+            return "round_wait"
+        return "soft"
+    if row.mode != "tiered":
+        return None
+    if row.context == "mid_batch":
+        from backend.workflow.agent_nodes.mid_batch import MID_BATCH_CONTINUE, normalize_mid_batch_action
+        # An opt-in mid-batch question must have its own verified B5b binding.
+        if getattr(row.mandate_snapshot, "unattended_hard_wait_seconds", None) is not None:
+            return None
+        index = row.question.recommended
+        if index is None or not 0 <= index < len(row.question.options):
+            return None
+        try:
+            action = normalize_mid_batch_action(row.question.options[index].action)
+        except ValueError:
+            return None
+        return "soft" if action["action"] == MID_BATCH_CONTINUE else None
+    from backend.services.escalations import recommended_timer_action, timer_applicable
+    from backend.services.gate_actions import GateActionError, validate_gate_action
+    ctx = gate_context(state, row.gate)
+    if (summary.get("subcontext") or ctx.get("escalation_id") != row.id
+            or ctx.get("question_revision") != row.question_revision):
+        return None
+    action = recommended_timer_action(row, row.gate)
+    if not timer_applicable(row.gate, action):
+        return None
+    try:
+        validate_gate_action(state, row.gate, action, actor="timer")
+    except GateActionError:
+        return None
+    return "soft"
+
+
+def _blocking(state, protocol, *, live, reason_cache=None):
     base = "/api/session/" + quote(str(state.id), safe="")
     row = open_escalation(state)
     if row:
@@ -77,6 +134,7 @@ def _blocking(state, protocol, *, reason_cache=None):
         reasons = blocking_reasons(state, row, cache=reason_cache)
         human = any(reason["requires_human"] for reason in reasons)
         confirm = human or row.category in {"hard", "authority"} or bool(row.hard_trigger) or bool(same_gate and protocol["hard_wait"])
+        source = _row_timeout_source(state, row, reasons) if live else None
         options = [_option(option.label, option.action, {"option_index": index})
                    for index, option in enumerate(row.question.options)]
         return {
@@ -87,7 +145,7 @@ def _blocking(state, protocol, *, reason_cache=None):
             "pending_proposal": current_text_proposal(state, row),
             "reasons": reasons, "requires_human": human, "requires_confirmation": confirm,
             "hard_wait": confirm or row.deadline_at is None,
-            "deadline_at": row.deadline_at.isoformat() if row.deadline_at and not confirm else None,
+            "timeout_source": source, "deadline_at": row.deadline_at.isoformat() if source else None,
             "answer_endpoint": f"{base}/escalations/{quote(str(row.id), safe='')}/answer",
             "ids": {"escalation_id": row.id, "gate_instance_id": row.gate_instance_id,
                     "presentation_revision": protocol["presentation_revision"] if same_gate else None,
@@ -110,19 +168,24 @@ def _blocking(state, protocol, *, reason_cache=None):
         state, {**context, "gate": gate}, cache=reason_cache,
     )
     human = any(r["requires_human"] for r in reasons)
+    timed = (live and protocol["deadline_at"] and protocol["remaining_seconds"] is not None
+             and presentation_timing_status(state, gate) in {
+                 PRESENTATION_RUNNING, PRESENTATION_EXPIRED, PRESENTATION_NO_WAIT,
+             } and native_human_reason(state, gate, reasons=reasons) is None)
     return {
         "session_id": str(state.id), "gate": gate, "context": "gate", "subcontext": None,
         "primary_trigger": protocol["trigger_code"] or None, "question_text": question, "options": options,
         "material": presentation_material(state, gate),
         "reasons": reasons, "requires_human": human, "requires_confirmation": human or protocol["hard_wait"],
         "hard_wait": human or protocol["hard_wait"] or protocol["wait_seconds"] == -1,
-        "deadline_at": None if human else protocol["deadline_at"], "answer_endpoint": endpoint,
+        "timeout_source": "round_wait" if timed else None,
+        "deadline_at": protocol["deadline_at"] if timed else None, "answer_endpoint": endpoint,
         "ids": {"escalation_id": None, "gate_instance_id": protocol["instance_id"],
                 "presentation_revision": protocol["presentation_revision"], "question_revision": None},
     }
 
 
-def analysis_run_projection(state):
+def analysis_run_projection(state, *, live=True):
     raw = state.status.value
     if raw in {"failed", "completed", "stopped"}:
         return {"run_state": raw, "blocking": None}
@@ -147,8 +210,8 @@ def analysis_run_projection(state):
     # One projection reuses the exact open question's reasons; nothing here
     # survives this call.
     reason_cache: dict = {}
-    protocol = state.public_gate_protocol(reason_cache=reason_cache)
-    blocking = _blocking(state, protocol, reason_cache=reason_cache)
+    protocol = state.public_gate_protocol(live=live, reason_cache=reason_cache)
+    blocking = _blocking(state, protocol, live=live, reason_cache=reason_cache)
     if (not blocking and not open_escalation(state) and not protocol["answer_state"]
             and not protocol["presentation_ready"] and state.wait_input_reason not in tuple(WaitInputReason)
             and (protocol.get("mode") or state.research_mandate.autonomy) == "legacy"):

@@ -81,7 +81,7 @@ class JobBlocked(ScaiError):
 
 
 class JobNeedsDecision(JobBlocked):
-    """Raised by default when a job waits for a published human decision."""
+    """Raised by default for a human decision with no armed server timer."""
 
     _state_label = "needs a decision"
 
