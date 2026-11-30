@@ -10,6 +10,7 @@ import type {
   RawPublicationTable,
   RawResearchMandate,
   RawEscalationRequest,
+  RawBlockingReason,
   RawGateDecisionRecord,
   RawGateProtocol,
 } from '../types'
@@ -484,9 +485,16 @@ export function transformRoundLoopPublic(raw: unknown): import('../stores/appSto
   }
 }
 
+export function transformBlockingReasons(raw?: RawBlockingReason[]) {
+  return (raw ?? []).map(({ code, detail, requires_human }) => ({
+    code, detail, requiresHuman: requires_human === true,
+  }))
+}
+
 export function transformEscalation(raw: RawEscalationRequest) {
   return {
     id: raw.id,
+    reasons: transformBlockingReasons(raw.reasons),
     context: raw.context ?? 'gate',
     subcontext: String(raw.result_summary?.subcontext ?? ''),
     publicationReady: raw.result_summary?.phase === 'ready'
@@ -573,6 +581,7 @@ export function transformGateProtocol(raw?: RawGateProtocol | null) {
   const extended = raw as unknown as Record<string, unknown>
   const rawTarget = extended.resume_target as Record<string, unknown> | null | undefined
   return {
+    reasons: transformBlockingReasons(raw.reasons),
     gate: raw.gate ?? pending?.gate ?? null,
     instanceId: raw.instance_id ?? pending?.instance_id ?? null,
     mode: raw.mode ?? null,

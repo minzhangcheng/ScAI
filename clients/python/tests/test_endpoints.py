@@ -58,7 +58,7 @@ def test_registry_matches_retained_routes():
         "analysis_config", "analysis_artifact", "upload_init", "upload_chunk",
         "upload_complete", "health", "login", "api_keys", "sessions",
         "session_import", "import_status", "import_cancel", "session_export",
-        "stop_session", "session_snapshots", "session_snapshot",
+        "prepare_presentation", "escalation_answer", "native_answers", "stop_session", "session_snapshots", "session_snapshot",
         "restore_snapshot",
     }
     builders = {
@@ -70,7 +70,7 @@ def test_registry_matches_retained_routes():
     assert builders == expected
     assert set(endpoints.OUTSIDE_V1) == {
         "health", "login", "api_keys", "sessions", "session_import",
-        "import_status", "import_cancel", "session_export", "stop_session",
+        "import_status", "import_cancel", "session_export", "prepare_presentation", "escalation_answer", "native_answers", "stop_session",
         "session_snapshots", "session_snapshot", "restore_snapshot",
     }
     assert endpoints.restore_snapshot("s", "r003-round-g57") == (

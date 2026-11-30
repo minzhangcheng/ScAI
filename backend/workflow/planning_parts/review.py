@@ -1748,20 +1748,14 @@ async def _nonlegacy_plan_review_gate(
             return True
         action = timer_action_for_gate(gate, row.answer)
         try:
-            validated = validate_gate_action(
-                analysis_state, gate, action,
-                actor="timer",
+            from backend.services.escalations import validate_recovered_timer_action
+            validated = validate_recovered_timer_action(
+                analysis_state, gate, row, action,
             )
         except (GateActionError, TypeError):
             transaction = StateTransaction(analysis_state)
-            row.status = "open"
-            row.category = "hard"
-            row.hard_trigger = "timer_recovery_invalid"
-            row.deadline_at = None
-            row.paused_remaining_seconds = None
-            row.soft_timeout_seconds = None
-            row.question.recommended = None
-            row.question_revision += 1
+            from backend.services.escalations import reopen_invalid_timer_answer
+            reopen_invalid_timer_answer(analysis_state, row)
             mark_gate_protocol_ready(
                 analysis_state, gate, ready=False,
                 escalation_id=row.id,
@@ -2027,7 +2021,7 @@ async def _nonlegacy_plan_review_gate(
         )
         if outcome == "paused":
             await wait_until_resumed(self, analysis_state)
-            rearm_paused_timer(row)
+            rearm_paused_timer(row, analysis_state)
             continue
         if outcome == "timeout":
             expiry_transaction = StateTransaction(analysis_state)

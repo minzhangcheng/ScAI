@@ -639,7 +639,10 @@ export interface RawEscalationQuestion {
   impact_if_wrong?: string
 }
 
+export interface RawBlockingReason { code: string; detail: string; requires_human: boolean }
+
 export interface RawEscalationRequest {
+  reasons?: RawBlockingReason[]
   id: string
   context: 'gate' | 'batch_review' | 'mid_batch'
   gate: string | null
@@ -693,6 +696,7 @@ export interface RawGateDecisionRecord {
 }
 
 export interface RawGateProtocol {
+  reasons?: RawBlockingReason[]
   gate: string | null
   instance_id: string | null
   mode: 'legacy' | 'manual' | 'tiered' | null

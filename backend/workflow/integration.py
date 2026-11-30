@@ -1178,6 +1178,9 @@ class IntegrationMixin:
                 **state, "analysis_state": analysis_state,
                 "integration_next": "gate",
             }
+        from backend.services.gate_decisions import native_human_reason
+
+        no_wait = no_wait and not native_human_reason(analysis_state, "integration")
         self._set_status(
             analysis_state,
             TaskStatus.RUNNING if no_wait else TaskStatus.WAITING_INPUT,

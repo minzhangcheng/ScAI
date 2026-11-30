@@ -409,8 +409,11 @@ def attach_trigger_context(state: AnalysisState, row, trigger) -> None:
         "trigger_code": str(trigger.get("code") or ""),
         "trigger_detail": str(trigger.get("detail") or "")[:1800],
         "trigger_details": list(trigger.get("all_details") or [])[:40],
+        "trigger_reasons": list(trigger.get("reasons") or []),
     }
-    if str(trigger.get("code") or "") == "core_claim_contradiction":
+    if trigger.get("code") == "core_claim_contradiction" or any(
+        reason["code"] == "core_claim_contradiction" for reason in trigger.get("reasons") or []
+    ):
         from backend.services.ledger_triggers import attach_trigger_escalation
         from backend.services.lineage_visibility import current_lineage_id
 
@@ -495,6 +498,8 @@ def gate_presentation_identity(
     being rendered in this session (plan §6.3).
     """
     context = gate_context(state, gate)
+    from backend.services.research_mandate import blocking_reasons
+
     if wait_seconds is None:
         raw_wait = context.get("wait_seconds")
         try:
@@ -515,6 +520,7 @@ def gate_presentation_identity(
         "hard_wait_reason": str(context.get("hard_wait_reason") or ""),
         "trigger_code": str(context.get("trigger_code") or ""),
         "trigger_detail": str(context.get("trigger_detail") or "")[:1800],
+        "reasons": blocking_reasons(state, {**context, "gate": gate}),
         "sample_conflicts": sample_conflict_hints(state, gate),
         "timing_source": str(context.get("timing_source") or ""),
         "state_version": int(getattr(state, "state_version", 0) or 0),
@@ -656,6 +662,13 @@ async def publish_native_presentation(
             return gate_presentation_identity(
                 state, gate, wait_seconds=context_now.get("wait_seconds"),
             )
+    if not hard_wait and not question_revision:
+        from backend.services.gate_decisions import native_human_reason
+
+        if reason := native_human_reason(state, gate, trigger, include_clock_uncertainty=False):
+            wait_seconds, hard_wait, hard_wait_reason = -1, True, reason["code"]
+            if context_now.get("wait_seconds") != -1:
+                reuse = False
     if context_now.get("supplementary_budget_blocked"):
         wait_seconds = -1
         if context_now.get("wait_seconds") != -1 and not context_now.get("pending_answer"):
@@ -736,12 +749,13 @@ async def publish_native_presentation(
     effective_reason = str(hard_wait_reason or "")
     effective_trigger = trigger
     presentation_open = not context_now.get("presentation_resolved")
-    if reuse and presentation_open and status == PRESENTATION_UNVERIFIABLE:
+    if reuse and not effective_hard and presentation_open and status == PRESENTATION_UNVERIFIABLE:
         reason = "unverifiable"
         effective_wait, effective_hard, effective_reason = -1, False, ""
         effective_trigger = None
     elif (
         reuse
+        and not effective_hard
         and presentation_open
         and status == PRESENTATION_EXPIRED
         and not already_seen

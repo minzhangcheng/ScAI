@@ -83,12 +83,61 @@ def cmd_new(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_question(status: Dict[str, Any]) -> None:
+    """Show only what the server asked, never files or reasoning behind it."""
+    blocking = status.get("blocking") if isinstance(status.get("blocking"), dict) else None
+    if not blocking:
+        return
+    text = blocking.get("question_text")
+    if text:
+        for index, line in enumerate(str(text).splitlines()):
+            log(f"{'question: ' if index == 0 else '          '}{line}")
+    for reason in blocking.get("reasons") or []:
+        if isinstance(reason, dict):
+            detail = reason.get("detail") or reason.get("code") or ""
+            if detail:
+                log(f"reason: {detail}")
+    options = blocking.get("options") or []
+    for index, option in enumerate(options):
+        label = (option.get("label") if isinstance(option, dict) else None) or ""
+        log(f"  [{index}] {label}")
+    if options:
+        log("Use Job.answer_question with the displayed question and option index.")
+    if blocking.get("requires_confirmation", blocking.get("hard_wait")):
+        log("this is a hard wait: answering requires explicit confirmation")
+
+
 def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -> int:
+    """Exit codes: 0 completed, 1 failed, 2 timeout, 3 needs a decision, 4 paused."""
     start = time.time()
     while True:
-        status = client.get_job(session_id).status()
-        if status.get("status") in {"completed", "failed", "stopped"}:
-            return 0 if status.get("status") == "completed" else 1
+        job = client.get_job(session_id)
+        status = job.status()
+        if status.get("prepare_presentation"):
+            question = job.current_question()
+            if question:
+                status = {**status, "blocking": question, "run_state": "needs_decision"}
+        raw = status.get("status")
+        state = status.get("run_state")
+        if raw == "completed":
+            return 0
+        # Legacy raw "stopped" folds into "failed" unless the server says it
+        # was an explicit stop, which is reported as such and still exits 1.
+        if raw in {"failed", "stopped"} or state in {"failed", "stopped"}:
+            detail = (
+                status.get("error")
+                or status.get("termination_reason")
+                or ("stopped" if state == "stopped" else raw)
+            )
+            log(f"{'stopped' if state == 'stopped' else 'failed'}: {detail}")
+            return 1
+        if state == "needs_decision":
+            _print_question(status)
+            return 3
+        if state == "paused":
+            _print_question(status)
+            log(f"paused: {status.get('error') or status.get('paused_reason') or 'see status'}")
+            return 4
         if timeout is not None and time.time() - start > timeout:
             return 2
         time.sleep(poll)

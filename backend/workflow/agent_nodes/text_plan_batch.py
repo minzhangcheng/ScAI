@@ -661,7 +661,13 @@ def _timer_batch_action(
     """
     if str(getattr(row, "category", "") or "") != "judgement":
         return None
-    from backend.services.escalations import _batch_recommended_action
+    from backend.services.escalations import (
+        _batch_recommended_action, human_only_reason,
+    )
+
+    if human_only_reason(state, row):
+        # A human-only blocking reason never lets a timer answer this row.
+        return None
 
     action = _batch_recommended_action(row.question)
     if action is None:
@@ -823,10 +829,14 @@ async def _apply_batch_timer_expiry(
             if pending is not None else None
         )
         if action is None:
-            # A judgement option that cannot legally be applied disables its
-            # own timer; the durable question remains open for the user.
-            live.deadline_at = None
-            live.paused_remaining_seconds = None
+            # A judgement option that cannot legally be applied (or a
+            # human-only row) disables its own timer; the durable question
+            # remains open for the user.
+            from backend.services.escalations import reject_stale_timer_deadline
+
+            if not reject_stale_timer_deadline(state, live):
+                live.deadline_at = None
+                live.paused_remaining_seconds = None
             await _commit_review_state(
                 self, state, transaction,
                 "The disabled batch-review timer could not be saved",
@@ -936,7 +946,7 @@ async def _wait_for_batch_answer_unyielded(
         if pause_in_progress(self, state):
             await wait_until_resumed(self, state)
             if getattr(row, "paused_remaining_seconds", None) is not None:
-                rearm_paused_timer(row)
+                rearm_paused_timer(row, state)
             continue
         if (
             getattr(row, "paused_remaining_seconds", None) is not None
@@ -945,7 +955,7 @@ async def _wait_for_batch_answer_unyielded(
             # A hydrated row from an older build can reach this wait after its
             # Resume without the lifecycle route's re-arm.  With no deadline
             # the frozen value would never count down; re-arm it exactly once.
-            rearm_paused_timer(row)
+            rearm_paused_timer(row, state)
         remaining = timer_remaining_seconds(row)
         if remaining is not None and remaining <= 0:
             observed_revision = int(getattr(row, "question_revision", 0) or 0)

@@ -85,6 +85,22 @@ def session_export(session_id: str) -> str:
     return f"/api/session/{_segment(session_id)}/export"
 
 
+def prepare_presentation(session_id: str) -> str:
+    return f"/api/session/{_segment(session_id)}/gate-presentation/prepare"
+
+
+def escalation_answer(session_id: str, escalation_id: str) -> str:
+    return f"/api/session/{_segment(session_id)}/escalations/{_segment(escalation_id)}/answer"
+
+
+def native_answers(session_id: str) -> set[str]:
+    base = f"/api/session/{_segment(session_id)}"
+    return {f"{base}/{route}" for route in (
+        "plan-review", "confirm-annotations", "human-input",
+        "choose-direction", "finalize-from-integration",
+    )}
+
+
 def stop_session(session_id: str) -> str:
     return f"/api/session/{_segment(session_id)}/stop"
 
@@ -110,6 +126,9 @@ OUTSIDE_V1 = {
     "import_status": "polls the portable import job.",
     "import_cancel": "cancels the portable import job.",
     "session_export": "v1 export is not the portable session archive.",
+    "prepare_presentation": "publishes a restored native gate before reading its identity.",
+    "escalation_answer": "uses the same published question as the browser.",
+    "native_answers": "retains each gate's published answer route.",
     "stop_session": "v1 cannot stop a running analysis.",
     "session_snapshots": "v1 has no decision snapshots.",
     "session_snapshot": "deletes one decision snapshot.",

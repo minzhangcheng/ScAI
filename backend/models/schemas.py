@@ -894,6 +894,7 @@ class AnalysisState(BaseModel):
             answer_projection_data.get("answer_state") or ""
         )
         from backend.services.gate_presentation import sample_conflict_hints
+        from backend.services.research_mandate import blocking_reasons
         return {
             "gate": gate,
             "instance_id": instance_id,
@@ -918,6 +919,7 @@ class AnalysisState(BaseModel):
             "trigger_code": str(context.get("trigger_code") or ""),
             "trigger_detail": str(context.get("trigger_detail") or "")[:1800],
             "sample_conflicts": sample_conflict_hints(self, gate),
+            "reasons": blocking_reasons(self, open_row or {**context, "gate": gate}),
             "trigger_input_digest": str(
                 context.get("trigger_input_digest") or ""
             ),
@@ -1684,6 +1686,9 @@ class AnalysisState(BaseModel):
                 result[api_key] = self._serialize_dialogue_history(self.plan_dialogue_history)
             elif field_name == "plan_versions":
                 result[api_key] = self._bounded_plan_version_projection()
+            elif field_name == "escalations":
+                from backend.services.escalations import escalation_projection
+                result[api_key] = [escalation_projection(self, row) for row in self.escalations]
             elif field_name == "batch_reviews":
                 result[api_key] = self._bounded_batch_review_projection()
             elif field_name == "cohort_declarations":

@@ -16,7 +16,8 @@ from backend.models.schema_parts.mandate import ResearchMandate
 from backend.models.schema_parts.round_loop import MidBatchPark
 from backend.services.escalations import (
     answer_digest, enqueue_escalation, open_escalation, rearm_paused_timer,
-    record_resolution, timer_remaining_seconds,
+    record_resolution, human_only_reason,
+    timer_remaining_seconds,
 )
 from backend.services.execution_cycles import update_dispatch
 from backend.services.research_mandate import classify_escalation
@@ -329,6 +330,7 @@ async def persist_mid_batch_park(
     if (
         category == "judgement"
         and recommendation is not None
+        and not human_only_reason(analysis_state, row)
         and str(getattr(mandate, "autonomy", "") or "") == "tiered"
         and timeout >= 0
     ):
@@ -420,6 +422,7 @@ async def _persist_mid_batch_mutation(
     require_open: bool = True,
     require_promotable: bool = False,
     require_expired: bool = False,
+    apply_timer_answer: bool = False,
 ) -> bool:
     """Apply one mid-batch UI/timer mutation atomically with its durable save.
 
@@ -491,6 +494,8 @@ async def _persist_mid_batch_mutation(
             remaining = timer_remaining_seconds(row)
             if remaining is None or remaining > 0:
                 return False
+        if apply_timer_answer and human_only_reason(state, row):
+            return False
         if park.answer_digest or row.answer_digest:
             # A user answer (or an earlier timer) already owns this question.
             return False
@@ -810,14 +815,19 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
             if pause_in_progress(self, analysis_state):
                 await wait_until_resumed(self, analysis_state)
                 if row.paused_remaining_seconds is not None:
-                    rearm_paused_timer(row)
+                    rearm_paused_timer(row, analysis_state)
                 continue
             remaining = timer_remaining_seconds(row)
             if remaining is not None and remaining <= 0:
                 observed_revision = int(row.question_revision or 0)
 
-                if str(getattr(row, "category", "") or "") != "judgement":
+                if (
+                    str(getattr(row, "category", "") or "") != "judgement"
+                    or human_only_reason(analysis_state, row)
+                ):
                     def _disable_timer():
+                        # Human-only rows too: the timer is dismissed, the
+                        # exact question stays open for the PI.
                         row.deadline_at = None
                         row.paused_remaining_seconds = None
                         row.question.recommended = None
@@ -933,7 +943,7 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                     }
 
                 committed = await _persist_mid_batch_mutation(
-                    self, analysis_state, _apply_timer_answer,
+                    self, analysis_state, _apply_timer_answer, apply_timer_answer=True,
                     park_id=park.id,
                     expected_question_revision=observed_revision, require_expired=True,
                 )

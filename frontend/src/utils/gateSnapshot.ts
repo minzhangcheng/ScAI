@@ -1,7 +1,7 @@
 import { useAppStore, type Message, type Session } from '../stores/appStore'
 import type { GateProtocol } from '../stores/domain'
-import type { RawEscalationRequest, RawGateProtocol } from '../types'
-import { transformEscalation, transformGateProtocol, normalizeTimingSource } from './transformLoadResponse'
+import type { RawEscalationRequest, RawGateProtocol, RawBlockingReason } from '../types'
+import { transformEscalation, transformGateProtocol, transformBlockingReasons, normalizeTimingSource } from './transformLoadResponse'
 
 const EMPTY_PROTOCOL: GateProtocol = {
   gate: null,
@@ -159,6 +159,7 @@ function planProtocolFromMessage(
   if (content.requires_explicit_user !== undefined) {
     flat.requiresExplicitUser = Boolean(content.requires_explicit_user)
   }
+  if (Array.isArray(content.reasons)) flat.reasons = transformBlockingReasons(content.reasons as RawBlockingReason[])
   if (content.trigger_code !== undefined) {
     flat.triggerCode = (content.trigger_code as string | null) ?? null
   }

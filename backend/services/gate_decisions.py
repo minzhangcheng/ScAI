@@ -488,6 +488,19 @@ def parse_utc_datetime(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def native_human_reason(state: AnalysisState, gate: GateKind, trigger=None, *, include_clock_uncertainty=True):
+    from backend.services.research_mandate import blocking_reasons
+
+    context = {**gate_context(state, gate), "gate": gate}
+    if not include_clock_uncertainty:
+        # The clock recovery path already freezes this presentation. Its existing
+        # answer contract needs no extra confirmation for the clock repair itself.
+        context.pop("timing_source", None)
+    if trigger:
+        context["forced_hard_trigger"] = trigger
+    return next((r for r in blocking_reasons(state, context) if r["requires_human"]), None)
+
+
 def gate_presentation_deadline(
     state: AnalysisState, gate: GateKind,
 ) -> Optional[datetime]:
@@ -613,6 +626,10 @@ def publish_gate_presentation(
     if plan_id:
         context["plan_id"] = str(plan_id)
     wait = int(wait_seconds)
+    if not hard_wait and not question_revision:
+        reason = native_human_reason(state, gate, trigger, include_clock_uncertainty=False)
+        if reason:
+            hard_wait, hard_wait_reason = True, reason["code"]
     if hard_wait or context.get("supplementary_budget_blocked"):
         wait = -1
     context["presentation_revision"] = int(
@@ -627,6 +644,7 @@ def publish_gate_presentation(
     trigger_data = trigger or {}
     context["trigger_code"] = str(trigger_data.get("code") or "")
     context["trigger_detail"] = str(trigger_data.get("detail") or "")
+    context["trigger_reasons"] = list(trigger_data.get("reasons") or [])
     context["trigger_input_digest"] = (
         hashlib.sha256(
             json.dumps(trigger_data, sort_keys=True, default=str).encode("utf-8")
@@ -816,6 +834,10 @@ def prepare_gate_presentation(
     # answer, nor restart the clock the user's receipt was bound to.
     if isinstance(context.get("pending_answer"), dict):
         return context, False
+    if not hard_wait and not question_revision:
+        reason = native_human_reason(state, gate, trigger, include_clock_uncertainty=False)
+        if reason:
+            wait_seconds, hard_wait, hard_wait_reason = -1, True, reason["code"]
     restricted = bool(context.get("supplementary_budget_blocked"))
     if restricted:
         wait_seconds = -1
@@ -960,6 +982,12 @@ def suspend_gate_presentation(state: AnalysisState, gate: GateKind) -> bool:
 def rearm_gate_presentation(state: AnalysisState, gate: GateKind) -> bool:
     context = gate_context(state, gate)
     paused = context.get("paused_remaining_seconds")
+    if paused is None and context.get("deadline_at") is None:
+        return False
+    if reason := native_human_reason(state, gate):
+        context.update(deadline_at=None, paused_remaining_seconds=None, wait_seconds=-1,
+                       hard_wait=True, requires_explicit_user=True, hard_wait_reason=reason["code"])
+        return True
     if paused is None:
         return False
     try:
