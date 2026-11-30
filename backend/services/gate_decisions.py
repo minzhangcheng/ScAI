@@ -488,17 +488,17 @@ def parse_utc_datetime(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
-def native_human_reason(state: AnalysisState, gate: GateKind, trigger=None, *, include_clock_uncertainty=True):
+def native_human_reason(state: AnalysisState, gate: GateKind, trigger=None, *, include_clock_uncertainty=True, reasons=None):
     from backend.services.research_mandate import blocking_reasons
 
-    context = {**gate_context(state, gate), "gate": gate}
-    if not include_clock_uncertainty:
-        # The clock recovery path already freezes this presentation. Its existing
-        # answer contract needs no extra confirmation for the clock repair itself.
-        context.pop("timing_source", None)
-    if trigger:
-        context["forced_hard_trigger"] = trigger
-    reasons = blocking_reasons(state, context)
+    if reasons is None:
+        context = {**gate_context(state, gate), "gate": gate}
+        if not include_clock_uncertainty:
+            # Clock recovery already freezes the presentation.
+            context.pop("timing_source", None)
+        if trigger:
+            context["forced_hard_trigger"] = trigger
+        reasons = blocking_reasons(state, context)
     human = next((r for r in reasons if r["requires_human"]), None)
     if human:
         return human

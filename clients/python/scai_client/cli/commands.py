@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from ..client import Client, login, verify_exported_bindings
 from ..config import AGENT_NAMES, load_config, resolve_data_files
 from ..errors import ScaiError
+from ..wait_policy import blocking_timer_armed
 from ._credentials import write_key
 from ._format import Progress, human, log, session_rows, table
 
@@ -108,8 +109,13 @@ def _print_question(status: Dict[str, Any]) -> None:
 
 
 def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -> int:
-    """Exit codes: 0 completed, 1 failed, 2 timeout, 3 needs a decision, 4 paused."""
-    start = time.time()
+    """Exit codes: 0 completed, 1 failed, 2 timeout, 3 manual decision, 4 paused.
+
+    An armed server timer is polled until the server consumes or reclassifies
+    it, even after its deadline. The caller timeout still bounds that polling.
+    A manual question, or a timer revoked on a later poll, exits 3.
+    """
+    expires_at = None if timeout is None else time.monotonic() + timeout
     while True:
         job = client.get_job(session_id)
         status = job.status()
@@ -131,16 +137,20 @@ def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -
             )
             log(f"{'stopped' if state == 'stopped' else 'failed'}: {detail}")
             return 1
-        if state == "needs_decision":
+        if state == "needs_decision" and not blocking_timer_armed(status.get("blocking")):
             _print_question(status)
             return 3
         if state == "paused":
             _print_question(status)
             log(f"paused: {status.get('error') or status.get('paused_reason') or 'see status'}")
             return 4
-        if timeout is not None and time.time() - start > timeout:
-            return 2
-        time.sleep(poll)
+        delay = poll
+        if expires_at is not None:
+            remaining = expires_at - time.monotonic()
+            if remaining <= 0:
+                return 2
+            delay = min(delay, remaining)
+        time.sleep(delay)
 
 
 def cmd_list(args: argparse.Namespace) -> int:

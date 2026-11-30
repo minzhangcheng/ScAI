@@ -242,6 +242,133 @@ def test_job_wait_preserves_auth_timeout_and_network_errors():
                 job.wait(interval=1, timeout=0)
 
 
+def _timed_blocking(**over):
+    blocking = {
+        "ids": {"question_revision": 1},
+        "question_text": "Run the timed question?",
+        "requires_human": False,
+        "requires_confirmation": False,
+        "hard_wait": False,
+        "timeout_source": "soft",
+        "deadline_at": "2000-01-01T00:00:00+00:00",
+    }
+    blocking.update(over)
+    return blocking
+
+
+def _decision_with(blocking):
+    return {
+        "status": "waiting_input",
+        "run_state": "needs_decision",
+        "blocking": blocking,
+    }
+
+
+def _status_sequence(statuses):
+    remaining = list(statuses)
+
+    def get(_url):
+        return _status_response(remaining.pop(0))
+
+    return get
+
+
+def test_job_wait_polls_an_expired_armed_timer_until_the_server_consumes_it():
+    timed = _decision_with(_timed_blocking())
+    completed = {"status": "completed", "run_state": "completed"}
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", side_effect=_status_sequence([timed, completed])):
+            with patch("time.sleep") as sleep:
+                assert job.wait(interval=1, timeout=10) is completed
+                sleep.assert_called_once_with(1)
+
+
+def test_job_wait_polls_an_explicit_timer_even_when_confirmation_is_required():
+    timed = _decision_with(
+        _timed_blocking(timeout_source="unattended", requires_confirmation=True)
+    )
+    completed = {"status": "completed", "run_state": "completed"}
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", side_effect=_status_sequence([timed, completed])):
+            with patch("time.sleep"):
+                assert job.wait(interval=1, timeout=10) is completed
+
+
+@pytest.mark.parametrize("manual", [
+    {"timeout_source": None, "deadline_at": None},
+    {"timeout_source": "unknown"},
+    {"timeout_source": None, "requires_human": True},
+    {"deadline_at": None},
+])
+def test_job_wait_raises_when_an_armed_timer_turns_manual_or_is_revoked(manual):
+    manual_blocking = _timed_blocking(**manual)
+    statuses = [
+        _decision_with(_timed_blocking()),
+        _decision_with(manual_blocking),
+    ]
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", side_effect=_status_sequence(statuses)):
+            with patch("time.sleep") as sleep:
+                with pytest.raises(JobNeedsDecision) as caught:
+                    job.wait(interval=1, timeout=10)
+
+    assert sleep.call_count == 1
+    assert caught.value.status is statuses[1]
+    assert caught.value.blocking is manual_blocking
+
+
+def test_job_wait_applies_the_caller_timeout_while_a_timer_is_armed():
+    timed = _decision_with(_timed_blocking())
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", side_effect=_status_sequence([timed, timed])):
+            with patch("time.sleep", side_effect=AssertionError("must not sleep")):
+                with pytest.raises(TimeoutError):
+                    job.wait(interval=1, timeout=0)
+
+
+def test_job_wait_return_on_block_returns_a_timed_question_immediately():
+    timed = _decision_with(_timed_blocking())
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", side_effect=_status_sequence([timed])):
+            with patch("time.sleep", side_effect=AssertionError("must not sleep")):
+                assert job.wait(interval=1, timeout=0, return_on_block=True) is timed
+
+
+def test_job_wait_infers_an_old_server_soft_deadline_without_timeout_source():
+    blocking = _timed_blocking()
+    blocking.pop("timeout_source")
+    completed = {"status": "completed", "run_state": "completed"}
+    statuses = [_decision_with(blocking), completed]
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", side_effect=_status_sequence(statuses)):
+            with patch("time.sleep"):
+                assert job.wait(interval=1, timeout=10) is completed
+
+
+@pytest.mark.parametrize("hold", [
+    {"requires_confirmation": True},
+    {"hard_wait": True},
+    {"hard_wait": None},
+])
+def test_job_wait_leaves_an_old_server_b5b_hard_prompt_to_a_person(hold):
+    blocking = _timed_blocking()
+    blocking.pop("timeout_source")
+    blocking.update(hold)
+    status = _decision_with(blocking)
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", side_effect=_status_sequence([status])):
+            with patch("time.sleep", side_effect=AssertionError("must not sleep")):
+                with pytest.raises(JobNeedsDecision):
+                    job.wait(interval=1, timeout=10)
+
+
 def test_completed_wait_still_downloads_export(tmp_path):
     """The pre-existing wait-then-download script must keep working."""
     paths = []

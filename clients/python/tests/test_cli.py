@@ -247,3 +247,98 @@ def test_watch_completed_exits_0(monkeypatch):
     job = _FakeJob([{"status": "completed", "run_state": "completed"}])
     monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
     assert commands.cmd_watch(_args(poll=1, watch_timeout=None)) == 0
+
+
+# --- watch polls an armed timer; manual or revoked exits 3 --------------------
+
+def _timed_status(**over):
+    status = _question_status()
+    status["blocking"].update({
+        "requires_human": False,
+        "requires_confirmation": False,
+        "hard_wait": False,
+        "timeout_source": "soft",
+        "deadline_at": "2000-01-01T00:00:00+00:00",
+    })
+    status["blocking"].update(over)
+    return status
+
+
+def test_watch_polls_an_expired_armed_timer_until_completed(monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([
+        _timed_status(),
+        {"status": "completed", "run_state": "completed"},
+    ])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: None)
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 0
+
+
+@pytest.mark.parametrize("manual", [
+    {"timeout_source": None, "deadline_at": None},
+    {"timeout_source": "unknown"},
+    {"timeout_source": None, "requires_human": True},
+    {"deadline_at": None},
+])
+def test_watch_exits_3_when_an_armed_timer_turns_manual_or_is_revoked(
+    capsys, monkeypatch, manual,
+):
+    from scai_client.cli import commands
+
+    job = _FakeJob([_timed_status(), _timed_status(**manual)])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: None)
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 3
+    _out, err = capsys.readouterr()
+    assert "Which annotations should be used?" in err
+
+
+def test_watch_applies_the_caller_timeout_while_a_timer_is_armed(monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([_timed_status()])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not sleep")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=0)) == 2
+
+
+def test_watch_manual_question_exits_3_even_at_timeout_zero(monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([_question_status()])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not sleep")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=0)) == 3
+
+
+def test_watch_infers_an_old_server_soft_deadline_without_timeout_source(monkeypatch):
+    from scai_client.cli import commands
+
+    first = _timed_status()
+    first["blocking"].pop("timeout_source")
+    job = _FakeJob([first, {"status": "completed", "run_state": "completed"}])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: None)
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 0
+
+
+def test_watch_keeps_an_old_server_b5b_hard_prompt_manual(monkeypatch):
+    from scai_client.cli import commands
+
+    status = _timed_status(requires_confirmation=True)
+    status["blocking"].pop("timeout_source")
+    job = _FakeJob([status])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not sleep")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 3

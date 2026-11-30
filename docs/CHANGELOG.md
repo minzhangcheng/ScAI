@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.15` — V1 exposes the active question timer and its deadline independently of manual confirmation. The SDK and CLI keep polling timed questions and surface a decision when automatic handling is withdrawn. Interactive SDK callers can still inspect and answer a timed question.
+
 - `0.67.14` — Bind replay of previously accepted batch decisions to the saved receipt and its full grant terms. Direction confirmations now disclose when selecting no directions will end the analysis and write the report.
 
 - `0.67.13` — Restore completion-only SDK waits with typed decision and pause errors, report unresolved cohort grants as conflicts, and show the exact actions and limits users confirm for interpreted answers.

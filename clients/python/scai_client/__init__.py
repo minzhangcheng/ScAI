@@ -10,9 +10,12 @@ Usage:
     job.wait(timeout=3600)
     job.download_export("results.tar.gz")
 
-    # Interactive loop: opt in to receiving blocking statuses, then let a
-    # person inspect the published options and explicitly confirm a hard wait
-    # before calling answer_question(); never choose or confirm for them.
+    # By default wait() polls a question with an armed server timer until the
+    # server adjudicates it; a manual question raises JobNeedsDecision.
+    # Interactive loops can opt in to receiving any blocking status, including
+    # a timed question, then let a person inspect the published options and
+    # explicitly confirm a hard wait before calling answer_question(); never
+    # choose or confirm for them.
     status = job.wait(timeout=3600, return_on_block=True)
     if status["run_state"] == "needs_decision":
         question = status["blocking"]
@@ -61,4 +64,4 @@ __all__ = [
 ]
 # The client follows the application release version rather than maintaining
 # an independent release line.
-__version__ = "0.67.14"
+__version__ = "0.67.15"

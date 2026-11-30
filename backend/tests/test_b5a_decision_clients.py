@@ -23,7 +23,10 @@ finally:
 
 
 def _job(monkeypatch, state, tmp_path):
+    from backend.state import workflows
+
     workflow = MagicMock()
+    monkeypatch.setitem(workflows, state.id, workflow)
     _patch_answer_route(monkeypatch, state, workflow)
     monkeypatch.setattr(interaction, "workflows", {state.id: workflow})
     monkeypatch.setattr(v1, "require_session_ownership", AsyncMock(return_value=state))
@@ -204,3 +207,106 @@ def test_sdk_budget_answer_reaches_report_through_headless_runner(monkeypatch, t
         assert job.answer_question(question, index, hard_wait_confirmed=True)["success"]
         assert job.wait(interval=0.01, timeout=3)["run_state"] == "completed"
     assert row.resolution_phase == "consumed" and route == ["generate_final_report"]
+
+
+def test_wait_on_saved_countdown_with_no_consumer(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend.state import workflows
+
+    state, _ = _state(gate="round_acceptance", mandate=ResearchMandate(autonomy="legacy"))
+    state.escalations.clear()
+    publish_gate_presentation(state, "round_acceptance", wait_seconds=120)
+    job, _ = _job(monkeypatch, state, tmp_path)
+    with pytest.raises(TimeoutError):
+        job.wait(timeout=0)
+    # A retained workflow object after shutdown cannot advance this clock.
+    monkeypatch.setitem(workflows, state.id, SimpleNamespace(compiled_graph=None))
+    with pytest.raises(JobNeedsDecision) as pending:
+        job.wait(timeout=0)
+    assert pending.value.blocking["timeout_source"] is None
+    assert pending.value.blocking["deadline_at"] is None
+
+
+def test_sdk_waits_through_budget_timer_until_report_completion(monkeypatch, tmp_path):
+    import asyncio
+    from scai_client.errors import ScaiError
+    from backend.services import escalations
+    from backend.tests.test_b5b_unattended_timers import _budget, _text_state, _wf
+    from backend.workflow.agent_nodes import text_plan_batch
+    from backend.workflow.agent_nodes.run_budget_gate import run_budget_gate_node
+
+    state = _text_state()
+    state.research_mandate = ResearchMandate(unattended_hard_wait_seconds=0)
+    row = escalations.enqueue_escalation(state, _budget(state))
+    state.status = TaskStatus.WAITING_INPUT
+    escalations.acknowledge_host_questions(state)
+    job, _ = _job(monkeypatch, state, tmp_path)
+    monkeypatch.setattr(text_plan_batch, "persist_review_state", AsyncMock(return_value=True))
+
+    # Observe an already-due clock before allowing the workflow to consume it.
+    question = job.current_question()
+    assert question["timeout_source"] == "unattended" and question["deadline_at"]
+    assert question["requires_confirmation"]
+    with pytest.raises(ScaiError, match="Confirm"):
+        job.answer_question(question, 0)
+
+    read_status = job.status
+    seen = []
+
+    def poll():
+        if seen:
+            result = asyncio.run(run_budget_gate_node(_wf(), {"analysis_state": state}))
+            assert result["_resume_loop_target"] == "generate_final_report"
+            assert row.answered_by == "timer" and row.resolution_phase == "consumed"
+            # Stand in for the downstream report generator.
+            state.status = TaskStatus.COMPLETED
+        status = read_status()
+        seen.append(status["run_state"])
+        return status
+
+    monkeypatch.setattr(job, "status", poll)
+    assert job.wait(interval=0, timeout=3)["status"] == "completed"
+    assert seen == ["needs_decision", "completed"]
+
+
+def test_tiered_round_timer_remains_answerable_via_sdk(monkeypatch, tmp_path):
+    from backend.services import escalations
+    from backend.services.gate_decisions import gate_context, mark_gate_protocol_ready
+
+    gate = "round_acceptance"
+    mandate = ResearchMandate(autonomy="tiered", soft_escalation_timeout_seconds=60)
+    state, _ = _state(gate=gate, mandate=mandate)
+    state.escalations.clear()
+    row = escalations.build_safe_escalation(
+        state, gate, reason="Round review", context=gate_context(state, gate),
+        recommendation={"action": "continue"},
+    )
+    escalations.enqueue_escalation(state, row)
+    mark_gate_protocol_ready(state, gate, ready=True, escalation_id=row.id,
+                             question_revision=row.question_revision, instance_id=row.gate_instance_id)
+    job, _ = _job(monkeypatch, state, tmp_path)
+    question = job.wait(return_on_block=True)["blocking"]
+    assert question["timeout_source"] == "soft" and question["deadline_at"] == row.deadline_at.isoformat()
+    with pytest.raises(TimeoutError):
+        job.wait(timeout=0)
+
+
+def test_republished_budget_question_does_not_inherit_an_old_timer(monkeypatch, tmp_path):
+    from backend.services import escalations
+    from backend.tests.test_b5b_unattended_timers import _budget, _text_state
+
+    state = _text_state()
+    state.status = TaskStatus.WAITING_INPUT
+    state.research_mandate = ResearchMandate(unattended_hard_wait_seconds=60)
+    row = escalations.enqueue_escalation(state, _budget(state))
+    escalations.acknowledge_host_questions(state)
+    job, _ = _job(monkeypatch, state, tmp_path)
+    assert job.current_question()["timeout_source"] == "unattended"
+
+    row.question_revision += 1
+    assert job.current_question() is None
+    escalations.acknowledge_host_questions(state)
+    with pytest.raises(JobNeedsDecision) as pending:
+        job.wait(timeout=0)
+    assert pending.value.blocking["ids"]["question_revision"] == row.question_revision
+    assert pending.value.blocking["timeout_source"] is None and pending.value.blocking["deadline_at"] is None

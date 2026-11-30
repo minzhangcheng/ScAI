@@ -70,15 +70,23 @@ def quality_timer_hold(
     )
 
 
-def choice(state, row, *, committed_receipt=False) -> Optional[dict[str, Any]]:
-    """Select a unique published option using the policy frozen for this question."""
+def choice(
+    state, row, *, committed_receipt=False, reasons=None,
+) -> Optional[dict[str, Any]]:
+    """Select a unique published option using the policy frozen for this question.
+
+    ``reasons`` lets one read-only projection reuse the exact reasons it has
+    already computed for this same question.  Callers that consume an answer
+    pass nothing and therefore re-evaluate the question afresh.
+    """
     if (opt_in_seconds(
             state, row, committed_receipt=committed_receipt,
         ) is None
             or row.category == "authority"
             or getattr(row, "pending_text_proposal", None) or row.followup_question):
         return None
-    reasons = blocking_reasons(state, row)
+    if reasons is None:
+        reasons = blocking_reasons(state, row)
     # Known-quality reasons are disclosed, not delegated: the opt-in may not
     # answer them on the user's behalf.
     if any(
@@ -187,13 +195,22 @@ def revoke_unattended_timers(state) -> None:
             row.result_summary = {**summary, "unattended_revoked": True}
 
 
-def due_choice(state, row) -> Optional[dict[str, Any]]:
+def bound_choice(
+    state, row, *, reasons=None,
+) -> Optional[dict[str, Any]]:
+    """Verify the B5b binding on the current published question.
+
+    Expiry consumption and the V1 status projection share this check: the
+    exact policy, question revision and visible owner must still be current.
+    Only ``due_choice`` additionally requires the captured clock to have
+    reached its deadline.  The projection passes its already computed reasons
+    so this read does not re-evaluate the question.
+    """
     binding = (row.result_summary or {}).get("unattended_policy")
     if (state.status in {TaskStatus.PAUSED, TaskStatus.STOPPED, TaskStatus.FAILED, TaskStatus.COMPLETED}
             or state.round_loop.user_summary_requested
             or not binding or row.status != "open" or row.publication_pending
-            or row.paused_remaining_seconds is not None or row.deadline_at is None
-            or timer_remaining_seconds(row) != 0):
+            or row.paused_remaining_seconds is not None or row.deadline_at is None):
         return None
     if row.context in {"batch_review", "mid_batch"}:
         shown = (state.public_batch_review_projection() if row.context == "batch_review"
@@ -211,8 +228,15 @@ def due_choice(state, row) -> Optional[dict[str, Any]]:
                 or ctx.get("instance_id") != row.gate_instance_id
                 or ctx.get("question_revision") != row.question_revision):
             return None
-    selected = choice(state, row)
+    selected = choice(state, row, reasons=reasons)
     return selected if selected == binding else None
+
+
+def due_choice(state, row) -> Optional[dict[str, Any]]:
+    """The bound option only once the published clock has actually expired."""
+    if timer_remaining_seconds(row) != 0:
+        return None
+    return bound_choice(state, row)
 
 
 def receipt_matches(state, row) -> bool:
@@ -287,6 +311,7 @@ async def expire_host_question(workflow, state, row) -> bool:
             tx.rollback(exc)
             raise
         return True
+
 
 async def reopen_unverified_receipt(workflow, state, row, *, park=None) -> bool:
     """Return an unapplied, unverifiable timer receipt to its original question."""
