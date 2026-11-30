@@ -28,12 +28,13 @@ def compact_review_material(payload: dict, limit: int = 60_000) -> str | None:
     collect(payload)
     references = {value: f"d{i}" for i, (value, count) in enumerate(counts.items()) if count > 1}
 
-    for width in (1600, 420, 120):
+    # A shared description may fit in full once duplicate copies are removed.
+    for width in (None, 1600, 420, 120):
         shortened = False
 
         def shorten(text):
             nonlocal shortened
-            if len(text) <= width:
+            if width is None or len(text) <= width:
                 return text
             shortened = True
             return text[:width // 2] + " […] " + text[-width // 2:]
@@ -70,6 +71,8 @@ def completion_truncated(response: Any) -> bool | None:
     reason = get(details, "reason") or reason
     if reason in {"length", "max_tokens", "max_output_tokens"}:
         return True
-    if reason in {"stop", "end_turn", "stop_sequence", "tool_use"} or get(response, "status") == "completed":
+    if reason in {"stop", "end_turn", "stop_sequence", "tool_use"}:
+        return False
+    if reason is None and (get(response, "status") or get(raw, "status")) == "completed":
         return False
     return None

@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.10` — Reconcile Stage 1 published option identity and gate integration regressions. Preserve complete deduplicated reviewer material when it fits and distinguish unknown provider stop reasons. Record final branch verification.
+
 - `0.67.9` — Track approved plan deliverables through dispatch, evidence references, Co-PI review and the final report.
 
 - `0.67.8` — Add opt-in unattended decisions with durable human confirmation, revocation and bounded independent-review material.

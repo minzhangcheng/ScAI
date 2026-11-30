@@ -29,6 +29,7 @@ from backend.services.gate_decisions import (
     bind_gate_mandate,
     gate_context,
     mark_gate_protocol_ready,
+    publish_gate_presentation,
 )
 
 
@@ -74,6 +75,13 @@ def _patch_route(monkeypatch, state, workflow, save):
 @pytest.mark.asyncio
 async def test_human_input_route_commits_history_with_answer_or_rolls_back(monkeypatch):
     state, row = _round_state()
+    context = publish_gate_presentation(state, "round_acceptance", wait_seconds=-1)
+    mark_gate_protocol_ready(state, "round_acceptance", ready=True, escalation_id=row.id,
+                             question_revision=row.question_revision, instance_id=row.gate_instance_id)
+    body = HumanInputRequest(message="hello", clear_queue=True, origin="user",
+                             gate_instance_id=row.gate_instance_id,
+                             presentation_revision=context["presentation_revision"],
+                             hard_wait_confirmed=True, client_request_id="atomic-user-input")
     workflow = MagicMock()
     saved_states = []
 
@@ -84,7 +92,7 @@ async def test_human_input_route_commits_history_with_answer_or_rolls_back(monke
     with pytest.raises(HTTPException) as error:
         await interaction.send_human_input(
             "s", SimpleNamespace(state=SimpleNamespace(user_id="owner")),
-            HumanInputRequest(message="hello", clear_queue=True),
+            body,
         )
     assert error.value.status_code == 503
     assert state.human_messages == []
@@ -101,7 +109,7 @@ async def test_human_input_route_commits_history_with_answer_or_rolls_back(monke
     _patch_route(monkeypatch, state, workflow, save)
     response = await interaction.send_human_input(
         "s", SimpleNamespace(state=SimpleNamespace(user_id="owner")),
-        HumanInputRequest(message="hello", clear_queue=True),
+        body,
     )
     assert response.success is True
     assert len(state.human_messages) == 1
@@ -120,7 +128,7 @@ async def test_human_input_route_commits_history_with_answer_or_rolls_back(monke
 
     retry = await interaction.send_human_input(
         "s", SimpleNamespace(state=SimpleNamespace(user_id="owner")),
-        HumanInputRequest(message="hello", clear_queue=True),
+        body,
     )
     assert retry.success is True
     assert len(state.human_messages) == 1

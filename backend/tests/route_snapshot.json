@@ -295,6 +295,12 @@
     ]
   ],
   [
+    "/api/session/{session_id}/deadline/extend",
+    [
+      "POST"
+    ]
+  ],
+  [
     "/api/session/{session_id}/detailed-report",
     [
       "GET"

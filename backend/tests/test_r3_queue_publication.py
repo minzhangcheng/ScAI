@@ -1,9 +1,25 @@
 """Ownerless questions cannot start a countdown through a queue shortcut."""
 import pytest
 
-from backend.models.schemas import EscalationRequest
+from backend.models.schemas import AnnotationConfirmationState, EscalationQuestion, EscalationRequest
 from backend.services.escalations import enqueue_escalation, promote_queued_escalation
 from backend.tests.test_phase4_review_fixes import _state, _question
+
+
+def _timer_eligible_annotation(state):
+    state.annotation_state = AnnotationConfirmationState(
+        cluster_annotations=[{"cluster_id": "0", "cell_type": "T cell", "confidence": "high"}],
+        annotation_source={"cluster_key": "groups", "partition_digest": "partition-r3"},
+        validation_status="completed",
+    )
+    return EscalationQuestion(
+        text="Accept these verified annotations?",
+        options=[
+            {"label": "Accept", "action": {"action": "confirm", "overrides": []}},
+            {"label": "Review", "action": {"action": "supplementary", "request_text": "Review labels."}},
+        ],
+        recommended=0,
+    )
 
 
 @pytest.mark.parametrize("entry", ["new", "duplicate", "direct"])
@@ -51,7 +67,7 @@ def test_first_publication_uses_the_full_window_and_duplicate_keeps_it(monkeypat
     monkeypatch.setattr(escalations, "utcnow", lambda: start)
     owner = begin_gate_context(state, "annotation")
     draft = EscalationRequest(
-        gate="annotation", gate_instance_id=owner["instance_id"], question=_question(),
+        gate="annotation", gate_instance_id=owner["instance_id"], question=_timer_eligible_annotation(state),
         deadline_at=start - timedelta(minutes=1), soft_timeout_seconds=30,
     )
     row = enqueue_escalation(state, draft)
@@ -79,7 +95,7 @@ async def test_answer_and_successor_are_committed_and_published_together(monkeyp
     owner = gate_context(state, "annotation")
     next_row = EscalationRequest(
         id="next-row", context="gate", gate="annotation", gate_instance_id=owner["instance_id"],
-        question=_question(), status="queued", soft_timeout_seconds=30,
+        question=_timer_eligible_annotation(state), status="queued", soft_timeout_seconds=30,
     )
     enqueue_escalation(state, next_row)
     routes.mark_gate_protocol_ready(
