@@ -2113,15 +2113,30 @@ def _archive_rewritten_proposal(
     )
 
 
-def _stored_review_matches_answer(
-    pending: PendingBatchReview, answer: Dict[str, Any], stage: str,
+def _matches_accepted_batch_receipt(
+    pending: PendingBatchReview, row: Any, answer: Dict[str, Any], *, stage: str,
 ) -> bool:
-    review = pending.review if isinstance(pending.review, dict) else {}
-    # The stored body is the previously accepted answer.  A replay may add a
-    # published design/budget grant exactly like the first receipt did, but
-    # must not drop or replace any grant the stored answer already carried.
-    return bool(review) and _matches_proposal_adoption(
-        review, answer, stage=stage,
+    """Check the applied receipt, including its exact authorization terms."""
+    review = pending.review or {}
+    summary = row.result_summary or {}
+    revision = int(pending.proposal_revision or 0)
+    for stored in (review, summary):
+        if "proposal_revision" in stored and _int_or(stored["proposal_revision"], -1) != revision:
+            return False
+    if row.dispatch_id and row.dispatch_id != pending.dispatch_id:
+        return False
+    if row.review_id and row.review_id != pending.review_id:
+        return False
+
+    # Legacy rows may only retain the applied review. A modern applied
+    # receipt keeps the original grant even when the review projection omits it.
+    prior = review
+    if "answer" in summary:
+        if summary.get("applied") is not True and row.resolution_phase != "consumed":
+            return False
+        prior = summary["answer"]
+    return bool(isinstance(prior, dict) and prior) and (
+        proposal_digest_from_action(prior, stage=stage) == proposal_digest_from_action(answer, stage=stage)
     )
 
 
@@ -2141,17 +2156,17 @@ def _adjudicate_received_proposal(
     if not _proposal_needs_adjudication(pending):
         return False
     revision = int(pending.proposal_revision or 0)
-    if _received_answer_adopts_proposal(state, pending, row, answer):
-        pending.accepted_proposal_revision = revision
-        return True
-    stage = str(getattr(_stage_plan(state), "stage", "") or "")
     if (
         int(pending.accepted_proposal_revision) == revision
         and (pending.review or {}).get("escalation_id") == row.id
-        and _stored_review_matches_answer(pending, answer, stage)
     ):
-        # An identical replay of the answer already accepted at this revision
-        # is not a new override; any different answer below cancels it.
+        # The same question was already answered. A different published option
+        # may also adopt the proposal, but cannot stand in for the actual receipt.
+        stage = str(getattr(_stage_plan(state), "stage", "") or "")
+        if _matches_accepted_batch_receipt(pending, row, answer, stage=stage):
+            return True
+    elif _received_answer_adopts_proposal(state, pending, row, answer):
+        pending.accepted_proposal_revision = revision
         return True
     _archive_rewritten_proposal(
         state, pending, row, answer, revision=revision,

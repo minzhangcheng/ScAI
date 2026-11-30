@@ -1138,3 +1138,28 @@ async def test_consent_option_may_not_drop_proposed_limitations(owner):
     assert rewrite.origin == batch.PROPOSAL_REWRITE_ORIGIN
     assert rewrite.remaining_limitations == ["cohort: undeclared min_cells"]
     assert rewrite.proposed_claims == [CLAIM]
+
+
+@pytest.mark.parametrize("offer_both_amounts", [False, True])
+def test_changed_extension_is_not_a_replay_of_an_accepted_receipt(offer_both_amounts):
+    state = _review_state()
+    pending, _ = _batch_pending(state)
+    terms = {"control_action": "request_changes", "requested_change": "redraw the figure"}
+    batch._stored_review_proposal(state, pending, _proposal(**terms, continuation=""))
+    prior = {**terms, "extension_cycles": 1}
+    different = {**terms, "extension_cycles": 2}
+    options = [EscalationOption(label="Extend by one", action=prior)]
+    if offer_both_amounts:
+        options.append(EscalationOption(label="Extend by two", action=different))
+    row = _manual_row(state, pending, options, prior)
+    row.resolution_phase = "consumed"
+    row.result_summary = {"answer": prior, "applied": True}
+    pending.accepted_proposal_revision = pending.proposal_revision
+    # The projection of an applied review does not itself carry the granted amount.
+    pending.review = {**terms, "escalation_id": row.id}
+    assert batch._adjudicate_received_proposal(state, pending, row, prior)
+    assert pending.rewritten_proposal_revision == -1
+    assert pending.proposed_claims
+    assert batch._adjudicate_received_proposal(state, pending, row, different)
+    assert pending.rewritten_proposal_revision == pending.proposal_revision
+    assert not pending.proposed_claims

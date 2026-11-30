@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.14` — Bind replay of previously accepted batch decisions to the saved receipt and its full grant terms. Direction confirmations now disclose when selecting no directions will end the analysis and write the report.
+
 - `0.67.13` — Restore completion-only SDK waits with typed decision and pause errors, report unresolved cohort grants as conflicts, and show the exact actions and limits users confirm for interpreted answers.
 
 - `0.67.12` — Restore ordinary gate timing for known quality issues and disclose timer limitations. Preserve batch claims when users approve the original proposal with a published grant, and resume durable host answers for API-only sessions with an idle workflow.

@@ -152,6 +152,15 @@ describe('interpreted proposal confirmation', () => {
     expect(screen.queryByText('Full data')).not.toBeInTheDocument()
   })
 
+  it('discloses that selecting no directions ends the analysis', () => {
+    const state = session(proposal({ action: { action: 'select', selections: [] } }))
+    state.escalations![0].gate = 'direction'
+    state.gateProtocol!.gate = 'direction'
+    render(<NeedsDecisionPanel session={state} onAnswer={vi.fn()} onTextAnswer={vi.fn()} onReview={vi.fn()} />)
+
+    expect(screen.getByTestId('proposal-action')).toHaveTextContent('Stop and write the report')
+  })
+
   it('shows the exact limit from a native run-budget question', () => {
     renderProposal(proposal({ action: {
       action: 'extend_run_budget', limit_kind: 'wall_clock', extra_wall_clock_minutes: 30,
