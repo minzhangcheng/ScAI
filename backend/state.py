@@ -208,6 +208,17 @@ def has_live_session_task(session_id: str) -> bool:
     return False
 
 
+def workflow_closing_task(workflow):
+    """Return the task that still owns cleanup, including the reservation gap."""
+    if workflow is None or getattr(workflow, "_close_complete", False) is True:
+        return None
+    for name in ("_host_answer_retirement", "_close_retry_task", "_close_task"):
+        task = getattr(workflow, name, None)
+        if isinstance(task, asyncio.Future) and not task.done():
+            return task
+    return None
+
+
 def workflow_consumer_is_active(workflow) -> bool:
     """Whether a registry entry is a live consumer of a gate answer.
 
@@ -218,7 +229,7 @@ def workflow_consumer_is_active(workflow) -> bool:
     marker) is the evidence that a consumer exists.  A standalone chat or
     report producer is not a consumer of an analysis gate.
     """
-    if workflow is None:
+    if workflow is None or workflow_closing_task(workflow) is not None:
         return False
     if getattr(workflow, "_restore_superseded", False) is True:
         return False
@@ -239,11 +250,24 @@ def workflow_consumer_is_active(workflow) -> bool:
     )
 
 
+def session_gate_consumer_state(session_id: str) -> str:
+    """Distinguish an owner releasing its resources from one driving the graph."""
+    workflow = workflows.get(session_id)
+    closing = workflow_closing_task(workflow)
+    if closing is not None:
+        if closing is getattr(workflow, "_host_answer_retirement", None):
+            return "cleanup_pending"
+        from backend.services.restart_intent import active_restart_intent, matching_host_answer
+        state = sessions.get(session_id)
+        intent = active_restart_intent(state) if state is not None else None
+        if intent and intent.host_answer and matching_host_answer(state, intent):
+            return "cleanup_pending"
+        return "no_consumer"
+    if (workflow_consumer_is_active(workflow) or _has_live_analysis_task(session_id)
+            or session_id in initializing_sessions):
+        return "live"
+    return "no_consumer"
+
+
 def session_has_live_gate_consumer(session_id: str) -> bool:
-    """Whether this session currently has a workflow able to consume a gate answer."""
-    if workflow_consumer_is_active(workflows.get(session_id)):
-        return True
-    return (
-        _has_live_analysis_task(session_id)
-        or session_id in initializing_sessions
-    )
+    return session_gate_consumer_state(session_id) == "live"

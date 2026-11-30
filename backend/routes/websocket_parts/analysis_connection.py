@@ -51,10 +51,16 @@ async def _handle_existing_or_held_connection(
         if not is_restoring:
             # Only send status/history if a workflow is actually running
             try:
+                from backend.state import session_gate_consumer_state
+                cleanup_pending = session_gate_consumer_state(session_id) == "cleanup_pending"
                 await bindings.send_connection_json(connection_ref, {
                     "type": "status",
                     "agent": None,
-                    "content": f"Analysis in progress (Round {state.current_round})...",
+                    "content": (
+                        "The previous workflow is still closing. The server will retry cleanup. "
+                        "If this persists, ask the administrator to check the server logs."
+                        if cleanup_pending else f"Analysis in progress (Round {state.current_round})..."
+                    ),
                     "timestamp": datetime.now().isoformat()
                 })
 
@@ -568,24 +574,22 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
             # handler must not erase the next generation's initialization.
             return
 
+    from backend.services.restart_intent import active_restart_intent
+    from backend.services.workflow_runner import _report_tasks, start_host_answer_consumer_if_needed
+
     claimed_initializing = False
     try:
+        intent = active_restart_intent(state)
+        if (intent and intent.host_answer and workflows.get(session_id) is not None
+                and not session_has_live_gate_consumer(session_id)):
+            # The HTTP wake and reconnect contend for the same reservation.
+            # It rechecks the receipt and owner under the lifecycle lock.
+            await start_host_answer_consumer_if_needed(
+                session_id, expected_state=state, escalation_id=intent.host_answer.escalation_id,
+            )
         async with get_lifecycle_lock(session_id):
             bindings.assert_generation_writable(session_id, state)
             async with state_lock:
-                from backend.services.workflow_runner import _report_tasks
-                from backend.services.restart_intent import active_restart_intent
-
-                intent = active_restart_intent(state)
-                prior = workflows.get(session_id)
-                if (prior is not None and intent and intent.host_answer
-                        and not session_has_live_gate_consumer(session_id)):
-                    # A cold click may have found a registered object that never
-                    # acquired a graph. Release only that idle generation so this
-                    # connection can claim the normal, single startup slot.
-                    prior._restore_superseded = True
-                    workflows.pop(session_id)
-
                 (
                     workflow_running,
                     workflow_initializing,

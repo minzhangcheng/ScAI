@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.17` — Surface workflow cleanup as a distinct wait state, including after a host answer is received. WebSocket and API takeover share the same cleanup and reservation. The client explains how to recover an unattended session in the web interface and watch displays readable countdown names.
+
 - `0.67.16` — Close an idle workflow before starting its replacement. V1 identifies eligible timers awaiting workflow recovery, and watch displays changes to their deadlines. Reports describe ordinary countdowns in plain language while preserving timer attribution in the audit record.
 
 - `0.67.15` — V1 exposes the active question timer and its deadline independently of manual confirmation. The SDK and CLI keep polling timed questions and surface a decision when automatic handling is withdrawn. Interactive SDK callers can still inspect and answer a timed question.

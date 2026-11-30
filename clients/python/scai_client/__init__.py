@@ -11,7 +11,9 @@ Usage:
     job.download_export("results.tar.gz")
 
     # By default wait() polls a question with an armed server timer until the
-    # server adjudicates it; a manual question raises JobNeedsDecision.
+    # server adjudicates it; a manual question raises JobNeedsDecision. While
+    # the server is retrying cleanup of the prior workflow it raises
+    # JobCleanupPending; wait again later, it never resumes or resubmits.
     # Interactive loops can opt in to receiving any blocking status, including
     # a timed question, then let a person inspect the published options and
     # explicitly confirm a hard wait before calling answer_question(); never
@@ -41,6 +43,7 @@ from .errors import (
     FileIntegrityError,
     ImportFailed,
     JobBlocked,
+    JobCleanupPending,
     JobFailed,
     JobNeedsDecision,
     JobPaused,
@@ -56,6 +59,7 @@ __all__ = [
     "FileIntegrityError",
     "ImportFailed",
     "JobBlocked",
+    "JobCleanupPending",
     "JobFailed",
     "JobNeedsDecision",
     "JobPaused",
@@ -64,4 +68,4 @@ __all__ = [
 ]
 # The client follows the application release version rather than maintaining
 # an independent release line.
-__version__ = "0.67.16"
+__version__ = "0.67.17"

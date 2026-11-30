@@ -51,7 +51,11 @@ def _blocked_reason(status: dict, blocking: Optional[dict]) -> str:
             return str(value)
     if isinstance(blocking, dict):
         if blocking.get("timer_unavailable") == "no_consumer":
-            return "No workflow is running to apply the timer. Resume the workflow to continue waiting."
+            return ("No workflow is running to apply the timer. Open the session in the ScAI "
+                    "web interface and use Resume Analysis if offered, then wait again.")
+        if blocking.get("timer_unavailable") == "cleanup_pending":
+            return ("The server is still retrying to close the prior workflow before this timer "
+                    "can run. Wait again; contact the administrator if this persists.")
         for reason in blocking.get("reasons") or []:
             if isinstance(reason, dict):
                 detail = reason.get("detail") or reason.get("code")
@@ -60,7 +64,11 @@ def _blocked_reason(status: dict, blocking: Optional[dict]) -> str:
         text = blocking.get("question_text")
         if text:
             return str(text)
-    return str(status.get("run_state") or status.get("status") or "unknown")
+    state = str(status.get("run_state") or status.get("status") or "unknown")
+    if state == "cleanup_pending":
+        return ("The server is still retrying to close the prior workflow. Wait again; "
+                "contact the administrator if this persists.")
+    return state
 
 
 class JobBlocked(ScaiError):
@@ -92,6 +100,16 @@ class JobPaused(JobBlocked):
     """Raised by default when a job is paused."""
 
     _state_label = "is paused"
+
+
+class JobCleanupPending(JobBlocked):
+    """Raised by default while the server is still closing the prior workflow.
+
+    The server retries that cleanup itself; the SDK neither resumes nor
+    resubmits. ``blocking`` may be ``None`` for an already accepted receipt.
+    """
+
+    _state_label = "is waiting for cleanup"
 
 
 class ImportFailed(ScaiError):

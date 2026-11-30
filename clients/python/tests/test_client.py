@@ -10,6 +10,7 @@ from scai_client.errors import (
     AuthError,
     FileIntegrityError,
     JobBlocked,
+    JobCleanupPending,
     JobFailed,
     JobNeedsDecision,
     JobPaused,
@@ -24,12 +25,18 @@ def test_top_level_exports_auth_and_scai_errors():
 
 
 def test_top_level_exports_typed_blocking_errors():
-    from scai_client import JobBlocked, JobNeedsDecision, JobPaused
+    from scai_client import (
+        JobBlocked,
+        JobCleanupPending,
+        JobNeedsDecision,
+        JobPaused,
+    )
     from scai_client.errors import JobBlocked as ErrorsJobBlocked
 
     assert JobBlocked is ErrorsJobBlocked
     assert issubclass(JobNeedsDecision, JobBlocked)
     assert issubclass(JobPaused, JobBlocked)
+    assert issubclass(JobCleanupPending, JobBlocked)
 
 
 def test_client_init_without_credentials_raises_auth_error():
@@ -329,7 +336,9 @@ def test_job_wait_distinguishes_a_timer_waiting_for_workflow_recovery():
             with pytest.raises(JobNeedsDecision) as caught:
                 job.wait(timeout=0)
     assert caught.value.blocking["timer_unavailable"] == "no_consumer"
-    assert "Resume the workflow" in caught.value.reason
+    assert "ScAI web interface" in caught.value.reason
+    assert "Resume Analysis" in caught.value.reason
+    assert "wait again" in caught.value.reason
 
 
 def test_job_wait_applies_the_caller_timeout_while_a_timer_is_armed():
@@ -379,6 +388,101 @@ def test_job_wait_leaves_an_old_server_b5b_hard_prompt_to_a_person(hold):
             with patch("time.sleep", side_effect=AssertionError("must not sleep")):
                 with pytest.raises(JobNeedsDecision):
                     job.wait(interval=1, timeout=10)
+
+
+# --- cleanup_pending: the server is still closing the prior workflow ----------
+
+def _cleanup_status(**over):
+    status = {"status": "cleanup_pending", "run_state": "cleanup_pending", "blocking": None}
+    status.update(over)
+    return status
+
+
+def test_job_wait_cleanup_pending_without_a_question_raises_typed_error():
+    payload = _cleanup_status()
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with patch("time.sleep", side_effect=AssertionError("must not poll")):
+                with pytest.raises(JobCleanupPending) as caught:
+                    job.wait(interval=1, timeout=0)
+
+    error = caught.value
+    assert isinstance(error, JobBlocked)
+    assert error.job_id == "test-job-id"
+    assert error.status is payload
+    assert error.blocking is None
+    assert error.run_state == "cleanup_pending"
+    assert "retrying to close the prior workflow" in error.reason
+    assert "administrator" in error.reason
+    assert "is waiting for cleanup" in str(error)
+
+
+def test_job_wait_cleanup_pending_returns_status_when_opted_in():
+    payload = _cleanup_status()
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with patch("time.sleep", side_effect=AssertionError("must not poll")):
+                assert job.wait(interval=1, timeout=0, return_on_block=True) is payload
+
+
+def test_job_wait_does_not_poll_a_timed_question_awaiting_cleanup():
+    blocking = _timed_blocking(timer_unavailable="cleanup_pending")
+    payload = _decision_with(blocking)
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with patch("time.sleep") as sleep:
+                with pytest.raises(JobCleanupPending) as caught:
+                    job.wait(interval=1, timeout=10)
+                sleep.assert_not_called()
+                assert job.wait(interval=1, timeout=10, return_on_block=True) is payload
+
+    assert caught.value.blocking is blocking
+    assert "retrying to close the prior workflow" in caught.value.reason
+
+
+@pytest.mark.parametrize("payload", [
+    {"status": "failed", "run_state": "cleanup_pending", "error": "OOM"},
+    {"status": "stopped", "run_state": "cleanup_pending",
+     "termination_reason": "user stopped"},
+])
+def test_job_wait_terminal_state_keeps_precedence_over_cleanup_pending(payload):
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with patch("time.sleep", side_effect=AssertionError("must not poll")):
+                with pytest.raises(JobFailed):
+                    job.wait(interval=1, timeout=0)
+
+
+def test_job_wait_explicit_pause_keeps_precedence_over_cleanup_pending():
+    blocking = {"timer_unavailable": "cleanup_pending"}
+    payload = {"status": "paused", "run_state": "paused",
+               "paused_reason": "operator paused this run", "blocking": blocking}
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with pytest.raises(JobPaused) as caught:
+                job.wait(interval=1, timeout=0)
+
+    assert caught.value.blocking is blocking
+    assert caught.value.reason == "operator paused this run"
+
+
+def test_job_wait_cleanup_pending_never_resumes_or_resubmits():
+    """Waiting for cleanup is the server's retry; the client only reads status."""
+    payload = _cleanup_status()
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)) as get:
+            with patch.object(c._http, "post") as post:
+                with pytest.raises(JobCleanupPending):
+                    job.wait(interval=1, timeout=0)
+
+    get.assert_called_once()
+    post.assert_not_called()
 
 
 def test_completed_wait_still_downloads_export(tmp_path):
