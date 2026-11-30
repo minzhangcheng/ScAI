@@ -212,7 +212,7 @@ describe('NeedsDecisionPanel', () => {
     fireEvent.click(screen.getByRole('checkbox'))
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     await waitFor(() => {
-      expect(onTextAnswer).toHaveBeenCalledWith('direction A')
+      expect(onTextAnswer).toHaveBeenCalledWith('direction A', true)
     })
   })
 
@@ -277,6 +277,53 @@ describe('NeedsDecisionPanel', () => {
     })
     expect(await screen.findByRole('alert')).toHaveTextContent('503 unavailable')
     expect(input).toHaveValue('keep this')
+  })
+
+  it('forwards hard wait confirmation for free text and hints to use option buttons', async () => {
+    const onTextAnswer = vi.fn().mockRejectedValue(new Error('hard_wait_confirmation_required'))
+    const planRow: EscalationRequest = {
+      ...escalation,
+      id: 'plan-row-text-1',
+      gate: 'plan_review',
+      question: {
+        text: 'Approve this plan?',
+        options: [
+          { label: 'Approve the plan', action: { action: 'approve' } },
+          { label: 'Skip review', action: { action: 'skip' } },
+        ],
+        recommended: 0,
+      },
+    }
+    render(
+      <NeedsDecisionPanel
+        session={session({
+          escalations: [planRow],
+          gateProtocol: {
+            gate: 'plan_review',
+            instanceId: 'gate-1',
+            mode: 'manual',
+            ready: true,
+            questionRevision: 1,
+            hardWait: true,
+            presentationRevision: 1,
+          } as any,
+        })}
+        onAnswer={vi.fn()}
+        onTextAnswer={onTextAnswer}
+        onReview={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('hard-wait-use-option')).toHaveTextContent(/option buttons/i)
+    expect(screen.queryByRole('button', { name: 'Skip review' })).toBeNull()
+    fireEvent.click(screen.getByRole('checkbox'))
+    const input = screen.getByLabelText('Text answer')
+    fireEvent.change(input, { target: { value: 'approve it' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => {
+      expect(onTextAnswer).toHaveBeenCalledWith('approve it', true)
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent('hard_wait_confirmation_required')
+    expect(input).toHaveValue('approve it')
   })
 
   it.each(['resolve', 'reject'])('ignores a late %s after switching sessions', async outcome => {
