@@ -98,16 +98,18 @@ function proposalAmount(action: Record<string, unknown>, t: Translate): string {
 }
 
 /** Human-readable rows for a recognized action, or null for the raw view. */
-function proposalRows(action: Record<string, unknown>, t: Translate): ProposalRow[] | null {
+function proposalRows(action: Record<string, unknown>, gate: string | null, t: Translate): ProposalRow[] | null {
   const kind = typeof action.control_action === 'string'
     ? action.control_action
     : typeof action.action === 'string' ? action.action : ''
-  const label = kind ? proposalActionLabels[kind] : undefined
+  const endsDirectionSelection = gate === 'direction' && kind === 'select'
+    && Array.isArray(action.selections) && action.selections.length === 0
+  const label = endsDirectionSelection ? 'confirmProposalEndAnalysis' : proposalActionLabels[kind]
   if (!label) return null
   const rows: ProposalRow[] = [
     { label: t('confirmProposalAction'), value: t(label), testId: 'proposal-action' },
   ]
-  const body = textValue(action.requested_change, action.user_input, action.request_text, action.guidance, action.reasoning)
+  const body = textValue(action.requested_change, action.requested_changes, action.user_input, action.request_text, action.guidance, action.reasoning)
   if (body) rows.push({ label: t('confirmProposalDetails'), value: body, testId: 'proposal-details' })
   const object = proposalObject(action, t)
   if (object) rows.push({ label: t('confirmProposalObject'), value: object, testId: 'proposal-object' })
@@ -355,7 +357,7 @@ export function NeedsDecisionPanel({
       {!paused && proposal && onTextAnswer && (() => {
         const action = proposal.action && typeof proposal.action === 'object'
           ? proposal.action as Record<string, unknown> : {}
-        const rows = proposalRows(action, t)
+        const rows = proposalRows(action, escalation.gate, t)
         const fullData = (
           <pre className="whitespace-pre-wrap break-words text-xs">{JSON.stringify(proposal.action, null, 2)}</pre>
         )
