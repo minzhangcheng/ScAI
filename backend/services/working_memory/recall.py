@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Iterable, List
 
-from .context import _method_text, collect_prior_findings
+from .context import collect_prior_findings
+from .visibility import MemoryVisibility
 
 MAX_RESULTS = 5
 MAX_CHARS = 8000
@@ -25,30 +26,18 @@ def _matches(query: str, *values: Any) -> bool:
     return any(q in str(value or "").casefold() for value in values)
 
 
-def _receipts(state: Any, current_receipts: Iterable[Any]) -> List[Any]:
-    seen = set()
-    result = []
-    for receipt in [*(current_receipts or []), *(getattr(state, "code_history", None) or [])]:
-        rid = str(getattr(receipt, "id", "") or "")
-        if not rid or rid in seen:
-            continue
-        seen.add(rid)
-        result.append(receipt)
-    return result
-
-
-def _find_description(state: Any, execution_id: str) -> str:
+def _find_description(state: Any, execution_id: str, visibility: MemoryVisibility) -> str:
     for step in getattr(state, "analysis_log", None) or []:
-        if str(getattr(step, "execution_id", "") or "") == execution_id:
+        if str(getattr(step, "execution_id", "") or "") == execution_id and visibility.visible(step):
             return str(getattr(step, "code_description", "") or "")
     return ""
 
 
-def _receipt_lines(state: Any, current_receipts: Iterable[Any], identifier: str, query: str) -> List[str]:
+def _receipt_lines(state: Any, visibility: MemoryVisibility, identifier: str, query: str) -> List[str]:
     lines = []
-    for receipt in reversed(_receipts(state, current_receipts)):
+    for receipt in reversed(visibility.receipts.values()):
         rid = str(getattr(receipt, "id", "") or "")
-        description = _find_description(state, rid)
+        description = _find_description(state, rid, visibility)
         if identifier:
             if rid != identifier:
                 continue
@@ -79,9 +68,9 @@ def _receipt_lines(state: Any, current_receipts: Iterable[Any], identifier: str,
     return lines
 
 
-def _finding_lines(state: Any, identifier: str, query: str) -> List[str]:
+def _finding_lines(state: Any, visibility: MemoryVisibility, identifier: str, query: str) -> List[str]:
     lines = []
-    for record in reversed(collect_prior_findings(state)):
+    for record in reversed(collect_prior_findings(state, visibility)):
         rid = str(record.get("id") or "")
         text = str(record.get("text") or "")
         if identifier:
@@ -101,9 +90,11 @@ def _finding_lines(state: Any, identifier: str, query: str) -> List[str]:
     return lines
 
 
-def _method_lines(state: Any, identifier: str, query: str) -> List[str]:
+def _method_lines(state: Any, visibility: MemoryVisibility, identifier: str, query: str) -> List[str]:
     lines = []
     for item in reversed(getattr(state, "method_decisions", None) or []):
+        if not visibility.visible(item):
+            continue
         rid = str(getattr(item, "id", "") or "")
         if identifier:
             if rid != identifier:
@@ -126,9 +117,11 @@ def _method_lines(state: Any, identifier: str, query: str) -> List[str]:
     return lines
 
 
-def _score_lines(state: Any, identifier: str, query: str) -> List[str]:
+def _score_lines(state: Any, visibility: MemoryVisibility, identifier: str, query: str) -> List[str]:
     lines = []
     for item in reversed(getattr(state, "score_definitions", None) or []):
+        if not visibility.visible(item):
+            continue
         rid = str(getattr(item, "id", "") or "")
         if identifier:
             if rid != identifier:
@@ -167,9 +160,11 @@ def _score_lines(state: Any, identifier: str, query: str) -> List[str]:
     return lines
 
 
-def _figure_lines(state: Any, identifier: str, query: str) -> List[str]:
+def _figure_lines(state: Any, visibility: MemoryVisibility, identifier: str, query: str) -> List[str]:
     lines = []
     for item in reversed(getattr(state, "publication_figures", None) or []):
+        if not visibility.visible(item):
+            continue
         rid = str(getattr(item, "id", "") or "")
         if identifier:
             if rid != identifier:
@@ -191,21 +186,24 @@ def _figure_lines(state: Any, identifier: str, query: str) -> List[str]:
     return lines
 
 
-def _journal_lines(state: Any, identifier: str, query: str) -> List[str]:
+def _journal_lines(state: Any, visibility: MemoryVisibility, identifier: str, query: str) -> List[str]:
     lines = []
     journal = getattr(state, "analysis_journal", None)
     for handoff in reversed(getattr(journal, "handoffs", None) or []):
+        visible_items = visibility.handoff_items(handoff)
+        if visible_items is None:
+            continue
         if identifier:
             if handoff.id != identifier:
                 continue
         elif not _matches(
             query, handoff.id, handoff.run_kind,
-            " ".join(item.text for item in handoff.items),
+            " ".join(item.text for item in visible_items),
         ):
             continue
         items = "; ".join(
             f"[{item.kind}] {item.text[:180]} ({', '.join(item.execution_ids[:6])})"
-            for item in handoff.items[:12]
+            for item in visible_items[:12]
         )
         lines.append(
             f"### handoff {handoff.id}\nrun={handoff.run_kind}; "
@@ -216,7 +214,7 @@ def _journal_lines(state: Any, identifier: str, query: str) -> List[str]:
     for attempt in reversed(
         list(getattr(journal, "rejected_attempts", None) or [])
     ):
-        if not isinstance(attempt, dict):
+        if not isinstance(attempt, dict) or not visibility.visible(attempt):
             continue
         if identifier:
             if str(attempt.get("review_id") or "") != identifier:
@@ -241,6 +239,8 @@ def _journal_lines(state: Any, identifier: str, query: str) -> List[str]:
     # An execution ID also resolves its lineage events.
     for object_name, lineage in (getattr(journal, "objects", None) or {}).items():
         for event in reversed(lineage.events or []):
+            if not visibility.visible(event):
+                continue
             if identifier:
                 if event.execution_id != identifier:
                     continue
@@ -273,18 +273,19 @@ def recall_text(
         return f"recall_prior_work: unsupported kind {kind!r}. Use one of {sorted(VALID_KINDS)}."
     if not identifier and not query:
         return "recall_prior_work requires id or query."
+    visibility = MemoryVisibility(state, current_receipts)
     if kind == "receipt":
-        lines = _receipt_lines(state, current_receipts, identifier, query)
+        lines = _receipt_lines(state, visibility, identifier, query)
     elif kind == "finding":
-        lines = _finding_lines(state, identifier, query)
+        lines = _finding_lines(state, visibility, identifier, query)
     elif kind == "method_decision":
-        lines = _method_lines(state, identifier, query)
+        lines = _method_lines(state, visibility, identifier, query)
     elif kind == "score":
-        lines = _score_lines(state, identifier, query)
+        lines = _score_lines(state, visibility, identifier, query)
     elif kind == "figure":
-        lines = _figure_lines(state, identifier, query)
+        lines = _figure_lines(state, visibility, identifier, query)
     else:
-        lines = _journal_lines(state, identifier, query)
+        lines = _journal_lines(state, visibility, identifier, query)
     if not lines:
         return f"recall_prior_work: no {kind} record matched."
     text = "\n\n".join(lines)

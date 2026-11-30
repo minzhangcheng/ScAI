@@ -16,6 +16,7 @@ from .budget import (
 )
 from .lineage import build_probe_spec, managed_names_for, map_id_for_value, mark_run_start_uncertainty
 from .probe import ProbeOutcome, probe_kernel
+from .visibility import MemoryVisibility
 
 logger = logging.getLogger(__name__)
 
@@ -36,14 +37,15 @@ def _content_digest(text: str) -> str:
     return hashlib.sha256(str(text).encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def collect_prior_findings(state: Any) -> List[Dict[str, Any]]:
+def collect_prior_findings(state: Any, visibility: Optional[MemoryVisibility] = None) -> List[Dict[str, Any]]:
     """Collect retained finding records with collision-free display IDs."""
+    visibility = visibility or MemoryVisibility(state)
     by_id: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
 
     def _add(record: Dict[str, Any]) -> None:
         rid = str(record.get("id") or "").strip()
-        if not rid:
+        if not rid or not visibility.visible(record):
             return
         if rid not in by_id:
             by_id[rid] = dict(record)
@@ -54,6 +56,8 @@ def collect_prior_findings(state: Any) -> List[Dict[str, Any]]:
 
     # Prior-round retained records.
     for round_result in getattr(state, "round_results", None) or []:
+        if not visibility.in_scope(round_result):
+            continue
         round_number = int(getattr(round_result, "round_number", 0) or 0)
         records = list(getattr(round_result, "bioinformatics_finding_records", None) or [])
         for index, raw in enumerate(records):
@@ -88,7 +92,7 @@ def collect_prior_findings(state: Any) -> List[Dict[str, Any]]:
 
     # Current/prior-stage retained analysis-log records.
     for step_index, step in enumerate(getattr(state, "analysis_log", None) or []):
-        if str(getattr(step, "step_type", "")) != "report_findings":
+        if str(getattr(step, "step_type", "")) != "report_findings" or not visibility.visible(step):
             continue
         round_number = int(getattr(step, "round_number", 0) or 0)
         for index, raw in enumerate(getattr(step, "finding_records", None) or []):
@@ -124,10 +128,10 @@ def collect_prior_findings(state: Any) -> List[Dict[str, Any]]:
     return [by_id[rid] for rid in order]
 
 
-def _method_text(state: Any, execution_id: str) -> str:
+def _method_text(state: Any, execution_id: str, visibility: MemoryVisibility) -> str:
     decisions = [
         item for item in (getattr(state, "method_decisions", None) or [])
-        if str(getattr(item, "execution_id", "") or "") == execution_id
+        if str(getattr(item, "execution_id", "") or "") == execution_id and visibility.visible(item)
     ]
     if not decisions:
         return ""
@@ -152,12 +156,13 @@ def _method_text(state: Any, execution_id: str) -> str:
 
 
 def render_lineage_lines(state: Any) -> List[str]:
+    visibility = MemoryVisibility(state)
     journal = getattr(state, "analysis_journal", None)
     objects = dict(getattr(journal, "objects", None) or {})
     lines: List[str] = []
     for object_name in sorted(objects):
         lineage = objects[object_name]
-        events = list(getattr(lineage, "events", None) or [])
+        events = [event for event in (lineage.events or []) if visibility.visible(event)]
         if not events:
             continue
         latest_for_target: Dict[str, str] = {}
@@ -168,7 +173,7 @@ def render_lineage_lines(state: Any) -> List[str]:
                 latest_for_target[target] = event.execution_id
         full_ids = set(latest_for_target.values())
         header = f"- {object_name}:"
-        if lineage.unconfirmed:
+        if lineage.unconfirmed and lineage.latest_execution_id not in visibility.hidden_receipt_ids:
             header += f" [unconfirmed: {lineage.unconfirmed_reason or 'kernel differs'}]"
         lines.append(header)
         # Newest first: budget trimming drops the oldest tail, never the
@@ -188,7 +193,7 @@ def render_lineage_lines(state: Any) -> List[str]:
             detail = "; ".join(str(change) for change in (event.changes or []))
             if event.purpose:
                 detail = f"{event.purpose[:160]}; {detail}" if detail else event.purpose[:160]
-            method = _method_text(state, event.execution_id)
+            method = _method_text(state, event.execution_id, visibility)
             if method:
                 detail = f"{detail} [method: {method}]" if detail else f"[method: {method}]"
             if event.mutators:
@@ -214,11 +219,9 @@ def render_lineage_lines(state: Any) -> List[str]:
                 for event in superseded[:40]
             )
             lines.append("  earlier writes (superseded): " + shown)
-    for attempt in reversed(
-        list(getattr(journal, "rejected_attempts", None) or [])[-5:]
-    ):
-        if not isinstance(attempt, dict):
-            continue
+    attempts = [item for item in (getattr(journal, "rejected_attempts", None) or [])
+                if isinstance(item, dict) and visibility.visible(item)]
+    for attempt in reversed(attempts[-5:]):
         lines.append(
             "- Rejected "
             f"{attempt.get('review_id') or 'attempt'} "
@@ -425,9 +428,11 @@ def render_kernel_lines(state: Any, probe: ProbeOutcome) -> List[str]:
 
 def render_handoff_lines(state: Any) -> List[str]:
     journal = getattr(state, "analysis_journal", None)
-    handoffs = list(getattr(journal, "handoffs", None) or [])
+    visibility = MemoryVisibility(state)
+    handoffs = [(handoff, items) for handoff in (getattr(journal, "handoffs", None) or [])
+                if (items := visibility.handoff_items(handoff)) is not None]
     lines: List[str] = []
-    for index, handoff in enumerate(reversed(handoffs)):
+    for index, (handoff, items) in enumerate(reversed(handoffs)):
         if index >= MAX_HANDOFFS:
             lines.append(
                 f"- handoff {handoff.id} ({handoff.run_kind}, round "
@@ -437,7 +442,7 @@ def render_handoff_lines(state: Any) -> List[str]:
         lines.append(
             f"- handoff {handoff.id} ({handoff.run_kind}, round {handoff.round_number}):"
         )
-        for item in handoff.items[:12]:
+        for item in items[:12]:
             ids = ", ".join(item.execution_ids[:8])
             lines.append(f"  [{item.kind}] {item.text[:240]} (cites {ids})")
     return lines
