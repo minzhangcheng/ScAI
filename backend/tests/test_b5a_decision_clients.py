@@ -225,6 +225,58 @@ def test_wait_on_saved_countdown_with_no_consumer(monkeypatch, tmp_path):
         job.wait(timeout=0)
     assert pending.value.blocking["timeout_source"] is None
     assert pending.value.blocking["deadline_at"] is None
+    # The legacy timer is still eligible; only a live consumer is missing.
+    assert pending.value.blocking["timer_unavailable"] == "no_consumer"
+    assert "No workflow is running" in pending.value.reason
+
+
+def test_cold_b5b_budget_timer_reports_no_consumer(monkeypatch, tmp_path):
+    from backend.services import escalations
+    from backend.services.unattended_policy import revoke_unattended_timers
+    from backend.state import workflows
+    from backend.tests.test_b5b_unattended_timers import _budget, _text_state
+
+    state = _text_state()
+    state.research_mandate = ResearchMandate(unattended_hard_wait_seconds=0)
+    row = escalations.enqueue_escalation(state, _budget(state))
+    state.status = TaskStatus.WAITING_INPUT
+    escalations.acknowledge_host_questions(state)
+    job, _ = _job(monkeypatch, state, tmp_path)
+    monkeypatch.delitem(workflows, state.id)
+
+    question = job.current_question()
+    assert row.deadline_at is not None
+    assert question["timeout_source"] is None and question["deadline_at"] is None
+    assert question["timer_unavailable"] == "no_consumer"
+    revoke_unattended_timers(state)
+    assert job.current_question().get("timer_unavailable") is None
+
+
+def test_cold_manual_row_is_not_marked_no_consumer(monkeypatch, tmp_path):
+    from backend.state import workflows
+
+    state, row = _state()
+    assert row.mode == "manual" and row.deadline_at is None
+    job, _ = _job(monkeypatch, state, tmp_path)
+    monkeypatch.delitem(workflows, state.id)
+
+    question = job.current_question()
+    assert question["timeout_source"] is None and question["deadline_at"] is None
+    assert question.get("timer_unavailable") is None
+
+
+def test_cold_manual_native_wait_is_not_marked_no_consumer(monkeypatch, tmp_path):
+    from backend.state import workflows
+
+    state, _ = _state(gate="round_acceptance", mandate=ResearchMandate(autonomy="legacy"))
+    state.escalations.clear()
+    publish_gate_presentation(state, "round_acceptance", wait_seconds=-1, hard_wait=True)
+    job, _ = _job(monkeypatch, state, tmp_path)
+    monkeypatch.delitem(workflows, state.id)
+
+    question = job.current_question()
+    assert question["timeout_source"] is None and question["deadline_at"] is None
+    assert question.get("timer_unavailable") is None
 
 
 def test_sdk_waits_through_budget_timer_until_report_completion(monkeypatch, tmp_path):
@@ -271,6 +323,7 @@ def test_sdk_waits_through_budget_timer_until_report_completion(monkeypatch, tmp
 
 def test_tiered_round_timer_remains_answerable_via_sdk(monkeypatch, tmp_path):
     from backend.services import escalations
+    from backend.state import workflows
     from backend.services.gate_decisions import gate_context, mark_gate_protocol_ready
 
     gate = "round_acceptance"
@@ -287,12 +340,21 @@ def test_tiered_round_timer_remains_answerable_via_sdk(monkeypatch, tmp_path):
     job, _ = _job(monkeypatch, state, tmp_path)
     question = job.wait(return_on_block=True)["blocking"]
     assert question["timeout_source"] == "soft" and question["deadline_at"] == row.deadline_at.isoformat()
+    assert question.get("timer_unavailable") is None
     with pytest.raises(TimeoutError):
         job.wait(timeout=0)
+
+    monkeypatch.delitem(workflows, state.id)
+    cold = job.current_question()
+    assert cold["timer_unavailable"] == "no_consumer"
+    assert cold["timeout_source"] is None and cold["deadline_at"] is None
+    state.status = TaskStatus.PAUSED
+    assert job.status()["blocking"] is None
 
 
 def test_republished_budget_question_does_not_inherit_an_old_timer(monkeypatch, tmp_path):
     from backend.services import escalations
+    from backend.state import workflows
     from backend.tests.test_b5b_unattended_timers import _budget, _text_state
 
     state = _text_state()
@@ -310,3 +372,5 @@ def test_republished_budget_question_does_not_inherit_an_old_timer(monkeypatch, 
         job.wait(timeout=0)
     assert pending.value.blocking["ids"]["question_revision"] == row.question_revision
     assert pending.value.blocking["timeout_source"] is None and pending.value.blocking["deadline_at"] is None
+    monkeypatch.delitem(workflows, state.id)
+    assert job.current_question().get("timer_unavailable") is None

@@ -3,6 +3,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import aiosqlite
 import pytest
 
 from backend.models.schemas import AnalysisState
@@ -16,6 +17,7 @@ from backend.state import (
 )
 from backend.tests.test_b3_host_answer_restart import _bind, _fixture, _submit
 from backend.tests.test_round3_batch_serialization import session_disk  # noqa: F401
+from backend.workflow.helpers import WorkflowSupersededError
 
 
 async def _consume_receipt(state, row, session_disk, consumed):
@@ -61,6 +63,7 @@ async def test_api_submit_consumes_receipt_past_idle_owner_exactly_once(
 
     async def resume(session_id, owner):
         assert owner is state
+        idle.close.assert_awaited_once_with(save_runtime=False)
         await _consume_receipt(state, row, session_disk, consumed)
 
     workflow.resume = AsyncMock(side_effect=resume)
@@ -72,11 +75,10 @@ async def test_api_submit_consumes_receipt_past_idle_owner_exactly_once(
     reconnect.assert_awaited_once_with(state.id)
     assert started == [(state.id, state, True)]
     assert idle._restore_superseded is True
-    assert state.id not in workflows
-
     task = reserved_tasks[0]
     assert task is not None
     await task
+    idle.close.assert_awaited_once_with(save_runtime=False)
     assert build.await_count == 1
     workflow.resume.assert_awaited_once_with(state.id, state)
     assert consumed == [state.id]
@@ -104,7 +106,7 @@ async def test_concurrent_wakes_reserve_one_consumer(monkeypatch, session_disk):
     # still received, and two wake paths race to claim it.
     residual = SimpleNamespace(
         compiled_graph=None, session_id=state.id,
-        signal_batch_review_answer=Mock(),
+        signal_batch_review_answer=Mock(), close=AsyncMock(return_value=True),
     )
     monkeypatch.setitem(workflows, state.id, residual)
 
@@ -220,6 +222,7 @@ async def test_only_unconsumable_registered_owners_are_released(
         stale = SimpleNamespace(
             compiled_graph=object(), _restore_superseded=True, session_id=state.id,
         )
+    stale.close = AsyncMock(return_value=True)
     monkeypatch.setitem(workflows, state.id, stale)
 
     driver = AsyncMock()
@@ -228,8 +231,8 @@ async def test_only_unconsumable_registered_owners_are_released(
         state.id, expected_state=state, escalation_id=row.id,
     )
     assert stale._restore_superseded
-    assert state.id not in workflows
     await _run_tasks[state.id]
+    assert state.id not in workflows
     driver.assert_awaited_once()
     assert restart_intent.active_restart_intent(state) is not None
 
@@ -322,3 +325,73 @@ async def test_deleted_generation_keeps_idle_owner_and_starts_nothing(
     ) is False
     assert workflows.get(state.id) is stale
     assert state.id not in _run_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["none", "cancel_before_start", "cancel", "receipt_changed", "replacement"])
+async def test_idle_close_retry_precedes_takeover(monkeypatch, session_disk, interruption):
+    from backend.tests.test_workflow_close import _workflow_for_close
+
+    state, row = _fixture("run_budget")
+    start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", start)
+    prior = _workflow_for_close()
+    prior.session_id = state.id
+    prior.compiled_graph = None
+    prior._current_analysis_state = state
+    prior._db_conn = await aiosqlite.connect(":memory:")
+    conn = prior._db_conn
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def close_sandbox(*, save):
+        assert not save
+        if not entered.is_set():
+            entered.set()
+            raise RuntimeError("transient close failure")
+        await release.wait()
+
+    prior.sandbox.stop.side_effect = close_sandbox
+    monkeypatch.setitem(workflows, state.id, prior)
+    driver = AsyncMock()
+    monkeypatch.setattr(workflow_runner, "_headless_workflow_runner", driver)
+    try:
+        assert await start(state.id, expected_state=state, host_answer_id=row.id)
+        task = _run_tasks[state.id]
+        if interruption == "cancel_before_start":
+            task.cancel()
+        await asyncio.wait_for(entered.wait(), 3)
+        assert workflows[state.id] is prior
+        driver.assert_not_awaited()
+        if interruption == "cancel":
+            task.cancel()
+        elif interruption == "receipt_changed":
+            row.resolution_phase = "consumed"
+            restart_intent.settle_host_answer(state, row)
+        elif interruption == "replacement":
+            replacement = object()
+            monkeypatch.setitem(workflows, state.id, replacement)
+        release.set()
+        result, = await asyncio.gather(task, return_exceptions=True)
+        # Cancellation of the replacement runner must not cancel the owned close.
+        if interruption in {"cancel", "cancel_before_start"}:
+            assert isinstance(result, asyncio.CancelledError)
+            await asyncio.wait_for(prior._close_task, 3)
+            if prior._close_retry_task is not None:
+                await asyncio.wait_for(prior._close_retry_task, 3)
+        if interruption in {"receipt_changed", "replacement"}:
+            assert isinstance(result, WorkflowSupersededError)
+        assert prior._close_complete
+        with pytest.raises(ValueError, match="[Cc]onnection"):
+            await conn.execute_fetchall("SELECT 1")
+        if interruption == "none":
+            assert result is None
+            driver.assert_awaited_once()
+        else:
+            driver.assert_not_awaited()
+        if interruption == "replacement":
+            assert workflows[state.id] is replacement
+    finally:
+        release.set()
+        await conn.close()

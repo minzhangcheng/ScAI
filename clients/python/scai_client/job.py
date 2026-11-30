@@ -179,7 +179,7 @@ class Job:
 
         Raises:
             JobFailed: If the job fails or is stopped
-            JobNeedsDecision: If the job waits for a manual decision and
+            JobNeedsDecision: If the job waits for a manual decision or workflow recovery and
                 ``return_on_block`` is False
             JobPaused: If the job is paused and ``return_on_block`` is False
             AuthError: If authentication fails

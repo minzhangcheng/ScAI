@@ -38,6 +38,16 @@ def _option(label, action, body, endpoint=None):
     return option
 
 
+def _public_timer(source, deadline, *, live):
+    """A recoverable clock exposes its deadline only while a consumer is live."""
+    if not source:
+        return {"timeout_source": None, "deadline_at": None}
+    if live:
+        return {"timeout_source": source, "deadline_at": deadline}
+    return {"timeout_source": None, "deadline_at": None,
+            "timer_unavailable": "no_consumer"}
+
+
 def _native_options(state, gate, base, protocol, context):
     if gate in {"plan_review", "plan_revision"}:
         endpoint = base + "/plan-review"
@@ -134,7 +144,7 @@ def _blocking(state, protocol, *, live, reason_cache=None):
         reasons = blocking_reasons(state, row, cache=reason_cache)
         human = any(reason["requires_human"] for reason in reasons)
         confirm = human or row.category in {"hard", "authority"} or bool(row.hard_trigger) or bool(same_gate and protocol["hard_wait"])
-        source = _row_timeout_source(state, row, reasons) if live else None
+        source = _row_timeout_source(state, row, reasons)
         options = [_option(option.label, option.action, {"option_index": index})
                    for index, option in enumerate(row.question.options)]
         return {
@@ -145,7 +155,9 @@ def _blocking(state, protocol, *, live, reason_cache=None):
             "pending_proposal": current_text_proposal(state, row),
             "reasons": reasons, "requires_human": human, "requires_confirmation": confirm,
             "hard_wait": confirm or row.deadline_at is None,
-            "timeout_source": source, "deadline_at": row.deadline_at.isoformat() if source else None,
+            **_public_timer(
+                source, row.deadline_at.isoformat() if source else None, live=live,
+            ),
             "answer_endpoint": f"{base}/escalations/{quote(str(row.id), safe='')}/answer",
             "ids": {"escalation_id": row.id, "gate_instance_id": row.gate_instance_id,
                     "presentation_revision": protocol["presentation_revision"] if same_gate else None,
@@ -168,18 +180,21 @@ def _blocking(state, protocol, *, live, reason_cache=None):
         state, {**context, "gate": gate}, cache=reason_cache,
     )
     human = any(r["requires_human"] for r in reasons)
-    timed = (live and protocol["deadline_at"] and protocol["remaining_seconds"] is not None
-             and presentation_timing_status(state, gate) in {
-                 PRESENTATION_RUNNING, PRESENTATION_EXPIRED, PRESENTATION_NO_WAIT,
-             } and native_human_reason(state, gate, reasons=reasons) is None)
+    eligible = (protocol["deadline_at"] and protocol["remaining_seconds"] is not None
+                and presentation_timing_status(state, gate) in {
+                    PRESENTATION_RUNNING, PRESENTATION_EXPIRED, PRESENTATION_NO_WAIT,
+                } and native_human_reason(state, gate, reasons=reasons) is None)
     return {
         "session_id": str(state.id), "gate": gate, "context": "gate", "subcontext": None,
         "primary_trigger": protocol["trigger_code"] or None, "question_text": question, "options": options,
         "material": presentation_material(state, gate),
         "reasons": reasons, "requires_human": human, "requires_confirmation": human or protocol["hard_wait"],
         "hard_wait": human or protocol["hard_wait"] or protocol["wait_seconds"] == -1,
-        "timeout_source": "round_wait" if timed else None,
-        "deadline_at": protocol["deadline_at"] if timed else None, "answer_endpoint": endpoint,
+        **_public_timer(
+            "round_wait" if eligible else None,
+            protocol["deadline_at"] if eligible else None, live=live,
+        ),
+        "answer_endpoint": endpoint,
         "ids": {"escalation_id": None, "gate_instance_id": protocol["instance_id"],
                 "presentation_revision": protocol["presentation_revision"], "question_revision": None},
     }

@@ -212,6 +212,20 @@ async def _build_workflow_for_session(
     return workflow, state
 
 
+async def _close_idle_owner(session_id, prior) -> None:
+    """Release the retired owner's resources before its replacement starts."""
+    if await prior.close(save_runtime=False) is False:
+        # close() owns its retry and clears its registry entry when finished.
+        retry = prior._close_retry_task
+        if retry is not None:
+            await asyncio.shield(retry)
+        if not prior._close_complete:
+            raise RuntimeError(f"Idle workflow cleanup incomplete for {session_id}")
+    async with _state_lock:
+        if workflows.get(session_id) is prior:
+            workflows.pop(session_id)
+
+
 async def start_workflow_if_needed(
     session_id: str,
     *,
@@ -225,9 +239,21 @@ async def start_workflow_if_needed(
     loop = asyncio.get_running_loop()
     preparation_done = loop.create_future() if prepare is not None else None
     initializing_token: object | None = None
+    retirement: asyncio.Task | None = None
 
     async def _reserved_runner() -> None:
         try:
+            if retirement is not None:
+                await asyncio.shield(retirement)
+                # Closing can yield to a restore, deletion or another decision.
+                async with get_lifecycle_lock(session_id):
+                    if (sessions.get(session_id) is not current_state
+                            or session_id in workflows
+                            or _run_tasks.get(session_id) is not asyncio.current_task()):
+                        raise WorkflowSupersededError("Idle workflow takeover was superseded")
+                    assert_generation_writable(session_id, current_state)
+                    if not _host_answer_is_current(current_state, host_answer_id):
+                        raise WorkflowSupersededError("Host answer changed during workflow cleanup")
             if prepare is not None:
                 await prepare()
         except asyncio.CancelledError:
@@ -267,12 +293,7 @@ async def start_workflow_if_needed(
                     or report_running):
                 return False
             if host_answer_id is not None:
-                from backend.services.restart_intent import active_restart_intent, matching_host_answer
-
-                intent = active_restart_intent(current_state)
-                if (not intent or not intent.host_answer
-                        or intent.host_answer.escalation_id != host_answer_id
-                        or not matching_host_answer(current_state, intent)):
+                if not _host_answer_is_current(current_state, host_answer_id):
                     return False
                 prior = workflows.get(session_id)
                 if prior is not None:
@@ -280,8 +301,11 @@ async def start_workflow_if_needed(
                             or _workflow_is_retiring(prior)):
                         return False
                     prior._restore_superseded = True
-                    workflows.pop(session_id)
-            if session_id not in workflows:
+                    # Keep the old owner reachable during cleanup. The close task
+                    # survives cancellation of the reservation, even before the
+                    # runner gets its first turn. It never saves stale runtime.
+                    retirement = asyncio.create_task(_close_idle_owner(session_id, prior))
+            if retirement is not None or session_id not in workflows:
                 initializing_token = claim_initializing_session(session_id)
                 # Register the handle in `_run_tasks`. That dict is the
                 # process-wide proof that something is executing for this
@@ -312,6 +336,8 @@ async def start_workflow_if_needed(
                         done.result()
                     except asyncio.CancelledError:
                         pass
+                    except WorkflowSupersededError:
+                        logger.info("Headless reservation superseded for %s", session_id)
                     except Exception:
                         logger.exception(
                             "Reserved headless workflow failed for %s", session_id,
@@ -337,6 +363,14 @@ async def start_workflow_if_needed(
         await asyncio.gather(task, return_exceptions=True)
         raise
     return True
+
+
+def _host_answer_is_current(state, escalation_id) -> bool:
+    from backend.services.restart_intent import active_restart_intent, matching_host_answer
+
+    intent = active_restart_intent(state)
+    return bool(intent and intent.host_answer and intent.host_answer.escalation_id == escalation_id
+                and matching_host_answer(state, intent))
 
 
 def _workflow_is_retiring(workflow) -> bool:

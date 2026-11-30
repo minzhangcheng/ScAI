@@ -184,9 +184,15 @@ def test_b5b_off_legacy_zero_wait_executes_and_records_the_limitation():
     assert "annotation validation status=failed" in limitations[-1]["detail"]
     from backend.services.report.quality import build_quality_disclosures
 
-    report_text = str(build_quality_disclosures(state))
-    assert "Timer (ordinary_timer) accepted a limitation" in report_text
-    assert "annotation validation status=failed" in report_text
+    disclosures = build_quality_disclosures(state)
+    structured = disclosures["phase4_disclosures"]["conclusion_limitations"]
+    assert structured[-1]["accepted_by"] == "timer"
+    assert structured[-1]["policy_code"] == "ordinary_timer"
+    narrative = "\n".join(disclosures["cautions"])
+    assert "Ordinary countdown expired" in narrative
+    assert "annotation validation status=failed" in narrative
+    # The internal policy token stays in the structured audit, not the prose.
+    assert "ordinary_timer" not in narrative
 
 
 def test_legacy_round_timer_records_the_core_contradiction_limitation():
@@ -345,3 +351,33 @@ def test_reason_only_projection_is_side_effect_free():
     )
     assert state.ledger_triggers == []
     assert not (state.sandbox_state or {}).get("conclusion_limitations")
+
+
+def test_report_preserves_unattended_policy_and_manual_attribution():
+    from backend.services.conclusion_readiness import record_user_limitation_acceptance
+    from backend.services.report.quality import build_quality_disclosures
+
+    state = _state(current_round=2)
+    policy = "unattended:annotation:sample_count_conflict"
+    record_user_limitation_acceptance(
+        state, trigger_code="sample_count_conflict",
+        trigger_detail="Observed sample counts differ from the design",
+        round_number=2, lineage_id="main", decision_id="timer-decision",
+        actor="timer", policy_code=policy,
+    )
+    record_user_limitation_acceptance(
+        state, trigger_code="conclusion_not_ready",
+        trigger_detail="conclusion readiness is incomplete",
+        round_number=2, lineage_id="main", decision_id="user-decision",
+    )
+    disclosures = build_quality_disclosures(state)
+    structured = disclosures["phase4_disclosures"]["conclusion_limitations"]
+    assert structured[-2]["accepted_by"] == "timer"
+    assert structured[-2]["policy_code"] == policy
+    assert structured[-1]["accepted_by"] == "user"
+    narrative = "\n".join(disclosures["cautions"])
+    assert f"Timer ({policy}) accepted a limitation" in narrative
+    assert (
+        "User accepted a conclusion-readiness/core-contradiction limitation"
+        in narrative
+    )

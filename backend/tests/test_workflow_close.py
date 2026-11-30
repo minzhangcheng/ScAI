@@ -253,3 +253,17 @@ async def test_teardown_timeout_retains_live_run_owner_and_checkpoint(monkeypatc
         await asyncio.gather(run_task, return_exceptions=True)
         _run_tasks.pop(session_id, None)
         _monitor_tasks.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_superseded_cleanup_cannot_reclaim_a_vacant_workflow_slot(monkeypatch):
+    from backend.models.schemas import AnalysisState
+    from backend.state import sessions, workflows
+
+    prior = _workflow_for_close()
+    prior._restore_superseded = True
+    state = AnalysisState(id=prior.session_id, user_id="u1")
+    monkeypatch.setitem(sessions, prior.session_id, state)
+    monkeypatch.delitem(workflows, prior.session_id, raising=False)
+    assert await prior._register_close_persistence_gate(state) == (False, False)
+    assert prior.session_id not in workflows

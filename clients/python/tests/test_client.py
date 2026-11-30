@@ -320,6 +320,18 @@ def test_job_wait_raises_when_an_armed_timer_turns_manual_or_is_revoked(manual):
     assert caught.value.blocking is manual_blocking
 
 
+def test_job_wait_distinguishes_a_timer_waiting_for_workflow_recovery():
+    blocking = _timed_blocking(timeout_source=None, deadline_at=None, timer_unavailable="no_consumer")
+    payload = _decision_with(blocking)
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with pytest.raises(JobNeedsDecision) as caught:
+                job.wait(timeout=0)
+    assert caught.value.blocking["timer_unavailable"] == "no_consumer"
+    assert "Resume the workflow" in caught.value.reason
+
+
 def test_job_wait_applies_the_caller_timeout_while_a_timer_is_armed():
     timed = _decision_with(_timed_blocking())
     with Client(base_url="http://localhost:8000", api_key="scai_test") as c:

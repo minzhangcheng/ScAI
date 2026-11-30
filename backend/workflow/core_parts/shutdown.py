@@ -32,6 +32,10 @@ async def _register_close_persistence_gate(
         if current_state is not analysis_state:
             return False, False
         if current_workflow is None:
+            # A retired owner's retry still owns its handles, even after
+            # restore/delete has vacated the slot for a different workflow.
+            if getattr(self, "_restore_superseded", False):
+                return False, False
             workflows[self.session_id] = self
             self._close_gate_registered_here = True
             return True, True
