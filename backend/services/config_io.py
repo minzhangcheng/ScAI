@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
 from backend.models.config_schema import ConfigV1, AgentOverride, FileEntry, GroupEntry, IndicatorEntry, AGENT_NAMES
+from backend.models.schema_parts.mandate import ResearchMandate
 from backend.models.schemas import AnalysisState, TaskStatus, TreatmentGroup, DataFile, BiochemistryIndicator
 from backend.config import get_session_dir
 
@@ -168,10 +169,21 @@ def apply_config_to_session(config: ConfigV1, user_id: str = "") -> AnalysisStat
         artifact_registry_version=1,
     )
 
+    if config.research_mandate is not None:
+        state.research_mandate = _remap_mandate_groups(config.research_mandate, group_key_to_uuid)
+
     # Write config_snapshot after creation
     state.config_snapshot = config.model_dump(mode="json", exclude_none=False)
 
     return state
+
+
+def _remap_mandate_groups(mandate: ResearchMandate, mapping: dict[str, str]) -> ResearchMandate:
+    copied = mandate.model_copy(deep=True)
+    grants = copied.cohort_authorization
+    if grants:
+        grants.allowed_excluded_groups = [mapping[key] for key in grants.allowed_excluded_groups]
+    return copied
 
 
 def _portable_local_path(session_id: str, data_file: DataFile) -> str:
@@ -332,6 +344,20 @@ def export_session_to_config(state: AnalysisState) -> Dict[str, Any]:
         },
         "agents": agents,
     }
+    # The mandate editor accepts both UUIDs and group names. Resolve them with
+    # the same rules as the cohort gate before converting to portable keys.
+    mandate = state.research_mandate
+    grants = mandate.cohort_authorization
+    grant_keys = dict(uuid_to_key)
+    if grants:
+        from backend.services.cohort_design import normalize_group_refs
+
+        for ref in grants.allowed_excluded_groups:
+            ids, unknown = normalize_group_refs(state, [ref])
+            if unknown or len(ids) != 1:
+                raise ValueError(f"Cannot export unresolved cohort grant {ref!r}")
+            grant_keys[ref] = uuid_to_key[ids[0]]
+    config["research_mandate"] = _remap_mandate_groups(mandate, grant_keys).model_dump(mode="json")
 
     # Validate against schema (raises if invalid)
     ConfigV1.model_validate(config)

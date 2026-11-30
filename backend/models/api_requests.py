@@ -3,6 +3,9 @@
 Extracted verbatim from backend/main.py to decouple route handlers from
 the FastAPI app module.
 """
+from datetime import datetime
+from uuid import UUID
+
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
@@ -370,6 +373,18 @@ class MandateUpdateRequest(BaseModel):
     # Omitted preserves the existing budget; explicit null clears optional
     # direction/time limits while preserving cycle configuration.
     budget: Optional[RunBudgetUpdate] = None
+
+
+class DeadlineExtensionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    client_request_id: UUID
+    observed_deadline: datetime
+    escalation_id: Optional[str] = None
+    question_revision: Optional[int] = Field(default=None, ge=1)
+    gate: Optional[GateKind] = None
+    gate_instance_id: Optional[str] = None
+    presentation_revision: Optional[int] = Field(default=None, ge=1)
 
 
 class EscalationAnswerRequest(BaseModel):

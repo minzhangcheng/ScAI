@@ -1,4 +1,5 @@
 import { BlockingReasons } from './escalation/BlockingReasons'
+import { ExtendDeadlineButton } from './ExtendDeadlineButton'
 import { useTranslation } from '../i18n/translations'
 import { useAppStore } from '../stores/appStore'
 import type { GateTimingSource } from '../stores/domain'
@@ -28,7 +29,10 @@ export function GateTimingNotice({ timingSource, gate, language: languageProp }:
   const storeLanguage = useAppStore(state => state.language)
   const { t } = useTranslation(languageProp ?? storeLanguage)
   if (reason !== 'offline_expired' && reason !== 'unverifiable') {
-    return <BlockingReasons reasons={reasons} language={languageProp ?? storeLanguage} />
+    return <>
+      <BlockingReasons reasons={reasons} language={languageProp ?? storeLanguage} />
+      {gate && <ExtendDeadlineButton gate={gate} language={languageProp ?? storeLanguage} />}
+    </>
   }
   return (
     <div

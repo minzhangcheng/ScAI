@@ -170,27 +170,21 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     : planDialogData.wait_seconds != null
       ? planDialogData.wait_seconds
       : roundWaitSeconds
+  // The row owns its captured soft/round timer. A native question without
+  // a row uses the gate presentation, including the server's new deadline.
+  const countdownFor = (gate: string, row: typeof planEscalation, fallback: number) => {
+    if (row?.deadlineAt && !escalationRequiresExplicitUser(row)
+      && !(gateProtocol?.gate === row.gate && (gateProtocol.hardWait || gateProtocol.requiresExplicitUser))) {
+      return countdownSecondsFor(row, fallback)
+    }
+    return protocolCountdownSeconds(gateProtocol, gate, row ? countdownSecondsFor(row, fallback) : fallback)
+  }
   const planCountdown = planHardWait || planTimingSource
-    ? -1
-    : protocolCountdownSeconds(
-      gateProtocol, planGateName(currentSession), planLegacyFallback,
-    )
-  const annotationCountdown = protocolCountdownSeconds(
-    gateProtocol, 'annotation',
-    annotationEscalation ? countdownSecondsFor(annotationEscalation, -1) : roundWaitSeconds,
-  )
-  const directionCountdown = protocolCountdownSeconds(
-    gateProtocol, 'direction_selection',
-    directionEscalation ? countdownSecondsFor(directionEscalation, -1) : roundWaitSeconds,
-  )
-  const integrationCountdown = protocolCountdownSeconds(
-    gateProtocol, 'integration_selection',
-    integrationEscalation ? countdownSecondsFor(integrationEscalation, -1) : roundWaitSeconds,
-  )
-  const roundCountdown = protocolCountdownSeconds(
-    gateProtocol, 'round_wait',
-    roundEscalation ? countdownSecondsFor(roundEscalation, -1) : roundWaitSeconds,
-  )
+    ? -1 : countdownFor(planGateName(currentSession), planEscalation, planLegacyFallback)
+  const annotationCountdown = countdownFor('annotation', annotationEscalation, roundWaitSeconds)
+  const directionCountdown = countdownFor('direction_selection', directionEscalation, roundWaitSeconds)
+  const integrationCountdown = countdownFor('integration_selection', integrationEscalation, roundWaitSeconds)
+  const roundCountdown = countdownFor('round_wait', roundEscalation, roundWaitSeconds)
   // The sticky gate restriction governs the gate's timer and delegated
   // decision; the ambient wall-clock status only removes the supplement exit.
   const gateSupplementaryBlocked = Boolean(

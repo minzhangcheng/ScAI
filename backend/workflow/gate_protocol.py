@@ -820,6 +820,7 @@ async def wait_for_escalation_or_pause(
         if pause_in_progress(workflow, state):
             await wait_until_resumed(workflow, state)
             return "paused"
+        observed_deadline = row.deadline_at
         remaining = timer_remaining_seconds(row)
         timeout = remaining if remaining is not None else None
         gate_task = asyncio.create_task(gate_event.wait())
@@ -843,6 +844,8 @@ async def wait_for_escalation_or_pause(
         if gate_event.is_set():
             return "signaled"
         if not done:
+            if row.deadline_at != observed_deadline:
+                continue
             return "timeout"
         await asyncio.sleep(0)
     return "timeout"
@@ -990,6 +993,7 @@ async def wait_for_gate_presentation_or_pause(
             continue
         if gate_event.is_set() or (click is not None and click.is_set()):
             return "signaled"
+        observed_deadline = gate_context(state, gate).get("deadline_at")
         remaining = gate_presentation_remaining(state, gate)
         timeout = None if remaining is None else max(0.0, float(remaining))
         waiters = [asyncio.create_task(gate_event.wait())]
@@ -1022,6 +1026,8 @@ async def wait_for_gate_presentation_or_pause(
         if gate_event.is_set() or (click is not None and click.is_set()):
             return "signaled"
         if not done:
+            if gate_context(state, gate).get("deadline_at") != observed_deadline:
+                continue
             return "timeout"
         await asyncio.sleep(0)
 

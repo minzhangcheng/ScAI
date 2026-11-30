@@ -160,6 +160,7 @@ export function useAnnotationDialogController({
     // Display only: the server owns gate expiry and records an automatic
     // annotation acceptance as a timer decision. The browser must not submit a
     // user_confirmed confirmation on its own countdown.
+    setCountdown(Math.max(0, countdownSeconds))
     if (countdownSeconds <= 0 || hasLowConfidence || paused || budgetBlocked) return
     intervalRef.current = setInterval(() => {
       setCountdown(prev => (prev <= 1 ? 0 : prev - 1))
@@ -168,15 +169,7 @@ export function useAnnotationDialogController({
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
   }, [budgetBlocked, countdownSeconds, hasLowConfidence, paused])
-  const stopCountdown = () => {
-    setCountdown(0)
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current)
-      intervalRef.current = null
-    }
-  }
   const handleEdit = (clusterId: string, currentType: string) => {
-    stopCountdown()
     setEditingCluster(clusterId)
     setEditValue(currentType)
   }
@@ -189,7 +182,6 @@ export function useAnnotationDialogController({
     setEditingCluster(null)
   }
   const handleConfirmCluster = (clusterId: string) => {
-    stopCountdown()
     setAnnotations(prev => prev.map(a =>
       a.cluster_id === clusterId ? { ...a, user_confirmed: true } : a
     ))

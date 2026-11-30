@@ -2,6 +2,8 @@
 from typing import Literal, Optional, List, Dict, get_args
 from pydantic import BaseModel, Field, model_validator
 
+from backend.models.schema_parts.mandate import ResearchMandate
+
 
 AgentName = Literal[
     "pi", "pathology", "bioinformatics", "biochemistry",
@@ -103,6 +105,7 @@ class ConfigV1(BaseModel):
     api_config: ApiConfigSection
     data: DataSection = Field(default_factory=DataSection)
     agents: Dict[str, AgentOverride] = Field(default_factory=dict)
+    research_mandate: Optional[ResearchMandate] = None
 
     @model_validator(mode="after")
     def validate_agent_names(self) -> "ConfigV1":
@@ -124,4 +127,11 @@ class ConfigV1(BaseModel):
                 raise ValueError(
                     f"Indicator {ind.indicator!r} references unknown group {ind.group!r}"
                 )
+        mandate = self.research_mandate
+        grants = mandate.cohort_authorization if mandate else None
+        if grants and grants.allowed_excluded_groups:
+            keys = [group.key for group in self.data.groups]
+            for key in grants.allowed_excluded_groups:
+                if keys.count(key) != 1:
+                    raise ValueError(f"Cohort grant references unknown or ambiguous group key {key!r}")
         return self

@@ -3,8 +3,10 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from '../../i18n/translations'
 import type { Session } from '../../stores/domain'
 import { escalationRequiresExplicitUser, openEscalation } from '../../utils/escalations'
+import { ExtendDeadlineButton } from '../ExtendDeadlineButton'
 import { GateTimingNotice } from '../GateTimingNotice'
 import { BlockingReasons } from './BlockingReasons'
+import { budgetQuestionText } from './budgetQuestionText'
 import { EscalationBanner } from './EscalationBanner'
 import { HardWaitConfirm } from './HardWaitConfirm'
 
@@ -169,6 +171,7 @@ export function NeedsDecisionPanel({
         countdown={timingSource ? -1 : countdown}
       />
       <BlockingReasons reasons={escalation.reasons} language={language} />
+      <ExtendDeadlineButton row={escalation} language={language} />
       {batchTimerNotice && (
         <p
           role="status"
@@ -215,7 +218,7 @@ export function NeedsDecisionPanel({
             ))}
             disabled={sending || hardWaitBlocked}
           >
-            {option.label}
+            {budgetQuestionText(escalation, option.label, language)}
             {escalation.question.recommended === index ? ' ★' : ''}
           </button>
         ))}
