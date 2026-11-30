@@ -14,6 +14,7 @@ from backend.state import (
     detailed_report_tasks,
     report_workflows, sessions, workflows,
     session_access_times,
+    session_has_live_gate_consumer,
     state_lock as _state_lock,
     initializing_sessions as _initializing_sessions,
     claim_initializing_session,
@@ -25,6 +26,8 @@ from backend.services.session_store import (
     update_session_cache as _update_session_cache,
 )
 from backend.services.session_lifecycle import (
+    SessionGenerationError,
+    SessionGoneError,
     assert_generation_writable,
     adopt_persisted_generation,
     get_lifecycle_lock,
@@ -214,8 +217,9 @@ async def start_workflow_if_needed(
     *,
     expected_state=None,
     prepare: Callable[[], Awaitable[None]] | None = None,
+    host_answer_id: str | None = None,
 ) -> bool:
-    """Reserve and start one headless workflow for the current generation."""
+    """Reserve one headless workflow, optionally taking over a durable host answer."""
     from backend.state import _run_tasks
 
     loop = asyncio.get_running_loop()
@@ -259,12 +263,25 @@ async def start_workflow_if_needed(
                 or (report_task is not None and not report_task.done())
                 or _task_running(detailed_report_tasks, session_id)
             )
-            if (
-                session_id not in workflows
-                and session_id not in _initializing_sessions
-                and not _task_running(_run_tasks, session_id)
-                and not report_running
-            ):
+            if (session_id in _initializing_sessions or _task_running(_run_tasks, session_id)
+                    or report_running):
+                return False
+            if host_answer_id is not None:
+                from backend.services.restart_intent import active_restart_intent, matching_host_answer
+
+                intent = active_restart_intent(current_state)
+                if (not intent or not intent.host_answer
+                        or intent.host_answer.escalation_id != host_answer_id
+                        or not matching_host_answer(current_state, intent)):
+                    return False
+                prior = workflows.get(session_id)
+                if prior is not None:
+                    if (session_has_live_gate_consumer(session_id)
+                            or _workflow_is_retiring(prior)):
+                        return False
+                    prior._restore_superseded = True
+                    workflows.pop(session_id)
+            if session_id not in workflows:
                 initializing_token = claim_initializing_session(session_id)
                 # Register the handle in `_run_tasks`. That dict is the
                 # process-wide proof that something is executing for this
@@ -320,6 +337,22 @@ async def start_workflow_if_needed(
         await asyncio.gather(task, return_exceptions=True)
         raise
     return True
+
+
+def _workflow_is_retiring(workflow) -> bool:
+    """An unfinished close retains ownership until its resources are released."""
+    return (getattr(workflow, "_close_complete", False) is not True
+            and any(getattr(workflow, key, None) is not None
+                    for key in ("_close_task", "_close_retry_task")))
+
+
+async def start_host_answer_consumer_if_needed(session_id: str, *, expected_state, escalation_id: str) -> bool:
+    try:
+        return await start_workflow_if_needed(
+            session_id, expected_state=expected_state, host_answer_id=escalation_id,
+        )
+    except (SessionGoneError, SessionGenerationError):
+        return False
 
 
 async def start_report_generation(

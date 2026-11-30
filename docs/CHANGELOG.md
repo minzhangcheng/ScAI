@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.12` — Restore ordinary gate timing for known quality issues and disclose timer limitations. Preserve batch claims when users approve the original proposal with a published grant, and resume durable host answers for API-only sessions with an idle workflow.
+
 - `0.67.11` — Set the test checkout helper mode explicitly and supply session owners in report download fixtures.
 
 - `0.67.10` — Reconcile Stage 1 published option identity and gate integration regressions. Preserve complete deduplicated reviewer material when it fits and distinguish unknown provider stop reasons. Record final branch verification.

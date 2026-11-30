@@ -27,6 +27,15 @@ CLAIM = {
     "core": False,
 }
 
+CLAIM_2 = {
+    "claim_key": "c2",
+    "text": "The retained cells support the aggregate trend.",
+    "status": "supported",
+    "core": False,
+}
+
+RELATION = {"from_claim": "c1", "to_claim": "c2", "relation": "depends_on"}
+
 
 @pytest.fixture
 def owner(monkeypatch):
@@ -76,7 +85,10 @@ def _proposal(**overrides):
     return proposal
 
 
-async def _ask_and_answer(owner, state, pending, question, action, monkeypatch):
+async def _ask_and_answer(
+    owner, state, pending, question, action, monkeypatch,
+    *, hard_trigger=None, validation_stage=None,
+):
     async def answer_now(owner_, state_, row, pending_=None):
         row.status = "answered"
         row.answered_by = "user"
@@ -89,7 +101,12 @@ async def _ask_and_answer(owner, state, pending, question, action, monkeypatch):
         pending,
         question=question,
         mandate=pending.mandate_snapshot,
+        hard_trigger=hard_trigger,
         proposed_category="judgement",
+        row_extra=(
+            {"validation_stage": validation_stage}
+            if validation_stage else None
+        ),
     )
     return state.escalations[-1]
 
@@ -780,3 +797,344 @@ async def test_later_human_override_at_same_revision_cancels_acceptance(
     assert pending.rewritten_proposal_revision == revision
     assert pending.proposed_claims == []
     assert state.batch_reviews[-1].origin == "proposal_rewrite"
+
+
+def _row_with_published_map(state, pending, options, answer):
+    row = _manual_row(state, pending, options, answer)
+    revision = int(pending.proposal_revision or 0)
+    row.result_summary = {
+        **(row.result_summary or {}),
+        "proposal_revision": revision,
+        "option_proposal_map": {
+            str(index): {
+                **batch._summary_from_action(
+                    option.action, stage=state.current_plan.stage,
+                    revision=revision,
+                ),
+                "option_index": index,
+            }
+            for index, option in enumerate(options)
+        },
+    }
+    return row
+
+
+@pytest.mark.asyncio
+async def test_published_design_consent_adopts_and_keeps_relations(
+    owner, monkeypatch,
+):
+    state = _review_state()
+    pending, dispatch = _batch_pending(state)
+    proposal = _proposal(
+        remaining_limitations=["Some labels remain provisional."],
+        proposed_claims=[dict(CLAIM), dict(CLAIM_2)],
+        claim_relations=[dict(RELATION)],
+    )
+    batch._stored_review_proposal(state, pending, proposal)
+    revision = pending.proposal_revision
+    question = batch._design_escalation_question(
+        {"policy_changes": [
+            {"path": "cohort.min_cells", "before": 50, "after": 30},
+        ]},
+        proposal,
+    )
+    consent = question.options[0].action
+    assert consent["accept_design"] is True
+
+    row = await _ask_and_answer(
+        owner, state, pending, question, consent, monkeypatch,
+        hard_trigger="design_change_observed", validation_stage="design",
+    )
+    # The answer is first proven to be exactly this published option under
+    # the displayed revision; the consent grant is part of that full digest.
+    assert row.result_summary["option_proposal_map"]["0"]["digest"] == (
+        batch.proposal_digest_from_action(
+            question.options[0].action, stage=state.current_plan.stage,
+        )
+    )
+    await batch._commit_received_batch_answer(owner, state, pending, row)
+
+    assert pending.accepted_proposal_revision == revision
+    assert pending.rewritten_proposal_revision == -1
+    assert pending.proposed_claims == [CLAIM, CLAIM_2]
+    assert pending.claim_relations == [RELATION]
+    assert not any(
+        item.origin == batch.PROPOSAL_REWRITE_ORIGIN
+        for item in state.batch_reviews
+    )
+
+    # Replaying the same consent receipt adopts the same revision again and
+    # archives no second rewrite.
+    reviews_before = len(state.batch_reviews)
+    assert batch._adjudicate_received_proposal(
+        state, pending, row, dict(row.answer),
+    ) is True
+    assert pending.accepted_proposal_revision == revision
+    assert len(state.batch_reviews) == reviews_before
+
+    result = await _finalize(owner, state, pending, dispatch)
+    assert result["control_action"] == "close_review"
+    assert len(state.claims) == 2
+    final = state.batch_reviews[-1]
+    assert final.claim_ids == [claim.id for claim in state.claims]
+    assert final.ledger_warnings == []
+    assert [
+        (item.from_claim, item.to_claim, item.relation)
+        for item in state.claim_relations
+    ] == [(state.claims[0].id, state.claims[1].id, "depends_on")]
+
+
+@pytest.mark.asyncio
+async def test_06592_design_consent_option_adopts_from_the_proposal_body(owner):
+    state = _review_state()
+    _, dispatch = _batch_pending(state)
+    pending = _legacy_pending(state, dispatch)
+    question = batch._design_escalation_question({}, _proposal())
+    consent = question.options[0].action
+    row = _row_with_published_map(state, pending, question.options, consent)
+    # An old row has no proposal summary; its still-present proposal body is
+    # sufficient evidence once the answer is bound to one published option.
+    assert batch._received_answer_adopts_proposal(
+        state, pending, row, consent,
+    ) is True
+    assert batch._adjudicate_received_proposal(
+        state, pending, row, consent,
+    ) is True
+    assert pending.accepted_proposal_revision == 1
+    assert pending.proposed_claims == [CLAIM]
+    assert state.batch_reviews == []
+
+
+@pytest.mark.asyncio
+async def test_published_budget_grant_adopts_without_changing_guidance(
+    owner, monkeypatch,
+):
+    state = _review_state()
+    pending, dispatch = _batch_pending(state)
+    proposal = _proposal(
+        control_action="request_changes",
+        continuation="",
+        requested_change="redraw the figure",
+        proposed_claims=[dict(CLAIM), dict(CLAIM_2)],
+        claim_relations=[dict(RELATION)],
+    )
+    batch._stored_review_proposal(state, pending, proposal)
+    revision = pending.proposal_revision
+    question = batch._budget_escalation_question(
+        proposal,
+        scope=pending.budget_scope,
+        issues=[{
+            "limit_kind": "cycles",
+            "code": "execution_cycle_budget_exhausted",
+            "remaining": 0,
+        }],
+    )
+    granted = question.options[0].action
+    assert granted["extension_cycles"] == 1
+    assert granted["requested_change"] == "redraw the figure"
+
+    row = await _ask_and_answer(
+        owner, state, pending, question, granted, monkeypatch,
+        hard_trigger="execution_cycle_budget_exhausted",
+        validation_stage="budget",
+    )
+    await batch._commit_received_batch_answer(owner, state, pending, row)
+
+    assert pending.accepted_proposal_revision == revision
+    assert pending.rewritten_proposal_revision == -1
+    assert pending.proposed_claims == [CLAIM, CLAIM_2]
+    assert pending.claim_relations == [RELATION]
+    assert any(
+        extension.extra_cycles == 1
+        for extension in state.round_loop.budget_extensions
+    )
+
+    result = await _finalize(owner, state, pending, dispatch)
+    assert result["control_action"] == "request_changes"
+    assert len(state.claims) == 2
+    final = state.batch_reviews[-1]
+    assert final.claim_ids == [claim.id for claim in state.claims]
+    assert final.ledger_warnings == []
+    assert len(state.claim_relations) == 1
+
+
+@pytest.mark.asyncio
+async def test_unpublished_consent_grant_is_never_adoption(owner):
+    state = _review_state()
+    pending, _dispatch = _batch_pending(state)
+    batch._stored_review_proposal(
+        state, pending,
+        _proposal(
+            proposed_claims=[dict(CLAIM)],
+            claim_relations=[dict(RELATION)],
+        ),
+    )
+    revision = pending.proposal_revision
+    plain = {
+        "control_action": "close_review",
+        "continuation": "stage2_planning",
+    }
+    answer = {**plain, "accept_design": True}
+    row = _row_with_published_map(
+        state, pending,
+        [EscalationOption(label="Close", action=dict(plain))],
+        answer,
+    )
+    # The answer adds authority that no published option carries: it fails
+    # the complete published-option match before adoption is even considered.
+    assert batch._published_option_for_answer(
+        state, pending, row, answer,
+    ) is None
+    assert batch._adjudicate_received_proposal(
+        state, pending, row, answer,
+    ) is True
+    assert pending.accepted_proposal_revision == -1
+    assert pending.rewritten_proposal_revision == revision
+    assert pending.proposed_claims == []
+    assert pending.claim_relations == []
+    rewrite = state.batch_reviews[-1]
+    assert rewrite.origin == batch.PROPOSAL_REWRITE_ORIGIN
+    assert rewrite.proposed_claims == [CLAIM]
+    assert rewrite.claim_relations == [RELATION]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected_grant", [None, 2])
+async def test_removing_or_replacing_a_proposed_grant_is_a_rewrite(
+    owner, selected_grant,
+):
+    state = _review_state()
+    pending, _dispatch = _batch_pending(state)
+    batch._stored_review_proposal(
+        state, pending,
+        _proposal(
+            control_action="request_changes",
+            continuation="",
+            requested_change="redraw the figure",
+            extension_cycles=1,
+            proposed_claims=[dict(CLAIM)],
+            claim_relations=[dict(RELATION)],
+        ),
+    )
+    revision = pending.proposal_revision
+    option = {
+        "control_action": "request_changes",
+        "requested_change": "redraw the figure",
+    }
+    if selected_grant is not None:
+        option["extension_cycles"] = selected_grant
+    row = _row_with_published_map(
+        state, pending,
+        [EscalationOption(label="Change", action=option)],
+        dict(option),
+    )
+    # The receipt is a real published option, so only the separate adoption
+    # identity can reject the dropped/replaced grant.
+    assert batch._published_option_for_answer(
+        state, pending, row, dict(option),
+    ) is not None
+    assert batch._received_answer_adopts_proposal(
+        state, pending, row, dict(option),
+    ) is False
+    assert batch._adjudicate_received_proposal(
+        state, pending, row, dict(option),
+    ) is True
+    assert pending.accepted_proposal_revision == -1
+    assert pending.rewritten_proposal_revision == revision
+    rewrite = state.batch_reviews[-1]
+    assert rewrite.origin == batch.PROPOSAL_REWRITE_ORIGIN
+    assert rewrite.proposed_claims == [CLAIM]
+    assert rewrite.claim_relations == [RELATION]
+
+
+def test_adoption_identity_excludes_only_added_authority():
+    stage = "stage1"
+    close = {
+        "control_action": "close_review",
+        "continuation": "stage2_planning",
+    }
+    # Adding a published consent grant leaves the proposed decision intact.
+    assert batch._matches_proposal_adoption(
+        close, {**close, "accept_design": True}, stage=stage,
+    ) is True
+    # A grant the proposal itself carried must be retained byte-for-byte.
+    revision = {
+        "control_action": "request_changes",
+        "requested_change": "redo",
+        "extension_cycles": 1,
+    }
+    assert batch._matches_proposal_adoption(
+        revision, dict(revision), stage=stage,
+    ) is True
+    assert batch._matches_proposal_adoption(
+        revision,
+        {"control_action": "request_changes", "requested_change": "redo"},
+        stage=stage,
+    ) is False
+    assert batch._matches_proposal_adoption(
+        revision, {**revision, "extension_cycles": 2}, stage=stage,
+    ) is False
+    # Limitations, guidance and continuation stay inside the identity.
+    limited = {**close, "remaining_limitations": ["cohort: undeclared"]}
+    assert batch._matches_proposal_adoption(
+        limited, {**close, "accept_design": True}, stage=stage,
+    ) is False
+    assert batch._matches_proposal_adoption(
+        close, {**close, "continuation": "end_analysis"}, stage=stage,
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_answer_published_for_another_revision_never_adopts(owner):
+    state = _review_state()
+    pending, _dispatch = _batch_pending(state)
+    batch._stored_review_proposal(state, pending, _proposal())
+    question = _question()
+    answer = question.options[0].action
+    row = _row_with_published_map(state, pending, question.options, answer)
+    pending.proposal_revision += 1
+
+    assert batch._published_option_for_answer(
+        state, pending, row, answer,
+    ) is None
+    assert batch._adjudicate_received_proposal(
+        state, pending, row, answer,
+    ) is True
+    assert pending.accepted_proposal_revision == -1
+    assert pending.rewritten_proposal_revision == pending.proposal_revision
+    rewrite = state.batch_reviews[-1]
+    assert rewrite.origin == batch.PROPOSAL_REWRITE_ORIGIN
+    assert rewrite.proposed_claims == [CLAIM]
+
+
+@pytest.mark.asyncio
+async def test_consent_option_may_not_drop_proposed_limitations(owner):
+    state = _review_state()
+    pending, _dispatch = _batch_pending(state)
+    proposal = _proposal(
+        remaining_limitations=["cohort: undeclared min_cells"],
+        proposed_claims=[dict(CLAIM)],
+    )
+    batch._stored_review_proposal(state, pending, proposal)
+    revision = pending.proposal_revision
+    question = batch._design_escalation_question({}, proposal)
+    assert question.options[0].action["remaining_limitations"] == proposal["remaining_limitations"]
+    # A historical question may have actually offered a different close.
+    question.options[0].action.pop("remaining_limitations")
+    consent = {**question.options[0].action, "accept_design": True}
+    row = _row_with_published_map(state, pending, question.options, consent)
+    assert batch._published_option_for_answer(
+        state, pending, row, consent,
+    ) is not None
+    assert batch._received_answer_adopts_proposal(
+        state, pending, row, consent,
+    ) is False
+    assert batch._adjudicate_received_proposal(
+        state, pending, row, consent,
+    ) is True
+    assert pending.accepted_proposal_revision == -1
+    assert pending.rewritten_proposal_revision == revision
+    rewrite = state.batch_reviews[-1]
+    assert rewrite.origin == batch.PROPOSAL_REWRITE_ORIGIN
+    assert rewrite.remaining_limitations == ["cohort: undeclared min_cells"]
+    assert rewrite.proposed_claims == [CLAIM]

@@ -418,7 +418,13 @@ async def test_real_tool_turn_parks_and_cold_answer_consumes_same_dispatch(monke
     monkeypatch.setattr(interaction, "_send_gate_state_sync", AsyncMock())
     monkeypatch.setattr(session_store, "async_save_session", save)
     monkeypatch.setattr(session_store, "update_session_cache", AsyncMock())
+    # This fixture drives the resumed graph below. Capture its scheduling request
+    # so a second, unconfigured background workflow cannot race that consumer.
+    from backend.services import workflow_runner
+    schedule = AsyncMock(return_value=True)
+    monkeypatch.setattr(workflow_runner, "start_host_answer_consumer_if_needed", schedule)
     await interaction._answer_mid_batch_locked(cold.id, cold, row, option_index=0)
+    schedule.assert_awaited_once_with(cold.id, expected_state=cold, escalation_id=row.id)
     routed = await mid_batch.mid_batch_park_node(workflow, {"analysis_state": cold})
     assert routed["_resume_loop_target"] == "bioinformatics_analysis"
     resumed = await executor_loop.prepare_loop_context(

@@ -25,7 +25,11 @@ from backend.models.schemas import (
     ResearchMandate,
     TaskStatus,
 )
-from backend.services.batch_answer_validation import BatchAnswerError, validate_batch_answer
+from backend.services.batch_answer_validation import (
+    AUTHORIZATION_FIELDS,
+    BatchAnswerError,
+    validate_batch_answer,
+)
 from backend.services.batch_dossier import build_batch_dossier
 from backend.services.cohort_design import (
     accepted_declaration_baseline,
@@ -167,8 +171,14 @@ _BATCH_DECISION_FIELDS = (
     "withdrawal_reason",
 )
 
+# The only fields a published option may add to the co-PI's decision without
+# making it a different proposal are the existing, already validated
+# ``AUTHORIZATION_FIELDS``: host-issued authority grants for observed design
+# changes or an explicit budget extension.  Guidance, continuation, status and
+# scientific limitations stay part of the adopted identity.
 
-def _summary_from_action(action: Dict[str, Any], *, stage: str, revision: int) -> Dict[str, Any]:
+
+def _decision_body(action: Dict[str, Any], *, stage: str) -> Dict[str, Any]:
     raw = action.get("control_action") or action.get("action")
     continuation = str(action.get("continuation") or "").strip()
     if raw in {"stop", "end_analysis"}:
@@ -184,6 +194,11 @@ def _summary_from_action(action: Dict[str, Any], *, stage: str, revision: int) -
         value = action.get(name)
         if value not in (None, "", False, [], {}):
             body[name] = value
+    return body
+
+
+def _summary_from_action(action: Dict[str, Any], *, stage: str, revision: int) -> Dict[str, Any]:
+    body = _decision_body(action, stage=stage)
     return {**body, "revision": revision, "digest": answer_digest(body)}
 
 
@@ -1201,6 +1216,14 @@ def _answer_actor(answer: Dict[str, Any]) -> str:
     return actor if actor in {"user", "timer"} else "user"
 
 
+def _proposal_fields_for_grant(proposed: Dict[str, Any], control: str) -> Dict[str, Any]:
+    """Copy the scientific terms the PI is authorizing in this published option."""
+    if _canonical_control_action(proposed.get("control_action") or proposed.get("action")) != control:
+        return {}
+    fields = ("requested_change", "continuation", *_BATCH_DECISION_FIELDS)
+    return {key: proposed[key] for key in fields if key not in AUTHORIZATION_FIELDS and key in proposed}
+
+
 def _design_escalation_question(
     trigger: Dict[str, Any],
     proposed: Dict[str, Any],
@@ -1217,6 +1240,7 @@ def _design_escalation_question(
             _option(
                 "Accept the observed design on this batch",
                 {
+                    **_proposal_fields_for_grant(proposed, "close_review"),
                     "control_action": "close_review",
                     "continuation": continuation,
                     "accept_design": True,
@@ -1330,6 +1354,7 @@ def _budget_escalation_question(
         "Address the review findings in one revised plan."
     )
     continuations = proposed.get("continuation") or "continue_workflow"
+    grant_terms = _proposal_fields_for_grant(proposed, "request_changes")
     options = []
     for issue in issues[:2]:
         kind = str(issue.get("limit_kind") or "")
@@ -1337,6 +1362,7 @@ def _budget_escalation_question(
             options.append(_option(
                 "Extend by one execution cycle and start the revision",
                 {
+                    **grant_terms,
                     "control_action": "request_changes",
                     "extension_cycles": 1,
                     "requested_change": requested,
@@ -1346,6 +1372,7 @@ def _budget_escalation_question(
             options.append(_option(
                 "Extend direction rounds by one and start the revision",
                 {
+                    **grant_terms,
                     "control_action": "request_changes",
                     "extension_direction_rounds": 1,
                     "requested_change": requested,
@@ -1355,6 +1382,7 @@ def _budget_escalation_question(
             options.append(_option(
                 "Extend wall-clock time by 30 minutes and start the revision",
                 {
+                    **grant_terms,
                     "control_action": "request_changes",
                     "extension_wall_clock_minutes": 30,
                     "requested_change": requested,
@@ -1777,17 +1805,146 @@ def _consumed_row_is_current_receipt(
     return proposal.get("proposal_revision") is None
 
 
+def _published_option_for_answer(
+    state: Any,
+    pending: PendingBatchReview,
+    row: Any,
+    answer: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Strictly identify the one published option this answer selected.
+
+    The answer must match the complete decision digest of exactly one option
+    published under the review's current revision.  The returned mapping is
+    that option's durable action.  ``None`` means the answer is not provably a
+    published option of this revision; ambiguous duplicates are never proof.
+    """
+    revision = int(pending.proposal_revision or 0)
+    # An old row may only be used when its own publication identity names this
+    # review; a row carried over from another dispatch/review is not evidence.
+    if (
+        str(getattr(row, "dispatch_id", "") or "")
+        not in {"", str(pending.dispatch_id or "")}
+        or str(getattr(row, "review_id", "") or "")
+        not in {"", str(pending.review_id or "")}
+    ):
+        return None
+    row_summary = row.result_summary or {}
+    if (
+        "proposal_revision" in row_summary
+        and _int_or(row_summary["proposal_revision"], -1) != revision
+    ):
+        # The option map belongs to a different displayed revision; its
+        # answers cannot adopt claims stored under the current revision.
+        return None
+    stage = str(getattr(_stage_plan(state), "stage", "") or "")
+    submitted = proposal_digest_from_action(answer, stage=stage)
+    options = getattr(getattr(row, "question", None), "options", None) or []
+    published = row_summary.get("option_proposal_map")
+    if "option_proposal_map" in row_summary:
+        # An existing map is authoritative for this row.  It may be missing
+        # the current revision (the question was published for another one),
+        # in which case no published option can prove this answer.
+        if not isinstance(published, dict) or not published:
+            return None
+        entries = {}
+        for key, entry in published.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                key_index = int(key)
+            except (TypeError, ValueError):
+                continue
+            # A map entry is only usable where its own index and the displayed
+            # revision agree with the key it was stored under.
+            if (
+                _int_or(entry.get("revision"), -1) != revision
+                or _int_or(entry.get("option_index"), -1) != key_index
+            ):
+                continue
+            entries[str(key)] = entry
+        if not entries:
+            return None
+        matches = [
+            key for key, entry in entries.items()
+            if str(entry.get("digest") or "") == submitted
+        ]
+    else:
+        # Rows persisted before the option map still carry their final
+        # published options; the complete digest is the same binding.
+        matches = [
+            str(index) for index, option in enumerate(options)
+            if isinstance(getattr(option, "action", None), dict)
+            and proposal_digest_from_action(
+                option.action, stage=stage,
+            ) == submitted
+        ]
+    if len(matches) != 1:
+        return None
+    selected = answer.get("option_index")
+    if selected is not None and str(_int_or(selected, -1)) != matches[0]:
+        return None
+    index = _int_or(matches[0], -1)
+    if not (0 <= index < len(options)):
+        return None
+    action = getattr(options[index], "action", None)
+    if (
+        not isinstance(action, dict)
+        or proposal_digest_from_action(action, stage=stage) != submitted
+    ):
+        # The retained question no longer carries the option the map names.
+        # Without the actual option there is no published proof, and an answer
+        # is never adopted from unproven data.
+        return None
+    return action
+
+
+def _matches_proposal_adoption(
+    proposal: Dict[str, Any],
+    option: Dict[str, Any],
+    *,
+    stage: str,
+) -> bool:
+    """Whether a published option keeps the proposal's scientific decision.
+
+    A published design-consent or budget-grant option may add its host-issued
+    authority field.  A grant the proposal already carries must be retained
+    unchanged: dropping or replacing it is not adoption.  Every other decision
+    field (guidance, continuation, limitations, status) must match exactly.
+    """
+    proposed = _decision_body(proposal, stage=stage)
+    selected = _decision_body(option, stage=stage)
+    proposed_grants = {
+        name for name in AUTHORIZATION_FIELDS if name in proposed
+    }
+    selected_grants = {
+        name for name in AUTHORIZATION_FIELDS if name in selected
+    }
+    if len(proposed_grants | selected_grants) > 1:
+        # The answer route allows exactly one authority field per decision.
+        return False
+    for name in proposed_grants:
+        if selected.get(name) != proposed.get(name):
+            return False
+    for name in AUTHORIZATION_FIELDS:
+        proposed.pop(name, None)
+        selected.pop(name, None)
+    return answer_digest(proposed) == answer_digest(selected)
+
+
 def _legacy_answer_proves_adoption(
     state: Any,
     pending: PendingBatchReview,
     row: Any,
     answer: Dict[str, Any],
+    *,
+    option: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Compatibility proof for rows saved before proposal summaries existed.
 
     Booking requires all of: the original proposal still being present (a
-    prior answer did not overwrite it), the whole decision body matching, and
-    exactly one final published option mapping to that one proposal.
+    prior answer did not overwrite it), exactly one final published option
+    mapping to the whole answer, and that option keeping the proposal's
+    decision (host design/budget grants aside).
     """
     if str(getattr(pending, "validation_actor", "co_pi")) != "co_pi":
         return False
@@ -1800,20 +1957,11 @@ def _legacy_answer_proves_adoption(
     )
     if control not in {"close_review", "request_changes"}:
         return False
-    proposal_digest = proposal_digest_from_action(proposal, stage=stage)
-    if proposal_digest != proposal_digest_from_action(answer, stage=stage):
+    if option is None:
+        option = _published_option_for_answer(state, pending, row, answer)
+    if option is None:
         return False
-    options = getattr(getattr(row, "question", None), "options", None) or []
-    matches = [
-        index for index, option in enumerate(options)
-        if proposal_digest_from_action(
-            getattr(option, "action", None), stage=stage,
-        ) == proposal_digest
-    ]
-    if len(matches) != 1:
-        return False
-    selected = answer.get("option_index")
-    return selected is None or _int_or(selected, -1) == matches[0]
+    return _matches_proposal_adoption(proposal, option, stage=stage)
 
 
 def _received_answer_adopts_proposal(
@@ -1822,39 +1970,32 @@ def _received_answer_adopts_proposal(
     row: Any,
     answer: Dict[str, Any],
 ) -> bool:
-    """Whether the durable answer selected the displayed proposal itself."""
+    """Whether the durable answer selected the displayed proposal itself.
+
+    First prove the answer is exactly one option published under the current
+    revision through its complete decision digest.  Only then compare that
+    option with the stored proposal under the separate adoption identity,
+    which excludes just the host design/budget authority additions.
+    """
     revision = int(pending.proposal_revision or 0)
-    row_summary = row.result_summary or {}
-    if "proposal_revision" in row_summary and _int_or(row_summary["proposal_revision"], -1) != revision:
-        # The option map belongs to a different displayed revision; its
-        # answers cannot adopt claims stored under the current revision.
+    option = _published_option_for_answer(state, pending, row, answer)
+    if option is None:
         return False
     stage = str(getattr(_stage_plan(state), "stage", "") or "")
-    answer_digest = proposal_digest_from_action(answer, stage=stage)
-    summary = (pending.proposal_summary or {}).get(str(revision))
-    if not isinstance(summary, dict) or not summary:
-        return _legacy_answer_proves_adoption(state, pending, row, answer)
-    if str(summary.get("digest") or "") != answer_digest:
-        # Same action but a different guidance body is a rewrite; the digest
-        # covers the whole decision, never only action plus continuation.
+    summaries = pending.proposal_summary or {}
+    summary = summaries.get(str(revision))
+    if isinstance(summary, dict) and summary:
+        return _matches_proposal_adoption(summary, option, stage=stage)
+    if summaries:
+        # This review recorded proposal summaries, but none for the displayed
+        # revision.  The body in ``pending.review`` then belongs to a different
+        # proposal and cannot stand in as proof for this one.
         return False
-    published = row_summary.get("option_proposal_map") or {}
-    entries = [
-        (key, entry) for key, entry in published.items()
-        if _int_or(entry.get("revision"), -1) == revision
-    ]
-    if not entries:
-        return False
-    matches = [
-        key for key, entry in entries
-        if str(entry.get("digest") or "") == answer_digest
-    ]
-    if len(matches) != 1:
-        # No published option proves this answer, or duplicate options make
-        # the selection ambiguous.  Neither may silently adopt the proposal.
-        return False
-    selected = answer.get("option_index")
-    return selected is None or str(_int_or(selected, -1)) == matches[0]
+    # Only a review that predates summaries has its still-present proposal body
+    # as verifiable identity; it must also be the co-PI's unoverwritten body.
+    return _legacy_answer_proves_adoption(
+        state, pending, row, answer, option=option,
+    )
 
 
 def _archivable_proposal(
@@ -1873,12 +2014,20 @@ def _archivable_proposal(
         return dict(review)
     summary = (pending.proposal_summary or {}).get(str(revision))
     if isinstance(summary, dict) and summary:
-        return {
-            "control_action": summary.get("control_action"),
-            "continuation": summary.get("continuation"),
-            "requested_change": summary.get("requested_change"),
-            "proposal_revision": revision,
+        # The summary is the durable copy of the whole decision body.  Keep
+        # every scientific field it carries (status, limitations, grants), not
+        # just the control action, so the archive never drops the disclosed
+        # limitations of a replaced proposal.
+        archived = {
+            name: summary[name]
+            for name in (
+                "control_action", "continuation", "requested_change",
+                *_BATCH_DECISION_FIELDS,
+            )
+            if name in summary
         }
+        archived["proposal_revision"] = revision
+        return archived
     row_summary = getattr(row, "result_summary", None)
     if isinstance(row_summary, dict):
         continuation = row_summary.get("proposed_continuation")
@@ -1968,9 +2117,11 @@ def _stored_review_matches_answer(
     pending: PendingBatchReview, answer: Dict[str, Any], stage: str,
 ) -> bool:
     review = pending.review if isinstance(pending.review, dict) else {}
-    return bool(review) and (
-        proposal_digest_from_action(review, stage=stage)
-        == proposal_digest_from_action(answer, stage=stage)
+    # The stored body is the previously accepted answer.  A replay may add a
+    # published design/budget grant exactly like the first receipt did, but
+    # must not drop or replace any grant the stored answer already carried.
+    return bool(review) and _matches_proposal_adoption(
+        review, answer, stage=stage,
     )
 
 
@@ -2142,9 +2293,14 @@ def _stored_review_proposal(
     pending.inspected_figure_ids = list(review.get("inspected_figure_ids") or [])
     pending.proposed_claims = list(review.get("proposed_claims") or [])[:40]
     pending.claim_relations = list(review.get("claim_relations") or [])[:100]
-    pending.review = review
     pending.proposal_revision = int(pending.proposal_revision or 0) + 1
     revision = int(pending.proposal_revision)
+    # The durable body carries its own revision marker.  Write it before the
+    # assignment: ``PendingBatchReview`` validates (and copies) dict fields on
+    # assignment, so setting it on the caller's dict afterwards would leave the
+    # stored body without the identity its archive/adoption readers require.
+    review["proposal_revision"] = revision
+    pending.review = review
     # A map binds one published question and its revision; a newly stored
     # proposal invalidates it.  The durable escalation row keeps its own copy.
     stage = str(getattr(_stage_plan(state), "stage", "") or "")
@@ -2161,7 +2317,6 @@ def _stored_review_proposal(
     ordered = sorted(summaries, key=lambda key: _int_or(key, -1))
     pending.proposal_summary = {key: summaries[key] for key in ordered[-8:]}
     pending.proposal_recorded = True
-    review["proposal_revision"] = revision
     return review
 
 

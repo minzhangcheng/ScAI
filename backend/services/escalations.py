@@ -32,12 +32,39 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def escalation_projection(state: AnalysisState, row: EscalationRequest) -> Dict[str, Any]:
-    return {**row.model_dump(mode="json"), "reasons": blocking_reasons(state, row)}
+def escalation_projection(
+    state: AnalysisState,
+    row: EscalationRequest,
+    *,
+    reason_cache: Optional[Dict[Any, Any]] = None,
+) -> Dict[str, Any]:
+    return {
+        **row.model_dump(mode="json"),
+        "reasons": blocking_reasons(state, row, cache=reason_cache),
+    }
 
 
 def human_only_reason(state: AnalysisState, row: Any) -> Optional[Dict[str, Any]]:
     return next((r for r in blocking_reasons(state, row) if r["requires_human"]), None)
+
+
+def timer_blocking_reason(
+    state: AnalysisState, row: Any,
+) -> Optional[Dict[str, Any]]:
+    """The reason no timer may answer this question right now.
+
+    A human-only reason always blocks.  A known-quality reason blocks too while
+    the explicit B5b opt-in is active: otherwise the mode's ordinary timer
+    could answer the exact question the opt-in may not answer.  With the opt-in
+    off, quality reasons alone keep the mode's existing rules.
+    """
+    reasons = blocking_reasons(state, row)
+    reason = next((r for r in reasons if r["requires_human"]), None)
+    if reason is not None:
+        return reason
+    from backend.services.unattended_policy import quality_timer_hold
+
+    return quality_timer_hold(state, row, reasons)
 
 
 def validate_recovered_timer_action(state, gate, row, action):
@@ -46,7 +73,7 @@ def validate_recovered_timer_action(state, gate, row, action):
     from backend.services.unattended_policy import receipt_matches
     if (row.result_summary or {}).get("unattended_policy") and not receipt_matches(state, row):
         raise GateActionError("The stored timer answer no longer matches its published policy.")
-    reason = human_only_reason(state, row)
+    reason = timer_blocking_reason(state, row)
     if reason:
         raise GateActionError(reason["detail"])
     return validate_gate_action(state, gate, action, actor="timer")
@@ -73,8 +100,13 @@ def reopen_invalid_timer_answer(state: AnalysisState, row: EscalationRequest) ->
 
 
 def reject_stale_timer_deadline(state: AnalysisState, row: EscalationRequest) -> bool:
-    """Remove every rearm source if the question requires an explicit answer."""
-    if not human_only_reason(state, row):
+    """Remove every rearm source if the question requires an explicit answer.
+
+    Publication, re-arm and receipt recovery all pass through here, so a B5b
+    opt-in question holding a known-quality reason can never inherit the
+    mode's ordinary timer as a fallback.
+    """
+    if not timer_blocking_reason(state, row):
         return False
     row.deadline_at = None
     row.paused_remaining_seconds = None
@@ -696,6 +728,15 @@ def apply_expiry_checks(
             return None
         row.deadline_at = row.paused_remaining_seconds = row.soft_timeout_seconds = None
         return "unattended_policy_changed"
+    # Consumption re-verifies the current question afresh.  It must not use the
+    # projection memo, and an opt-in question whose known-quality reason blocks
+    # ``choice`` must not fall through to an ordinary timer answer either.
+    from backend.services.unattended_policy import quality_timer_hold
+
+    quality_hold = quality_timer_hold(state, row)
+    if quality_hold is not None:
+        row.deadline_at = row.paused_remaining_seconds = row.soft_timeout_seconds = None
+        return quality_hold["code"]
     trigger = evaluate_predecision_triggers(state, row.gate or "", mandate)
     if trigger is None and row.gate == "annotation":
         # annotation risk is part of evaluate; no extra path.
