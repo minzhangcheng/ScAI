@@ -172,7 +172,8 @@ export function escalationRequiresExplicitUser(
   escalation: EscalationRequest | undefined,
 ): boolean {
   if (!escalation) return false
-  return escalation.category === 'hard'
+  return Boolean(escalation.reasons?.some(reason => reason.requiresHuman))
+    || escalation.category === 'hard'
     || escalation.category === 'authority'
     || Boolean(escalation.hardTrigger)
 }

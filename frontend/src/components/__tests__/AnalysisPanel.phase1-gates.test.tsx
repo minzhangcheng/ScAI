@@ -2,6 +2,7 @@ import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@te
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from '../../hooks/api/client'
+import { transformEscalation } from '../../utils/transformLoadResponse'
 import { AnalysisPanel } from '../AnalysisPanel'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import { useAnalysisPanelGateActions } from '../analysisPanel/actions/useAnalysisPanelGateActions'
@@ -123,6 +124,39 @@ describe('Phase 1 live gate consumers', () => {
   })
 
   afterEach(() => vi.useRealTimers())
+
+  it.each([
+    ['authority_reference', 'Authorization required'], ['reserved_decision', 'Decision reserved for the PI'],
+    ['future_trigger', 'Unknown trigger'], ['recovery_requires_user', 'Uncertain recovery'],
+  ])('displays and answers the published human reason %s', async (code, label) => {
+    const base = makeSession()
+    const row = transformEscalation({
+      id: 'row-1', gate: 'round_acceptance', gate_instance_id: 'gate-1', status: 'open',
+      context: 'gate', category: 'judgement', mode: 'manual', question_revision: 3,
+      round_number: 2, stage: 'round', cited_red_lines: [], free_text_followup_count: 0,
+      mandate_version: 1, created_at: '2026-11-12T00:00:00Z',
+      question: { text: 'Decide on this question', options: [{ label: 'Approve this choice', action: { action: 'continue' } }] },
+      reasons: [{ code, detail: 'Review the captured reason', requires_human: true }],
+    })
+    useAppStore.setState({ currentSession: makeSession({
+      escalations: [row], gateProtocol: { ...base.gateProtocol!, questionRevision: 3, presentationRevision: 7 },
+    }), messages: [] })
+    render(<AnalysisPanel />)
+    expect(await screen.findByText(label, { exact: false })).toBeInTheDocument()
+    const approve = screen.getByRole('button', { name: /Approve this choice/ })
+    expect(approve).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(approve)
+    await waitFor(() => {
+      const call = sessionMocks.apiFetch.mock.calls.find(([path]) => path === '/session/session-1/escalations/row-1/answer')
+      expect(call).toBeDefined()
+      expect(JSON.parse(call![1].body)).toMatchObject({
+        action: { action: 'continue' }, origin: 'user', expected_gate_instance_id: 'gate-1',
+        expected_question_revision: 3, presentation_revision: 7, hard_wait_confirmed: true,
+        client_request_id: expect.any(String),
+      })
+    })
+  })
 
   it('binds a user supplementary request to the displayed legacy round and one click', async () => {
     const base = makeSession()

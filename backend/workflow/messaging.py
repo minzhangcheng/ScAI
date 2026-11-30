@@ -80,7 +80,7 @@ class MessagingMixin:
                 heartbeat(analysis_state)
             await analysis_state.increment_version()
 
-        from backend.services.escalations import acknowledge_host_questions, host_question_ready
+        from backend.services.escalations import acknowledge_host_questions, escalation_projection, host_question_ready
 
         publishing_host_question = any(
             row.status == "open"
@@ -188,10 +188,10 @@ class MessagingMixin:
                         for record in analysis_state.gate_decision_records
                     ],
                     "open_escalation": (
-                        open_row.model_dump(mode="json") if open_row else None
+                        escalation_projection(analysis_state, open_row) if open_row else None
                     ),
                     "escalations": [
-                        row.model_dump(mode="json")
+                        escalation_projection(analysis_state, row)
                         for row in (analysis_state.escalations or [])[-50:]
                     ],
                     "snapshot_failure": analysis_state.snapshot_failure,

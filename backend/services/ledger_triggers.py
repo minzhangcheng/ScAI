@@ -49,6 +49,7 @@ def find_core_claim_contradictions(
     lineage_id: str,
     direction_key: str = "",
     target_claim_ids: Optional[Iterable[str]] = None,
+    persist: bool = True,
 ) -> List[LedgerTriggerRecord]:
     """Return/persist deterministic core-contradiction trigger records.
 
@@ -161,9 +162,10 @@ def find_core_claim_contradictions(
             }),
             created_at=datetime.now(timezone.utc),
         )
-        if getattr(state, "ledger_triggers", None) is None:
-            state.ledger_triggers = []
-        state.ledger_triggers.append(record)
+        if persist:
+            if getattr(state, "ledger_triggers", None) is None:
+                state.ledger_triggers = []
+            state.ledger_triggers.append(record)
         existing[key] = record
         created.append(record)
     return created

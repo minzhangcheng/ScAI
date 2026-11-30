@@ -4,6 +4,7 @@ import { useTranslation } from '../../i18n/translations'
 import type { Session } from '../../stores/domain'
 import { escalationRequiresExplicitUser, openEscalation } from '../../utils/escalations'
 import { GateTimingNotice } from '../GateTimingNotice'
+import { BlockingReasons } from './BlockingReasons'
 import { EscalationBanner } from './EscalationBanner'
 import { HardWaitConfirm } from './HardWaitConfirm'
 
@@ -167,6 +168,7 @@ export function NeedsDecisionPanel({
         language={language}
         countdown={timingSource ? -1 : countdown}
       />
+      <BlockingReasons reasons={escalation.reasons} language={language} />
       {batchTimerNotice && (
         <p
           role="status"

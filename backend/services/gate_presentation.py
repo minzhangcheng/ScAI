@@ -26,6 +26,16 @@ from backend.services.gate_decisions import (
 )
 
 
+WAIT_STATUS_BY_GATE = {
+    "plan_review": TaskStatus.WAITING_PLAN_REVIEW,
+    "plan_revision": TaskStatus.WAITING_PLAN_REVIEW,
+    "annotation": TaskStatus.WAITING_ANNOTATION,
+    "direction": TaskStatus.WAITING_INPUT,
+    "round_acceptance": TaskStatus.WAITING_INPUT,
+    "integration": TaskStatus.WAITING_INPUT,
+}
+
+
 def unpublished_final_round_gate(state: Any) -> Optional[str]:
     """Recover the owed native wait from a retained final round before presentation."""
     if (state.status != TaskStatus.WAITING_INPUT or state.wait_input_reason

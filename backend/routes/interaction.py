@@ -25,6 +25,7 @@ from backend.services.escalations import (
     answer_digest,
     batch_review_context_key,
     escalation_for_gate,
+    escalation_projection,
     open_escalation,
     promote_next_queued_escalation,
     recommended_timer_action,
@@ -90,7 +91,7 @@ from backend.services.gate_decisions import (
     gate_presentation_error,
     has_captured_gate_mandate,
 )
-from backend.services.gate_presentation import prepare_stopped_gate
+from backend.services.gate_presentation import WAIT_STATUS_BY_GATE as _WAIT_STATUS_BY_GATE, prepare_stopped_gate
 from backend.services.gate_receipts import (
     ANSWER_APPLIED,
     ANSWER_RECEIVED,
@@ -235,14 +236,7 @@ async def _arm_cold_report(
     )
 
 
-_WAIT_STATUS_BY_GATE = {
-    "plan_review": TaskStatus.WAITING_PLAN_REVIEW,
-    "plan_revision": TaskStatus.WAITING_PLAN_REVIEW,
-    "annotation": TaskStatus.WAITING_ANNOTATION,
-    "direction": TaskStatus.WAITING_INPUT,
-    "round_acceptance": TaskStatus.WAITING_INPUT,
-    "integration": TaskStatus.WAITING_INPUT,
-}
+
 
 
 def _user_decision_id(state, gate: str, context: dict, action: dict | None = None) -> str | None:
@@ -885,10 +879,10 @@ async def _send_gate_state_sync(session_id: str, state, change_type: str) -> Non
             # omitting ``live`` would leave a cold page waiting forever.
             "gate_protocol": state.public_gate_protocol(live=live),
             "open_escalation": (
-                open_row.model_dump(mode="json") if open_row else None
+                escalation_projection(state, open_row) if open_row else None
             ),
             "escalations": [
-                row.model_dump(mode="json")
+                escalation_projection(state, row)
                 for row in (state.escalations or [])[-50:]
             ],
             "gate_decision_records": [
@@ -928,8 +922,30 @@ def _sanitize_gate_action(state, gate: str, action: dict) -> dict:
     return clean
 
 
+def _remember_option_receipt(state, row, body, result):
+    if body is not None and body.client_request_id:
+        row.option_receipt = {
+            "session_id": str(state.id), "lineage_id": state.restore_branch_id or "main",
+            "client_request_id": body.client_request_id,
+            "request_digest": answer_digest(body.model_dump(mode="json")),
+            "result": copy.deepcopy(result),
+        }
+
+
+def _replay_option_receipt(state, row, body):
+    receipt = row.option_receipt or {}
+    if (not body.client_request_id or receipt.get("client_request_id") != body.client_request_id
+            or receipt.get("session_id") != str(state.id)
+            or receipt.get("lineage_id") != (state.restore_branch_id or "main")):
+        return None
+    if receipt["request_digest"] != answer_digest(body.model_dump(mode="json")):
+        raise HTTPException(409, "client_request_id_conflict")
+    return APIResponse(success=True, message="Answer already received", data=receipt["result"])
+
+
 async def _answer_integration_readiness_locked(
     session_id: str, state, row, *, option_index=None, action=None, answer_extra=None,
+    click_body=None,
 ):
     _ensure_writable(state)
     if option_index is not None:
@@ -992,6 +1008,7 @@ async def _answer_integration_readiness_locked(
         "action": dict(action),
         "applied": False,
     }
+    _remember_option_receipt(state, row, click_body, row.result_summary)
     async with _state_lock:
         workflow = workflows.get(session_id)
     try:
@@ -1086,6 +1103,12 @@ async def _wake_host_answer(session_id, state, row, workflow):
         intent = active_restart_intent(state)
         if intent and intent.host_answer and intent.host_answer.escalation_id == row.id:
             await notify_reconnect(session_id)
+            if workflow is None:
+                # An API-only session has no browser to reconnect. The runner
+                # claims ownership atomically and rechecks the durable intent.
+                from backend.services.workflow_runner import start_workflow_if_needed
+
+                await start_workflow_if_needed(session_id, expected_state=state)
 
 
 async def _store_host_answer(session_id, state, row, transaction, change_type):
@@ -1124,12 +1147,13 @@ async def _retry_host_answer(session_id, state, row):
         async with _state_lock:
             workflow = workflows.get(session_id)
         if not workflow_consumer_is_active(workflow):
-            await notify_reconnect(session_id)
+            await _wake_host_answer(session_id, state, row, workflow)
 
 
 async def _answer_mid_batch_locked(
     session_id: str, state, row, *, option_index=None, action=None,
     text=None, answer_extra=None,
+    click_body=None,
 ):
     """Persist one canonical mid-batch answer on the exact park before signal."""
     from backend.workflow.agent_nodes.mid_batch import (
@@ -1218,6 +1242,7 @@ async def _answer_mid_batch_locked(
         "answer_received": True,
         "applied": False,
     }
+    _remember_option_receipt(state, row, click_body, park.result_summary or row.result_summary)
     await _store_host_answer(session_id, state, row, transaction, "mid_batch_answer_received")
     return APIResponse(
         success=True, message="Answer received; the parked executor will apply it.",
@@ -1228,6 +1253,7 @@ async def _answer_mid_batch_locked(
 async def _answer_integration_conclusion_readiness_locked(
     session_id: str, state, row, *, option_index=None, action=None,
     answer_extra=None,
+    click_body=None,
 ):
     if row.status == "open":
         await _validate_free_text_target(state, row)
@@ -1275,6 +1301,7 @@ async def _answer_integration_conclusion_readiness_locked(
         "action": dict(action),
         "applied": False,
     }
+    _remember_option_receipt(state, row, click_body, row.result_summary)
     if action.get("action") == "finalize_with_limitations":
         from backend.services.conclusion_readiness import (
             record_user_limitation_acceptance,
@@ -1301,6 +1328,7 @@ async def _answer_integration_conclusion_readiness_locked(
 async def _answer_run_budget_locked(
     session_id: str, state, row, *, option_index=None, action=None,
     answer_extra=None,
+    click_body=None,
 ):
     """Persist one canonical run-budget answer before signaling its owner."""
     from backend.services.run_budget_gate import (
@@ -1353,6 +1381,7 @@ async def _answer_run_budget_locked(
         "answered_by": "user",
         "applied": False,
     }
+    _remember_option_receipt(state, row, click_body, row.result_summary)
     await _store_host_answer(session_id, state, row, transaction, "run_budget_answer_received")
     return APIResponse(
         success=True, message="Answer received; budget will consume it.",
@@ -1392,6 +1421,7 @@ async def _answer_batch_review_locked(
     text=None,
     answer_extra=None,
     client_request_id=None,
+    click_body=None,
 ):
     """Store a batch-review answer for the parked co-PI owner to consume."""
     _ensure_writable(state)
@@ -1466,6 +1496,7 @@ async def _answer_batch_review_locked(
         "action": dict(action),
         "applied": False,
     }
+    _remember_option_receipt(state, row, click_body, row.result_summary)
     async with _state_lock:
         workflow = workflows.get(session_id)
     try:
@@ -3184,7 +3215,7 @@ async def _withdraw_human_input_locked(
                         reopen_escalation_timer,
                     )
 
-                    reopen_escalation_timer(linked_row, paused=state.status == TaskStatus.PAUSED)
+                    reopen_escalation_timer(linked_row, paused=state.status == TaskStatus.PAUSED, state=state)
                     mark_gate_protocol_ready(
                         state, gate, ready=True, escalation_id=linked_row.id,
                         question_revision=linked_row.question_revision,
@@ -5402,6 +5433,10 @@ async def answer_escalation(
             )
             row = _find_escalation(state, escalation_id)
             _check_reopened_question(row, body)
+            option_replay = _replay_option_receipt(state, row, body)
+            if option_replay is not None:
+                await _retry_host_answer(session_id, state, row)
+                return option_replay
             # T5 §8.2.2: a retried structured click is answered from its
             # durable receipt *before* the presentation/row/status guards.
             # A lost response may arrive after the row was applied or after a
@@ -5463,7 +5498,7 @@ async def answer_escalation(
             if subcontext == "integration_readiness":
                 return await _answer_integration_readiness_locked(
                     session_id, state, row,
-                    option_index=body.option_index, action=body.action,
+                    click_body=body, option_index=body.option_index, action=body.action,
                 )
             if (
                 (row.result_summary or {}).get("subcontext")
@@ -5471,22 +5506,22 @@ async def answer_escalation(
             ):
                 return await _answer_integration_conclusion_readiness_locked(
                     session_id, state, row,
-                    option_index=body.option_index, action=body.action,
+                    click_body=body, option_index=body.option_index, action=body.action,
                 )
             if (row.result_summary or {}).get("subcontext") == "run_budget":
                 return await _answer_run_budget_locked(
                     session_id, state, row,
-                    option_index=body.option_index, action=body.action,
+                    click_body=body, option_index=body.option_index, action=body.action,
                 )
             if row.context == "mid_batch":
                 return await _answer_mid_batch_locked(
                     session_id, state, row,
-                    option_index=body.option_index, action=body.action,
+                    click_body=body, option_index=body.option_index, action=body.action,
                 )
             if row.context == "batch_review":
                 return await _answer_batch_review_locked(
                     session_id, state, row, client_request_id=body.client_request_id,
-                    option_index=body.option_index, action=body.action,
+                    click_body=body, option_index=body.option_index, action=body.action,
                 )
             if str(row.gate) in _PLAN_GATE_KINDS:
                 async with _state_lock:
@@ -5531,6 +5566,10 @@ async def answer_escalation(
         )
         row = _find_escalation(state, escalation_id)
         _check_reopened_question(row, body)
+        option_replay = _replay_option_receipt(state, row, body)
+        if option_replay is not None:
+            await _retry_host_answer(session_id, state, row)
+            return option_replay
         # T5 §8.2: this exact free-text click replays its recorded result before
         # the row/question-revision/presentation guards, so a lost response is
         # still that click's one result after a successor was published.

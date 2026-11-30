@@ -269,7 +269,10 @@ export interface EscalationQuestion {
   impactIfWrong?: string
 }
 
+export interface BlockingReason { code: string; detail: string; requiresHuman: boolean }
+
 export interface EscalationRequest {
+  reasons?: BlockingReason[]
   id: string
   context?: 'gate' | 'batch_review' | 'mid_batch'
   subcontext?: string
@@ -347,6 +350,7 @@ export interface GateDecisionRecord {
 export type GateTimingSource = 'offline_expired' | 'unverifiable'
 
 export interface GateProtocol {
+  reasons?: BlockingReason[]
   gate: string | null
   instanceId: string | null
   mode: 'legacy' | 'manual' | 'tiered' | null

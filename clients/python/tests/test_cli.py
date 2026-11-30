@@ -136,3 +136,114 @@ def test_the_snapshot_listing_says_what_each_one_costs(capsys, monkeypatch):
     assert "1.2 GiB" in out
     assert "19.1 MiB" in out
     assert "1.5 GiB on disk for this session" in err
+
+
+# --- watch exits on a question; answer sends the displayed choice -------------
+
+def _question_status(**over):
+    status = {
+        "session_id": "s1",
+        "status": "waiting_annotation",
+        "run_state": "needs_decision",
+        "blocking": {
+            "answer_endpoint": "/api/session/s1/escalations/7/answer",
+            "ids": {"escalation_id": 7, "gate_instance_id": "g1",
+                    "question_revision": 2, "presentation_revision": 5},
+            "hard_wait": False,
+            "reasons": [{"code": "differs", "detail": "slide differs",
+                         "requires_human": True}],
+            "options": [{"label": "keep native", "action": "confirm_annotations",
+                         "answer_body": {}},
+                        {"label": "pick direction", "action": "direction",
+                         "answer_body": {"direction": "left"}}],
+            "question_text": "Which annotations should be used?",
+            "context": {"secret_path": "/etc/passwd"},
+        },
+    }
+    status.update(over)
+    return status
+
+
+class _FakeJob:
+    def __init__(self, statuses, posts=None):
+        self.statuses = list(statuses)
+        self.posts = posts if posts is not None else []
+        self.answered = []
+
+    def status(self):
+        return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+
+    def current_question(self):
+        blocking = self.status()["blocking"]
+        question = dict(blocking, session_id="s1")
+        for key, value in blocking.get("ids", {}).items():
+            question[key] = value
+        return question
+
+    def answer_question(self, question, index, **kwargs):
+        self.answered.append((question, index, kwargs))
+        return {"accepted": True}
+
+
+class _FakeClient:
+    def __init__(self, job):
+        self.job = job
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def get_job(self, _session_id):
+        return self.job
+
+
+def _args(**kw):
+    import argparse
+    base = dict(base_url="u", api_key="k", timeout=1, session_id="s1")
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_watch_exits_on_question_and_prints_only_the_question(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([_question_status()])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not keep polling")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=None)) == 3
+    out, err = capsys.readouterr()
+    assert "Which annotations should be used?" in err
+    assert "slide differs" in err
+    assert "[0] keep native" in err and "[1] pick direction" in err
+    assert "/etc/passwd" not in err and "/etc/passwd" not in out
+
+
+def test_watch_paused_exits_with_reason(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([_question_status(status="paused", run_state="paused")])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=None)) == 4
+    _out, err = capsys.readouterr()
+    assert "paused" in err
+
+
+def test_watch_failed_and_legacy_stopped_exit_1(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    for payload in ({"status": "failed", "run_state": "failed", "error": "OOM"},
+                    {"status": "stopped", "run_state": "stopped"}):
+        monkeypatch.setattr(commands, "_client", lambda _a, p=payload: _FakeClient(_FakeJob([p])))
+        assert commands.cmd_watch(_args(poll=1, watch_timeout=None)) == 1
+
+
+def test_watch_completed_exits_0(monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([{"status": "completed", "run_state": "completed"}])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=None)) == 0

@@ -783,19 +783,14 @@ async def review_and_confirm_annotations(
                     "annotation", timed_out_row.answer,
                 )
                 try:
-                    validated = validate_gate_action(
-                        state, "annotation", action, actor="timer",
+                    from backend.services.escalations import validate_recovered_timer_action
+                    validated = validate_recovered_timer_action(
+                        state, "annotation", timed_out_row, action,
                     )
                 except (GateActionError, TypeError):
                     recovery_transaction = StateTransaction(state)
-                    timed_out_row.status = "open"
-                    timed_out_row.category = "hard"
-                    timed_out_row.hard_trigger = "timer_recovery_invalid"
-                    timed_out_row.deadline_at = None
-                    timed_out_row.paused_remaining_seconds = None
-                    timed_out_row.soft_timeout_seconds = None
-                    timed_out_row.question.recommended = None
-                    timed_out_row.question_revision += 1
+                    from backend.services.escalations import reopen_invalid_timer_answer
+                    reopen_invalid_timer_answer(state, timed_out_row)
                     mark_gate_protocol_ready(
                         state, "annotation", ready=False,
                         escalation_id=timed_out_row.id,
@@ -1233,7 +1228,7 @@ async def review_and_confirm_annotations(
                         # the Pause; yielding during the landing window would
                         # restart a timer the Pause had frozen.
                         await wait_until_resumed(self, state)
-                        rearm_paused_timer(row)
+                        rearm_paused_timer(row, state)
                         continue
                     if outcome == "timeout":
                         expiry_transaction = StateTransaction(state)
@@ -1331,6 +1326,9 @@ async def review_and_confirm_annotations(
                 and self._supplementary_queue[0][1] == "annotation"
             ):
                 if mode == "legacy" and state.annotation_state:
+                    from backend.services.gate_decisions import native_human_reason
+                    if native_human_reason(state, "annotation"):
+                        continue
                     apply_gate_action(
                         state, "annotation",
                         {"action": "accept_pi_labels"},

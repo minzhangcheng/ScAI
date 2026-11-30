@@ -13,7 +13,10 @@ from backend.models.schemas import (
     EscalationRequest,
     ResearchMandate,
 )
-from backend.services.research_mandate import classify_escalation
+from backend.services.research_mandate import (
+    blocking_reasons,
+    classify_escalation,
+)
 from backend.services.supplementary_budget import is_terminal_supplementary_status
 
 TIMER_ACTIONS = {
@@ -27,6 +30,53 @@ TIMER_ACTIONS = {
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def escalation_projection(state: AnalysisState, row: EscalationRequest) -> Dict[str, Any]:
+    return {**row.model_dump(mode="json"), "reasons": blocking_reasons(state, row)}
+
+
+def human_only_reason(state: AnalysisState, row: Any) -> Optional[Dict[str, Any]]:
+    return next((r for r in blocking_reasons(state, row) if r["requires_human"]), None)
+
+
+def validate_recovered_timer_action(state, gate, row, action):
+    from backend.services.gate_actions import GateActionError, validate_gate_action
+
+    reason = human_only_reason(state, row)
+    if reason:
+        raise GateActionError(reason["detail"])
+    return validate_gate_action(state, gate, action, actor="timer")
+
+
+def reopen_invalid_timer_answer(state: AnalysisState, row: EscalationRequest) -> None:
+    """Retire the obsolete timer receipt so the published question can be answered."""
+    row.result_summary = {
+        **(row.result_summary or {}),
+        "trigger_reasons": blocking_reasons(state, row),
+        "rejected_timer_answer": {"answer": row.answer, "answer_digest": row.answer_digest},
+    }
+    row.answer = None
+    row.answer_digest = None
+    row.answered_by = None
+    row.answered_at = None
+    row.resolution_phase = None
+    row.status = "open"
+    row.category = "hard"
+    row.hard_trigger = "timer_recovery_invalid"
+    row.deadline_at = row.paused_remaining_seconds = row.soft_timeout_seconds = None
+    row.question.recommended = None
+    row.question_revision += 1
+
+
+def reject_stale_timer_deadline(state: AnalysisState, row: EscalationRequest) -> bool:
+    """Remove every rearm source if the question requires an explicit answer."""
+    if not human_only_reason(state, row):
+        return False
+    row.deadline_at = None
+    row.paused_remaining_seconds = None
+    row.soft_timeout_seconds = None
+    return True
 
 
 def timer_applicable(gate: str, action: Optional[Dict[str, Any]]) -> bool:
@@ -157,7 +207,7 @@ def republish_batch_review_readiness(state: AnalysisState) -> bool:
     return True
 
 
-def _start_open_timer(row: EscalationRequest) -> None:
+def _start_open_timer(row: EscalationRequest, state: Optional[AnalysisState] = None) -> None:
     """Start a queued question's answer window exactly when it becomes open.
 
     The captured timeout is stored at creation; a queued row must not consume
@@ -165,6 +215,11 @@ def _start_open_timer(row: EscalationRequest) -> None:
     captured window once, when it is first published.  A row without a captured
     window must not retain an old deadline either.
     """
+    if reject_stale_timer_deadline(state, row) or row.category != "judgement" or row.hard_trigger:
+        # Only an ordinary judgement question may carry a timer.
+        row.deadline_at = None
+        row.paused_remaining_seconds = None
+        return
     timeout = row.soft_timeout_seconds
     row.paused_remaining_seconds = None
     if timeout is None or timeout < 0:
@@ -173,7 +228,7 @@ def _start_open_timer(row: EscalationRequest) -> None:
     row.deadline_at = utcnow() + timedelta(seconds=max(0, int(timeout)))
 
 
-def reopen_escalation_timer(row: EscalationRequest, *, paused: bool) -> None:
+def reopen_escalation_timer(row: EscalationRequest, *, paused: bool, state: Optional[AnalysisState] = None) -> None:
     """Restart a reopened row's answer window from its captured policy.
 
     Promotion and withdrawal share one timer rule: only the soft window
@@ -184,7 +239,12 @@ def reopen_escalation_timer(row: EscalationRequest, *, paused: bool) -> None:
     deadline) so Resume re-arms the same remainder instead of restarting the
     full window.
     """
-    if row.mode == "manual" or row.category in ("hard", "authority") or row.hard_trigger:
+    if (
+        row.mode == "manual"
+        or row.category in ("hard", "authority")
+        or row.hard_trigger
+        or reject_stale_timer_deadline(state, row)
+    ):
         row.deadline_at = None
         row.paused_remaining_seconds = None
         return
@@ -196,7 +256,7 @@ def reopen_escalation_timer(row: EscalationRequest, *, paused: bool) -> None:
         timeout = row.soft_timeout_seconds
         row.paused_remaining_seconds = float(timeout) if timeout is not None and timeout >= 0 else None
         return
-    _start_open_timer(row)
+    _start_open_timer(row, state)
 
 
 def _current_lineage(state: AnalysisState) -> str:
@@ -468,7 +528,7 @@ def enqueue_escalation(
                 and _row_owner_ready(state, row)
             ):
                 row.status = "open"
-                _start_open_timer(row)
+                _start_open_timer(row, state)
             elif row.status == "queued":
                 # A duplicate enqueue never publishes a queued row whose
                 # owner is not current, and a queued row never carries a
@@ -486,8 +546,9 @@ def enqueue_escalation(
         escalation.paused_remaining_seconds = None
     else:
         # A detached draft may already carry the builder's estimated deadline.
-        # Only publication opens the answer window for this new row.
-        _start_open_timer(escalation)
+        # Only publication opens the answer window for this new row, and only
+        # when no human-only reason blocks a timer answer.
+        _start_open_timer(escalation, state)
     state.escalations.append(escalation)
     return escalation
 
@@ -506,7 +567,7 @@ def promote_queued_escalation(
             and _row_owner_ready(state, row)
         ):
             row.status = "open"
-            _start_open_timer(row)
+            _start_open_timer(row, state)
             return row
     return None
 
@@ -539,7 +600,7 @@ def promote_next_queued_escalation(
     if row is None:
         return None
     row.status = "open"
-    _start_open_timer(row)
+    _start_open_timer(row, state)
     return row
 
 
@@ -571,8 +632,8 @@ def suspend_open_timer(state: AnalysisState) -> None:
     row.deadline_at = None
 
 
-def rearm_paused_timer(row: EscalationRequest) -> None:
-    if row.paused_remaining_seconds is None:
+def rearm_paused_timer(row: EscalationRequest, state: Optional[AnalysisState] = None) -> None:
+    if row.paused_remaining_seconds is None or reject_stale_timer_deadline(state, row):
         return
     row.deadline_at = utcnow() + timedelta(
         seconds=max(0.0, float(row.paused_remaining_seconds))
@@ -600,7 +661,6 @@ def apply_expiry_checks(
     """Return a hard-trigger code if expiry may not apply, and mutate category."""
     from backend.services.research_mandate import (
         evaluate_predecision_triggers,
-        sample_count_conflict_details,
     )
 
     mandate = row.mandate_snapshot or state.research_mandate
@@ -610,6 +670,7 @@ def apply_expiry_checks(
         row.mandate_snapshot is None
         and effective_gate_mode(state, row.gate or "") != "legacy"
     ):
+        row.result_summary = {**(row.result_summary or {}), "trigger_reasons": blocking_reasons(state, row)}
         row.category = "hard"
         row.hard_trigger = "missing_mandate_policy"
         row.deadline_at = None
@@ -631,9 +692,20 @@ def apply_expiry_checks(
             "detail": early_stop_detail,
         }
     if trigger is None:
+        # The shared classifier may still require a human (restored authority,
+        # reserved action, unknown authority, recovery uncertainty).  Keep the
+        # question answerable but refuse any timer deadline on it.
+        reason = human_only_reason(state, row)
+        if reason:
+            row.deadline_at = None
+            row.paused_remaining_seconds = None
+            row.soft_timeout_seconds = None
+            return reason["code"]
         return None
+    all_reasons = blocking_reasons(state, row)
     row.category = "hard"
     row.hard_trigger = trigger["code"]
+    row.result_summary = {**(row.result_summary or {}), "trigger_reasons": all_reasons}
     row.deadline_at = None
     row.paused_remaining_seconds = None
     row.question.why_asking = (
@@ -736,6 +808,7 @@ def escalation_from_question(
             row.deadline_at = utcnow() + timedelta(
                 seconds=effective.soft_escalation_timeout_seconds
             )
+    reject_stale_timer_deadline(state, row)
     return row
 
 
@@ -1185,6 +1258,7 @@ def build_safe_escalation(
             row.deadline_at = utcnow() + timedelta(
                 seconds=effective.soft_escalation_timeout_seconds
             )
+    reject_stale_timer_deadline(state, row)
     return row
 
 
@@ -1331,6 +1405,7 @@ def build_batch_review_escalation(
     else:
         row.soft_timeout_seconds = None
         row.deadline_at = None
+    reject_stale_timer_deadline(state, row)
     return row
 
 

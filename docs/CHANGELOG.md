@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.6` — Expose published human decisions and all blocking reasons in V1, SDK, CLI, and the UI, with revision-bound answers, durable retry receipts and protected manual waits.
+
 - `0.67.5` — Vectorize per-sample design summaries, reserve available working-memory space, and include execution errors in lineage-filtered recall and handoffs.
 
 - `0.67.4` — Verify group exclusions against observed membership and user authority, restore Pydantic transaction state, and filter working memory by lineage before rendering and handoff.

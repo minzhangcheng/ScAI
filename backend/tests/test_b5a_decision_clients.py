@@ -1,0 +1,166 @@
+"""The SDK polls V1 and submits to the same retained routes as the browser."""
+from pathlib import Path
+import sys
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from backend.models.schemas import ResearchMandate, TaskStatus
+from backend.routes import interaction, v1
+from backend.services.gate_decisions import publish_gate_presentation
+from backend.tests.test_phase1_escalation_routes import _state, _patch_answer_route
+
+_CLIENT_ROOT = str(Path(__file__).resolve().parents[2] / "clients/python")
+sys.path.insert(0, _CLIENT_ROOT)
+try:
+    from scai_client.job import Job
+finally:
+    sys.path.remove(_CLIENT_ROOT)
+
+
+def _job(monkeypatch, state, tmp_path):
+    workflow = MagicMock()
+    _patch_answer_route(monkeypatch, state, workflow)
+    monkeypatch.setattr(interaction, "workflows", {state.id: workflow})
+    monkeypatch.setattr(v1, "require_session_ownership", AsyncMock(return_value=state))
+    monkeypatch.setattr(v1, "resolve_published_report_dir", lambda *_: tmp_path)
+    app = FastAPI()
+    app.include_router(v1.router)
+    app.include_router(interaction.router)
+    return Job(TestClient(app), state.id), workflow
+
+
+@pytest.mark.parametrize("code", ["authority_reference", "reserved_decision", "unrecognized_trigger", "recovery_requires_user"])
+def test_sdk_can_answer_each_human_hold(monkeypatch, tmp_path, code):
+    mandate = ResearchMandate(autonomy="manual", reserved_decisions=["direction"] if code == "reserved_decision" else [])
+    state, row = _state(category="authority" if code == "authority_reference" else "judgement", mandate=mandate)
+    if code not in {"authority_reference", "reserved_decision"}:
+        row.hard_trigger = code
+    job, workflow = _job(monkeypatch, state, tmp_path)
+    stale = job.wait(timeout=0)["blocking"]
+    row.question_revision += 1
+    with pytest.raises(httpx.HTTPStatusError) as rejected:
+        job.answer_question(stale, 0, hard_wait_confirmed=True)
+    assert rejected.value.response.status_code == 409
+    assert row.status == "open"
+    current = job.current_question()
+    assert current["ids"]["question_revision"] == row.question_revision
+    assert any(reason["code"] == code and reason["requires_human"] for reason in current["reasons"])
+    assert current["reasons"] == state.to_api_dict()["escalations"][0]["reasons"]
+    assert current["hard_wait"] and current["deadline_at"] is None
+    clicked = dict(client_request_id="sdk-click", hard_wait_confirmed=True)
+    assert job.answer_question(current, 0, **clicked)["success"]
+    assert job.answer_question(current, 0, **clicked)["success"]
+    with pytest.raises(httpx.HTTPStatusError) as conflict:
+        job.answer_question(current, 1, **clicked)
+    assert conflict.value.response.status_code == 409
+    assert len(state.gate_decision_records) == 1
+    workflow.signal_continue.assert_called_once()
+    assert job.status()["blocking"] is None
+
+
+def test_sdk_native_gate_posts_displayed_identity(monkeypatch, tmp_path):
+    state, _ = _state(gate="round_acceptance", mandate=ResearchMandate(autonomy="legacy"))
+    state.escalations.clear()
+    publish_gate_presentation(state, "round_acceptance", wait_seconds=-1, hard_wait=True)
+    job, workflow = _job(monkeypatch, state, tmp_path)
+    question = job.current_question()
+    assert question["ids"]["escalation_id"] is None
+    assert question["answer_endpoint"].endswith("/human-input")
+    assert job.answer_question(question, 0, text="Continue QC", hard_wait_confirmed=True)["success"]
+    assert job.answer_question(question, 0, text="Continue QC", hard_wait_confirmed=True)["success"]
+    workflow.signal_continue.assert_called_once()
+
+
+def test_sdk_poll_stops_on_pause_stop_and_completed(monkeypatch, tmp_path):
+    state, row = _state()
+    job, _ = _job(monkeypatch, state, tmp_path)
+    with row.publishing():
+        assert job.status()["blocking"] is None
+    state.status = TaskStatus.PAUSED
+    assert job.wait(timeout=0)["run_state"] == "paused"
+    state.stop_decisions = [{"action": "stop"}]
+    assert job.wait(timeout=0)["run_state"] == "stopped"
+    state.status = TaskStatus.COMPLETED
+    assert job.wait(timeout=0)["run_state"] == "completed"
+
+
+def test_default_mid_batch_question_can_be_answered_and_retried_after_consumption(monkeypatch, tmp_path):
+    from backend.models.schema_parts.round_loop import DispatchRecord
+    from backend.tests.test_round3_batch_serialization import _mid_batch_state
+
+    state, row, park = _mid_batch_state()
+    state.round_wait_seconds = 0
+    row.soft_timeout_seconds = row.deadline_at = None
+    state.round_loop.additional_execution_dispatches = [DispatchRecord(
+        dispatch_id=park.dispatch_id, plan_id=park.plan_id, plan_version=park.plan_version,
+        round_number=state.current_round, stage=park.stage, budget_scope="r1:stage1",
+    )]
+    job, _ = _job(monkeypatch, state, tmp_path)
+    waiting = job.wait(timeout=0)
+    assert state.research_mandate.autonomy == "legacy"
+    assert waiting["run_state"] == "needs_decision" and waiting["blocking"]["hard_wait"]
+    question = waiting["blocking"]
+    clicked = dict(client_request_id="mid-batch-click", hard_wait_confirmed=True)
+    first = job.answer_question(question, 0, **clicked)
+    assert park.answer_action["guidance"] == "keep going"
+    assert park.status == "answered"
+    park.status = "consumed"
+    state.round_loop.pending_mid_batch_park_id = None
+    assert job.answer_question(question, 0, **clicked)["data"] == first["data"]
+    with pytest.raises(httpx.HTTPStatusError) as conflict:
+        job.answer_question(question, None, text="Different answer", **clicked)
+    assert conflict.value.response.status_code == 409
+
+
+def test_sdk_prepares_old_native_display_before_offering_options(monkeypatch, tmp_path):
+    state, _ = _state(gate="round_acceptance", mandate=ResearchMandate(autonomy="legacy"))
+    state.escalations.clear()
+    state.round_wait_seconds = -1
+    job, _ = _job(monkeypatch, state, tmp_path)
+    monkeypatch.setattr(interaction, "workflows", {})
+    assert job.status()["prepare_presentation"]
+    question = job.current_question()
+    assert question["ids"]["presentation_revision"] > 0
+    assert question["ids"]["gate_instance_id"] == state.public_gate_protocol()["instance_id"]
+    assert question["material"]["presentation_revision"] == question["ids"]["presentation_revision"]
+    assert job.current_question()["ids"] == question["ids"]
+
+
+def test_sdk_budget_answer_reaches_report_through_headless_runner(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend.services import workflow_runner
+    from backend.state import sessions, workflows
+    from backend.tests.test_b3_host_answer_restart import _fixture
+    from backend.workflow.agent_nodes.run_budget_gate import run_budget_gate_node
+
+    state, row = _fixture("run_budget")
+    job, _ = _job(monkeypatch, state, tmp_path)
+    monkeypatch.setitem(sessions, state.id, state)
+    monkeypatch.delitem(workflows, state.id, raising=False)
+    monkeypatch.setattr(interaction, "workflows", workflows)
+    workflow = SimpleNamespace(session_id=state.id, close=AsyncMock(return_value=True),
+                               _send_state_sync=AsyncMock(),
+                               _set_status=lambda owner, status: setattr(owner, "status", status))
+    route = []
+
+    async def resume(session_id, owner):
+        assert owner is state
+        next_node = await run_budget_gate_node(workflow, {"analysis_state": owner})
+        route.append(next_node["_resume_loop_target"])
+        # Deterministic report producer stands in for external scientific calls.
+        assert route == ["generate_final_report"]
+        owner.status = TaskStatus.COMPLETED
+
+    workflow.resume = resume
+    monkeypatch.setattr(workflow_runner, "_build_workflow_for_session", AsyncMock(return_value=(workflow, state)))
+    with job._client:
+        question = job.wait(timeout=0)["blocking"]
+        index = next(i for i, item in enumerate(question["options"])
+                     if item["action"]["action"] == "accept_run_budget_limitations")
+        assert job.answer_question(question, index, hard_wait_confirmed=True)["success"]
+        assert job.wait(interval=0.01, timeout=3)["run_state"] == "completed"
+    assert row.resolution_phase == "consumed" and route == ["generate_final_report"]

@@ -47,6 +47,8 @@ class EscalationRequest(BaseModel):
     ] = "open"
     answer: Optional[Dict[str, Any]] = None
     answer_digest: Optional[str] = None
+    # Published host/batch options can outlive the park that consumed them.
+    option_receipt: Optional[Dict[str, Any]] = None
     decision_id: Optional[str] = None
     answered_by: Optional[Literal["user", "timer"]] = None
     free_text_followup_count: int = 0

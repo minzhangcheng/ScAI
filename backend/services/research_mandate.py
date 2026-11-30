@@ -13,6 +13,18 @@ MANDATE_GATES = (
 _RED_LINE_RE = re.compile(r"\[red_line:([^\]\s]+)\]")
 _OBJECTIVE_RE = re.compile(r"\[objective(?::([^\]\s]+))?\]")
 
+# Only enumerated, understood reasons can be eligible for a policy timer.
+# Individual gate owners still enforce their own category and action rules.
+_SOFT_REASONS = {
+    "sample_count_conflict", "annotation_low_confidence", "conclusion_readiness_incomplete",
+    "execution_cycle_budget_exhausted", "run_budget_exhausted", "execution_readiness",
+    "wall_clock_budget_exhausted", "direction_round_budget_exhausted",
+}
+
+
+def _reason(code: str, detail: str) -> Dict[str, Any]:
+    return {"code": code, "detail": str(detail), "requires_human": code not in _SOFT_REASONS}
+
 
 def prompt_mandate_lines(mandate: ResearchMandate) -> str:
     lines = [
@@ -45,25 +57,29 @@ def scan_citations(
     text = str(why_asking or "")
     known = {line.id for line in mandate.red_lines}
     cited = []
+    unknown_ids: List[str] = []
     for match in _RED_LINE_RE.finditer(text):
         value = match.group(1)
-        if value in known and value not in cited:
-            cited.append(value)
+        if value in known:
+            if value not in cited:
+                cited.append(value)
+        elif value not in unknown_ids:
+            unknown_ids.append(value)
     objective_id: Optional[str] = None
     for match in _OBJECTIVE_RE.finditer(text):
         value = match.group(1)
         if value is None or value == mandate.objective_id:
             objective_id = mandate.objective_id
-            break
-    unknown_authority_reference = bool(
-        list(_RED_LINE_RE.finditer(text))
-        or [m for m in _OBJECTIVE_RE.finditer(text)
-            if m.group(1) is not None and m.group(1) != mandate.objective_id]
-    ) and not cited and objective_id is None
+            continue
+        marker = f"objective:{value}"
+        if marker not in unknown_ids:
+            unknown_ids.append(marker)
+    unknown_authority_reference = bool(unknown_ids)
     return {
         "cited_red_lines": cited,
         "cited_objective_id": objective_id,
         "unknown_authority_reference": unknown_authority_reference,
+        "unknown_authority_ids": unknown_ids,
     }
 
 
@@ -81,29 +97,43 @@ def classify_escalation(
     return {"category": category, **citations}
 
 
-def annotation_risk_details(state: AnalysisState) -> List[str]:
+def _annotation_risk_reasons(state: AnalysisState) -> List[Dict[str, Any]]:
     ann = getattr(state, "annotation_state", None)
     if ann is None:
-        return ["annotation_state is absent (partition digest unavailable)"]
-    details: List[str] = []
+        return [_reason(
+            "annotation_partition_unverified",
+            "annotation_state is absent (partition digest unavailable)",
+        )]
+    reasons: List[Dict[str, Any]] = []
     lows = [
         cluster.cluster_id
         for cluster in (getattr(ann, "cluster_annotations", None) or [])
         if str(getattr(cluster, "confidence", "")).lower() == "low"
     ]
     if lows:
-        details.append(
+        reasons.append(_reason(
+            "annotation_low_confidence",
             "low-confidence labels not raised by validation: "
-            + ", ".join(str(item) for item in lows[:20])
-        )
+            + ", ".join(str(item) for item in lows[:20]),
+        ))
     status = str(getattr(ann, "validation_status", "") or "")
     if status in {"failed", "partial"}:
-        details.append(f"annotation validation status={status}")
+        reasons.append(_reason(
+            "annotation_validation_failed",
+            f"annotation validation status={status}",
+        ))
     source = getattr(ann, "annotation_source", None)
     digest = source.get("partition_digest") if isinstance(source, dict) else None
     if not isinstance(digest, str) or not digest:
-        details.append("annotation_source.partition_digest is missing")
-    return details
+        reasons.append(_reason(
+            "annotation_partition_unverified",
+            "annotation_source.partition_digest is missing",
+        ))
+    return reasons
+
+
+def annotation_risk_details(state: AnalysisState) -> List[str]:
+    return [item["detail"] for item in _annotation_risk_reasons(state)]
 
 
 def sample_count_conflict_details(state: AnalysisState) -> List[str]:
@@ -118,20 +148,17 @@ def sample_count_conflict_details(state: AnalysisState) -> List[str]:
     ]
 
 
-def evaluate_predecision_triggers(
+def _evaluate_trigger_reasons(
     state: AnalysisState,
     gate: str,
     mandate: ResearchMandate,
-) -> Optional[Dict[str, Any]]:
-    """Return one trigger with precedence, or None.
-
-    The chosen ``code`` follows ``reserved -> annotation risk -> sample count``,
-    while ``all_details`` includes every trigger that matched so the host
-    question explains the complete reason it was withheld.
-    """
+    *,
+    persist: bool = True,
+) -> List[Dict[str, Any]]:
+    """Collect every simultaneously matched trigger as typed reason dicts."""
     if gate not in MANDATE_GATES:
-        return None
-    details: List[str] = []
+        return []
+    reasons: List[Dict[str, Any]] = []
     reserved_names = set(mandate.reserved_decisions or [])
     # "reserved plan_review" covers the initial review and every revision
     # (plan_revision); "reserved plan_revision" covers revisions only.
@@ -144,15 +171,12 @@ def evaluate_predecision_triggers(
             else None
         )
     )
-    reserved = reserved_name is not None
-    if reserved:
-        details.append(f"reserved decision: {reserved_name}")
-    annotation_risk: List[str] = []
+    if reserved_name is not None:
+        reasons.append(_reason("reserved_decision", f"reserved decision: {reserved_name}"))
     if gate == "annotation":
-        annotation_risk = annotation_risk_details(state)
-        details.extend(annotation_risk)
-    sample = sample_count_conflict_details(state)
-    details.extend(f"sample-count conflict: {item}" for item in sample)
+        reasons.extend(_annotation_risk_reasons(state))
+    for item in sample_count_conflict_details(state):
+        reasons.append(_reason("sample_count_conflict", f"sample-count conflict: {item}"))
     readiness = None
     readiness_checked = False
     readiness_failure = ""
@@ -218,18 +242,21 @@ def evaluate_predecision_triggers(
                 f"assessment_unavailable:{type(exc).__name__}:{exc}"
             )
     if readiness_failure:
-        details.append(
-            "conclusion readiness could not be assessed: "
-            + readiness_failure[:1500]
-        )
+        reasons.append(_reason(
+            "conclusion_readiness_assessment_failed",
+            ("conclusion readiness could not be assessed: " + readiness_failure)[:1500],
+        ))
     if readiness_checked and readiness is not None and not readiness.ready:
-        details.append(
+        reasons.append(_reason(
+            "conclusion_readiness_assessment_failed"
+            if any(str(item).startswith("assessment_unavailable:") for item in readiness.missing)
+            else "conclusion_readiness_incomplete",
             "conclusion readiness is incomplete: "
             + "; ".join(list(readiness.missing)[:20])
             + f" [scope={readiness.scope}; "
             f"targets={', '.join(readiness.target_claim_ids[:20])}; "
-            f"fingerprint={readiness.fingerprint}]"
-        )
+            f"fingerprint={readiness.fingerprint}]",
+        ))
     contradiction_records = []
     contradiction_failure = ""
     if gate == "round_acceptance":
@@ -252,7 +279,7 @@ def evaluate_predecision_triggers(
             )
             if result is not None:
                 contradiction_records = find_core_claim_contradictions(
-                    state,
+                    state, persist=persist,
                     round_number=int(getattr(result, "round_number", 0) or 0),
                     lineage_id=lineage,
                     direction_key=str(getattr(result, "direction_key", "") or ""),
@@ -265,9 +292,13 @@ def evaluate_predecision_triggers(
                 f"assessment_unavailable:{type(exc).__name__}:{exc}"
             )
     if contradiction_failure:
-        details.append(contradiction_failure[:1500])
+        # A recheck failure is treated like a contradiction (fail closed).
+        reasons.append(_reason(
+            "core_claim_contradiction", contradiction_failure[:1500],
+        ))
     for record in contradiction_records:
-        details.append(
+        reasons.append(_reason(
+            "core_claim_contradiction",
             "core claim contradiction: "
             f"{record.claim_id} ({', '.join(record.evidence_link_ids[:4])}); "
             "technical source diagnostics: "
@@ -278,19 +309,34 @@ def evaluate_predecision_triggers(
                     record.resolved_source_validity,
                     record.validation_notes,
                 )
-            )[:1200]
-        )
-    conclusion_incomplete = bool(
-        readiness_failure
-        or (readiness_checked and readiness is not None and not readiness.ready)
-    )
+            )[:1200],
+        ))
+    return reasons
+
+
+def evaluate_predecision_triggers(
+    state: AnalysisState,
+    gate: str,
+    mandate: ResearchMandate,
+) -> Optional[Dict[str, Any]]:
+    """Return one trigger with precedence, or None.
+
+    The chosen ``code`` follows ``reserved -> annotation risk -> sample count``,
+    while ``all_details`` includes every trigger that matched so the host
+    question explains the complete reason it was withheld. ``reasons`` carries
+    every matched trigger as typed ``{code, detail, requires_human}`` dicts.
+    """
+    reasons = _evaluate_trigger_reasons(state, gate, mandate)
+    if not reasons:
+        return None
+    details = [item["detail"] for item in reasons]
+    codes = [item["code"] for item in reasons]
     code = (
-        "reserved_decision" if reserved
-        else "annotation_risk" if annotation_risk
-        else "sample_count_conflict" if sample
-        else "conclusion_not_ready" if conclusion_incomplete
-        else "core_claim_contradiction"
-        if (contradiction_records or contradiction_failure)
+        "reserved_decision" if "reserved_decision" in codes
+        else "annotation_risk" if any(code.startswith("annotation_") for code in codes)
+        else "sample_count_conflict" if "sample_count_conflict" in codes
+        else "conclusion_not_ready" if any(code.startswith("conclusion_readiness_") for code in codes)
+        else "core_claim_contradiction" if "core_claim_contradiction" in codes
         else None
     )
     if code is None:
@@ -299,7 +345,88 @@ def evaluate_predecision_triggers(
         "code": code,
         "detail": "; ".join(details)[:1800],
         "all_details": details,
+        "reasons": reasons,
     }
+
+
+def blocking_reasons(state: AnalysisState, row: Any) -> List[Dict[str, Any]]:
+    """Return every reason for this question or native presentation, including old rows."""
+    if row is None:
+        return []
+    native = isinstance(row, dict)
+    get = row.get if native else lambda key, default=None: getattr(row, key, default)
+    gate = get("gate") or ""
+    if native:
+        context = row
+    else:
+        context = (getattr(state, "pending_gate_context", None) or {}).get(gate, {})
+        if (not get("gate_instance_id") or context.get("instance_id") != get("gate_instance_id")
+                or context.get("escalation_id") not in (None, "", get("id"))):
+            context = {}
+    reasons = []
+    mandate = get("mandate_snapshot") or context.get("mandate_snapshot")
+    if isinstance(mandate, dict):
+        try:
+            if not set(ResearchMandate.model_fields) <= mandate.keys():
+                raise ValueError("incomplete mandate snapshot")
+            mandate = ResearchMandate.model_validate(mandate)
+        except ValueError:
+            reasons.append(_reason("missing_mandate_policy", "The captured mandate could not be read."))
+            mandate = None
+    if not mandate and not reasons and (get("mode") or context.get("mode")) in {"tiered", "manual"}:
+        reasons.append(_reason("missing_mandate_policy", "The captured mandate is unavailable."))
+    mandate = mandate or getattr(state, "research_mandate", None) or ResearchMandate()
+    # Older rows did not persist the full trigger set. Reassess only the current
+    # question, never combine an archived row with evidence from a later round.
+    current = get("status", "open") in {"open", "queued", "timed_out"} and (
+        get("round_number") in (None, 0, getattr(state, "current_round", None))
+    )
+    if current and gate in MANDATE_GATES:
+        reasons.extend(_evaluate_trigger_reasons(state, gate, mandate, persist=False))
+    summary = get("result_summary") or {}
+    forced = context.get("forced_hard_trigger") or {}
+    sources = [context, summary, forced] if isinstance(forced, dict) else [context, summary]
+    for source in sources:
+        for item in source.get("trigger_reasons") or source.get("reasons") or []:
+            if isinstance(item, dict) and item.get("code"):
+                reasons.append(_reason(str(item["code"]), str(item.get("detail") or item["code"])))
+    triggers = [(get("hard_trigger"), summary.get("trigger_detail"))]
+    for source in sources:
+        triggers.append((source.get("trigger_code") or source.get("trigger") or source.get("code"),
+                         source.get("trigger_detail") or source.get("detail")))
+    if context.get("hard_wait_reason") not in (None, "", "judgement", "hard", "authority"):
+        triggers.append((context["hard_wait_reason"], context.get("trigger_detail")))
+    if context.get("recovery_requires_user"):
+        triggers.append(("recovery_requires_user", "A restored decision requires confirmation."))
+    for code, detail in triggers:
+        if not isinstance(code, str) or not code:
+            continue
+        if code == "annotation_risk" and any(r["code"].startswith("annotation_") for r in reasons):
+            continue
+        if code == "conclusion_not_ready":
+            if any(r["code"].startswith("conclusion_readiness_") for r in reasons):
+                continue
+            code = ("conclusion_readiness_assessment_failed" if "assessment_unavailable" in str(detail)
+                    else "conclusion_readiness_incomplete")
+        if not any(r["code"] == code for r in reasons):
+            reasons.append(_reason(code, str(detail or code)))
+    question = get("question")
+    why = question.get("why_asking") if isinstance(question, dict) else getattr(question, "why_asking", "")
+    citations = scan_citations(mandate, why)
+    red_lines = list(dict.fromkeys([*(get("cited_red_lines") or []), *citations["cited_red_lines"]]))
+    objective = get("cited_objective_id") or citations["cited_objective_id"]
+    authority = [f"[red_line:{item}]" for item in red_lines]
+    if objective:
+        authority.append(f"[objective:{objective}]")
+    if authority or get("category") == "authority" or context.get("hard_wait_reason") == "authority":
+        reasons.append(_reason("authority_reference", ", ".join(authority) or "PI authorization requested."))
+    for unknown in citations["unknown_authority_ids"]:
+        reasons.append(_reason("unknown_authority_reference", f"Unknown authority reference: {unknown}"))
+    if get("category") == "hard" and not (get("hard_trigger") or any(code for code, _detail in triggers)):
+        reasons.append(_reason("unknown_hard_trigger", "The original hard trigger is unavailable."))
+    if context.get("timing_source") in {"offline_expired", "unverifiable"}:
+        reasons.append(_reason("recovery_requires_user", "The saved presentation clock cannot be resumed."))
+    return list({(r["code"], r["detail"]): r for r in reasons}.values())
 
 
 def early_stop_detail(

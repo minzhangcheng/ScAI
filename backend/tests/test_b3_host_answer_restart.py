@@ -235,3 +235,26 @@ async def test_cold_text_retry_uses_original_interpreted_receipt(monkeypatch, se
     assert response.success
     assert len(session_disk[1]) == 1
     assert reconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_api_only_cold_answer_starts_headless_consumer_after_durable_save(monkeypatch, session_disk):
+    from backend.services import workflow_runner
+
+    state, row = _fixture("run_budget")
+    _bind(monkeypatch, state)
+    monkeypatch.setattr(interaction, "workflows", {})
+
+    async def reserve(session_id, *, expected_state):
+        assert expected_state is state and session_id == state.id
+        path, _ = session_disk
+        saved = AnalysisState.model_validate_json(path.read_bytes())
+        intent = restart_intent.active_restart_intent(saved)
+        assert intent.host_answer.escalation_id == row.id
+        assert restart_intent.connection_start_action(saved) == "resume"
+        return True
+
+    runner = AsyncMock(side_effect=reserve)
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", runner)
+    assert (await _submit(state, row)).success
+    runner.assert_awaited_once()

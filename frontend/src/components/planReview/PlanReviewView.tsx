@@ -45,7 +45,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
           </div>
           {timingSource && (
             <div className="mx-6 mt-4">
-              <GateTimingNotice timingSource={timingSource} />
+              <GateTimingNotice gate="plan" timingSource={timingSource} />
             </div>
           )}
           <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-gray-200 bg-gray-50">
@@ -114,7 +114,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
         )}
         {timingSource && (
           <div className="px-6 pt-4">
-            <GateTimingNotice timingSource={timingSource} />
+            <GateTimingNotice gate="plan" timingSource={timingSource} />
           </div>
         )}
         {!actionsReady && (

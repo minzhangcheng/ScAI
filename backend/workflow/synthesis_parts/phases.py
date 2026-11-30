@@ -1088,19 +1088,6 @@ async def finalize_synthesis(self, ctx):
         for c in round_result.cross_modal_synthesis.candidates:
             cross_modal_candidates.append(c.to_summary_dict())
 
-    wait_seconds = analysis_state.round_wait_seconds
-    no_wait = wait_seconds == 0
-    wait_policy = (
-        "no_wait" if no_wait else "manual" if wait_seconds < 0 else "countdown"
-    )
-    round_summary = build_round_summary_payload(
-        round_result, analysis_state, effective_max_rounds,
-        data_requests=data_requests,
-        cross_modal_candidates=cross_modal_candidates,
-        status="completed" if no_wait else "waiting_input",
-        wait_policy=wait_policy,
-    )
-
     # The round-boundary gate instance must exist before the first externally
     # actionable wait announcement so a route can answer while the node is
     # still entering the wait. `_wait_for_user_input` ensures/reuses this same
@@ -1114,6 +1101,22 @@ async def finalize_synthesis(self, ctx):
             round_number=analysis_state.current_round,
             stage=round_boundary_stage(analysis_state, boundary_kind),
         )
+
+    from backend.services.gate_decisions import native_human_reason
+    wait_seconds = analysis_state.round_wait_seconds
+    if wait_seconds >= 0 and boundary_kind and native_human_reason(analysis_state, boundary_kind):
+        wait_seconds = -1
+    no_wait = wait_seconds == 0
+    wait_policy = (
+        "no_wait" if no_wait else "manual" if wait_seconds < 0 else "countdown"
+    )
+    round_summary = build_round_summary_payload(
+        round_result, analysis_state, effective_max_rounds,
+        data_requests=data_requests,
+        cross_modal_candidates=cross_modal_candidates,
+        status="completed" if no_wait else "waiting_input",
+        wait_policy=wait_policy,
+    )
 
     await self._send_message(
         "round_summary",
@@ -1834,20 +1837,15 @@ async def _nonlegacy_wait_gate(
                 return "wait"
             action = timer_action_for_gate(gate_kind, timed_out_row.answer)
             try:
-                validated = validate_gate_action(
-                    analysis_state, gate_kind, action, actor="timer",
+                from backend.services.escalations import validate_recovered_timer_action
+                validated = validate_recovered_timer_action(
+                    analysis_state, gate_kind, timed_out_row, action,
                 )
             except (GateActionError, TypeError):
                 recovery_transaction = StateTransaction(analysis_state)
                 try:
-                    timed_out_row.status = "open"
-                    timed_out_row.category = "hard"
-                    timed_out_row.hard_trigger = "timer_recovery_invalid"
-                    timed_out_row.deadline_at = None
-                    timed_out_row.paused_remaining_seconds = None
-                    timed_out_row.soft_timeout_seconds = None
-                    timed_out_row.question.recommended = None
-                    timed_out_row.question_revision += 1
+                    from backend.services.escalations import reopen_invalid_timer_answer
+                    reopen_invalid_timer_answer(analysis_state, timed_out_row)
                     row = timed_out_row
                     mark_gate_protocol_ready(
                         analysis_state, gate_kind, ready=False,
@@ -2266,7 +2264,7 @@ async def _nonlegacy_wait_gate(
             budget_resume(analysis_state, "escalation", str(row.id))
         if outcome == "paused":
             await wait_until_resumed(self, analysis_state)
-            rearm_paused_timer(row)
+            rearm_paused_timer(row, analysis_state)
             continue
         if outcome == "timeout":
             # Nothing observed before the wait may be acted on afterwards: the
@@ -2967,6 +2965,9 @@ async def _decide_round_wake(
         # 7. The timer (or zero-wait) decides only the instance it was timed
         #    against, and only once its clock is truly due.
         if outcome in ("timeout", "no_wait"):
+            from backend.services.gate_decisions import native_human_reason
+            if native_human_reason(analysis_state, "round_acceptance"):
+                return ROUND_WAKE_REWAIT
             if outcome == "timeout":
                 if context.get("presentation_revision") is None:
                     return ROUND_WAKE_REWAIT
@@ -3009,6 +3010,9 @@ async def _commit_selection_timeout(workflow, graph_state, gate, observed, *, no
                 or current.get("stop_recorded") or state.final_report_requested or state.user_chosen_direction):
             return ROUND_WAKE_RECORDED
         if presentation_retired(current):
+            return ROUND_WAKE_REWAIT
+        from backend.services.gate_decisions import native_human_reason
+        if native_human_reason(state, gate):
             return ROUND_WAKE_REWAIT
         if not no_wait:
             remaining = gate_presentation_remaining(state, gate)
@@ -3145,9 +3149,14 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
             snapshot_id=captured if isinstance(captured, str) else None,
         )
 
+    from backend.services.gate_decisions import native_human_reason
+
+    wait_setting = analysis_state.round_wait_seconds
+    if wait_setting >= 0 and native_human_reason(analysis_state, gate_kind):
+        wait_setting = -1
     is_integration_gate = decision_gate == GATE_INTEGRATION_SELECTION
     if is_integration_gate:
-        wait_seconds = analysis_state.round_wait_seconds
+        wait_seconds = wait_setting
         from backend.services.run_budget import park as budget_park, resume as budget_resume
         from backend.workflow.gate_protocol import wait_until_resumed
 
@@ -3162,6 +3171,10 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         while not active_resolved:
             current = gate_context(analysis_state, "integration")
             observed = (current.get("instance_id"), current.get("presentation_revision"))
+            if wait_seconds >= 0 and native_human_reason(analysis_state, "integration"):
+                wait_seconds = -1
+                await publish_native_presentation(self, analysis_state, "integration", wait_seconds=-1)
+                continue
             outcome = "no_wait" if wait_seconds == 0 else await wait_for_gate_presentation_or_pause(
                 self, self._continue_event, analysis_state, "integration",
             )
@@ -3229,7 +3242,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     recovery_requires_user = bool(context.get("recovery_requires_user"))
     wait_seconds = (
         -1 if recovery_requires_user or context.get("supplementary_budget_blocked")
-        else analysis_state.round_wait_seconds
+        else wait_setting
     )  # -1=manual, 0=no wait, >0=countdown
     is_direction_gate = decision_gate == GATE_DIRECTION_SELECTION
 
@@ -3313,6 +3326,10 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 break
             # Record the presentation this wait is about to be timed against;
             # a republish retires it (plan §4.3 step 4).
+            if wait_seconds >= 0 and native_human_reason(analysis_state, gate_kind):
+                wait_seconds = -1
+                await publish_native_presentation(self, analysis_state, gate_kind, wait_seconds=-1)
+                continue
             current = gate_context(analysis_state, gate_kind)
             waited = (current.get("instance_id"), current.get("presentation_revision"))
             from backend.services.run_budget import (

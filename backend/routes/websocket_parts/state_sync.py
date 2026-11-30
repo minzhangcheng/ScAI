@@ -1,6 +1,8 @@
 """WebSocket state sync owners."""
 from __future__ import annotations
 
+from backend.services.escalations import escalation_projection
+
 _OWNED_NAMES = frozenset({'_in_integration_loop', '_serialize_realtime_messages', '_send_restore_state_sync', '_preserve_realtime_stream', 'should_resume_workflow', '_resend_wait_input_state_sync', '_needs_report_only', '_session_workflow_activity'})
 
 bindings = None
@@ -153,14 +155,14 @@ async def _send_restore_state_sync(
         ],
         "open_escalation": next(
             (
-                row.model_dump(mode="json")
+                escalation_projection(state, row)
                 for row in (getattr(state, "escalations", None) or [])
                 if getattr(row, "status", None) == "open"
             ),
             None,
         ),
         "escalations": [
-            row.model_dump(mode="json")
+            escalation_projection(state, row)
             for row in (getattr(state, "escalations", None) or [])[-50:]
         ],
     }
@@ -241,10 +243,10 @@ async def _resend_wait_input_state_sync(
             for row in (getattr(state, "gate_decision_records", None) or [])
         ],
         "open_escalation": (
-            open_row.model_dump(mode="json") if open_row is not None else None
+            escalation_projection(state, open_row) if open_row is not None else None
         ),
         "escalations": [
-            row.model_dump(mode="json")
+            escalation_projection(state, row)
             for row in (getattr(state, "escalations", None) or [])[-50:]
         ],
     }

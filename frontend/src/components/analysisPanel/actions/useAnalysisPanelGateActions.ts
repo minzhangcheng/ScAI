@@ -137,7 +137,9 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     const current = useAppStore.getState().currentSession
     const row = openEscalation(current)
     const viewedRow = openEscalation(session)
-    const protocol = current?.gateProtocol
+    const gateProtocol = current?.gateProtocol
+    const protocol = row?.gate && gateProtocol?.gate === row.gate
+      && gateProtocol.instanceId === row.gateInstanceId ? gateProtocol : null
     const batch = current?.batchReviewPublic
     const midBatch = current?.midBatchPublic
     const isBatch = row?.context === 'batch_review'
@@ -160,6 +162,8 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
             && protocol.instanceId === row?.gateInstanceId)
     if (!session || !current || !row || !ready
       || viewedRow?.id !== row.id || viewedRow?.questionRevision !== row.questionRevision
+      || (protocol && (session.gateProtocol?.instanceId !== protocol.instanceId
+        || session.gateProtocol?.presentationRevision !== protocol.presentationRevision))
       || chatOwnerKey(current.id, current.restoreBranchId)
         !== chatOwnerKey(session.id, session.restoreBranchId)
       || current.status === 'paused' || current.planFormat === 'structured'
@@ -193,7 +197,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
           origin: 'user',
           client_request_id: requestId,
           expected_question_revision: row.questionRevision,
-          expected_gate_instance_id: row.gateInstanceId ?? protocol?.instanceId,
+          expected_gate_instance_id: row.gateInstanceId,
           ...(protocol?.presentationRevision != null
             ? { presentation_revision: protocol.presentationRevision }
             : {}),

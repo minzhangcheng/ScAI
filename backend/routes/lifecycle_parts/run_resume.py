@@ -420,7 +420,7 @@ async def _commit_pause_exit(session_id, state, target, workflow, *, receipt_gat
             rearm_gate_presentation(state, gate)
         row = open_escalation(state)
         if row is not None:
-            rearm_paused_timer(row)
+            rearm_paused_timer(row, state)
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.status = target
         state.pre_pause_status = None
@@ -490,7 +490,7 @@ async def _commit_intent_resume(session_id, state, *, already_active: bool):
             rearm_gate_presentation(state, gate)
         row = open_escalation(state)
         if row is not None:
-            rearm_paused_timer(row)
+            rearm_paused_timer(row, state)
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.pre_pause_status = None
         await state.increment_version()
@@ -563,7 +563,7 @@ async def _commit_cold_gate_consumer_resume(
         rearm_gate_presentation(state, gate)
         row = open_escalation(state)
         if row is not None:
-            rearm_paused_timer(row)
+            rearm_paused_timer(row, state)
         resume_budget(state, "pause", str(state.lifecycle_generation or 0))
         state.pre_pause_status = None
         before_version = int(getattr(state, "state_version", 0) or 0)

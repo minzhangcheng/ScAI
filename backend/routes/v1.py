@@ -312,9 +312,12 @@ async def get_analysis(session_id: str, request: Request):
                     "size": f.stat().st_size,
                 })
 
+    from backend.services.decision_projection import analysis_run_projection
+
     return {
         "job_id": session_id,
         "status": state.status.value,
+        **analysis_run_projection(state),
         "current_round": state.current_round,
         "max_rounds": state.max_rounds,
         "name": state.name,
