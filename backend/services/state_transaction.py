@@ -24,6 +24,11 @@ def _snapshot(value: Any, seen: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
             "kind": "model", "object": value, "fields": {},
         }
         seen[identity] = node
+        # Pydantic stores explicit fields, private state and extras outside vars().
+        node["slots"] = {
+            key: _snapshot(getattr(value, key), seen)
+            for key in ("__pydantic_fields_set__", "__pydantic_private__", "__pydantic_extra__")
+        }
         for key, child in vars(value).items():
             node["fields"][key] = _snapshot(child, seen)
         return node
@@ -48,31 +53,36 @@ def _snapshot(value: Any, seen: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
     return {"kind": "value", "value": value}
 
 
-def _restore(node: Dict[str, Any]) -> Any:
+def _restore(node: Dict[str, Any], restored: set[int]) -> Any:
     kind = node["kind"]
     if kind == "value":
         return node["value"]
     target = node["object"]
+    if id(target) in restored:
+        return target
+    restored.add(id(target))
     if kind == "model":
         fields = {
-            key: _restore(child)
+            key: _restore(child, restored)
             for key, child in node["fields"].items()
         }
         target.__dict__.clear()
         target.__dict__.update(fields)
+        for key, child in node["slots"].items():
+            object.__setattr__(target, key, _restore(child, restored))
         return target
     if kind == "list":
-        items = [_restore(child) for child in node["items"]]
+        items = [_restore(child, restored) for child in node["items"]]
         target[:] = items
         return target
     if kind == "dict":
         target.clear()
         for key, child in node["items"]:
-            target[_restore(key)] = _restore(child)
+            target[_restore(key, restored)] = _restore(child, restored)
         return target
     if kind == "set":
         target.clear()
-        target.update(_restore(child) for child in node["items"])
+        target.update(_restore(child, restored) for child in node["items"])
         return target
     return target
 
@@ -101,4 +111,4 @@ class StateTransaction:
         if self._rolled_back or durable_state_commit_confirmed(error):
             return
         self._rolled_back = True
-        _restore(self._snapshot)
+        _restore(self._snapshot, set())

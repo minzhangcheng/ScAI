@@ -492,6 +492,7 @@ def design_change_trigger(
     declaration: Any,
     observations: Iterable[Any],
     *,
+    consent_observations: Optional[Iterable[Any]] = None,
     mandate: Any = None,
     accepted_design: Optional[Dict[str, Any]] = None,
     stage: str = "",
@@ -506,7 +507,18 @@ def design_change_trigger(
     changes: List[Dict[str, Any]] = []
     unmeasurable: List[Dict[str, Any]] = []
     referenced: set[str] = set()
-    for observation in observations or []:
+    observations = list(observations or [])
+    declared_samples = set(payload["excluded_samples"])
+    declared_groups = set(payload["excluded_groups"])
+    regroup = normalize_regrouping(payload["regrouping"])
+    undeclared = []
+
+    def record(change: Dict[str, Any], declared: bool) -> None:
+        changes.append(change)
+        if not declared:
+            undeclared.append(change)
+
+    for observation in observations:
         if not getattr(observation, "measurable", False):
             unmeasurable.append({
                 "object_name": getattr(observation, "object_name", ""),
@@ -546,43 +558,38 @@ def design_change_trigger(
                 ),
             })
             continue
-        for sample in getattr(observation, "samples_removed", None) or []:
-            changes.append({"kind": "sample_removed", "sample": sample})
+        before_groups = getattr(observation, "sample_to_group_before", None) or {}
+        removed = set(getattr(observation, "samples_removed", None) or [])
+        for sample in sorted(removed):
+            record({"kind": "sample_removed", "sample": sample},
+                   sample in declared_samples or before_groups.get(sample) in declared_groups)
             referenced.add(str(sample))
         for sample in getattr(observation, "samples_added", None) or []:
-            changes.append({"kind": "sample_added", "sample": sample})
+            record({"kind": "sample_added", "sample": sample}, False)
             referenced.add(str(sample))
         for sample, group_id in (getattr(observation, "samples_moved", None) or {}).items():
-            changes.append({
-                "kind": "sample_moved", "sample": str(sample),
-                "group_id": str(group_id),
-            })
+            change = {"kind": "sample_moved", "sample": str(sample), "group_id": str(group_id)}
+            record(change, _change_matches_regrouping(regroup, change))
             referenced.add(str(sample))
-        for change in getattr(observation, "group_changes", None) or []:
-            changes.append({"kind": "group_changed", "detail": str(change)})
-    declared_samples = set(payload["excluded_samples"])
-    declared_groups = set(payload["excluded_groups"])
-    regroup = normalize_regrouping(payload["regrouping"])
-    undeclared = []
-    for change in changes:
-        if change["kind"] == "sample_removed":
-            if change["sample"] not in declared_samples:
-                undeclared.append(change)
-        elif change["kind"] == "sample_added":
-            # A subset exclusion never authorizes adding a new sample.
-            undeclared.append(change)
-        else:
-            if not _change_matches_regrouping(regroup, change):
-                undeclared.append(change)
+        for detail in getattr(observation, "group_changes", None) or []:
+            change = {"kind": "group_changed", "detail": str(detail)}
+            action, _, group = str(detail).partition(":")
+            members = {sample for sample, prior in before_groups.items() if prior == group}
+            declared_removal = (
+                action == "removed" and group in declared_groups and bool(members)
+                and members.issubset(removed)
+            )
+            record(change, declared_removal or _change_matches_regrouping(regroup, change))
     authorized = bool(changes) and not undeclared and mandate_authorization(
         mandate or getattr(state, "research_mandate", None), declaration,
         state=state,
     ) if declaration is not None else False
     consent_matches = False
-    if accepted_design and undeclared:
+    if accepted_design and changes and not authorized:
         consent_matches = _accepted_design_matches(
             accepted_design,
-            observations,
+            observations if consent_observations is None else consent_observations,
+            declaration=declaration,
             stage=stage,
             lineage_id=lineage_id,
             mandate_version=mandate_version,
@@ -607,11 +614,14 @@ def _accepted_design_matches(
     consent: Dict[str, Any],
     observations: Iterable[Any],
     *,
+    declaration: Any,
     stage: str,
     lineage_id: str,
     mandate_version: Optional[int],
 ) -> bool:
     if not isinstance(consent, dict):
+        return False
+    if declaration is None or consent.get("declaration_id") != getattr(declaration, "id", None):
         return False
     if str(consent.get("stage") or "") != str(stage or ""):
         return False
@@ -624,20 +634,25 @@ def _accepted_design_matches(
     exact = consent.get("observations")
     if not isinstance(exact, list):
         return False
-    observed = []
-    for item in observations or []:
-        observed.append({
-            "map_id": str(getattr(item, "map_id", "") or ""),
-            "object_name": str(getattr(item, "object_name", "") or ""),
-            "measurable": bool(getattr(item, "measurable", False)),
-            "complete": bool(getattr(item, "complete", False)),
-            "samples_before": sorted(getattr(item, "samples_before", None) or []),
-            "samples_after": sorted(getattr(item, "samples_after", None) or []),
-            "sample_to_group_after": dict(
-                getattr(item, "sample_to_group_after", None) or {}
-            ),
-        })
+    observed = [_observed_design(item) for item in observations]
+    # Older exact consents retained both sample sets and the post-change mapping.
+    if "observation_version" not in consent:
+        for item in observed:
+            del item["sample_to_group_before"]
     return exact == observed
+
+
+def _observed_design(item: Any) -> Dict[str, Any]:
+    return {
+        "map_id": str(getattr(item, "map_id", "") or ""),
+        "object_name": str(getattr(item, "object_name", "") or ""),
+        "measurable": bool(getattr(item, "measurable", False)),
+        "complete": bool(getattr(item, "complete", False)),
+        "samples_before": sorted(getattr(item, "samples_before", None) or []),
+        "samples_after": sorted(getattr(item, "samples_after", None) or []),
+        "sample_to_group_before": dict(getattr(item, "sample_to_group_before", None) or {}),
+        "sample_to_group_after": dict(getattr(item, "sample_to_group_after", None) or {}),
+    }
 
 
 def exact_design_consent(
@@ -658,18 +673,6 @@ def exact_design_consent(
         "stage": str(stage or ""),
         "lineage_id": str(lineage_id or "main"),
         "mandate_version": mandate_version,
-        "observations": [
-            {
-                "map_id": str(getattr(item, "map_id", "") or ""),
-                "object_name": str(getattr(item, "object_name", "") or ""),
-                "measurable": bool(getattr(item, "measurable", False)),
-                "complete": bool(getattr(item, "complete", False)),
-                "samples_before": sorted(getattr(item, "samples_before", None) or []),
-                "samples_after": sorted(getattr(item, "samples_after", None) or []),
-                "sample_to_group_after": dict(
-                    getattr(item, "sample_to_group_after", None) or {}
-                ),
-            }
-            for item in observations or []
-        ],
+        "observation_version": 2,
+        "observations": [_observed_design(item) for item in observations or []],
     }

@@ -477,7 +477,7 @@ def _sample_groups(
         labels = list((observed or {}).get(sample) or [])
         if len(labels) == 1 and str(labels[0]) in labels_to_ids:
             result[str(sample)] = labels_to_ids[str(labels[0])]
-        elif str(sample) in (design_map.sample_to_group or {}):
+        elif not labels and str(sample) in (design_map.sample_to_group or {}):
             result[str(sample)] = str(design_map.sample_to_group[str(sample)])
     return result
 
@@ -627,6 +627,8 @@ def aggregate_design_observations(
         first = measurable[0]
         last = measurable[-1]
         merged = last.model_copy(deep=True)
+        merged.map_verified = all(item.map_verified for item in measurable)
+        merged.construction_conflict = any(item.construction_conflict for item in measurable)
         merged.samples_before = list(first.samples_before)
         merged.cell_counts_before = dict(first.cell_counts_before)
         merged.sample_to_group_before = dict(first.sample_to_group_before)
@@ -674,11 +676,13 @@ def design_observation_trigger(
 ) -> Dict[str, Any]:
     from ...services.cohort_design import design_change_trigger
 
+    observations = list(observations)
     aggregated = aggregate_design_observations(observations)
     return design_change_trigger(
         state,
         declaration,
         aggregated,
+        consent_observations=observations,
         mandate=mandate,
         accepted_design=accepted_design,
         stage=stage,
