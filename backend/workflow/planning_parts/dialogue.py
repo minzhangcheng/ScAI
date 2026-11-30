@@ -596,6 +596,7 @@ async def run_planning_dialogue_rounds(self, ctx, state):
 
 async def _finalize_text_plan_from_dialogue(
     self, analysis_state, state, dialogue_history, round_num, finalization_reason,
+    *, existing_plan=None, planning_stage=None,
 ) -> None:
     """Commit or withdraw a text plan after the dialogue stopped."""
     from ...services.plan_format import plan_format
@@ -603,13 +604,15 @@ async def _finalize_text_plan_from_dialogue(
     if plan_format(analysis_state) != "text":
         return
     from ...models.schemas import AgentType, TaskStatus
+    from ...services.plan_versions import plan_version_by_id
     from ..agent_nodes.text_plan_batch import (
         apply_text_plan_withdrawal,
         persist_review_state,
     )
 
-    seed = analysis_state.current_plan
-    previous_plan = seed.model_copy(deep=True) if seed is not None else None
+    seed = existing_plan or analysis_state.current_plan
+    pending = analysis_state.round_loop.pending_execution_review
+    previous_plan = plan_version_by_id(analysis_state, pending.plan_id) if pending else None
     reason = finalization_reason or "max_rounds"
     await self._send_message(
         "status",
@@ -623,6 +626,7 @@ async def _finalize_text_plan_from_dialogue(
             try:
                 result = await self.pi_agent.generate_final_plan_from_dialogue(
                     analysis_state, dialogue_history, current_plan=seed,
+                    planning_stage=planning_stage or state.get("planning_stage"),
                 )
                 break
             except (UpstreamExhaustedError, PlanGenerationFailure) as exc:
@@ -671,6 +675,11 @@ async def _finalize_text_plan_from_dialogue(
         if result.get("decision") != "commit":
             raise ValueError("the text finalizer returned no commit decision")
         final_plan = result["plan"]
+        if pending and (
+            previous_plan is None or previous_plan.status != "approved"
+            or final_plan.revision_of != previous_plan.id
+        ):
+            raise ValueError("the revision does not match its approved execution plan")
         analysis_state.current_plan = final_plan
         analysis_state.plan_dialogue_history = dialogue_history
         direct = False
@@ -764,7 +773,7 @@ async def finalize_planning_dialogue(self, ctx, state):
         ensure_plan_writable(analysis_state)
         await _finalize_text_plan_from_dialogue(
             self, analysis_state, state, dialogue_history,
-            round_num, finalization_reason,
+            round_num, finalization_reason, existing_plan=existing_plan, planning_stage=stage,
         )
         await self._report_direction_coverage_gaps(analysis_state)
         return state

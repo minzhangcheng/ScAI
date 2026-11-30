@@ -44,6 +44,45 @@ def run_budget_row(state: Any) -> Optional[EscalationRequest]:
     return None
 
 
+def run_budget_policy_matches(row: EscalationRequest, mandate: ResearchMandate) -> bool:
+    """Check each limit displayed at issuance, including pre-scoped-digest rows."""
+    summary = row.result_summary or {}
+    issues = summary.get("issues")
+    if not isinstance(issues, list) or not issues:
+        return False
+    for issue in issues:
+        if not isinstance(issue, dict):
+            return False
+        kind = issue.get("limit_kind")
+        if kind not in (KIND_WALL_CLOCK, KIND_DIRECTION_ROUNDS):
+            return False
+        current_digest = budget_policy_digest(mandate, kind)
+        if issue.get("policy_digest"):
+            if issue["policy_digest"] != current_digest:
+                return False
+            continue
+        base_key, limit_key = (
+            ("base_limit_minutes", "max_wall_clock_minutes") if kind == KIND_WALL_CLOCK
+            else ("base_limit", "max_direction_rounds")
+        )
+        if base_key in issue:
+            if type(issue[base_key]) is not int or issue[base_key] != getattr(mandate.budget, limit_key, None):
+                return False
+            continue
+        # Older questions may only have the whole-budget receipt. A verified
+        # frozen mandate can recover the specific displayed limit from it.
+        legacy_digest = summary.get("policy_digest")
+        frozen = row.mandate_snapshot
+        if frozen is not None:
+            if legacy_digest != budget_policy_digest(frozen):
+                return False
+            if current_digest != budget_policy_digest(frozen, kind):
+                return False
+        elif legacy_digest != budget_policy_digest(mandate):
+            return False
+    return True
+
+
 def _extension_option(issue: Dict[str, Any]) -> EscalationOption:
     kind = str(issue.get("limit_kind") or "")
     if kind == KIND_DIRECTION_ROUNDS:
@@ -117,7 +156,6 @@ def build_run_budget_row(
         "origin_lineage_id": str(admission_identity[0]),
         "round_number": int(admission_identity[1]),
         "issues": issues,
-        "policy_digest": budget_policy_digest(mandate),
         "resume_target": str(resume_target),
     }
     instance_id = "runbudget_" + _digest(identity)
@@ -161,7 +199,6 @@ def build_run_budget_row(
                 "origin_lineage_id": str(admission_identity[0]),
                 "round_number": int(admission_identity[1]),
             },
-            "policy_digest": budget_policy_digest(mandate),
             "issues": issues,
             "resume_target": str(resume_target),
             "budget_scope": str(budget_scope),
@@ -249,6 +286,10 @@ def apply_run_budget_grant(
         else matching_issue.get("base_limit_minutes")
         if matching_issue is not None else None
     )
+    if base_limit is None:
+        # The consume guard just verified this exact limit against the row.
+        key = "max_direction_rounds" if kind == KIND_DIRECTION_ROUNDS else "max_wall_clock_minutes"
+        base_limit = getattr(state.research_mandate.budget, key, None)
     return record_budget_extension(
         state,
         budget_scope=str(
@@ -264,8 +305,7 @@ def apply_run_budget_grant(
         mandate_version=int(row.mandate_version or 1),
         budget_policy_digest_value=str(
             (matching_issue or {}).get("policy_digest")
-            or summary.get("policy_digest")
-            or ""
+            or budget_policy_digest(state.research_mandate, kind)
         ),
         captured_base_limit=(
             int(base_limit) if isinstance(base_limit, int) else None

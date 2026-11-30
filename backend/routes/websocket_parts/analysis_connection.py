@@ -574,6 +574,17 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
             bindings.assert_generation_writable(session_id, state)
             async with state_lock:
                 from backend.services.workflow_runner import _report_tasks
+                from backend.services.restart_intent import active_restart_intent
+
+                intent = active_restart_intent(state)
+                prior = workflows.get(session_id)
+                if (prior is not None and intent and intent.host_answer
+                        and not session_has_live_gate_consumer(session_id)):
+                    # A cold click may have found a registered object that never
+                    # acquired a graph. Release only that idle generation so this
+                    # connection can claim the normal, single startup slot.
+                    prior._restore_superseded = True
+                    workflows.pop(session_id)
 
                 (
                     workflow_running,

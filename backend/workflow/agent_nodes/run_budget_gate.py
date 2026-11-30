@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Dict
 
+from backend.services.restart_intent import settle_host_answer
 from backend.models.schemas import TaskStatus
 from backend.services.escalations import record_resolution
 from backend.services.state_transaction import StateTransaction
 from backend.services.run_budget_gate import (
     accepted_limitations,
     apply_run_budget_grant,
+    run_budget_policy_matches,
     run_budget_row,
 )
 
@@ -170,6 +172,7 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
         try:
             if row is not None and row.resolution_phase != "consumed":
                 record_resolution(row, "consumed", row.result_summary or {})
+                settle_host_answer(analysis_state, row)
             self._set_status(analysis_state, TaskStatus.RUNNING)
             await self._send_state_sync(
                 analysis_state, "run_budget_gate_stopped",
@@ -195,6 +198,7 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
         withdrawn_tx = StateTransaction(analysis_state)
         try:
             record_resolution(row, "consumed", row.result_summary or {})
+            settle_host_answer(analysis_state, row)
             self._set_status(analysis_state, TaskStatus.RUNNING)
             await self._send_state_sync(
                 analysis_state, "run_budget_gate_withdrawn",
@@ -225,7 +229,6 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
             "was started."
         )
     from backend.services.lineage_visibility import current_lineage_id
-    from backend.services.run_budget import budget_policy_digest
 
     identity = dict(summary.get("admission_identity") or {})
     if (
@@ -236,9 +239,7 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
             "The run-budget question belongs to a replaced lineage; no grant "
             "or new work was applied."
         )
-    if str(summary.get("policy_digest") or "") != budget_policy_digest(
-        analysis_state.research_mandate,
-    ):
+    if not run_budget_policy_matches(row, analysis_state.research_mandate):
         raise RuntimeError(
             "The run-budget policy changed while the question was parked; the "
             "stale answer was not applied."
@@ -317,6 +318,7 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                 "applied": True,
             },
         )
+        settle_host_answer(analysis_state, row)
         self._set_status(analysis_state, TaskStatus.RUNNING)
         await self._send_state_sync(
             analysis_state, "run_budget_gate_consumed", raise_on_save_error=True,

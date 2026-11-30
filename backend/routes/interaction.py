@@ -1078,6 +1078,55 @@ def _current_mid_batch_park(state, row):
     return park
 
 
+async def _wake_host_answer(session_id, state, row, workflow):
+    if workflow_consumer_is_active(workflow):
+        _signal_batch_answer(workflow, row)
+    else:
+        from backend.services.restart_intent import active_restart_intent
+        intent = active_restart_intent(state)
+        if intent and intent.host_answer and intent.host_answer.escalation_id == row.id:
+            await notify_reconnect(session_id)
+
+
+async def _store_host_answer(session_id, state, row, transaction, change_type):
+    from backend.services.restart_intent import arm_host_answer
+
+    async with _state_lock:
+        workflow = workflows.get(session_id)
+    try:
+        if workflow_consumer_is_active(workflow):
+            await state.increment_version()
+        else:
+            await arm_host_answer(state, row)
+        await _update_session_cache(session_id, state)
+        if await async_save_session(session_id, state, force=True) is not True:
+            raise RuntimeError("session save refused")
+    except BaseException as exc:
+        transaction.rollback(exc)
+        await _update_session_cache(session_id, state)
+        if durable_state_commit_confirmed(exc):
+            await _wake_host_answer(session_id, state, row, workflow)
+            raise
+        if not isinstance(exc, Exception):
+            raise
+        raise HTTPException(503, "Could not persist the host answer") from exc
+    try:
+        await _send_gate_state_sync(session_id, state, change_type)
+    finally:
+        await _wake_host_answer(session_id, state, row, workflow)
+
+
+async def _retry_host_answer(session_id, state, row):
+    from backend.services.restart_intent import active_restart_intent, matching_host_answer
+    intent = active_restart_intent(state)
+    if (intent and intent.host_answer and intent.host_answer.escalation_id == row.id
+            and matching_host_answer(state, intent)):
+        async with _state_lock:
+            workflow = workflows.get(session_id)
+        if not workflow_consumer_is_active(workflow):
+            await notify_reconnect(session_id)
+
+
 async def _answer_mid_batch_locked(
     session_id: str, state, row, *, option_index=None, action=None,
     text=None, answer_extra=None,
@@ -1088,7 +1137,15 @@ async def _answer_mid_batch_locked(
     )
 
     _ensure_writable(state)
-    park = _current_mid_batch_park(state, row)
+    if row.status == "answered":
+        from backend.services.lineage_visibility import current_lineage_id
+        park = next((item for item in state.round_loop.mid_batch_parks
+                     if item.escalation_id == row.id and item.lineage_id == current_lineage_id(state)
+                     and item.answer_digest == row.answer_digest), None)
+        if park is None:
+            raise HTTPException(409, "The saved mid-batch answer has no matching park")
+    else:
+        park = _current_mid_batch_park(state, row)
     if action is not None and option_index is not None:
         raise HTTPException(422, "choose one answer form")
     if option_index is not None:
@@ -1120,6 +1177,7 @@ async def _answer_mid_batch_locked(
     if park.status in {"answered", "consumed"}:
         if digest != park.answer_digest:
             raise HTTPException(409, "conflicting answer")
+        await _retry_host_answer(session_id, state, row)
         return APIResponse(
             success=True, message="Answer already applied",
             data=park.result_summary or {},
@@ -1160,29 +1218,7 @@ async def _answer_mid_batch_locked(
         "answer_received": True,
         "applied": False,
     }
-    async with _state_lock:
-        workflow = workflows.get(session_id)
-    try:
-        await state.increment_version()
-        await _update_session_cache(session_id, state)
-        saved = await async_save_session(session_id, state, force=True)
-        if saved is not True:
-            raise RuntimeError("session save refused")
-    except BaseException as exc:
-        transaction.rollback(exc)
-        await _update_session_cache(session_id, state)
-        if durable_state_commit_confirmed(exc):
-            # The answer is durable; wake the owner that consumes it before the
-            # marked cancellation propagates.
-            _signal_batch_answer(workflow, row)
-            raise
-        if not isinstance(exc, Exception):
-            raise
-        raise HTTPException(503, "Could not persist the mid-batch answer")
-    await _send_gate_state_sync(
-        session_id, state, "mid_batch_answer_received",
-    )
-    _signal_batch_answer(workflow, row)
+    await _store_host_answer(session_id, state, row, transaction, "mid_batch_answer_received")
     return APIResponse(
         success=True, message="Answer received; the parked executor will apply it.",
         data=park.result_summary or row.result_summary,
@@ -1214,6 +1250,7 @@ async def _answer_integration_conclusion_readiness_locked(
     if row.status == "answered":
         if digest != row.answer_digest:
             raise HTTPException(409, "conflicting answer")
+        await _retry_host_answer(session_id, state, row)
         return APIResponse(
             success=True, message="Answer already applied",
             data=row.result_summary or {},
@@ -1254,29 +1291,7 @@ async def _answer_integration_conclusion_readiness_locked(
                 (row.result_summary or {}).get("lineage_id") or "main"
             ),
         )
-    async with _state_lock:
-        workflow = workflows.get(session_id)
-    try:
-        await state.increment_version()
-        await _update_session_cache(session_id, state)
-        saved = await async_save_session(session_id, state, force=True)
-        if saved is not True:
-            raise RuntimeError("session save refused")
-    except BaseException as exc:
-        transaction.rollback(exc)
-        await _update_session_cache(session_id, state)
-        if durable_state_commit_confirmed(exc):
-            # The answer is durable; wake the owner that consumes it before the
-            # marked cancellation propagates.
-            _signal_batch_answer(workflow, row)
-            raise
-        if not isinstance(exc, Exception):
-            raise
-        raise HTTPException(503, "Could not persist the integration-readiness answer")
-    await _send_gate_state_sync(
-        session_id, state, "integration_conclusion_readiness_answer_received",
-    )
-    _signal_batch_answer(workflow, row)
+    await _store_host_answer(session_id, state, row, transaction, "integration_conclusion_readiness_answer_received")
     return APIResponse(
         success=True, message="Answer received; integration will consume it.",
         data=row.result_summary,
@@ -1311,6 +1326,7 @@ async def _answer_run_budget_locked(
     if row.status == "answered":
         if digest != row.answer_digest:
             raise HTTPException(409, "conflicting answer")
+        await _retry_host_answer(session_id, state, row)
         return APIResponse(
             success=True, message="Answer already applied",
             data=row.result_summary or {},
@@ -1337,29 +1353,7 @@ async def _answer_run_budget_locked(
         "answered_by": "user",
         "applied": False,
     }
-    async with _state_lock:
-        workflow = workflows.get(session_id)
-    try:
-        await state.increment_version()
-        await _update_session_cache(session_id, state)
-        saved = await async_save_session(session_id, state, force=True)
-        if saved is not True:
-            raise RuntimeError("session save refused")
-    except BaseException as exc:
-        transaction.rollback(exc)
-        await _update_session_cache(session_id, state)
-        if durable_state_commit_confirmed(exc):
-            # The answer is durable; wake the owner that consumes it before the
-            # marked cancellation propagates.
-            _signal_batch_answer(workflow, row)
-            raise
-        if not isinstance(exc, Exception):
-            raise
-        raise HTTPException(503, "Could not persist the run-budget answer")
-    await _send_gate_state_sync(
-        session_id, state, "run_budget_answer_received",
-    )
-    _signal_batch_answer(workflow, row)
+    await _store_host_answer(session_id, state, row, transaction, "run_budget_answer_received")
     return APIResponse(
         success=True, message="Answer received; budget will consume it.",
         data=row.result_summary,
@@ -1372,7 +1366,9 @@ def _signal_batch_answer(workflow, row):
         signal(str(row.id))
 
 
-def _check_reopened_batch_receipt(row, body):
+def _check_reopened_question(row, body):
+    if (row.result_summary or {}).get("previous_host_answer") and body.expected_question_revision is None:
+        raise HTTPException(409, "The recovered question requires its current revision")
     if row.context != "batch_review":
         return
     invalidated = (row.result_summary or {}).get("invalidated_answers") or {}
@@ -1926,8 +1922,7 @@ async def _validate_free_text_target(state, row) -> None:
             raise HTTPException(409, "the host question is not durably published")
     if subcontext == "run_budget":
         from backend.services.lineage_visibility import current_lineage_id
-        from backend.services.run_budget import budget_policy_digest
-        from backend.services.run_budget_gate import run_budget_row
+        from backend.services.run_budget_gate import run_budget_policy_matches, run_budget_row
 
         if state.status != TaskStatus.WAITING_INPUT:
             raise HTTPException(
@@ -1946,8 +1941,7 @@ async def _validate_free_text_target(state, row) -> None:
                 and str(summary.get("plan_id") or "")
                 != str(getattr(plan, "id", "") or "")
             )
-            or str(summary.get("policy_digest") or "")
-            != budget_policy_digest(state.research_mandate)
+            or not run_budget_policy_matches(row, state.research_mandate)
         ):
             raise HTTPException(409, "the run-budget question material changed")
         return
@@ -5407,7 +5401,7 @@ async def answer_escalation(
                 session_id=session_id, user_id=user_id,
             )
             row = _find_escalation(state, escalation_id)
-            _check_reopened_batch_receipt(row, body)
+            _check_reopened_question(row, body)
             # T5 §8.2.2: a retried structured click is answered from its
             # durable receipt *before* the presentation/row/status guards.
             # A lost response may arrive after the row was applied or after a
@@ -5536,7 +5530,7 @@ async def answer_escalation(
             session_id=session_id, user_id=user_id,
         )
         row = _find_escalation(state, escalation_id)
-        _check_reopened_batch_receipt(row, body)
+        _check_reopened_question(row, body)
         # T5 §8.2: this exact free-text click replays its recorded result before
         # the row/question-revision/presentation guards, so a lost response is
         # still that click's one result after a successor was published.
@@ -5574,7 +5568,14 @@ async def answer_escalation(
                 if hard_error:
                     raise HTTPException(409, hard_error)
         if row.status == "answered":
-            if row.last_free_text_digest == text_digest:
+            from backend.services.restart_intent import HOST_ANSWER_NODES, host_answer_kind
+            is_host_answer = host_answer_kind(row) in HOST_ANSWER_NODES
+            accepted_text_digest = (
+                (row.answer or {}).get("last_free_text_digest") if is_host_answer else None
+            ) or row.last_free_text_digest
+            if accepted_text_digest == text_digest:
+                if is_host_answer:
+                    await _retry_host_answer(session_id, state, row)
                 if str(getattr(row, "gate", "") or "") in _PLAN_GATE_KINDS:
                     async with _state_lock:
                         live = workflow_consumer_is_active(workflows.get(session_id))
@@ -5652,7 +5653,7 @@ async def answer_escalation(
             session_id=session_id, user_id=user_id,
         )
         row = _find_escalation(state, escalation_id)
-        _check_reopened_batch_receipt(row, body)
+        _check_reopened_question(row, body)
         if (
             row.status != captured["status"]
             or row.question_revision != captured["question_revision"]

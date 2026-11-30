@@ -325,7 +325,7 @@ def _run_budget_owner_ready(
         current = int(getattr(state, "current_round", 0) or 0)
         if round_number not in {current, current + 1}:
             return False
-    from backend.services.run_budget_gate import run_budget_row
+    from backend.services.run_budget_gate import run_budget_policy_matches, run_budget_row
 
     try:
         owner = run_budget_row(state)
@@ -336,12 +336,12 @@ def _run_budget_owner_ready(
     # The answer and consume paths reject a question whose captured policy,
     # plan or scope changed.  Non-promotable stale material must not acquire a
     # fresh visible clock while it waits for a decision that can never apply.
-    digest = str(summary.get("policy_digest") or "")
-    if digest:
-        from backend.services.run_budget import budget_policy_digest
-
-        if digest != budget_policy_digest(state.research_mandate):
-            return False
+    # Older owner-only queue markers have no budget evidence to compare at
+    # promotion. Answering or consuming still requires an actual policy.
+    if ("issues" in summary or "policy_digest" in summary) and not run_budget_policy_matches(
+        row, state.research_mandate,
+    ):
+        return False
     plan_id = str(summary.get("plan_id") or "")
     current_plan = getattr(state, "current_plan", None)
     if plan_id and plan_id != str(getattr(current_plan, "id", "") or ""):

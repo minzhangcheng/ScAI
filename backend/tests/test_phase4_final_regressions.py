@@ -514,7 +514,11 @@ async def test_changed_reviewer_answer_reenters_shared_validation(owner, monkeyp
             index = 1 if initial == "close_review" else 0
             action = dict(row.question.options[index].action)
         else:
-            action = {"control_action": "close_review", "continuation": "stage2_planning"}
+            action = next(
+                option.action for option in row.question.options
+                if option.action.get("control_action") == "close_review"
+                and option.action.get("continuation") in {"stage2_planning", "continue_workflow"}
+            )
         await interaction._answer_batch_review_locked(current.id, current, row, action=action)
     monkeypatch.setattr(batch, "_wait_for_batch_answer", answer)
     await batch._run_text_plan_batch_review(owner, state, {}, "stage1", graph_state={})
