@@ -1,0 +1,324 @@
+"""A durable host answer wakes exactly one consumer past a residual idle owner."""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from backend.models.schemas import AnalysisState
+from backend.services import restart_intent, workflow_runner
+from backend.services.session_lifecycle import SessionGoneError
+from backend.state import (
+    _run_tasks,
+    initializing_sessions,
+    report_workflows,
+    workflows,
+)
+from backend.tests.test_b3_host_answer_restart import _bind, _fixture, _submit
+from backend.tests.test_round3_batch_serialization import session_disk  # noqa: F401
+
+
+async def _consume_receipt(state, row, session_disk, consumed):
+    """Narrow graph-owner stand-in: consume the durable receipt it resumed for."""
+    path, _writes = session_disk
+    durable = AnalysisState.model_validate_json(path.read_bytes())
+    intent = restart_intent.active_restart_intent(durable)
+    assert intent is not None
+    assert intent.host_answer.escalation_id == row.id
+    assert restart_intent.matching_host_answer(durable, intent)
+    assert restart_intent.connection_start_action(durable) == "resume"
+
+    row.resolution_phase = "consumed"
+    restart_intent.settle_host_answer(state, row)
+    consumed.append(state.id)
+
+
+@pytest.mark.asyncio
+async def test_api_submit_consumes_receipt_past_idle_owner_exactly_once(
+    monkeypatch, session_disk,
+):
+    """Normal submit + durable receipt + idle registered object + no socket."""
+    state, row = _fixture("run_budget")
+    real_start = workflow_runner.start_workflow_if_needed
+    idle, reconnect = _bind(monkeypatch, state)
+    started = []
+    reserved_tasks = []
+
+    async def start(session_id, **kwargs):
+        result = await real_start(session_id, **kwargs)
+        started.append((session_id, kwargs.get("expected_state"), result))
+        reserved_tasks.append(_run_tasks.get(session_id))
+        return result
+
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", start)
+
+    consumed = []
+    workflow = SimpleNamespace(
+        session_id=state.id,
+        compiled_graph=object(),
+        close=AsyncMock(return_value=True),
+    )
+
+    async def resume(session_id, owner):
+        assert owner is state
+        await _consume_receipt(state, row, session_disk, consumed)
+
+    workflow.resume = AsyncMock(side_effect=resume)
+    build = AsyncMock(return_value=(workflow, state))
+    monkeypatch.setattr(workflow_runner, "_build_workflow_for_session", build)
+
+    response = await _submit(state, row)
+    assert response.success
+    reconnect.assert_awaited_once_with(state.id)
+    assert started == [(state.id, state, True)]
+    assert idle._restore_superseded is True
+    assert state.id not in workflows
+
+    task = reserved_tasks[0]
+    assert task is not None
+    await task
+    assert build.await_count == 1
+    workflow.resume.assert_awaited_once_with(state.id, state)
+    assert consumed == [state.id]
+    assert row.resolution_phase == "consumed"
+    assert restart_intent.active_restart_intent(state) is None
+    assert state.id not in workflows
+    assert state.id not in _run_tasks
+
+    # Duplicate submission replays the same durable receipt and starts nothing.
+    retry = await _submit(state, row)
+    assert retry.success
+    assert started == [(state.id, state, True)]
+    assert build.await_count == 1
+    workflow.resume.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_wakes_reserve_one_consumer(monkeypatch, session_disk):
+    state, row = _fixture("run_budget")
+    real_start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+
+    # Another crashed owner leaves an idle object behind while the receipt is
+    # still received, and two wake paths race to claim it.
+    residual = SimpleNamespace(
+        compiled_graph=None, session_id=state.id,
+        signal_batch_review_answer=Mock(),
+    )
+    monkeypatch.setitem(workflows, state.id, residual)
+
+    consumed = []
+    workflow = SimpleNamespace(
+        session_id=state.id,
+        compiled_graph=object(),
+        close=AsyncMock(return_value=True),
+    )
+
+    async def resume(session_id, owner):
+        assert owner is state
+        await _consume_receipt(state, row, session_disk, consumed)
+
+    workflow.resume = AsyncMock(side_effect=resume)
+    build = AsyncMock(return_value=(workflow, state))
+    monkeypatch.setattr(workflow_runner, "_build_workflow_for_session", build)
+    reserved_tasks = []
+
+    async def start(session_id, **kwargs):
+        result = await real_start(session_id, **kwargs)
+        if result:
+            reserved_tasks.append(_run_tasks.get(session_id))
+        return result
+
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", start)
+
+    results = await asyncio.gather(
+        workflow_runner.start_host_answer_consumer_if_needed(
+            state.id, expected_state=state, escalation_id=row.id,
+        ),
+        workflow_runner.start_host_answer_consumer_if_needed(
+            state.id, expected_state=state, escalation_id=row.id,
+        ),
+    )
+    assert sorted(results) == [False, True]
+    assert residual._restore_superseded is True
+    assert len(reserved_tasks) == 1
+    await reserved_tasks[0]
+    assert build.await_count == 1
+    assert consumed == [state.id]
+    assert restart_intent.active_restart_intent(state) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["live", "initializing", "retiring", "report"])
+async def test_existing_owners_are_preserved(monkeypatch, session_disk, owner):
+    state, row = _fixture("run_budget")
+    real_start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", real_start)
+
+    kept = None
+    idle_owner = None
+    if owner == "live":
+        kept = SimpleNamespace(compiled_graph=object(), session_id=state.id)
+        monkeypatch.setitem(workflows, state.id, kept)
+    elif owner == "initializing":
+        initializing_sessions.add(state.id)
+    elif owner == "retiring":
+        kept = SimpleNamespace(
+            compiled_graph=None,
+            session_id=state.id,
+            _close_retry_task=asyncio.get_running_loop().create_future(),
+        )
+        monkeypatch.setitem(workflows, state.id, kept)
+    else:
+        kept = object()
+        monkeypatch.setitem(report_workflows, state.id, kept)
+        idle_owner = SimpleNamespace(compiled_graph=None, session_id=state.id)
+        monkeypatch.setitem(workflows, state.id, idle_owner)
+
+    try:
+        claimed = await workflow_runner.start_host_answer_consumer_if_needed(
+            state.id, expected_state=state, escalation_id=row.id,
+        )
+        assert claimed is False
+        assert state.id not in _run_tasks
+        if owner == "initializing":
+            assert state.id in initializing_sessions
+        elif owner == "report":
+            assert report_workflows.get(state.id) is kept
+            assert workflows.get(state.id) is idle_owner
+            assert not getattr(idle_owner, "_restore_superseded", False)
+        else:
+            assert workflows.get(state.id) is kept
+            assert getattr(kept, "_restore_superseded", False) is False
+        assert restart_intent.active_restart_intent(state) is not None
+    finally:
+        if owner == "initializing":
+            initializing_sessions.discard(state.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["orphan", "closed", "superseded"])
+async def test_only_unconsumable_registered_owners_are_released(
+    monkeypatch, session_disk, variant,
+):
+    state, row = _fixture("run_budget")
+    real_start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", real_start)
+
+    if variant == "orphan":
+        stale = SimpleNamespace(compiled_graph=None, session_id=state.id)
+    elif variant == "closed":
+        stale = SimpleNamespace(
+            compiled_graph=object(), _close_complete=True, session_id=state.id,
+        )
+    else:
+        stale = SimpleNamespace(
+            compiled_graph=object(), _restore_superseded=True, session_id=state.id,
+        )
+    monkeypatch.setitem(workflows, state.id, stale)
+
+    driver = AsyncMock()
+    monkeypatch.setattr(workflow_runner, "_headless_workflow_runner", driver)
+    assert await workflow_runner.start_host_answer_consumer_if_needed(
+        state.id, expected_state=state, escalation_id=row.id,
+    )
+    assert stale._restore_superseded
+    assert state.id not in workflows
+    await _run_tasks[state.id]
+    driver.assert_awaited_once()
+    assert restart_intent.active_restart_intent(state) is not None
+
+
+@pytest.mark.asyncio
+async def test_reservation_refuses_when_receipt_is_no_longer_current(
+    monkeypatch, session_disk,
+):
+    state, row = _fixture("run_budget")
+    real_start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+
+    # A competing consumer finished after the wake's first check but before
+    # this reservation: the receipt is consumed, so the claim must do nothing.
+    row.resolution_phase = "consumed"
+    restart_intent.settle_host_answer(state, row)
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", real_start)
+
+    assert await workflow_runner.start_host_answer_consumer_if_needed(
+        state.id, expected_state=state, escalation_id=row.id,
+    ) is False
+    assert state.id not in _run_tasks
+    assert state.id not in initializing_sessions
+    assert not getattr(workflows[state.id], "_restore_superseded", False)
+
+
+@pytest.mark.asyncio
+async def test_non_matching_intent_keeps_idle_owner_and_starts_nothing(
+    monkeypatch, session_disk,
+):
+    state, row = _fixture("run_budget")
+    real_start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", real_start)
+
+    state.restart_intent.host_answer.escalation_id = "another-question"
+    stale = SimpleNamespace(compiled_graph=None, session_id=state.id)
+    monkeypatch.setitem(workflows, state.id, stale)
+
+    assert await workflow_runner.start_host_answer_consumer_if_needed(
+        state.id, expected_state=state, escalation_id=row.id,
+    ) is False
+    assert workflows.get(state.id) is stale
+    assert getattr(stale, "_restore_superseded", False) is False
+    assert state.id not in _run_tasks
+
+
+@pytest.mark.asyncio
+async def test_other_generation_keeps_idle_owner_and_starts_nothing(
+    monkeypatch, session_disk,
+):
+    state, row = _fixture("run_budget")
+    real_start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", real_start)
+
+    other_generation = state.model_copy(deep=True)
+    stale = SimpleNamespace(compiled_graph=None, session_id=state.id)
+    monkeypatch.setitem(workflows, state.id, stale)
+
+    assert await workflow_runner.start_host_answer_consumer_if_needed(
+        state.id, expected_state=other_generation, escalation_id=row.id,
+    ) is False
+    assert workflows.get(state.id) is stale
+    assert state.id not in _run_tasks
+
+
+@pytest.mark.asyncio
+async def test_deleted_generation_keeps_idle_owner_and_starts_nothing(
+    monkeypatch, session_disk,
+):
+    state, row = _fixture("run_budget")
+    real_start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", real_start)
+    stale = SimpleNamespace(compiled_graph=None, session_id=state.id)
+    monkeypatch.setitem(workflows, state.id, stale)
+
+    def gone(session_id, expected_state):
+        raise SessionGoneError(session_id, state.user_id, state.lifecycle_generation)
+
+    monkeypatch.setattr(workflow_runner, "assert_generation_writable", gone)
+
+    assert await workflow_runner.start_host_answer_consumer_if_needed(
+        state.id, expected_state=state, escalation_id=row.id,
+    ) is False
+    assert workflows.get(state.id) is stale
+    assert state.id not in _run_tasks

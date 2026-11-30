@@ -67,14 +67,14 @@ def _native_options(state, gate, base, protocol, context):
     return "Choose the next research direction", endpoint, options
 
 
-def _blocking(state, protocol):
+def _blocking(state, protocol, *, reason_cache=None):
     base = "/api/session/" + quote(str(state.id), safe="")
     row = open_escalation(state)
     if row:
         if not _ready_row(state, row, protocol):
             return None
         same_gate = bool(row.gate and protocol["gate"] == row.gate and protocol["instance_id"] == row.gate_instance_id)
-        reasons = blocking_reasons(state, row)
+        reasons = blocking_reasons(state, row, cache=reason_cache)
         human = any(reason["requires_human"] for reason in reasons)
         confirm = human or row.category in {"hard", "authority"} or bool(row.hard_trigger) or bool(same_gate and protocol["hard_wait"])
         options = [_option(option.label, option.action, {"option_index": index})
@@ -106,7 +106,9 @@ def _blocking(state, protocol):
     if native is None:
         return None
     question, endpoint, options = native
-    reasons = blocking_reasons(state, {**context, "gate": gate})
+    reasons = blocking_reasons(
+        state, {**context, "gate": gate}, cache=reason_cache,
+    )
     human = any(r["requires_human"] for r in reasons)
     return {
         "session_id": str(state.id), "gate": gate, "context": "gate", "subcontext": None,
@@ -142,8 +144,11 @@ def analysis_run_projection(state):
         return {"run_state": "stopped" if stopped else "paused", "blocking": None}
     if not raw.startswith("waiting_") or is_structured_read_only(state):
         return {"run_state": raw, "blocking": None}
-    protocol = state.public_gate_protocol()
-    blocking = _blocking(state, protocol)
+    # One projection reuses the exact open question's reasons; nothing here
+    # survives this call.
+    reason_cache: dict = {}
+    protocol = state.public_gate_protocol(reason_cache=reason_cache)
+    blocking = _blocking(state, protocol, reason_cache=reason_cache)
     if (not blocking and not open_escalation(state) and not protocol["answer_state"]
             and not protocol["presentation_ready"] and state.wait_input_reason not in tuple(WaitInputReason)
             and (protocol.get("mode") or state.research_mandate.autonomy) == "legacy"):

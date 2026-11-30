@@ -249,12 +249,16 @@ def record_user_limitation_acceptance(
 ) -> None:
     """Record user authority without changing readiness/claim status.
 
-    ``actor`` stays ``"user"`` for every existing caller; an unattended
-    policy that finalized the disclosed limitation passes ``actor="timer"``
-    and its ``policy_code`` so the record never claims user authority.
+    ``actor`` stays ``"user"`` for every existing caller; a timer that
+    finalized the disclosed limitation passes ``actor="timer"`` and its
+    ``policy_code`` so the record never claims user authority.  An ordinary
+    mode timer (no B5b policy) uses ``policy_code="ordinary_timer"`` and the
+    same lineage-aware durable record.
     """
     if trigger_code not in {
-        "conclusion_not_ready", "core_claim_contradiction", "sample_count_conflict", "annotation_low_confidence",
+        "conclusion_not_ready", "core_claim_contradiction", "sample_count_conflict",
+        "annotation_low_confidence", "annotation_validation_failed",
+        "annotation_partition_unverified", "conclusion_readiness_assessment_failed",
     }:
         return
     sandbox = dict(getattr(state, "sandbox_state", None) or {})

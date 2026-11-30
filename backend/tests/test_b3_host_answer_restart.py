@@ -60,10 +60,18 @@ def _fixture(kind):
 
 
 def _bind(monkeypatch, state):
+    from backend.services import workflow_runner
+    from backend.state import workflows as live_workflows
+
     monkeypatch.setitem(sessions, state.id, state)
     monkeypatch.setattr(interaction, "require_session_ownership", AsyncMock(side_effect=lambda **kw: sessions[state.id]))
     idle = SimpleNamespace(compiled_graph=None, session_id=state.id, signal_batch_review_answer=Mock())
-    monkeypatch.setattr(interaction, "workflows", {state.id: idle})
+    # The startup slot is the process-wide registry, not a route-local view of
+    # it; keep the idle object where the wake path actually looks, and leave
+    # the actual reservation to the consumer test.
+    monkeypatch.setitem(live_workflows, state.id, idle)
+    monkeypatch.setattr(interaction, "workflows", live_workflows)
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", AsyncMock(return_value=False))
     monkeypatch.setattr(interaction, "_update_session_cache", AsyncMock())
     monkeypatch.setattr(interaction, "async_save_session", session_store.async_save_session)
     monkeypatch.setattr(interaction, "_send_gate_state_sync", AsyncMock())
@@ -181,9 +189,15 @@ async def test_existing_websocket_can_replace_idle_host_answer_owner(monkeypatch
     from backend.state import workflows
 
     state, row = _fixture("mid_batch")
-    idle, _ = _bind(monkeypatch, state)
-    monkeypatch.setitem(workflows, state.id, idle)
+    _bind(monkeypatch, state)
     await _submit(state, row)
+    # A residual owner can still occupy the slot when a client connects (for
+    # example a handler that died before acquiring a graph).  The connection
+    # replaces that idle generation instead of observing it forever.
+    residual = SimpleNamespace(
+        compiled_graph=None, session_id=state.id, signal_batch_review_answer=Mock(),
+    )
+    monkeypatch.setitem(workflows, state.id, residual)
     monkeypatch.setattr(websockets, "ws_authenticate_and_load", AsyncMock(return_value=(state.user_id, state)))
     monkeypatch.setattr(websockets, "resolve_config_for_user", AsyncMock(return_value=SimpleNamespace(max_rounds=5)))
     monkeypatch.setattr(websockets, "register_analysis_websocket", AsyncMock(return_value=object()))
@@ -198,7 +212,7 @@ async def test_existing_websocket_can_replace_idle_host_answer_owner(monkeypatch
     monkeypatch.setattr(analysis_connection, "_run_owned_analysis_connection", run)
     await websockets.websocket_endpoint(AsyncMock(), state.id)
     run.assert_awaited_once()
-    assert idle._restore_superseded
+    assert residual._restore_superseded
     assert state.id not in workflows
 
 
@@ -245,13 +259,15 @@ async def test_api_only_cold_answer_starts_headless_consumer_after_durable_save(
     _bind(monkeypatch, state)
     monkeypatch.setattr(interaction, "workflows", {})
 
-    async def reserve(session_id, *, expected_state):
+    async def reserve(session_id, *, expected_state, host_answer_id):
         assert expected_state is state and session_id == state.id
         path, _ = session_disk
         saved = AnalysisState.model_validate_json(path.read_bytes())
         intent = restart_intent.active_restart_intent(saved)
         assert intent.host_answer.escalation_id == row.id
         assert restart_intent.connection_start_action(saved) == "resume"
+        # The reservation rechecks the exact receipt under its own lock.
+        assert host_answer_id == row.id
         return True
 
     runner = AsyncMock(side_effect=reserve)

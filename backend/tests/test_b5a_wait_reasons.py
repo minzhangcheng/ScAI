@@ -29,9 +29,13 @@ def test_annotation_and_sample_reasons_survive_reserved_primary():
     reasons = {r["code"]: r for r in result["reasons"]}
     assert {"reserved_decision", "sample_count_conflict", "annotation_low_confidence",
             "annotation_validation_failed", "annotation_partition_unverified"} <= reasons.keys()
-    assert reasons["annotation_validation_failed"]["requires_human"]
-    assert reasons["annotation_partition_unverified"]["requires_human"]
+    # Known quality limitations are disclosed, not user-authorization holds.
+    assert not reasons["annotation_validation_failed"]["requires_human"]
+    assert reasons["annotation_validation_failed"]["quality"]
+    assert not reasons["annotation_partition_unverified"]["requires_human"]
+    assert reasons["annotation_partition_unverified"]["quality"]
     assert not reasons["annotation_low_confidence"]["requires_human"]
+    assert not reasons["annotation_low_confidence"]["quality"]
 
 
 @pytest.mark.parametrize(("why", "trigger", "reserved", "code"), [
@@ -127,7 +131,7 @@ async def test_mid_batch_issue_and_cold_park_reject_unknown_authority(monkeypatc
         await asyncio.gather(task, return_exceptions=True)
 
 
-def test_rowless_due_clock_requires_explicit_answer_with_masked_contradiction():
+def test_rowless_due_clock_keeps_legacy_zero_wait_for_masked_quality_reason():
     from backend.models.schemas import RoundResult
     from backend.services.gate_decisions import begin_gate_context, publish_gate_presentation
     from backend.tests.test_phase4_review_readiness_budget import _claim, _link
@@ -143,15 +147,22 @@ def test_rowless_due_clock_requires_explicit_answer_with_masked_contradiction():
     context = begin_gate_context(state, "round_acceptance", round_number=2)
     projected = research_mandate.blocking_reasons(state, {**context, "gate": "round_acceptance"})
     assert not state.ledger_triggers
-    assert {r["code"] for r in projected} >= {"sample_count_conflict", "core_claim_contradiction"}
+    by_code = {r["code"]: r for r in projected}
+    assert {"sample_count_conflict", "core_claim_contradiction"} <= by_code.keys()
+    # A masked quality limitation is disclosed but no longer a human hold.
+    assert by_code["core_claim_contradiction"]["quality"]
+    assert not by_code["core_claim_contradiction"]["requires_human"]
     assert research_mandate.evaluate_predecision_triggers(
         state, "round_acceptance", state.research_mandate,
     )["code"] == "sample_count_conflict"
+    # With B5b off, a quality reason alone keeps the legacy native rule: the
+    # zero-wait timeout still executes.
     published = publish_gate_presentation(state, "round_acceptance", wait_seconds=0)
-    assert published["hard_wait"] and published["wait_seconds"] == -1 and not published["deadline_at"]
+    assert not published["hard_wait"] and published["wait_seconds"] == 0
+    assert published["deadline_at"]
 
 
-def test_assessment_error_is_human_only_even_with_another_trigger(monkeypatch):
+def test_assessment_error_is_quality_even_with_another_trigger(monkeypatch):
     from backend.services import conclusion_readiness
     state = _state(current_round=1)
     readiness = SimpleNamespace(ready=False, missing=["assessment_unavailable:unreadable"],
@@ -160,8 +171,11 @@ def test_assessment_error_is_human_only_even_with_another_trigger(monkeypatch):
     reasons = research_mandate.blocking_reasons(state, {
         "gate": "round_acceptance", "trigger_code": "run_budget_exhausted",
     })
-    by_code = {r["code"]: r["requires_human"] for r in reasons}
-    assert by_code == {"conclusion_readiness_assessment_failed": True, "run_budget_exhausted": False}
+    by_code = {r["code"]: (r["requires_human"], r["quality"]) for r in reasons}
+    assert by_code == {
+        "conclusion_readiness_assessment_failed": (False, True),
+        "run_budget_exhausted": (False, False),
+    }
 
 
 def test_mixed_objectives_and_red_lines_keep_every_reference():

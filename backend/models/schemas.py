@@ -788,12 +788,19 @@ class AnalysisState(BaseModel):
         "gate_decision_records": "gate_decision_records",
     }
 
-    def public_gate_protocol(self, *, live: Optional[bool] = None) -> Dict[str, Any]:
+    def public_gate_protocol(
+        self,
+        *,
+        live: Optional[bool] = None,
+        reason_cache: Optional[dict] = None,
+    ) -> Dict[str, Any]:
         from backend.services.supplementary_authority import (
             merge_resume_projection, supplementary_resume_projection,
         )
 
-        protocol = self._native_gate_protocol(live=live)
+        protocol = self._native_gate_protocol(
+            live=live, reason_cache=reason_cache,
+        )
         if not (self.sandbox_state or {}).get("supplementary_requests_v1"):
             return protocol
         projection = supplementary_resume_projection(self, live=False)
@@ -803,6 +810,7 @@ class AnalysisState(BaseModel):
 
     def _native_gate_protocol(
         self, *, live: Optional[bool] = None,
+        reason_cache: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Computed, non-authoritative protocol readiness for UI controls.
 
@@ -921,7 +929,10 @@ class AnalysisState(BaseModel):
             "trigger_code": str(context.get("trigger_code") or ""),
             "trigger_detail": str(context.get("trigger_detail") or "")[:1800],
             "sample_conflicts": sample_conflict_hints(self, gate),
-            "reasons": blocking_reasons(self, open_row or {**context, "gate": gate}),
+            "reasons": blocking_reasons(
+                self, open_row or {**context, "gate": gate},
+                cache=reason_cache,
+            ),
             "trigger_input_digest": str(
                 context.get("trigger_input_digest") or ""
             ),
@@ -1644,6 +1655,10 @@ class AnalysisState(BaseModel):
             exclude=None if include_messages else {"realtime_messages"},
         )
 
+        # One projection, one reason evaluation per exact question.  The memo
+        # lives only for this response: a later request re-verifies, and expiry
+        # consumption or recovery never sees it.
+        reason_cache: dict = {}
         result = {}
         for field_name, api_key in self._API_KEY_MAP.items():
             if field_name not in dumped:
@@ -1691,7 +1706,10 @@ class AnalysisState(BaseModel):
                 result[api_key] = self._bounded_plan_version_projection()
             elif field_name == "escalations":
                 from backend.services.escalations import escalation_projection
-                result[api_key] = [escalation_projection(self, row) for row in self.escalations]
+                result[api_key] = [
+                    escalation_projection(self, row, reason_cache=reason_cache)
+                    for row in self.escalations
+                ]
             elif field_name == "batch_reviews":
                 result[api_key] = self._bounded_batch_review_projection()
             elif field_name == "cohort_declarations":
@@ -1716,7 +1734,9 @@ class AnalysisState(BaseModel):
             f"/api/session/{self.id}/detailed-report/html"
             if getattr(self, 'detailed_report_html_path', None) else None
         )
-        result["gate_protocol"] = self.public_gate_protocol(live=live)
+        result["gate_protocol"] = self.public_gate_protocol(
+            live=live, reason_cache=reason_cache,
+        )
         from backend.services.plan_format import is_structured_read_only
         result["plan_read_only"] = is_structured_read_only(self)
         result["round_loop_public"] = self.public_loop_projection()

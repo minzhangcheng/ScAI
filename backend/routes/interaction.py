@@ -1106,12 +1106,20 @@ async def _wake_host_answer(session_id, state, row, workflow):
         intent = active_restart_intent(state)
         if intent and intent.host_answer and intent.host_answer.escalation_id == row.id:
             await notify_reconnect(session_id)
-            if workflow is None:
-                # An API-only session has no browser to reconnect. The runner
-                # claims ownership atomically and rechecks the durable intent.
-                from backend.services.workflow_runner import start_workflow_if_needed
+            # An API-only session has no browser to reconnect.  The runner
+            # rechecks the durable intent under the lifecycle barrier, releases
+            # only a residual idle workflow owner, and claims the normal single
+            # startup slot; a connected client still gets its reconnect signal
+            # first and observes that one consumer.
+            from backend.services.workflow_runner import (
+                start_host_answer_consumer_if_needed,
+            )
 
-                await start_workflow_if_needed(session_id, expected_state=state)
+            await start_host_answer_consumer_if_needed(
+                session_id,
+                expected_state=state,
+                escalation_id=str(row.id),
+            )
 
 
 async def _store_host_answer(session_id, state, row, transaction, change_type):

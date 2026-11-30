@@ -851,26 +851,66 @@ def apply_gate_action(
             same = retained == intent
         if not same:
             _err("decision id already carries a different or unverifiable action")
+    # Collect the limitations this timer answer would accept *before* the apply
+    # mutates the gate context or the scientific state.  A post-answer read
+    # would describe the next question, not the one the user was shown.
+    timer_reasons: Optional[List[Dict[str, Any]]] = None
+    timer_round_number = 0
+    if actor == "timer" and existing is None:
+        from backend.services.research_mandate import blocking_reasons
+
+        timer_context = gate_context(state, gate)
+        timer_question = escalation if escalation is not None else {
+            **timer_context, "gate": gate,
+        }
+        timer_reasons = blocking_reasons(state, timer_question)
+        timer_round_number = (
+            int(getattr(escalation, "round_number", 0) or 0)
+            if escalation is not None
+            else int(
+                timer_context.get("round_number")
+                or getattr(state, "current_round", 0) or 0
+            )
+        )
     result = _apply_gate_action_unchecked(
         state, gate, normalized, actor=actor, decision_id=decision_id,
         rationale=rationale, claim_ids=claim_ids, escalation=escalation,
         effective_context=context, record_action=record_action,
         legacy_single_direction=legacy_single_direction,
     )
-    if actor == "timer" and escalation is not None and result.record is not None:
-        policy_code = (escalation.result_summary or {}).get("policy_code")
-        if policy_code:
-            from backend.services.conclusion_readiness import record_user_limitation_acceptance
-            from backend.services.research_mandate import blocking_reasons
+    if (
+        actor == "timer"
+        and result.record is not None
+        and not result.already_applied
+        and timer_reasons is not None
+    ):
+        from backend.services.conclusion_readiness import record_user_limitation_acceptance
 
+        policy_code = (
+            (escalation.result_summary or {}).get("policy_code")
+            if escalation is not None else ""
+        )
+        if policy_code:
             result.record.policy_code = policy_code
-            for reason in blocking_reasons(state, escalation):
-                if reason["code"] in {"sample_count_conflict", "annotation_low_confidence"}:
-                    record_user_limitation_acceptance(
-                        state, trigger_code=reason["code"], trigger_detail=reason["detail"],
-                        round_number=escalation.round_number, lineage_id=result.record.lineage_id,
-                        decision_id=result.record.id, actor="timer", policy_code=policy_code,
-                    )
+        for reason in timer_reasons:
+            quality = bool(reason.get("quality"))
+            delegated_soft = bool(policy_code) and reason["code"] in {
+                "sample_count_conflict", "annotation_low_confidence",
+            }
+            if not (quality or delegated_soft):
+                continue
+            record_user_limitation_acceptance(
+                state,
+                trigger_code=reason["code"],
+                trigger_detail=reason["detail"],
+                round_number=timer_round_number,
+                lineage_id=str(
+                    getattr(result.record, "lineage_id", "") or "main"
+                ),
+                decision_id=result.record.id,
+                actor="timer",
+                policy_code=policy_code or "ordinary_timer",
+            )
     if nonlegacy and result.record is not None and not result.already_applied:
         context.setdefault("action_intents", {})[result.record.id] = intent
     return result

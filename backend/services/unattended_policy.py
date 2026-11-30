@@ -26,17 +26,65 @@ def _recommended_index(row) -> Optional[int]:
     return None
 
 
+def opt_in_seconds(state, row, *, committed_receipt=False) -> Optional[int]:
+    """The explicit B5b window captured for this question, or None when off.
+
+    The captured snapshot owns what the user saw; the live policy may only
+    disable it (never enable an already-published question retroactively) and
+    only an explicit revocation marks it off after publication.
+    """
+    timeout = getattr(
+        getattr(row, "mandate_snapshot", None),
+        "unattended_hard_wait_seconds", None,
+    )
+    if type(timeout) is not int or timeout < 0:
+        return None
+    if (getattr(row, "result_summary", None) or {}).get("unattended_revoked"):
+        return None
+    if not committed_receipt and getattr(
+        getattr(state, "research_mandate", None),
+        "unattended_hard_wait_seconds", None,
+    ) is None:
+        return None
+    return timeout
+
+
+def quality_timer_hold(
+    state, row, reasons=None,
+) -> Optional[dict[str, Any]]:
+    """The quality reason that forbids this question's ordinary fallback timer.
+
+    While B5b's explicit opt-in owns automatic handling, a known-quality
+    reason blocks ``choice``.  The mode's ordinary timer must not answer in its
+    place at publication, re-arm, consumption or receipt recovery.  With the
+    opt-in off (or explicitly revoked) the quality reason alone keeps the
+    mode's existing rules, so no hold is returned.
+    """
+    if row is None or opt_in_seconds(state, row) is None:
+        return None
+    if reasons is None:
+        reasons = blocking_reasons(state, row)
+    return next(
+        (reason for reason in reasons if reason.get("quality")),
+        None,
+    )
+
+
 def choice(state, row, *, committed_receipt=False) -> Optional[dict[str, Any]]:
     """Select a unique published option using the policy frozen for this question."""
-    timeout = getattr(row.mandate_snapshot, "unattended_hard_wait_seconds", None)
-    if (type(timeout) is not int or timeout < 0 or row.category == "authority"
-            or (not committed_receipt and getattr(getattr(state, "research_mandate", None),
-                                                  "unattended_hard_wait_seconds", None) is None)
-            or (row.result_summary or {}).get("unattended_revoked")
+    if (opt_in_seconds(
+            state, row, committed_receipt=committed_receipt,
+        ) is None
+            or row.category == "authority"
             or getattr(row, "pending_text_proposal", None) or row.followup_question):
         return None
     reasons = blocking_reasons(state, row)
-    if any(reason["requires_human"] for reason in reasons):
+    # Known-quality reasons are disclosed, not delegated: the opt-in may not
+    # answer them on the user's behalf.
+    if any(
+        reason["requires_human"] or reason.get("quality")
+        for reason in reasons
+    ):
         return None
     codes = {reason["code"] for reason in reasons}
     summary = row.result_summary or {}

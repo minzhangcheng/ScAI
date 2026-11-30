@@ -790,9 +790,18 @@ def build_quality_disclosures(state: Any) -> Dict[str, Any]:
         cautions.append(f"Historical run budget limitation (source scope unavailable): {limitation}")
     for limitation in phase4.get("conclusion_limitations", []):
         if isinstance(limitation, dict):
-            authority = (f"Timer ({limitation.get('policy_code')}) accepted a limitation: "
-                         if limitation.get("accepted_by") == "timer"
-                         else "User accepted a conclusion-readiness/core-contradiction limitation: ")
+            if limitation.get("accepted_by") != "timer":
+                authority = (
+                    "User accepted a conclusion-readiness/core-contradiction "
+                    "limitation: "
+                )
+            elif limitation.get("policy_code"):
+                authority = (
+                    f"Timer ({limitation.get('policy_code')}) accepted a "
+                    "limitation: "
+                )
+            else:
+                authority = "Timer accepted a limitation: "
             cautions.append(
                 authority
                 + str(limitation.get("trigger") or "conclusion")

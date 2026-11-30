@@ -23,9 +23,26 @@ _SOFT_REASONS = {
     "wall_clock_budget_exhausted", "direction_round_budget_exhausted",
 }
 
+# Known quality limitations are disclosed instead of presented as a user
+# authorization hold.  With the explicit unattended opt-in (B5b) disabled they
+# keep the gate mode's existing manual/timer rule; with it enabled they block
+# that automatic handling.  Anything not enumerated here (unknown trigger,
+# reserved decision, authority reference, recovery uncertainty) stays human.
+QUALITY_REASON_CODES = frozenset({
+    "annotation_validation_failed",
+    "annotation_partition_unverified",
+    "core_claim_contradiction",
+    "conclusion_readiness_assessment_failed",
+})
+
 
 def _reason(code: str, detail: str) -> Dict[str, Any]:
-    return {"code": code, "detail": str(detail), "requires_human": code not in _SOFT_REASONS}
+    return {
+        "code": code,
+        "detail": str(detail),
+        "requires_human": code not in _SOFT_REASONS and code not in QUALITY_REASON_CODES,
+        "quality": code in QUALITY_REASON_CODES,
+    }
 
 
 def prompt_mandate_lines(mandate: ResearchMandate) -> str:
@@ -445,7 +462,8 @@ def evaluate_predecision_triggers(
     The chosen ``code`` follows ``reserved -> annotation risk -> sample count``,
     while ``all_details`` includes every trigger that matched so the host
     question explains the complete reason it was withheld. ``reasons`` carries
-    every matched trigger as typed ``{code, detail, requires_human}`` dicts.
+    every matched trigger as typed ``{code, detail, requires_human, quality}``
+    dicts.
     """
     reasons = _evaluate_trigger_reasons(state, gate, mandate)
     if not reasons:
@@ -470,10 +488,52 @@ def evaluate_predecision_triggers(
     }
 
 
-def blocking_reasons(state: AnalysisState, row: Any) -> List[Dict[str, Any]]:
-    """Return every reason for this question or native presentation, including old rows."""
+def _projection_reason_key(row: Any) -> Optional[tuple]:
+    """Identity of one question whose reasons may be reused in one projection.
+
+    Only the exact open escalation row or the exact rowless native gate may be
+    reused.  Two open rows are different questions even on the same gate; a
+    question revision or presentation revision change is a new request and
+    therefore re-evaluates.
+    """
+    if isinstance(row, dict):
+        gate = str(row.get("gate") or "")
+        instance = str(row.get("instance_id") or "")
+        if not gate or not instance:
+            return None
+        return (
+            "native", gate, instance,
+            row.get("presentation_revision"), row.get("question_revision"),
+        )
+    if (
+        getattr(row, "status", None) == "open"
+        and str(getattr(row, "id", "") or "")
+    ):
+        return (
+            "escalation", str(row.id),
+            int(getattr(row, "question_revision", 0) or 0),
+        )
+    return None
+
+
+def blocking_reasons(
+    state: AnalysisState,
+    row: Any,
+    *,
+    cache: Optional[Dict[tuple, List[Dict[str, Any]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Return every reason for this question or native presentation, including old rows.
+
+    ``cache`` is a per-projection memo owned by one read (for example
+    ``AnalysisState.to_api_dict``).  It is never stored on the state or reused
+    across requests.  Expiry consumption, recovery and every different question
+    call without it and therefore re-verify.
+    """
     if row is None:
         return []
+    cache_key = _projection_reason_key(row) if cache is not None else None
+    if cache_key is not None and cache_key in cache:
+        return [dict(item) for item in cache[cache_key]]
     native = isinstance(row, dict)
     get = row.get if native else lambda key, default=None: getattr(row, key, default)
     gate = get("gate") or ""
@@ -551,7 +611,10 @@ def blocking_reasons(state: AnalysisState, row: Any) -> List[Dict[str, Any]]:
         reasons.append(_reason("unknown_hard_trigger", "The original hard trigger is unavailable."))
     if context.get("timing_source") in {"offline_expired", "unverifiable"}:
         reasons.append(_reason("recovery_requires_user", "The saved presentation clock cannot be resumed."))
-    return list({(r["code"], r["detail"]): r for r in reasons}.values())
+    reasons = list({(r["code"], r["detail"]): r for r in reasons}.values())
+    if cache_key is not None:
+        cache[cache_key] = [dict(item) for item in reasons]
+    return reasons
 
 
 def early_stop_detail(

@@ -502,13 +502,19 @@ def native_human_reason(state: AnalysisState, gate: GateKind, trigger=None, *, i
     human = next((r for r in reasons if r["requires_human"]), None)
     if human:
         return human
-    # Legacy native displays publish no machine-readable recommended option.
-    # A conflict with the opt-in policy must therefore wait for the PI.
     if gate in {"annotation", "direction", "round_acceptance", "integration"} and reasons:
         mandate = effective_gate_mandate(state, gate)
-        if (getattr(mandate, "unattended_hard_wait_seconds", None) is not None
-                and effective_gate_mode(state, gate) == "legacy"):
-            return next((r for r in reasons if r["code"] in {"annotation_low_confidence", "sample_count_conflict"}), None)
+        if getattr(mandate, "unattended_hard_wait_seconds", None) is not None:
+            # A known-quality reason is disclosed but never automatically
+            # answered by the opt-in.  Native zero-wait/rearm must not become
+            # the fallback that bypasses that protection.
+            quality = next((r for r in reasons if r.get("quality")), None)
+            if quality is not None:
+                return quality
+            # Legacy native displays publish no machine-readable recommended
+            # option.  A conflict with the opt-in policy must therefore wait.
+            if effective_gate_mode(state, gate) == "legacy":
+                return next((r for r in reasons if r["code"] in {"annotation_low_confidence", "sample_count_conflict"}), None)
     return None
 
 

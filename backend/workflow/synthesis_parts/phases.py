@@ -3018,12 +3018,43 @@ async def _commit_selection_timeout(workflow, graph_state, gate, observed, *, no
             remaining = gate_presentation_remaining(state, gate)
             if remaining is None or remaining > 0:
                 return ROUND_WAKE_REWAIT
+        # The delegated selection is this timer's decision at the gate.  Read
+        # the disclosed quality limitations before the delegation mutates the
+        # context, so the report names what this exact question disclosed.
+        from backend.services.research_mandate import blocking_reasons
+
+        quality_reasons = [
+            reason for reason in blocking_reasons(state, {**current, "gate": gate})
+            if reason.get("quality")
+        ]
         transaction = StateTransaction(state)
         try:
             mark_gate_context(state, gate, delegated_by="timer", presentation_resolved=True)
             state.user_chosen_direction = PI_DECIDE_SIGNAL
             state.pending_human_input = PI_DECIDE_SIGNAL
             workflow._set_status(state, TaskStatus.RUNNING)
+            if quality_reasons:
+                from backend.services.conclusion_readiness import (
+                    record_user_limitation_acceptance,
+                )
+                from backend.services.lineage_visibility import current_lineage_id
+
+                round_number = int(
+                    current.get("round_number")
+                    or getattr(state, "current_round", 0) or 0
+                )
+                lineage_id = str(current_lineage_id(state))
+                for reason in quality_reasons:
+                    record_user_limitation_acceptance(
+                        state,
+                        trigger_code=reason["code"],
+                        trigger_detail=reason["detail"],
+                        round_number=round_number,
+                        lineage_id=lineage_id,
+                        decision_id="",
+                        actor="timer",
+                        policy_code="ordinary_timer",
+                    )
             await workflow._send_state_sync(state, "auto_continue", raise_on_save_error=True)
         except BaseException as exc:
             transaction.rollback(exc)
