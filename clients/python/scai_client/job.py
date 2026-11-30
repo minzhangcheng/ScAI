@@ -8,7 +8,14 @@ from typing import Optional
 import httpx
 
 from . import endpoints
-from .errors import AuthError, JobFailed, JobNeedsDecision, JobPaused, ScaiError
+from .errors import (
+    AuthError,
+    JobCleanupPending,
+    JobFailed,
+    JobNeedsDecision,
+    JobPaused,
+    ScaiError,
+)
 from .wait_policy import blocking_timer_armed
 
 
@@ -147,9 +154,13 @@ class Job:
         the server's decision, not the client's. A manual question — or one
         whose armed timer was revoked on a later poll — raises
         :class:`JobNeedsDecision`. An explicit pause raises
-        :class:`JobPaused`. Both errors carry ``job_id``, the full status
-        response, the blocking question (``blocking``), and a human-readable
-        ``reason``.
+        :class:`JobPaused`. A ``cleanup_pending`` projection — the server is
+        still closing the prior workflow, possibly with no ``blocking``
+        question or one marked ``timer_unavailable=cleanup_pending`` — raises
+        :class:`JobCleanupPending`; the server retries that cleanup itself and
+        the client neither resumes nor resubmits. These errors carry
+        ``job_id``, the full status response, the blocking question
+        (``blocking``, when published), and a human-readable ``reason``.
 
         A block is armed when ``blocking.timeout_source`` is explicitly
         ``round_wait``, ``soft`` or ``unattended`` and ``blocking.deadline_at``
@@ -171,8 +182,9 @@ class Job:
             interval: Seconds between status checks
             timeout: Maximum seconds to wait (None = unlimited)
             return_on_block: Return the current status for any blocking state
-                (a manual or timed question, or a pause) instead of raising or
-                continuing to poll. Failed and stopped jobs still raise.
+                (a manual or timed question, a pause, or cleanup pending)
+                instead of raising or continuing to poll. Failed and stopped
+                jobs still raise.
 
         Returns:
             Final status dict (completed, or a blocking status when opted in)
@@ -182,6 +194,8 @@ class Job:
             JobNeedsDecision: If the job waits for a manual decision or workflow recovery and
                 ``return_on_block`` is False
             JobPaused: If the job is paused and ``return_on_block`` is False
+            JobCleanupPending: If the server is still closing the prior
+                workflow and ``return_on_block`` is False
             AuthError: If authentication fails
             TimeoutError: If timeout is exceeded, including while an armed
                 timer is still polling
@@ -210,12 +224,19 @@ class Job:
             if run_state == "needs_decision":
                 if return_on_block:
                     return s
-                if not blocking_timer_armed(s.get("blocking")):
-                    raise JobNeedsDecision(self.job_id, s, blocking=s.get("blocking"))
+                blocking = s.get("blocking")
+                if isinstance(blocking, dict) and blocking.get("timer_unavailable") == "cleanup_pending":
+                    raise JobCleanupPending(self.job_id, s, blocking=blocking)
+                if not blocking_timer_armed(blocking):
+                    raise JobNeedsDecision(self.job_id, s, blocking=blocking)
             elif run_state == "paused":
                 if return_on_block:
                     return s
                 raise JobPaused(self.job_id, s, blocking=s.get("blocking"))
+            elif run_state == "cleanup_pending":
+                if return_on_block:
+                    return s
+                raise JobCleanupPending(self.job_id, s, blocking=s.get("blocking"))
             # Only the status itself counts as completion; a derived projection
             # alone must not turn another durable state into success.
             elif st == "completed":

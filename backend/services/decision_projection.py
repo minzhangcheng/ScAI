@@ -200,14 +200,15 @@ def _blocking(state, protocol, *, live, reason_cache=None):
     }
 
 
-def analysis_run_projection(state, *, live=True):
+def analysis_run_projection(state, *, live=True, cleanup_pending=False):
+    live = live and not cleanup_pending
     raw = state.status.value
     if raw in {"failed", "completed", "stopped"}:
         return {"run_state": raw, "blocking": None}
     if raw == "paused":
         from backend.services.restart_intent import active_restart_intent
         if active_restart_intent(state):
-            return {"run_state": "running", "blocking": None}
+            return {"run_state": "cleanup_pending" if cleanup_pending else "running", "blocking": None}
         # Explicit Pause parks the budget clock. Immediate Stop records a durable
         # decision, even on sessions without a budget or an active gate.
         stop = state.stop_decisions[-1] if state.stop_decisions else {}
@@ -221,12 +222,19 @@ def analysis_run_projection(state, *, live=True):
                 stopped = False
         return {"run_state": "stopped" if stopped else "paused", "blocking": None}
     if not raw.startswith("waiting_") or is_structured_read_only(state):
-        return {"run_state": raw, "blocking": None}
+        return {"run_state": "cleanup_pending" if cleanup_pending else raw, "blocking": None}
     # One projection reuses the exact open question's reasons; nothing here
     # survives this call.
     reason_cache: dict = {}
     protocol = state.public_gate_protocol(live=live, reason_cache=reason_cache)
     blocking = _blocking(state, protocol, live=live, reason_cache=reason_cache)
+    if cleanup_pending:
+        if not blocking:
+            # A received host answer has no open question to decorate.
+            return {"run_state": "cleanup_pending", "blocking": None}
+        if blocking.get("timer_unavailable") == "no_consumer":
+            blocking["timer_unavailable"] = "cleanup_pending"
+            return {"run_state": "cleanup_pending", "blocking": blocking}
     if (not blocking and not open_escalation(state) and not protocol["answer_state"]
             and not protocol["presentation_ready"] and state.wait_input_reason not in tuple(WaitInputReason)
             and (protocol.get("mode") or state.research_mandate.autonomy) == "legacy"):

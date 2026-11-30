@@ -14,7 +14,7 @@ from backend.state import (
     detailed_report_tasks,
     report_workflows, sessions, workflows,
     session_access_times,
-    session_has_live_gate_consumer,
+    session_has_live_gate_consumer, workflow_closing_task,
     state_lock as _state_lock,
     initializing_sessions as _initializing_sessions,
     claim_initializing_session,
@@ -212,12 +212,23 @@ async def _build_workflow_for_session(
     return workflow, state
 
 
-async def _close_idle_owner(session_id, prior) -> None:
+async def _close_idle_owner(session_id, prior, *, closing) -> None:
     """Release the retired owner's resources before its replacement starts."""
-    if await prior.close(save_runtime=False) is False:
+    if closing is None:
+        closed = await prior.close(save_runtime=False) is not False
+    else:
+        # An existing close owns its save/discard decision. Join it without
+        # replacing its task or changing how it persists the old runtime.
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            if not closing.cancelled():
+                raise
+        closed = prior._close_complete
+    if not closed:
         # close() owns its retry and clears its registry entry when finished.
         retry = prior._close_retry_task
-        if retry is not None:
+        if retry is not None and retry is not closing:
             await asyncio.shield(retry)
         if not prior._close_complete:
             raise RuntimeError(f"Idle workflow cleanup incomplete for {session_id}")
@@ -289,22 +300,39 @@ async def start_workflow_if_needed(
                 or (report_task is not None and not report_task.done())
                 or _task_running(detailed_report_tasks, session_id)
             )
-            if (session_id in _initializing_sessions or _task_running(_run_tasks, session_id)
-                    or report_running):
+            if session_id in _initializing_sessions or report_running:
+                return False
+            if _task_running(_run_tasks, session_id):
+                # A headless driver retains its run slot while executing its
+                # own finally/close. Wake this exact receipt once that driver
+                # releases the slot; an already reserved takeover needs no wake.
+                prior = workflows.get(session_id)
+                closing = workflow_closing_task(prior)
+                if (host_answer_id is not None and closing is not None
+                        and closing is not getattr(prior, "_host_answer_retirement", None)
+                        and _host_answer_is_current(current_state, host_answer_id)):
+                    _wake_after_closing_driver(
+                        _run_tasks[session_id], session_id, current_state, host_answer_id,
+                    )
                 return False
             if host_answer_id is not None:
                 if not _host_answer_is_current(current_state, host_answer_id):
                     return False
                 prior = workflows.get(session_id)
                 if prior is not None:
-                    if (session_has_live_gate_consumer(session_id)
-                            or _workflow_is_retiring(prior)):
+                    if session_has_live_gate_consumer(session_id):
                         return False
-                    prior._restore_superseded = True
-                    # Keep the old owner reachable during cleanup. The close task
-                    # survives cancellation of the reservation, even before the
-                    # runner gets its first turn. It never saves stale runtime.
-                    retirement = asyncio.create_task(_close_idle_owner(session_id, prior))
+                    closing = workflow_closing_task(prior)
+                    if closing is not None and closing is getattr(prior, "_host_answer_retirement", None):
+                        retirement = closing
+                    else:
+                        if closing is None:
+                            prior._restore_superseded = True
+                        retirement = asyncio.create_task(
+                            _close_idle_owner(session_id, prior, closing=closing),
+                            name=f"host-answer-cleanup:{session_id}",
+                        )
+                        prior._host_answer_retirement = retirement
             if retirement is not None or session_id not in workflows:
                 initializing_token = claim_initializing_session(session_id)
                 # Register the handle in `_run_tasks`. That dict is the
@@ -365,19 +393,28 @@ async def start_workflow_if_needed(
     return True
 
 
+def _wake_after_closing_driver(driver, session_id, state, escalation_id):
+    """Register at most one wake for this driver's current durable receipt."""
+    binding = (id(state), escalation_id)
+    if getattr(driver, "_deferred_host_answer", None) == binding:
+        return
+    driver._deferred_host_answer = binding
+
+    def wake(_done):
+        if driver._deferred_host_answer == binding:
+            asyncio.create_task(start_host_answer_consumer_if_needed(
+                session_id, expected_state=state, escalation_id=escalation_id,
+            ))
+
+    driver.add_done_callback(wake)
+
+
 def _host_answer_is_current(state, escalation_id) -> bool:
     from backend.services.restart_intent import active_restart_intent, matching_host_answer
 
     intent = active_restart_intent(state)
     return bool(intent and intent.host_answer and intent.host_answer.escalation_id == escalation_id
                 and matching_host_answer(state, intent))
-
-
-def _workflow_is_retiring(workflow) -> bool:
-    """An unfinished close retains ownership until its resources are released."""
-    return (getattr(workflow, "_close_complete", False) is not True
-            and any(getattr(workflow, key, None) is not None
-                    for key in ("_close_task", "_close_retry_task")))
 
 
 async def start_host_answer_consumer_if_needed(session_id: str, *, expected_state, escalation_id: str) -> bool:

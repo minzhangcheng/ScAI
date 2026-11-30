@@ -184,36 +184,64 @@ async def test_legacy_unique_or_ambiguous_answer(monkeypatch, session_disk):
 
 
 @pytest.mark.asyncio
-async def test_existing_websocket_can_replace_idle_host_answer_owner(monkeypatch, session_disk):
+@pytest.mark.parametrize("already_closing", [False, True])
+async def test_websocket_joins_one_host_answer_takeover(monkeypatch, session_disk, already_closing):
+    import asyncio
+    from starlette.websockets import WebSocketDisconnect
     from backend.routes import websockets
-    from backend.routes.websocket_parts import analysis_connection
-    from backend.state import workflows
+    from backend.services import workflow_runner
+    from backend.state import _run_tasks, workflows, session_has_live_gate_consumer
 
     state, row = _fixture("mid_batch")
-    _bind(monkeypatch, state)
+    real_start = workflow_runner.start_workflow_if_needed
+    prior, _ = _bind(monkeypatch, state)
     await _submit(state, row)
-    # A residual owner can still occupy the slot when a client connects (for
-    # example a handler that died before acquiring a graph).  The connection
-    # replaces that idle generation instead of observing it forever.
-    residual = SimpleNamespace(
-        compiled_graph=None, session_id=state.id, signal_batch_review_answer=Mock(),
-    )
-    monkeypatch.setitem(workflows, state.id, residual)
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", real_start)
+    release = asyncio.Event()
+
+    async def close():
+        await release.wait()
+        prior._close_complete = True
+        return True
+
+    if already_closing:
+        prior._close_complete = False
+        prior._close_task = asyncio.create_task(close())
+    else:
+        async def discard(*, save_runtime):
+            assert save_runtime is False
+            return await close()
+        prior.close.side_effect = discard
+    driver = AsyncMock()
+    monkeypatch.setattr(workflow_runner, "_headless_workflow_runner", driver)
     monkeypatch.setattr(websockets, "ws_authenticate_and_load", AsyncMock(return_value=(state.user_id, state)))
     monkeypatch.setattr(websockets, "resolve_config_for_user", AsyncMock(return_value=SimpleNamespace(max_rounds=5)))
     monkeypatch.setattr(websockets, "register_analysis_websocket", AsyncMock(return_value=object()))
-
-    async def run_connection(socket, session_id, owner, *args, **kwargs):
-        assert owner is state
-        assert restart_intent.connection_start_action(owner) == "resume"
-        assert kwargs["initializing_token"] is not None
-        await kwargs["_discard_captured_initializing"]()
-
-    run = AsyncMock(side_effect=run_connection)
-    monkeypatch.setattr(analysis_connection, "_run_owned_analysis_connection", run)
-    await websockets.websocket_endpoint(AsyncMock(), state.id)
-    run.assert_awaited_once()
-    assert residual._restore_superseded
+    sends = AsyncMock()
+    monkeypatch.setattr(websockets, "send_connection_json", sends)
+    monkeypatch.setattr(websockets, "unregister_websocket", AsyncMock())
+    monkeypatch.setattr(websockets, "_resend_wait_input_state_sync", AsyncMock())
+    socket = AsyncMock()
+    socket.receive_text.side_effect = WebSocketDisconnect
+    try:
+        await websockets.websocket_endpoint(socket, state.id)
+        reserved = _run_tasks[state.id]
+        await websockets.websocket_endpoint(socket, state.id)
+        assert _run_tasks[state.id] is reserved and workflows[state.id] is prior
+        assert not session_has_live_gate_consumer(state.id)
+        assert any("still closing" in str(call.args[1].get("content")) for call in sends.await_args_list)
+        assert not await real_start(state.id, expected_state=state, host_answer_id=row.id)
+        driver.assert_not_awaited()
+    finally:
+        release.set()
+        if task := _run_tasks.get(state.id):
+            await asyncio.wait_for(task, 3)
+    if already_closing:
+        prior.close.assert_not_awaited()
+        assert not getattr(prior, "_restore_superseded", False)
+    else:
+        prior.close.assert_awaited_once_with(save_runtime=False)
+    driver.assert_awaited_once()
     assert state.id not in workflows
 
 

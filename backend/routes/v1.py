@@ -315,12 +315,13 @@ async def get_analysis(session_id: str, request: Request):
                 })
 
     from backend.services.decision_projection import analysis_run_projection
-    from backend.state import session_has_live_gate_consumer
+    from backend.state import session_gate_consumer_state
+    consumer = session_gate_consumer_state(session_id)
 
     return {
         "job_id": session_id,
         "status": state.status.value,
-        **analysis_run_projection(state, live=session_has_live_gate_consumer(session_id)),
+        **analysis_run_projection(state, live=consumer == "live", cleanup_pending=consumer == "cleanup_pending"),
         "current_round": state.current_round,
         "max_rounds": state.max_rounds,
         "name": state.name,

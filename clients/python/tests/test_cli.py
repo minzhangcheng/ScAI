@@ -319,7 +319,7 @@ def test_watch_manual_question_exits_3_even_at_timeout_zero(monkeypatch):
     assert commands.cmd_watch(_args(poll=1, watch_timeout=0)) == 3
 
 
-def test_watch_infers_an_old_server_soft_deadline_without_timeout_source(monkeypatch):
+def test_watch_infers_an_old_server_soft_deadline_without_timeout_source(capsys, monkeypatch):
     from scai_client.cli import commands
 
     first = _timed_status()
@@ -329,6 +329,25 @@ def test_watch_infers_an_old_server_soft_deadline_without_timeout_source(monkeyp
     monkeypatch.setattr(commands.time, "sleep", lambda _s: None)
 
     assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 0
+    _out, err = capsys.readouterr()
+    assert "Waiting for server countdown." in err
+    assert "soft" not in err
+
+
+def test_watch_names_the_round_wait_countdown_without_internal_code(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([
+        _timed_status(timeout_source="round_wait"),
+        {"status": "completed", "run_state": "completed"},
+    ])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: None)
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 0
+    _out, err = capsys.readouterr()
+    assert "Waiting for round countdown." in err
+    assert "round_wait" not in err
 
 
 def test_watch_keeps_an_old_server_b5b_hard_prompt_manual(monkeypatch):
@@ -365,11 +384,14 @@ def test_watch_reports_each_distinct_armed_timer_once(capsys, monkeypatch):
     assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 0
     _out, err = capsys.readouterr()
     # Same question/revision/source/deadline: announced once. A changed
-    # source and deadline is a new observation and is announced again.
-    assert err.count("Waiting for soft timer") == 2
+    # source and deadline is a new observation and is announced again. The
+    # output names the countdown, never the internal timer code.
+    assert err.count("Waiting for decision countdown") == 2
     assert err.count("2000-01-01T00:00:00+00:00") == 2
-    assert err.count("Waiting for unattended timer") == 1
+    assert err.count("Waiting for unattended decision countdown") == 1
     assert "2000-01-01T00:05:00+00:00" in err
+    assert "Waiting for soft timer" not in err
+    assert "Waiting for unattended timer" not in err
 
 
 def test_watch_reports_the_timer_again_after_leaving_it(capsys, monkeypatch):
@@ -387,7 +409,7 @@ def test_watch_reports_the_timer_again_after_leaving_it(capsys, monkeypatch):
 
     assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 0
     _out, err = capsys.readouterr()
-    assert err.count("Waiting for soft timer") == 2
+    assert err.count("Waiting for decision countdown") == 2
 
 
 def test_watch_no_consumer_asks_for_recovery_not_an_answer(capsys, monkeypatch):
@@ -411,6 +433,74 @@ def test_watch_no_consumer_asks_for_recovery_not_an_answer(capsys, monkeypatch):
     _out, err = capsys.readouterr()
     assert "Which annotations should be used?" in err
     assert "No workflow is running" in err
-    assert "Resume the workflow" in err
+    assert "Open the session in the ScAI web interface" in err
+    assert "Resume Analysis if offered" in err
+    assert "then watch again" in err
     assert "Use Job.answer_question" not in err
     assert "explicit confirmation" in err
+
+
+# --- cleanup pending exits 5; terminal and explicit pause keep precedence -----
+
+def _assert_cleanup_explained(err):
+    assert "still retrying to close the prior workflow" in err
+    assert "Contact the administrator if this persists" in err
+    assert "Resume" not in err and "resubmit" not in err.lower()
+
+
+def test_watch_cleanup_pending_without_a_question_exits_5(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([{"status": "cleanup_pending", "run_state": "cleanup_pending",
+                     "blocking": None}])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not keep polling")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=0)) == 5
+    _out, err = capsys.readouterr()
+    _assert_cleanup_explained(err)
+
+
+def test_watch_cleanup_pending_on_a_timed_question_exits_5(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([_timed_status(timer_unavailable="cleanup_pending")])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not keep polling")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=0)) == 5
+    _out, err = capsys.readouterr()
+    _assert_cleanup_explained(err)
+    assert "Deadline" not in err
+
+
+def test_watch_terminal_failure_keeps_precedence_over_cleanup_pending(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([{"status": "failed", "run_state": "cleanup_pending", "error": "OOM"}])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not keep polling")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=0)) == 1
+    _out, err = capsys.readouterr()
+    assert "failed: OOM" in err
+    assert "cleanup" not in err.lower()
+
+
+def test_watch_explicit_pause_keeps_precedence_over_cleanup_pending(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    status = _timed_status(timer_unavailable="cleanup_pending")
+    status.update(status="paused", run_state="paused", paused_reason="operator paused this run")
+    job = _FakeJob([status])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not keep polling")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=0)) == 4
+    _out, err = capsys.readouterr()
+    assert "paused: operator paused this run" in err
+    assert "retrying to close" not in err

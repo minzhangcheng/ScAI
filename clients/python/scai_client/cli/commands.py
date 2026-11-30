@@ -106,7 +106,8 @@ def _print_question(status: Dict[str, Any]) -> None:
     if options and not no_consumer:
         log("Use Job.answer_question with the displayed question and option index.")
     if no_consumer:
-        log("No workflow is running to apply the timer. Resume the workflow, then watch again.")
+        log("No workflow is running to apply the timer. Open the session in the ScAI web "
+            "interface and use Resume Analysis if offered, then watch again.")
     if blocking.get("requires_confirmation", blocking.get("hard_wait")):
         log("Answering this question manually requires explicit confirmation.")
 
@@ -119,14 +120,31 @@ def _timer_signature(blocking: Dict[str, Any]) -> tuple:
             blocking.get("timeout_source"), blocking["deadline_at"])
 
 
+# Human names for timer sources; the internal code is never printed. An old
+# server omits timeout_source, which is simply its server-side countdown.
+_TIMER_LABELS = {
+    "round_wait": "round countdown",
+    "soft": "decision countdown",
+    "unattended": "unattended decision countdown",
+}
+
+_CLEANUP_PENDING = (
+    "The server is still retrying to close the prior workflow. "
+    "Contact the administrator if this persists."
+)
+
+
 def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -> int:
-    """Exit codes: 0 completed, 1 failed, 2 timeout, 3 manual decision, 4 paused.
+    """Exit codes: 0 completed, 1 failed, 2 timeout, 3 manual decision, 4 paused,
+    5 cleanup pending.
 
     An armed server timer is polled until the server consumes or reclassifies
     it, even after its deadline. The caller timeout still bounds that polling.
     Its deadline is reported once per distinct question/revision/source/
     deadline. A manual question, a consumer-less timer, or a timer revoked on
-    a later poll exits 3; recovery is the caller's decision.
+    a later poll exits 3; recovery is the caller's decision. A workflow whose
+    cleanup is still pending exits 5; the server retries it, so the CLI neither
+    resumes nor resubmits and says so even when no question is published.
     """
     expires_at = None if timeout is None else time.monotonic() + timeout
     observed_timer = None
@@ -138,7 +156,7 @@ def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -
             if question:
                 status = {**status, "blocking": question, "run_state": "needs_decision"}
         raw = status.get("status")
-        state = status.get("run_state")
+        state = status.get("run_state") or raw
         if raw == "completed":
             return 0
         # Legacy raw "stopped" folds into "failed" unless the server says it
@@ -153,20 +171,26 @@ def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -
             return 1
         if state == "needs_decision":
             blocking = status.get("blocking")
+            if isinstance(blocking, dict) and blocking.get("timer_unavailable") == "cleanup_pending":
+                log(_CLEANUP_PENDING)
+                return 5
             if not blocking_timer_armed(blocking):
                 _print_question(status)
                 return 3
             signature = _timer_signature(blocking)
             if signature != observed_timer:
                 observed_timer = signature
-                source = blocking.get("timeout_source") or "server"
-                log(f"Waiting for {source} timer. Deadline {blocking['deadline_at']}")
+                label = _TIMER_LABELS.get(blocking.get("timeout_source"), "server countdown")
+                log(f"Waiting for {label}. Deadline {blocking['deadline_at']}")
         else:
             observed_timer = None
         if state == "paused":
             _print_question(status)
             log(f"paused: {status.get('error') or status.get('paused_reason') or 'see status'}")
             return 4
+        if state == "cleanup_pending":
+            log(_CLEANUP_PENDING)
+            return 5
         delay = poll
         if expires_at is not None:
             remaining = expires_at - time.monotonic()

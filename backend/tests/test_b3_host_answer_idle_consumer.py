@@ -152,7 +152,7 @@ async def test_concurrent_wakes_reserve_one_consumer(monkeypatch, session_disk):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner", ["live", "initializing", "retiring", "report"])
+@pytest.mark.parametrize("owner", ["live", "initializing", "report"])
 async def test_existing_owners_are_preserved(monkeypatch, session_disk, owner):
     state, row = _fixture("run_budget")
     real_start = workflow_runner.start_workflow_if_needed
@@ -167,13 +167,6 @@ async def test_existing_owners_are_preserved(monkeypatch, session_disk, owner):
         monkeypatch.setitem(workflows, state.id, kept)
     elif owner == "initializing":
         initializing_sessions.add(state.id)
-    elif owner == "retiring":
-        kept = SimpleNamespace(
-            compiled_graph=None,
-            session_id=state.id,
-            _close_retry_task=asyncio.get_running_loop().create_future(),
-        )
-        monkeypatch.setitem(workflows, state.id, kept)
     else:
         kept = object()
         monkeypatch.setitem(report_workflows, state.id, kept)
@@ -395,3 +388,102 @@ async def test_idle_close_retry_precedes_takeover(monkeypatch, session_disk, int
     finally:
         release.set()
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_close_failure_is_visible_after_answer_receipt(monkeypatch, session_disk, tmp_path):
+    from backend.tests.test_b5a_decision_clients import _job
+    from scai_client import JobCleanupPending
+    from backend.state import session_has_live_gate_consumer
+    from backend.tests.test_workflow_close import _workflow_for_close
+
+    state, row = _fixture("run_budget")
+    start = workflow_runner.start_workflow_if_needed
+    _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+    job, _ = _job(monkeypatch, state, tmp_path)
+    prior = _workflow_for_close()
+    prior.session_id, prior.compiled_graph = state.id, None
+    prior._current_analysis_state = state
+    monkeypatch.setitem(workflows, state.id, prior)
+    driver = AsyncMock()
+    monkeypatch.setattr(workflow_runner, "_headless_workflow_runner", driver)
+    failed_twice, recover = asyncio.Event(), asyncio.Event()
+
+    async def stop(*, save):
+        assert not save
+        if prior.sandbox.stop.await_count <= 2:
+            if prior.sandbox.stop.await_count == 2:
+                failed_twice.set()
+            raise OSError("sandbox cleanup unavailable")
+        await recover.wait()
+
+    prior.sandbox.stop.side_effect = stop
+    assert await start(state.id, expected_state=state, host_answer_id=row.id)
+    reserved = _run_tasks[state.id]
+    try:
+        await asyncio.wait_for(failed_twice.wait(), 4)
+        assert not session_has_live_gate_consumer(state.id)
+        with pytest.raises(JobCleanupPending) as caught:
+            job.wait(timeout=0)
+        status = caught.value.status
+        assert status["run_state"] == "cleanup_pending"
+        assert status["blocking"] is None and not status.get("prepare_presentation")
+        assert restart_intent.matching_host_answer(state, restart_intent.active_restart_intent(state))
+        assert not await start(state.id, expected_state=state, host_answer_id=row.id)
+        driver.assert_not_awaited()
+    finally:
+        recover.set()
+        await asyncio.wait_for(reserved, 4)
+    assert prior._close_complete and state.id not in workflows
+    driver.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supersede_receipt", [False, True])
+async def test_answer_arriving_in_headless_finally_wakes_after_driver_exit(
+    monkeypatch, session_disk, supersede_receipt,
+):
+    state, row = _fixture("run_budget")
+    start = workflow_runner.start_workflow_if_needed
+    prior, _ = _bind(monkeypatch, state)
+    assert (await _submit(state, row)).success
+    monkeypatch.setattr(workflow_runner, "start_workflow_if_needed", start)
+    release, settled = asyncio.Event(), asyncio.Event()
+    driver = AsyncMock()
+    monkeypatch.setattr(workflow_runner, "_headless_workflow_runner", driver)
+    real_wake = workflow_runner.start_host_answer_consumer_if_needed
+
+    async def wake(*args, **kwargs):
+        claimed = await real_wake(*args, **kwargs)
+        if claimed:
+            await _run_tasks[state.id]
+        settled.set()
+
+    wake_spy = AsyncMock(side_effect=wake)
+    monkeypatch.setattr(workflow_runner, "start_host_answer_consumer_if_needed", wake_spy)
+    async def old_driver():
+        await release.wait()
+        prior._close_complete = True
+        workflows.pop(state.id)
+        _run_tasks.pop(state.id)
+
+    prior._close_task = asyncio.create_task(old_driver())
+    monkeypatch.setitem(_run_tasks, state.id, prior._close_task)
+    try:
+        for _ in range(2):
+            assert not await start(state.id, expected_state=state, host_answer_id=row.id)
+        driver.assert_not_awaited()
+        if supersede_receipt:
+            row.resolution_phase = "consumed"
+            restart_intent.settle_host_answer(state, row)
+        release.set()
+        await asyncio.wait_for(settled.wait(), 3)
+        wake_spy.assert_awaited_once()
+        if supersede_receipt:
+            driver.assert_not_awaited()
+        else:
+            driver.assert_awaited_once()
+    finally:
+        release.set()
+        await prior._close_task
