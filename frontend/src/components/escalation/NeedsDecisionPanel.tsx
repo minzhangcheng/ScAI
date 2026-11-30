@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
-import { useTranslation } from '../../i18n/translations'
+import { useTranslation, type TranslationKey } from '../../i18n/translations'
 import type { Session } from '../../stores/domain'
 import { escalationRequiresExplicitUser, openEscalation } from '../../utils/escalations'
 import { ExtendDeadlineButton } from '../ExtendDeadlineButton'
@@ -9,6 +9,126 @@ import { BlockingReasons } from './BlockingReasons'
 import { budgetQuestionText } from './budgetQuestionText'
 import { EscalationBanner } from './EscalationBanner'
 import { HardWaitConfirm } from './HardWaitConfirm'
+
+type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string
+
+const proposalActionLabels: Record<string, TranslationKey> = {
+  close_review: 'confirmProposalCloseReview',
+  request_changes: 'confirmProposalRequestChanges',
+  stop: 'confirmProposalStop',
+  stop_analysis: 'confirmProposalStop',
+  stop_run_budget: 'confirmProposalEndAnalysis',
+  extend_run_budget: 'confirmProposalExtendBudget',
+  accept_run_budget_limitations: 'confirmProposalAcceptBudgetLimits',
+  finalize_with_limitations: 'confirmProposalFinalizeWithLimits',
+  accept_design: 'confirmProposalAcceptDesign',
+  stop_integration: 'confirmProposalStop',
+  end_analysis: 'confirmProposalStop',
+  finalize: 'confirmProposalFinalize',
+  continue: 'confirmProposalContinue',
+  approve: 'confirmProposalApprove',
+  skip: 'confirmProposalSkip',
+  modify: 'confirmProposalModify',
+  supplementary: 'confirmProposalSupplementary',
+  select: 'confirmProposalSelect',
+  let_pi_decide: 'confirmProposalLetPiDecide',
+  confirm: 'confirmProposalConfirmLabels',
+  accept_pi_labels: 'confirmProposalAcceptPiLabels',
+  retry_integration_readiness: 'confirmProposalRetryIntegration',
+  integrate_available: 'confirmProposalIntegrate',
+}
+
+const proposalContinuationLabels: Record<string, TranslationKey> = {
+  stage2_planning: 'confirmProposalContinueStage2',
+  continue_workflow: 'confirmProposalContinueWorkflow',
+  end_analysis: 'confirmProposalEndAnalysis',
+}
+
+interface ProposalRow { label: string; value: string; testId: string }
+
+function textValue(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value
+  }
+  return ''
+}
+
+function listValue(value: unknown, pick: (entry: Record<string, unknown>) => string): string {
+  if (!Array.isArray(value)) return ''
+  return value.map(entry => {
+    if (typeof entry === 'string') return entry
+    return entry && typeof entry === 'object' ? pick(entry as Record<string, unknown>) : ''
+  }).filter(Boolean).join('; ')
+}
+
+function proposalObject(action: Record<string, unknown>, t: Translate): string {
+  const selections = listValue(action.selections, entry => (
+    typeof entry.direction === 'string' ? entry.direction : ''
+  ))
+  if (selections) return selections
+  const overrides = listValue(action.overrides, entry => (
+    typeof entry.cluster_id === 'string' ? entry.cluster_id : ''
+  ))
+  if (overrides) return overrides
+  if (action.accept_design === true) return t('confirmProposalObjectDesignChange')
+  return typeof action.target === 'string' ? action.target : ''
+}
+
+function countValue(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function proposalAmount(action: Record<string, unknown>, t: Translate): string {
+  const parts: string[] = []
+  const cycles = countValue(action.extension_cycles)
+  if (cycles !== null) {
+    parts.push(cycles === 1 ? t('confirmProposalCycleOne') : t('confirmProposalCycles', { count: cycles }))
+  }
+  const rounds = countValue(action.extension_direction_rounds ?? action.extra_direction_rounds)
+  if (rounds !== null) {
+    parts.push(rounds === 1
+      ? t('confirmProposalDirectionRoundOne')
+      : t('confirmProposalDirectionRounds', { count: rounds }))
+  }
+  const minutes = countValue(action.extension_wall_clock_minutes ?? action.extra_wall_clock_minutes)
+  if (minutes !== null) {
+    parts.push(minutes === 1 ? t('confirmProposalMinuteOne') : t('confirmProposalMinutes', { count: minutes }))
+  }
+  return parts.join(' · ')
+}
+
+/** Human-readable rows for a recognized action, or null for the raw view. */
+function proposalRows(action: Record<string, unknown>, t: Translate): ProposalRow[] | null {
+  const kind = typeof action.control_action === 'string'
+    ? action.control_action
+    : typeof action.action === 'string' ? action.action : ''
+  const label = kind ? proposalActionLabels[kind] : undefined
+  if (!label) return null
+  const rows: ProposalRow[] = [
+    { label: t('confirmProposalAction'), value: t(label), testId: 'proposal-action' },
+  ]
+  const body = textValue(action.requested_change, action.user_input, action.request_text, action.guidance, action.reasoning)
+  if (body) rows.push({ label: t('confirmProposalDetails'), value: body, testId: 'proposal-details' })
+  const object = proposalObject(action, t)
+  if (object) rows.push({ label: t('confirmProposalObject'), value: object, testId: 'proposal-object' })
+  const amount = proposalAmount(action, t)
+  if (amount) rows.push({ label: t('confirmProposalAmount'), value: amount, testId: 'proposal-amount' })
+  if (typeof action.continuation === 'string' && action.continuation) {
+    const continuation = proposalContinuationLabels[action.continuation]
+    rows.push({
+      label: t('confirmProposalContinuation'),
+      value: continuation ? t(continuation) : action.continuation,
+      testId: 'proposal-continuation',
+    })
+  }
+  const limitations = listValue(action.remaining_limitations, entry => (
+    typeof entry === 'string' ? entry : ''
+  ))
+  if (limitations) {
+    rows.push({ label: t('confirmProposalLimitations'), value: limitations, testId: 'proposal-limitations' })
+  }
+  return rows
+}
 
 interface Props {
   session: Session | null
@@ -232,16 +352,46 @@ export function NeedsDecisionPanel({
           </button>
         ))}
       </div>
-      {!paused && proposal && onTextAnswer && (
-        <section aria-label={zh ? '确认解析出的动作' : 'Confirm interpreted action'} className="rounded border border-amber-400 p-3">
-          <p>{proposal.text}</p>
+      {!paused && proposal && onTextAnswer && (() => {
+        const action = proposal.action && typeof proposal.action === 'object'
+          ? proposal.action as Record<string, unknown> : {}
+        const rows = proposalRows(action, t)
+        const fullData = (
           <pre className="whitespace-pre-wrap break-words text-xs">{JSON.stringify(proposal.action, null, 2)}</pre>
-          <button disabled={sending || hardWaitBlocked || (!!text.trim() && text.trim() !== proposal.text)}
-            onClick={() => void run(() => onTextAnswer(proposal.text, hardWaitConfirmed, proposal.token), true)}>
-            {zh ? '确认执行此动作' : 'Confirm this action'}
-          </button>
-        </section>
-      )}
+        )
+        return (
+          <section aria-label={zh ? '确认解析出的动作' : 'Confirm interpreted action'} className="rounded border border-amber-400 p-3">
+            <p>{proposal.text}</p>
+            {rows ? (
+              <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs" data-testid="proposal-summary">
+                {rows.map(row => (
+                  <div key={row.testId} className="contents">
+                    <span className="font-medium">{row.label}</span>
+                    <span data-testid={row.testId} className="whitespace-pre-wrap break-words">{row.value}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div data-testid="proposal-raw-action" className="space-y-1">
+                <p className="text-xs font-medium">{t('confirmProposalUnknownAction')}</p>
+                {fullData}
+              </div>
+            )}
+            {rows && (
+              <details className="text-xs" data-testid="proposal-full-data">
+                <summary className="cursor-pointer font-medium">{t('confirmProposalFullData')}</summary>
+                {fullData}
+              </details>
+            )}
+            <button
+              data-testid="confirm-interpreted-action"
+              disabled={sending || hardWaitBlocked || (!!text.trim() && text.trim() !== proposal.text)}
+              onClick={() => void run(() => onTextAnswer(proposal.text, hardWaitConfirmed, proposal.token), true)}>
+              {zh ? '确认执行此动作' : 'Confirm this action'}
+            </button>
+          </section>
+        )
+      })()}
       {!paused && onTextAnswer && (
         <div className="space-y-1">
           {hardWaitRequired && (escalation.gate === 'plan_review' || escalation.gate === 'plan_revision') && (

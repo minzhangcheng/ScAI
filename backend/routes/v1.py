@@ -14,6 +14,7 @@ from backend.utils.auth import require_session_ownership, require_session_deleti
 from backend.utils.config_resolver import resolve_config_for_user
 from backend.utils.files import validate_path_within
 from backend.services.config_io import (
+    CohortGrantExportError,
     apply_config_to_session,
     apply_resolved_mandate_defaults,
     export_session_to_config,
@@ -443,6 +444,11 @@ async def export_config_v1(session_id: str, request: Request):
 
     try:
         config_dict = export_session_to_config(state)
+    except CohortGrantExportError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Failed to export config: {exc}",
+        ) from exc
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to export config: {str(e)}")
 

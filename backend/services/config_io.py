@@ -14,6 +14,23 @@ from backend.models.schemas import AnalysisState, TaskStatus, TreatmentGroup, Da
 from backend.config import get_session_dir
 
 
+class CohortGrantExportError(ValueError):
+    """An excluded-group grant reference cannot be exported as one group key.
+
+    The mandate editor accepts a group id or a group name.  Export must turn
+    that reference into exactly one portable config key; a reference that is
+    empty, unknown or ambiguous is user-actionable and is reported as a scoped
+    error instead of silently dropping the grant.
+    """
+
+    def __init__(self, reference: str, reason: str = "unresolved"):
+        self.reference = str(reference)
+        self.reason = reason
+        super().__init__(
+            f"Cannot export cohort grant reference {self.reference!r}: {reason}"
+        )
+
+
 def build_agent_server_configs(config: ConfigV1) -> Dict[str, Dict[str, Any]]:
     """Build per-agent LLM server config dict (llm_base_url, api_key, model, temperature).
 
@@ -186,6 +203,27 @@ def _remap_mandate_groups(mandate: ResearchMandate, mapping: dict[str, str]) -> 
     return copied
 
 
+def _portable_grant_group_key(
+    state: AnalysisState, reference: Any, uuid_to_key: Dict[str, str],
+) -> str:
+    """Match the cohort gate's exact-ID precedence and require unique names."""
+    from backend.services.cohort_design import normalize_regrouping
+
+    text = " ".join(str(reference or "").split())
+    group_id = text
+    if text not in uuid_to_key:
+        name = normalize_regrouping(text)
+        matches = {group.id for group in state.treatment_groups
+                   if name and normalize_regrouping(group.name) == name}
+        if len(matches) != 1:
+            raise CohortGrantExportError(reference, "ambiguous" if matches else "unresolved")
+        group_id = matches.pop()
+    key = uuid_to_key.get(group_id)
+    if not key:
+        raise CohortGrantExportError(reference, "unresolved")
+    return key
+
+
 def _portable_local_path(session_id: str, data_file: DataFile) -> str:
     """Return a bound file path relative to its session root."""
     if data_file.file_path:
@@ -350,13 +388,8 @@ def export_session_to_config(state: AnalysisState) -> Dict[str, Any]:
     grants = mandate.cohort_authorization
     grant_keys = dict(uuid_to_key)
     if grants:
-        from backend.services.cohort_design import normalize_group_refs
-
-        for ref in grants.allowed_excluded_groups:
-            ids, unknown = normalize_group_refs(state, [ref])
-            if unknown or len(ids) != 1:
-                raise ValueError(f"Cannot export unresolved cohort grant {ref!r}")
-            grant_keys[ref] = uuid_to_key[ids[0]]
+        for ref in grants.allowed_excluded_groups or []:
+            grant_keys[ref] = _portable_grant_group_key(state, ref, uuid_to_key)
     config["research_mandate"] = _remap_mandate_groups(mandate, grant_keys).model_dump(mode="json")
 
     # Validate against schema (raises if invalid)

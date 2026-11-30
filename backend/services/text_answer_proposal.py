@@ -44,7 +44,18 @@ def validated_proposal_action(state, row, action):
     elif row.context == "mid_batch" or subcontext in {
         "integration_readiness", "integration_conclusion_readiness", "run_budget",
     }:
-        if not any(answer_digest(option.action) == answer_digest(action) for option in options):
+        submitted = answer_digest(action)
+        published = any(answer_digest(option.action) == submitted for option in options)
+        if (not published and subcontext == "run_budget"
+                and action.get("action") == "accept_run_budget_limitations"):
+            # The confirmation displays the limitations expanded from this row.
+            # Accept that representation only while the same option and terms exist.
+            published = any(
+                option.action == {"action": "accept_run_budget_limitations"}
+                and answer_digest(validate_run_budget_action(state, row, option.action)) == submitted
+                for option in options
+            )
+        if not published:
             raise ValueError("The proposed decision is not a published option")
         if subcontext == "run_budget":
             action = validate_run_budget_action(state, row, action)

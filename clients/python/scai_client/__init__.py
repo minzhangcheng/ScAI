@@ -10,6 +10,16 @@ Usage:
     job.wait(timeout=3600)
     job.download_export("results.tar.gz")
 
+    # Interactive loop: opt in to receiving blocking statuses, then let a
+    # person inspect the published options and explicitly confirm a hard wait
+    # before calling answer_question(); never choose or confirm for them.
+    status = job.wait(timeout=3600, return_on_block=True)
+    if status["run_state"] == "needs_decision":
+        question = status["blocking"]
+        print(question["question_text"])
+        for index, option in enumerate(question["options"]):
+            print(index, option["label"])
+
     # List existing sessions and their status:
     for s in client.list_sessions():
         print(s["id"], s["status"], s.get("current_round"))
@@ -27,7 +37,10 @@ from .errors import (
     AuthError,
     FileIntegrityError,
     ImportFailed,
+    JobBlocked,
     JobFailed,
+    JobNeedsDecision,
+    JobPaused,
     ScaiError,
     UploadError,
 )
@@ -39,10 +52,13 @@ __all__ = [
     "AuthError",
     "FileIntegrityError",
     "ImportFailed",
+    "JobBlocked",
     "JobFailed",
+    "JobNeedsDecision",
+    "JobPaused",
     "ScaiError",
     "UploadError",
 ]
 # The client follows the application release version rather than maintaining
 # an independent release line.
-__version__ = "0.67.12"
+__version__ = "0.67.13"
