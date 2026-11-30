@@ -81,6 +81,8 @@ async def _exercise_nested_analysis(monkeypatch, tmp_path, action):
         from backend.workflow.gate_protocol import wait_for_gate_presentation_or_pause
 
         run_resume.bind_facade(lifecycle)
+        from backend.models.schemas import AnnotationConfirmationState
+        state.annotation_state = AnnotationConfirmationState(annotation_source=source, validation_status="completed")
         state.status = TaskStatus.WAITING_ANNOTATION
         state.plan_format = "text"
         wf = _landing_workflow(state)

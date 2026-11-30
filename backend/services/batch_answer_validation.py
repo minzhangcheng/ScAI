@@ -54,6 +54,11 @@ def validate_batch_answer(action: Any, *, plan_stage: str, published_options=Non
                           trigger: str = "", custom: bool = True, actor: str = "user") -> dict:
     """With no published options, validate a candidate before publishing it."""
     result = _canonical(action, plan_stage)
+    # A newly generated stage-1 option must name the actual next stage.
+    # Preserve canonicalization of earlier published actions when replayed.
+    if (actor == "model" and plan_stage == "stage1" and result["control_action"] == "close_review"
+            and action.get("continuation") == "continue_workflow"):
+        raise BatchAnswerError("stage-1 options must use stage2_planning")
     grants = AUTHORIZATION_FIELDS.intersection(result)
     if any(key.startswith("extension_") and key not in EXTENSION_RANGES for key in result):
         raise BatchAnswerError("unknown budget extension kind")

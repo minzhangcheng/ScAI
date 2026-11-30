@@ -710,10 +710,11 @@ def build_batch_review_prompt(
         '\n  "inspect_figure_ids": ["<figure id>"]'
         if inspect_available else ""
     )
+    next_stage = "stage2_planning" if plan_stage == "stage1" else "continue_workflow"
     escalation_schema = (
         ',\n  "question": {"text":"...", "options":[{"label":"...",'
         '"description":"...", "action":{"control_action":"close_review",'
-        '"continuation":"continue_workflow"}}], "recommended":null,'
+        '"continuation":"' + next_stage + '"}}], "recommended":null,'
         '"why_asking":"...", "impact_if_wrong":"..."}'
     )
     inspection_block = ""
@@ -814,7 +815,7 @@ action.
 - `inspect` opens up to 8 dossier IDs without spending an execution cycle. At most
   two inspect rounds per dispatch. Unknown IDs return `not_found`.
 - `close_review` requires a legal continuation: {continuation_options}. A Stage 1
-  `continue_workflow` is normalized to `stage2_planning`.
+  option that proceeds must use `stage2_planning`.
 - `request_changes` requires a non-empty requested_change and a remaining cycle.
 - `escalate` requires a 2–4 option structured question.  Options must carry legal
   review actions.  Use this when the decision needs user authority.

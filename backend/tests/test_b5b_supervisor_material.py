@@ -15,11 +15,16 @@ def test_oversized_descriptions_keep_all_target_ids_and_resolvable_descriptions(
     targets = [{"id": str(i), "description": "long description " * 500} for i in range(100)]
     original = {"direction_candidates": targets}
     result = json.loads(compact_review_material(original))
-    assert result["descriptions_shortened"] is True
+    assert result["descriptions_shortened"] is False
+    assert list(result["description_refs"].values()) == [targets[0]["description"]]
     compacted = result["material"]["direction_candidates"]
     assert [item["id"] for item in compacted] == [item["id"] for item in targets]
     assert all(item["description"]["description_ref"] in result["description_refs"] for item in compacted)
     assert original["direction_candidates"][0]["description"].endswith("description ")
+    unique = [{"id": str(i), "description": str(i) + " detail" * 1200} for i in range(40)]
+    shortened = json.loads(compact_review_material({"targets": unique}))
+    assert shortened["descriptions_shortened"] is True
+    assert [t["id"] for t in shortened["material"]["targets"]] == [t["id"] for t in unique]
     assert compact_review_material({"source_record_ids": ["identity" * 10000]}) is None
 
 
@@ -27,6 +32,8 @@ def test_oversized_descriptions_keep_all_target_ids_and_resolvable_descriptions(
     ({"choices": [{"finish_reason": "length"}]}, True),
     ({"stop_reason": "end_turn"}, False),
     ({"incomplete_details": {"reason": "max_output_tokens"}}, True),
+    ({"status": "completed"}, False),
+    ({"status": "completed", "choices": [{"finish_reason": "content_filter"}]}, None),
     ({}, None),
 ])
 def test_truncation_evidence_only_counts_known_stop_reasons(raw, expected):
