@@ -9,6 +9,10 @@ for the current architecture, maintenance guidance, and supported workflows.
 Version groups, release entries, and dates follow the original release record;
 some early versions are summarized together.
 
+## 0.67.x — (2026-11-30 onward)
+
+- `0.67.1` — Binds batch-review claims to the accepted proposal revision and retains overridden proposals for audit. Batch reviewers can read and inspect claims, score definitions, and literature references.
+
 ## 0.65.x — (2026-11-12 onward)
 
 - `0.65.92` — Documents the research mandate and autonomy modes, structured

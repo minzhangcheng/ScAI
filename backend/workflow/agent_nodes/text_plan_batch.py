@@ -33,6 +33,7 @@ from backend.services.cohort_design import (
     exact_design_consent,
 )
 from backend.services.escalations import (
+    answer_digest,
     batch_review_context_key,
     batch_review_row_for_pending,
     build_batch_review_escalation,
@@ -139,6 +140,73 @@ def _legal_continuation(stage: str, continuation: Any) -> Optional[str]:
     return value if value in legal else None
 
 
+PROPOSAL_REWRITE_ORIGIN = "proposal_rewrite"
+
+
+def _canonical_control_action(value: Any) -> str:
+    control = str(value or "").strip()
+    if control in {"continue", "close_with_limitations", "stop", "end_analysis"}:
+        return "close_review"
+    return control
+
+
+# These fields alter the decision executed by the batch consumer. Derived host
+# assessments and transport metadata must not change the published identity.
+_BATCH_DECISION_FIELDS = (
+    "extension_cycles", "extension_direction_rounds", "extension_wall_clock_minutes",
+    "accept_design", "round_status", "round_status_reason", "remaining_limitations",
+    "withdrawal_reason",
+)
+
+
+def _summary_from_action(action: Dict[str, Any], *, stage: str, revision: int) -> Dict[str, Any]:
+    raw = action.get("control_action") or action.get("action")
+    continuation = str(action.get("continuation") or "").strip()
+    if raw in {"stop", "end_analysis"}:
+        continuation = "end_analysis"
+    body = {
+        "control_action": _canonical_control_action(raw),
+        "continuation": _legal_continuation(stage, continuation) or continuation,
+        "requested_change": str(
+            action.get("requested_change") or action.get("requested_changes") or ""
+        ).strip(),
+    }
+    for name in _BATCH_DECISION_FIELDS:
+        value = action.get(name)
+        if value not in (None, "", False, [], {}):
+            body[name] = value
+    return {**body, "revision": revision, "digest": answer_digest(body)}
+
+
+def proposal_digest_from_action(action: Dict[str, Any], *, stage: str) -> str:
+    return _summary_from_action(action, stage=stage, revision=0)["digest"]
+
+
+def _publish_option_proposal_map(
+    state: Any,
+    pending: PendingBatchReview,
+    row: Any,
+) -> Dict[str, Dict[str, Any]]:
+    """Bind every final published option index to the displayed revision."""
+    stage = str(getattr(_stage_plan(state), "stage", "") or "")
+    revision = int(pending.proposal_revision or 0)
+    mapping: Dict[str, Dict[str, Any]] = {}
+    for index, option in enumerate(getattr(row.question, "options", None) or []):
+        entry = _summary_from_action(
+            getattr(option, "action", None), stage=stage, revision=revision,
+        )
+        # The digest is the binding; do not duplicate full guidance bodies in
+        # every published option (``proposal_summary`` already retains them).
+        mapping[str(index)] = {
+            "revision": entry["revision"],
+            "control_action": entry["control_action"],
+            "continuation": entry["continuation"],
+            "digest": entry["digest"],
+            "option_index": index,
+        }
+    return mapping
+
+
 def _scope_for(state: Any, plan: Any) -> str:
     return budget_scope(state, getattr(plan, "stage", None))
 
@@ -174,8 +242,14 @@ def _review_action_id(
     review_id: str,
     control_action: str,
     suffix: str = "",
+    *,
+    revision: Optional[int] = None,
 ) -> str:
     base = f"{review_id}:{control_action}"
+    if revision is not None:
+        # Only revision-scoped audit actions carry this segment.  Final action
+        # ids stay byte-for-byte compatible with existing durable records.
+        base = f"{base}:r{int(revision)}"
     return f"{base}:{suffix}" if suffix else base
 
 
@@ -383,6 +457,10 @@ def _bounded_review_diagnostics(value: Any) -> Dict[str, Any]:
     disabled = value.get("recommended_disabled")
     if isinstance(disabled, bool):
         bounded["recommended_disabled"] = disabled
+    if isinstance(value.get("original_proposal_unavailable"), bool):
+        bounded["original_proposal_unavailable"] = bool(
+            value["original_proposal_unavailable"]
+        )
     raw = value.get("question_options_filtered")
     if isinstance(raw, list):
         items: List[Dict[str, Any]] = []
@@ -435,10 +513,14 @@ def append_batch_review(
     ledger_warnings: Optional[List[str]] = None,
     literature_query: Optional[str] = None,
     literature_consultation_id: Optional[str] = None,
+    proposal_revision: Optional[int] = None,
+    rewrite_reason: str = "",
 ) -> BatchReview:
     """Append one auditable action without duplicating an idempotent retry."""
     review_id = str(pending.review_id or f"review_{uuid.uuid4().hex}")
-    action_id = _review_action_id(review_id, control_action, suffix)
+    action_id = _review_action_id(
+        review_id, control_action, suffix, revision=proposal_revision,
+    )
     for existing in getattr(state, "batch_reviews", None) or []:
         if existing.id == action_id:
             if accepted_design and not existing.accepted_design:
@@ -449,7 +531,10 @@ def append_batch_review(
                 )
             return existing
     mandate = pending.mandate_snapshot
-    disposition = str(review.get("round_status_decision", {}).get("decided") or "")
+    decision = review.get("round_status_decision")
+    if not isinstance(decision, dict):
+        decision = {}
+    disposition = str(decision.get("decided") or "")
     record = BatchReview(
         id=action_id,
         review_attempt_id=str(pending.batch_id),
@@ -528,6 +613,8 @@ def append_batch_review(
         review_diagnostics=_bounded_review_diagnostics(
             review.get("review_diagnostics"),
         ),
+        proposal_revision=int(proposal_revision or 0),
+        rewrite_reason=str(rewrite_reason or "")[:2000],
         origin=str(review.get("origin") or ("user" if actor == "user" else "co_pi")),
         lineage_id=_lineage(state),
     )
@@ -937,6 +1024,16 @@ async def ask_batch_review_question(
         "ready": False,
         "terminal_recorded": False,
         "stop_recorded": False,
+    }
+    # Bind the FINAL published options (post-filtering, index-addressed) to the
+    # displayed proposal revision.  The row carries its own copy so a question
+    # remains self-describing after ``pending_execution_review`` is cleared or
+    # rebuilt.  An already-published duplicate row keeps the map from its own
+    # publication.
+    row.result_summary = {
+        **(row.result_summary or {}),
+        "option_proposal_map": _publish_option_proposal_map(state, pending, row),
+        "proposal_revision": pending.proposal_revision,
     }
     row = enqueue_escalation(state, row)
     pending.escalation_id = row.id
@@ -1523,6 +1620,293 @@ async def _check_review_owner(self, state, pending):
         raise WorkflowSupersededError("Batch review owner changed")
 
 
+def _int_or(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _proposal_needs_adjudication(pending: PendingBatchReview) -> bool:
+    """Whether this pending review still holds claims an answer may adopt.
+
+    A proposal that already matched an earlier question is still adjudicated
+    on later answers: a later answer can replace it, which must clear the
+    claims.  Once a rewrite has cleared them there is nothing left to adopt.
+    """
+    if not (pending.proposed_claims or pending.claim_relations):
+        return False
+    return int(pending.rewritten_proposal_revision) != int(
+        pending.proposal_revision or 0
+    )
+
+
+def _consumed_proposal_unsettled(pending: PendingBatchReview) -> bool:
+    """Whether a consumed row still needs its legacy receipt adjudicated."""
+    revision = int(pending.proposal_revision or 0)
+    return (
+        bool(pending.proposed_claims or pending.claim_relations)
+        and int(pending.rewritten_proposal_revision) != revision
+        and int(pending.accepted_proposal_revision) != revision
+    )
+
+
+def _consumed_row_is_current_receipt(
+    pending: PendingBatchReview, row: Any,
+) -> bool:
+    """Whether a consumed row produced the current pending review body.
+
+    A proposal stored by ``_stored_review_proposal`` carries its own
+    ``proposal_revision``.  A pending body without it was overwritten by the
+    old ``_user_answer_review`` receipt, so that consumed row is the legacy
+    receipt this review must settle.  When the body is a fresher model
+    proposal, the consumed row is older history and must not be re-adjudicated
+    against it.
+    """
+    proposal = pending.review if isinstance(pending.review, dict) else {}
+    # A body written by ``_stored_review_proposal`` carries its own revision,
+    # so a consumed row is older history and must not be re-adjudicated
+    # against it.  Only an overwritten body (no revision marker) is the legacy
+    # receipt this pending review still has to settle.
+    return proposal.get("proposal_revision") is None
+
+
+def _legacy_answer_proves_adoption(
+    state: Any,
+    pending: PendingBatchReview,
+    row: Any,
+    answer: Dict[str, Any],
+) -> bool:
+    """Compatibility proof for rows saved before proposal summaries existed.
+
+    Booking requires all of: the original proposal still being present (a
+    prior answer did not overwrite it), the whole decision body matching, and
+    exactly one final published option mapping to that one proposal.
+    """
+    if str(getattr(pending, "validation_actor", "co_pi")) != "co_pi":
+        return False
+    proposal = pending.review if isinstance(pending.review, dict) else {}
+    if not proposal:
+        return False
+    stage = str(getattr(_stage_plan(state), "stage", "") or "")
+    control = _canonical_control_action(
+        proposal.get("control_action") or proposal.get("action")
+    )
+    if control not in {"close_review", "request_changes"}:
+        return False
+    proposal_digest = proposal_digest_from_action(proposal, stage=stage)
+    if proposal_digest != proposal_digest_from_action(answer, stage=stage):
+        return False
+    options = getattr(getattr(row, "question", None), "options", None) or []
+    matches = [
+        index for index, option in enumerate(options)
+        if proposal_digest_from_action(
+            getattr(option, "action", None), stage=stage,
+        ) == proposal_digest
+    ]
+    if len(matches) != 1:
+        return False
+    selected = answer.get("option_index")
+    return selected is None or _int_or(selected, -1) == matches[0]
+
+
+def _received_answer_adopts_proposal(
+    state: Any,
+    pending: PendingBatchReview,
+    row: Any,
+    answer: Dict[str, Any],
+) -> bool:
+    """Whether the durable answer selected the displayed proposal itself."""
+    revision = int(pending.proposal_revision or 0)
+    row_summary = row.result_summary or {}
+    if "proposal_revision" in row_summary and _int_or(row_summary["proposal_revision"], -1) != revision:
+        # The option map belongs to a different displayed revision; its
+        # answers cannot adopt claims stored under the current revision.
+        return False
+    stage = str(getattr(_stage_plan(state), "stage", "") or "")
+    answer_digest = proposal_digest_from_action(answer, stage=stage)
+    summary = (pending.proposal_summary or {}).get(str(revision))
+    if not isinstance(summary, dict) or not summary:
+        return _legacy_answer_proves_adoption(state, pending, row, answer)
+    if str(summary.get("digest") or "") != answer_digest:
+        # Same action but a different guidance body is a rewrite; the digest
+        # covers the whole decision, never only action plus continuation.
+        return False
+    published = row_summary.get("option_proposal_map") or {}
+    entries = [
+        (key, entry) for key, entry in published.items()
+        if _int_or(entry.get("revision"), -1) == revision
+    ]
+    if not entries:
+        return False
+    matches = [
+        key for key, entry in entries
+        if str(entry.get("digest") or "") == answer_digest
+    ]
+    if len(matches) != 1:
+        # No published option proves this answer, or duplicate options make
+        # the selection ambiguous.  Neither may silently adopt the proposal.
+        return False
+    selected = answer.get("option_index")
+    return selected is None or str(_int_or(selected, -1)) == matches[0]
+
+
+def _archivable_proposal(
+    pending: PendingBatchReview, row: Any, revision: int,
+) -> Dict[str, Any]:
+    """Return the best available original proposal material, never invented.
+
+    The stored model proposal is authoritative while ``pending.review`` still
+    points at it (it carries this revision).  After an earlier answer replaced
+    it, the durable summary or the row's host-written proposed-continuation
+    facts are used; when neither exists the available body is preserved and
+    the rewrite reason says the original text was unavailable.
+    """
+    review = pending.review if isinstance(pending.review, dict) else {}
+    if _int_or(review.get("proposal_revision"), -1) == revision:
+        return dict(review)
+    summary = (pending.proposal_summary or {}).get(str(revision))
+    if isinstance(summary, dict) and summary:
+        return {
+            "control_action": summary.get("control_action"),
+            "continuation": summary.get("continuation"),
+            "requested_change": summary.get("requested_change"),
+            "proposal_revision": revision,
+        }
+    row_summary = getattr(row, "result_summary", None)
+    if isinstance(row_summary, dict):
+        continuation = row_summary.get("proposed_continuation")
+        requested = row_summary.get("proposed_requested_change")
+        if continuation or requested:
+            return {
+                "control_action": (
+                    "request_changes" if str(requested or "").strip()
+                    else "close_review"
+                ),
+                "continuation": continuation,
+                "requested_change": requested,
+                "proposal_revision": revision,
+                "_reconstructed": True,
+            }
+    # The original model proposal was overwritten and no host-recorded action
+    # facts remain.  Preserve the available body as audit, but say so instead
+    # of presenting it as the lost proposal.
+    return {**review, "_original_unavailable": True}
+
+
+def _archive_rewritten_proposal(
+    state: Any,
+    pending: PendingBatchReview,
+    row: Any,
+    answer: Dict[str, Any],
+    *,
+    revision: int,
+) -> BatchReview:
+    """Preserve the original proposal the received answer replaced."""
+    proposal = _archivable_proposal(pending, row, revision)
+    control = _canonical_control_action(
+        proposal.get("control_action") or proposal.get("action")
+    )
+    if control not in {
+        "close_review", "request_changes", "inspect", "escalate",
+        "review_failed", "consult_literature",
+    }:
+        control = "review_failed"
+    actor = _answer_actor(answer)
+    reason = str(answer.get("reasoning") or "").strip()
+    reason = (
+        "The received answer replaced the displayed co-PI proposal"
+        + (f": {reason}" if reason else ".")
+    )
+    diagnostics = dict(proposal.get("review_diagnostics") or {})
+    if proposal.pop("_reconstructed", False):
+        reason += (
+            " The original proposal text was no longer stored; only the"
+            " host-recorded action facts are preserved."
+        )
+    if proposal.pop("_original_unavailable", False):
+        diagnostics["original_proposal_unavailable"] = True
+        reason += (
+            " The original proposal text was already overwritten; the"
+            " available pending body and claims are preserved as audit only."
+        )
+    reason = reason[:2000]
+    review = {
+        **proposal,
+        "control_action": control,
+        "origin": PROPOSAL_REWRITE_ORIGIN,
+        "review_available": False,
+        "review_diagnostics": diagnostics,
+        "escalation_id": str(
+            getattr(row, "id", "") or proposal.get("escalation_id") or ""
+        ),
+    }
+    return append_batch_review(
+        state,
+        pending=pending,
+        review=review,
+        actor=actor,
+        control_action=control,
+        review_status="completed",
+        suffix="rewrite",
+        proposal_revision=revision,
+        rewrite_reason=reason,
+        proposed_claims=list(pending.proposed_claims or []),
+        claim_ids=[],
+        claim_relations=list(pending.claim_relations or []),
+        ledger_warnings=[],
+    )
+
+
+def _stored_review_matches_answer(
+    pending: PendingBatchReview, answer: Dict[str, Any], stage: str,
+) -> bool:
+    review = pending.review if isinstance(pending.review, dict) else {}
+    return bool(review) and (
+        proposal_digest_from_action(review, stage=stage)
+        == proposal_digest_from_action(answer, stage=stage)
+    )
+
+
+def _adjudicate_received_proposal(
+    state: Any,
+    pending: PendingBatchReview,
+    row: Any,
+    answer: Dict[str, Any],
+) -> bool:
+    """Book claims only for the exact displayed proposal revision.
+
+    Returns whether an adjudication was performed.  A rewrite is archived in
+    the same transaction before the pending claims are cleared, so clearing or
+    rebuilding ``pending_execution_review`` never discards the original
+    proposal.
+    """
+    if not _proposal_needs_adjudication(pending):
+        return False
+    revision = int(pending.proposal_revision or 0)
+    if _received_answer_adopts_proposal(state, pending, row, answer):
+        pending.accepted_proposal_revision = revision
+        return True
+    stage = str(getattr(_stage_plan(state), "stage", "") or "")
+    if (
+        int(pending.accepted_proposal_revision) == revision
+        and (pending.review or {}).get("escalation_id") == row.id
+        and _stored_review_matches_answer(pending, answer, stage)
+    ):
+        # An identical replay of the answer already accepted at this revision
+        # is not a new override; any different answer below cancels it.
+        return True
+    _archive_rewritten_proposal(
+        state, pending, row, answer, revision=revision,
+    )
+    pending.rewritten_proposal_revision = revision
+    if int(pending.accepted_proposal_revision) == revision:
+        pending.accepted_proposal_revision = -1
+    pending.proposed_claims = []
+    pending.claim_relations = []
+    return True
+
+
 def _question_validation_stage(row):
     summary = row.result_summary or {}
     stage = summary.get("validation_stage")
@@ -1545,6 +1929,10 @@ async def _commit_received_batch_answer(self, state, pending, row):
     transaction = StateTransaction(state)
     try:
         answer = {**row.answer, "escalation_id": row.id, "answered_by": row.answered_by or "user"}
+        # Adjudicate before ``pending.review`` is replaced: only an answer that
+        # matches the displayed proposal revision may keep its claims.  A
+        # rewrite is archived durably here, inside the receipt transaction.
+        _adjudicate_received_proposal(state, pending, row, answer)
         _record_extension_from_answer(state, pending, answer)
         fallback = str((row.result_summary or {}).get("proposed_continuation") or pending.review.get("continuation") or "")
         if not fallback:
@@ -1608,8 +1996,24 @@ def _stored_review_proposal(
     pending.claim_relations = list(review.get("claim_relations") or [])[:100]
     pending.review = review
     pending.proposal_revision = int(pending.proposal_revision or 0) + 1
+    revision = int(pending.proposal_revision)
+    # A map binds one published question and its revision; a newly stored
+    # proposal invalidates it.  The durable escalation row keeps its own copy.
+    stage = str(getattr(_stage_plan(state), "stage", "") or "")
+    summary = _summary_from_action(review, stage=stage, revision=revision)
+    summaries = {
+        str(key): dict(value)
+        for key, value in (pending.proposal_summary or {}).items()
+        if isinstance(value, dict)
+    }
+    summaries[str(revision)] = summary
+    # A review can revise its own proposal a handful of times (readiness retry,
+    # post-consultation).  Keep a bounded revision history so an answer that
+    # was published under a slightly older revision is still decidable.
+    ordered = sorted(summaries, key=lambda key: _int_or(key, -1))
+    pending.proposal_summary = {key: summaries[key] for key in ordered[-8:]}
     pending.proposal_recorded = True
-    review["proposal_revision"] = pending.proposal_revision
+    review["proposal_revision"] = revision
     return review
 
 
@@ -2230,6 +2634,38 @@ async def _resume_saved_batch_question(
             finally:
                 _resume_batch_wait(state, row)
         await _commit_received_batch_answer(self, state, pending, row)
+    elif (
+        row is not None
+        and row.resolution_phase == "consumed"
+        and row.status in {"answered", "timed_out"}
+        and isinstance(row.answer, dict)
+        and row.answer
+        and _consumed_row_is_current_receipt(pending, row)
+        and _consumed_proposal_unsettled(pending)
+    ):
+        # A 0.65.92 answer may already be consumed without carrying the new
+        # adjudication fields.  Settle it now, and persist the audit before the
+        # final apply so a later crash cannot lose it.
+        await _check_review_owner(self, state, pending)
+        transaction = StateTransaction(state)
+        try:
+            _adjudicate_received_proposal(
+                state,
+                pending,
+                row,
+                {
+                    **dict(row.answer),
+                    "escalation_id": row.id,
+                    "answered_by": row.answered_by or "user",
+                },
+            )
+            if not await persist_review_state(self, state):
+                raise RuntimeError(
+                    "The consumed batch answer adjudication could not be saved"
+                )
+        except BaseException as exc:
+            transaction.rollback(exc)
+            raise
 
     async def question(stage, value, trigger=None, extra=None):
         await ask_batch_review_question(
@@ -2414,6 +2850,17 @@ async def _resume_saved_batch_question(
         )
     transaction = StateTransaction(state)
     try:
+        # Condition 1 of the acceptance rule: a co-PI proposal that takes
+        # effect without any user/timer question is adopted directly.  The
+        # acceptance cursor is part of the same persisted transition.
+        if (
+            pending.validation_actor == "co_pi"
+            and int(pending.rewritten_proposal_revision)
+            != int(pending.proposal_revision or 0)
+        ):
+            pending.accepted_proposal_revision = int(
+                pending.proposal_revision or 0
+            )
         review["round_status_decision"] = normalize_round_status_decision(
             str(pending.projected_round_status or "completed"),
             requested=review.get("round_status"), reason=review.get("round_status_reason"),
@@ -2423,13 +2870,34 @@ async def _resume_saved_batch_question(
         final_action_id = _review_action_id(
             str(pending.review_id), review["control_action"],
         )
-        from backend.services.claim_ledger import apply_review_claims
-        ledger = apply_review_claims(
-            state,
-            pending,
-            review,
-            review_action_id=final_action_id,
+        from backend.services.claim_ledger import (
+            LedgerWriteResult, apply_review_claims,
         )
+        revision = int(pending.proposal_revision or 0)
+        if (
+            int(pending.accepted_proposal_revision) == revision
+            and int(pending.rewritten_proposal_revision) != revision
+        ):
+            ledger = apply_review_claims(
+                state,
+                pending,
+                review,
+                review_action_id=final_action_id,
+            )
+        else:
+            # Never write an overridden proposal's claims.  The rewrite audit
+            # record already preserves them for the next review payload.
+            ledger = LedgerWriteResult(
+                warnings=(
+                    ["proposal_rewritten"]
+                    if int(pending.rewritten_proposal_revision) == revision
+                    else (
+                        ["proposal_not_accepted"]
+                        if (pending.proposed_claims or pending.claim_relations)
+                        else []
+                    )
+                ),
+            )
         review["claim_ids"] = list(ledger.claim_ids)
         review["ledger_warnings"] = list(ledger.warnings)
         pending.review = review
@@ -2560,9 +3028,21 @@ async def _run_text_plan_batch_review(
             graph_state=graph_state,
         )
     if pending is not None and pending.batch_id == batch_id and pending.proposal_recorded:
+        # Pass a consumed receipt so a not-yet-finalized answer saved before
+        # the adjudication fields existed is settled here.  A withdrawn or
+        # stale row is never handed to the receipt owner.
+        settled_row = (
+            question_row
+            if (
+                question_row is not None
+                and question_row.status in {"answered", "timed_out"}
+                and question_row.resolution_phase == "consumed"
+            )
+            else None
+        )
         return await _resume_saved_batch_question(
-            self, analysis_state, pending, None, plan=plan, dispatch=dispatch,
-            result=result, graph_state=graph_state,
+            self, analysis_state, pending, settled_row, plan=plan,
+            dispatch=dispatch, result=result, graph_state=graph_state,
         )
     preparation_transaction = StateTransaction(analysis_state)
     if pending is None or pending.batch_id != batch_id:

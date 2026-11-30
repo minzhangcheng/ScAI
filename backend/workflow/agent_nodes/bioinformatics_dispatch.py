@@ -220,6 +220,7 @@ def _started_terminal_dispatch_awaiting_review(
     dispatch_id = str(getattr(record, "dispatch_id", "") or "")
     if any(
         str(getattr(review, "dispatch_id", "") or "") == dispatch_id
+        and str(getattr(review, "origin", "") or "") != "proposal_rewrite"
         for review in (getattr(analysis_state, "batch_reviews", None) or [])
     ):
         return None

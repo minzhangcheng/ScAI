@@ -75,6 +75,55 @@ def _cached_finding(
     return None
 
 
+def _claim_inspection_item(
+    record: Dict[str, Any], requested: str, omitted: bool,
+) -> Dict[str, Any]:
+    return {
+        "id": requested,
+        "kind": "claim",
+        "text": bounded_review_excerpt(record.get("text"), 4_000),
+        "scope": str(record.get("scope") or ""),
+        "status": str(record.get("status") or ""),
+        "core": bool(record.get("core", False)),
+        "lifecycle": str(record.get("lifecycle") or ""),
+        "evidence_kinds": list(record.get("evidence_kinds") or [])[:20],
+        "was_omitted_from_dossier": omitted,
+    }
+
+
+def _score_inspection_item(
+    record: Dict[str, Any], requested: str, omitted: bool,
+) -> Dict[str, Any]:
+    return {
+        "id": requested,
+        "kind": "score",
+        "score_name": str(record.get("score_name") or ""),
+        "method": str(record.get("method") or ""),
+        "execution_id": str(record.get("execution_id") or ""),
+        "execution_binding_status": str(
+            record.get("execution_binding_status") or ""
+        ),
+        "is_current": bool(record.get("is_current", False)),
+        "round_number": int(record.get("round_number") or 0),
+        "was_omitted_from_dossier": omitted,
+    }
+
+
+def _reference_inspection_item(
+    record: Dict[str, Any], requested: str, omitted: bool,
+) -> Dict[str, Any]:
+    return {
+        "id": requested,
+        "kind": "literature_reference",
+        "pmid": str(record.get("pmid") or ""),
+        "title": bounded_review_excerpt(record.get("title"), 4_000),
+        "year": str(record.get("year") or ""),
+        "source_kind": str(record.get("source_kind") or ""),
+        "source_id": str(record.get("source_id") or ""),
+        "was_omitted_from_dossier": omitted,
+    }
+
+
 def collect_inspection_evidence(
     state: Any,
     batch: Dict[str, Any],
@@ -121,6 +170,21 @@ def collect_inspection_evidence(
     tables = {
         str(item.get("id") or ""): item
         for item in (batch.get("tables") or [])
+        if isinstance(item, dict)
+    }
+    claims = {
+        str(item.get("id") or ""): item
+        for item in (batch.get("claims") or [])
+        if isinstance(item, dict)
+    }
+    scores = {
+        str(item.get("score_id") or ""): item
+        for item in (batch.get("score_definitions") or [])
+        if isinstance(item, dict)
+    }
+    references = {
+        str(item.get("reference_id") or ""): item
+        for item in (batch.get("literature_references") or [])
         if isinstance(item, dict)
     }
     omitted = batch.get("omitted") if isinstance(batch.get("omitted"), dict) else {}
@@ -189,14 +253,54 @@ def collect_inspection_evidence(
                 "preview": list(table.get("preview_data") or [])[:8],
                 "was_omitted_from_dossier": requested in omitted_ids,
             }
+        elif requested in claims:
+            item = _claim_inspection_item(
+                claims[requested], requested, requested in omitted_ids,
+            )
+        elif requested in scores:
+            item = _score_inspection_item(
+                scores[requested], requested, requested in omitted_ids,
+            )
+        elif requested in references:
+            item = _reference_inspection_item(
+                references[requested], requested, requested in omitted_ids,
+            )
         else:
             # A previously omitted id may still be persisted on the live state.
+            from backend.services.claim_ledger import claim_visible_for_state
+            from backend.services.lineage_visibility import record_visible_for_state
+
             persisted_finding = _cached_finding(state, batch, requested)
             persisted = next(
                 (
                     execution for execution in (getattr(state, "code_history", None) or [])
                     if str(getattr(execution, "id", "") or "") == requested
                     and _same_lineage(state, execution)
+                ),
+                None,
+            )
+            persisted_claim = next(
+                (
+                    claim for claim in (getattr(state, "claims", None) or [])
+                    if str(getattr(claim, "id", "") or "") == requested
+                    and claim_visible_for_state(claim, state)
+                ),
+                None,
+            )
+            persisted_score = next(
+                (
+                    score for score in (getattr(state, "score_definitions", None) or [])
+                    if str(getattr(score, "id", "") or "") == requested
+                    and record_visible_for_state(score, state)
+                ),
+                None,
+            )
+            persisted_reference = next(
+                (
+                    reference
+                    for reference in (getattr(state, "literature_references", None) or [])
+                    if str(getattr(reference, "id", "") or "") == requested
+                    and record_visible_for_state(reference, state)
                 ),
                 None,
             )
@@ -236,6 +340,62 @@ def collect_inspection_evidence(
                     ),
                     "was_omitted_from_dossier": requested in omitted_ids,
                 }
+            elif persisted_claim is not None:
+                item = _claim_inspection_item(
+                    {
+                        "text": getattr(persisted_claim, "text", ""),
+                        "scope": str(getattr(persisted_claim, "scope", "") or ""),
+                        "status": str(getattr(persisted_claim, "status", "") or ""),
+                        "core": bool(getattr(persisted_claim, "core", False)),
+                        "lifecycle": str(
+                            getattr(persisted_claim, "lifecycle", "") or ""
+                        ),
+                        "evidence_kinds": sorted({
+                            str(getattr(link, "kind", "") or "")
+                            for link in (getattr(state, "evidence_links", None) or [])
+                            if str(getattr(link, "claim_id", "") or "") == requested
+                        }),
+                    },
+                    requested,
+                    requested in omitted_ids,
+                )
+            elif persisted_score is not None:
+                item = _score_inspection_item(
+                    {
+                        "score_name": getattr(persisted_score, "score_name", ""),
+                        "method": getattr(persisted_score, "method", ""),
+                        "execution_id": getattr(
+                            persisted_score, "execution_id", "",
+                        ),
+                        "execution_binding_status": getattr(
+                            persisted_score, "execution_binding_status", "",
+                        ),
+                        "is_current": getattr(
+                            persisted_score, "is_current", False,
+                        ),
+                        "round_number": getattr(
+                            persisted_score, "round_number", 0,
+                        ),
+                    },
+                    requested,
+                    requested in omitted_ids,
+                )
+            elif persisted_reference is not None:
+                item = _reference_inspection_item(
+                    {
+                        "pmid": getattr(persisted_reference, "pmid", ""),
+                        "title": getattr(persisted_reference, "title", ""),
+                        "year": getattr(persisted_reference, "year", ""),
+                        "source_kind": getattr(
+                            persisted_reference, "source_kind", "",
+                        ),
+                        "source_id": getattr(
+                            persisted_reference, "source_id", "",
+                        ),
+                    },
+                    requested,
+                    requested in omitted_ids,
+                )
             else:
                 item = {
                     "id": requested,
@@ -419,6 +579,14 @@ def build_batch_review_payload(
             for item in (batch.get("prior_findings") or [])[:12]
         ],
         "prior_batch_reviews": list(batch.get("prior_batch_reviews") or [])[:4],
+        "claims": list(batch.get("claims") or [])[:40],
+        "literature_references": list(
+            batch.get("literature_references") or []
+        )[:40],
+        "score_definitions": list(batch.get("score_definitions") or [])[:20],
+        "rewritten_proposals": list(
+            batch.get("rewritten_proposals") or []
+        )[:8],
         "budget": dict(batch.get("budget") or {}),
         "projected_round_status": str(projected_round_status or ""),
         "readiness": dict(batch.get("readiness") or {}),
@@ -437,6 +605,10 @@ def build_batch_review_payload(
             ("prior_batch_receipts", "execution", "execution_id"),
             ("prior_findings", "finding", None),
             ("prior_batch_reviews", "review", "id"),
+            ("rewritten_proposals", "review", "id"),
+            ("claims", "claim", "id"),
+            ("literature_references", "reference", "reference_id"),
+            ("score_definitions", "score", "score_id"),
         ):
             values = payload.get(key) or []
             if not values:

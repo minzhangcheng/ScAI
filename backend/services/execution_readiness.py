@@ -304,6 +304,8 @@ def assess_batch_close_readiness(
                      or str(review.id or "").startswith(str(record.review_id or "") + ":"))
                 and bool(record.review_id)
                 and record_visible_for_state(review, state)
+                and str(getattr(review, "origin", "") or "")
+                != "proposal_rewrite"
                 and review.review_status == "completed"
                 and review.review_available
                 and str(review.control_action or "") in {

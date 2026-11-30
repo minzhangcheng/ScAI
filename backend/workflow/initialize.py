@@ -67,6 +67,10 @@ def _batch_review_proves_round_stop(analysis_state: Any, stop: Any) -> bool:
         # ``BatchReview.id`` is ``review_id:control_action[:suffix]``.  The
         # attempt id is the batch id, never the review identity, so it must
         # not be compared with the recommendation's review id.
+        if str(getattr(review, "origin", "") or "") == "proposal_rewrite":
+            # Audit-only preservation of a replaced proposal: it is not a
+            # close, retry, or closure of this round.
+            continue
         actual_review_id = str(getattr(review, "id", "") or "").split(":", 1)[0]
         if actual_review_id != review_id:
             continue
