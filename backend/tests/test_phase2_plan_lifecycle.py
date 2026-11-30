@@ -732,11 +732,18 @@ async def test_execution_request_changes_reaches_the_revision_prompt(monkeypatch
             "dispatch_id": "dispatch-1",
         },
     }
+    import json
+    workflow_state["user_plan_feedback"] = json.dumps({
+        "type": "edit_plan_deliverables", "plan_id": state.current_plan.id,
+        "deliverables": [{"id": "contrast", "kind": "table", "text": "Contrasts"}],
+        "feedback": "Keep this table.",
+    })
     ctx = await dialogue.prepare_planning_dialogue(wf, workflow_state)
     assert "add the treated-versus-control contrast" in ctx["execution_revision_feedback"]
     assert "review-1" in ctx["execution_revision_feedback"]
 
     await dialogue.run_planning_dialogue_rounds(wf, ctx, workflow_state)
+    assert [item.id for item in state.current_plan.deliverables] == ["contrast"]
     assert captured["pi_tasks"] == ["TASK-ALPHA"]
     prompt = agent._call_text_plan_json.await_args.args[0]
     assert "add the treated-versus-control contrast" in prompt

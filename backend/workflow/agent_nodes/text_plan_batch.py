@@ -100,6 +100,14 @@ def _stage_plan(state: Any) -> Any:
     return getattr(state, "current_plan", None)
 
 
+def _deliverable_result(state, pending, review):
+    from backend.services.deliverable_coverage import build_deliverable_coverage
+    from backend.services.plan_versions import plan_version_by_id
+
+    plan = plan_version_by_id(state, pending.plan_id)
+    return build_deliverable_coverage(state, plan, pending.dispatch_id, review.get("deliverable_coverage"))
+
+
 def _review_mandate_snapshot(state: Any) -> ResearchMandate:
     """Capture the full then-effective policy for a new batch review.
 
@@ -566,6 +574,7 @@ def append_batch_review(
         mandate_version=int(getattr(mandate, "version", 1) or 1),
         work_done=list(review.get("work_done") or [])[:40],
         accepted_design=accepted_design,
+        deliverable_coverage=_deliverable_result(state, pending, review) if control_action == "close_review" else {},
         literature_query=(
             str(literature_query or review.get("literature_query") or "")[:2000]
             or None
@@ -1163,6 +1172,7 @@ def _user_answer_review(
         "inspection_rounds": int(pending.inspection_rounds or 0),
         "inspection_evidence": list(pending.inspection_evidence or [])[:40],
         "work_done": list(pending.review.get("work_done") or [])[:40],
+        "deliverable_coverage": list(pending.review.get("deliverable_coverage") or []),
         "remaining_limitations": list(
             answer.get("remaining_limitations")
             or pending.review.get("remaining_limitations")
@@ -1575,18 +1585,34 @@ async def _maybe_review_readiness(
                 "fingerprint": direction.fingerprint,
             },
         }
-    if not missing:
-        return review
+    from backend.services.deliverable_coverage import missing_deliverables
 
-    # One bounded re-review with the host's missing-fact block.  The co-PI may
-    # request changes or still close; a still-close result is escalated.
-    if remaining > 0 and allow_model_retry and not review.get("_readiness_retry"):
+    coverage = _deliverable_result(state, pending, review)
+    checklist_missing = missing_deliverables(coverage)
+    limitations = review.get("remaining_limitations") or []
+    unacknowledged = missing_deliverables(coverage, limitations)
+    if not missing and not unacknowledged:
+        return review
+    key = coverage.get("review_key") if unacknowledged else None
+    repeated = bool(key and key == pending.deliverable_rereview_key)
+    if repeated and review.get("_readiness_retry") and not missing:
+        review["remaining_limitations"] = list(dict.fromkeys([*limitations, *checklist_missing]))
+        return review
+    checklist_only = bool(unacknowledged and not missing)
+    missing.extend(unacknowledged)
+    if (remaining > 0 or checklist_only) and allow_model_retry and not repeated and not review.get("_readiness_retry"):
+        if key:
+            transaction = StateTransaction(state)
+            pending.deliverable_rereview_key = key
+            await _commit_review_state(self, state, transaction, "The deliverable readiness attempt could not be saved")
         pending.batch["readiness"] = {
             "missing": list(missing),
             "instruction": (
-                "The host found these missing work-done/readiness facts. You may "
-                "request a changed plan or close with them disclosed as limitations; "
-                "a close will be escalated to the user."
+                "Review the missing deliverables. You may close and disclose each missing item as a limitation, "
+                "or request a targeted change within the authorized budget."
+                if checklist_only else
+                "The host found missing work-done/readiness facts. Request a changed plan or close "
+                "with limitations; a close on these facts is escalated to the user."
             ),
         }
         from backend.services.literature_ledger import (
@@ -1627,6 +1653,10 @@ async def _maybe_review_readiness(
             }:
                 return retry
             review = retry
+            if checklist_only and review.get("control_action") == "close_review":
+                gaps = missing_deliverables(_deliverable_result(state, pending, review))
+                review["remaining_limitations"] = list(dict.fromkeys([*(review.get("remaining_limitations") or []), *gaps]))
+                return review
 
     question = _readiness_escalation_question(
         missing, review, stage=stage,

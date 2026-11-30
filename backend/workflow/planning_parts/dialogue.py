@@ -287,6 +287,9 @@ async def run_planning_dialogue_rounds(self, ctx, state):
         # adjacent plans, not on volatile AnalysisState references.
         previous_plan = existing_plan.model_copy(deep=True) if existing_plan else None
 
+        from backend.models.schema_parts.session import plan_checklist_edit
+
+        edit = plan_checklist_edit(state.get("user_plan_feedback") or "")
         # --- Bioinformatics agent call (with LLM failure intervention) ---
         from ..helpers import reset_unattended_gate_budget
 
@@ -323,7 +326,7 @@ async def run_planning_dialogue_rounds(self, ctx, state):
                     # If the revise call below fails, the feedback must
                     # survive so the user doesn't have to re-type it.
                     user_feedback = truncate_for_llm(
-                        state.get("user_plan_feedback") or "",
+                        edit.feedback if edit is not None else (state.get("user_plan_feedback") or ""),
                         max_chars=4_000,
                     )
                     pi_feedback = all_pi_feedback or (dialogue_history[-1]["pi_feedback"] if dialogue_history else "")
@@ -353,6 +356,9 @@ async def run_planning_dialogue_rounds(self, ctx, state):
                     # Clear only after a successful revise call.
                     if user_feedback:
                         state["user_plan_feedback"] = None
+                if edit is not None and existing_plan is not None and edit.plan_id == existing_plan.id:
+                    plan.deliverables = [item.model_copy(deep=True) for item in edit.deliverables]
+                    state["user_plan_feedback"] = None
                 populate_plan_scope(plan, analysis_state)
                 break  # success, exit inner retry loop
             except (UpstreamExhaustedError, PlanGenerationFailure) as e:

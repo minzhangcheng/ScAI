@@ -291,6 +291,11 @@ async def load_session_plan_version(
         "revision_of": plan.revision_of,
         "revision_reason": plan.revision_reason,
         "cohort_declaration_id": plan.cohort_declaration_id,
+        "deliverables": [
+            item.model_dump(mode="json")
+            if hasattr(item, "model_dump") else dict(item)
+            for item in (getattr(plan, "deliverables", None) or [])
+        ],
         "created_at": plan.created_at.isoformat(),
         "approved_at": plan.approved_at.isoformat() if plan.approved_at else None,
         "plan_format": "text" if plan_body(plan) else "structured",

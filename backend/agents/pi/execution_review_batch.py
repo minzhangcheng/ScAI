@@ -15,6 +15,9 @@ MAX_INSPECTION_FIGURE_IDS = 4
 MAX_INSPECTION_FIGURES_PER_REVIEW = 8
 
 
+from backend.services.deliverable_coverage import approved_deliverables, normalize_coverage
+
+
 def bounded_review_excerpt(value: Any, limit: int, *, from_end: bool = False) -> str:
     text = str(value or "")
     if len(text) <= limit:
@@ -558,6 +561,7 @@ def build_batch_review_payload(
         "budget_scope": str(batch.get("budget_scope") or ""),
         "plan_id": str(getattr(plan, "id", "") or ""),
         "plan_stage": str(getattr(plan, "stage", "") or ""),
+        "deliverables": approved_deliverables(plan),
         "plan_document": bounded_review_excerpt(
             batch.get("plan_document") or batch.get("plan_version_text"), 24_000,
         ),
@@ -816,6 +820,10 @@ action.
   review actions.  Use this when the decision needs user authority.
 {consult_rule}- Round status: only {projected_round_status!r} may be changed.  For a partial batch
   you may return completed/partial/failed and a reason; otherwise leave it empty.
+- For every approved deliverable, give deliverable_id, status (done/missing/not_applicable), and refs.
+  Each ref has type (figure/table/execution_receipt), id, and origin (current_batch/inherited).
+  For inherited refs also identify inherited_from_batch_id. Judge the content yourself.
+  For missing work you elect to accept, name its [deliverable_id] in remaining_limitations.
 - `work_done` lists bounded technical work facts with successful execution IDs.
   QC and clustering must be reported as SEPARATE entries, each with its own
   explicit `kind` (`qc` or `clustering`; use `other` only for different work).
@@ -841,6 +849,7 @@ Reply with STRICT JSON only:
   "round_status": "partial" | "completed" | "failed" | "",
   "round_status_reason": "<optional>",
   "reviewed_plan_version": "{getattr(plan, 'id', '')}",
+  "deliverable_coverage": [], "remaining_limitations": [],
   "work_done": [{{"kind":"qc" | "clustering" | "other","text":"...","execution_ids":["..."]}}]{inspect_schema}{consult_schema}{claims_schema}{escalation_schema}
 }}
 {correction}"""
@@ -1100,6 +1109,12 @@ def normalize_batch_review_result(
             parsed.get("claim_relations"), 100,
         ),
     }
+    if approved_deliverables(plan):
+        result["deliverable_coverage"] = normalize_coverage(parsed.get("deliverable_coverage"))
+        limitations = parsed.get("remaining_limitations")
+        if isinstance(limitations, list):
+            result["remaining_limitations"] = [entry.strip()[:500] for entry in limitations[:20]
+                                               if isinstance(entry, str) and entry.strip()]
     if action == "escalate":
         result["question"] = question
         result["requested_change"] = ""

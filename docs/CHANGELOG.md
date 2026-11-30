@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.9` — Track approved plan deliverables through dispatch, evidence references, Co-PI review and the final report.
+
 - `0.67.8` — Add opt-in unattended decisions with durable human confirmation, revocation and bounded independent-review material.
 
 - `0.67.7` — Round-trip research mandates with portable group grants, migrate unused legacy sessions, and allow authenticated extensions of a published decision deadline while retaining user drafts.

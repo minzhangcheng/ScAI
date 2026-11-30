@@ -2,6 +2,7 @@
 # Moved verbatim out of backend/workflow/reporting.py; composed into ReportingMixin.
 """Reporting mixin — final report, graphic abstract, and detailed report generation."""
 import logging
+from backend.services.deliverable_coverage import coverage_report
 import os
 import uuid
 from datetime import datetime
@@ -542,6 +543,7 @@ class GraphicAbstractMixin:
             lineage_id=current_lineage_id(analysis_state),
             markdown=sanitize_integrated_report(
                 str(integrated_report), refs, limitations,
+                deliverables=coverage_report(analysis_state),
             ),
             figure_refs=refs,
             reporting_limitations=limitations,

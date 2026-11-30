@@ -1,7 +1,7 @@
 import type { RoundSummary } from '../../types'
 import type { GateTimingSource } from '../../stores/domain'
 import type { AnnotationData } from '../../utils/annotationGate'
-import type { AnalysisPlan } from '../PlanReviewDialog'
+import type { AnalysisPlan } from '../planReview/usePlanReviewController'
 import type { ExplorationReport } from '../ExplorationReportDialog'
 
 /** Whether the gate actions may be answered for the current presentation. */

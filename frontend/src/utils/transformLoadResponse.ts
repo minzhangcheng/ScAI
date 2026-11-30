@@ -30,6 +30,7 @@ import type {
   IntegratedReportPublication,
 } from '../stores/appStore'
 import { resultIdentityKey } from './roundKey'
+import { normalizePlanDeliverables } from '../stores/domain'
 import { normalizeImageBase64 } from './image'
 
 function opt<K extends string, V>(key: K, value: V | null | undefined): Partial<Record<K, V>> {
@@ -764,6 +765,9 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
             cohortDeclarationId: (
               data.current_plan.cohort_declaration_id as string | null | undefined
             ) ?? null,
+            deliverables: normalizePlanDeliverables(
+              (data.current_plan as Record<string, unknown>).deliverables,
+            ),
           },
         }
       : {}),

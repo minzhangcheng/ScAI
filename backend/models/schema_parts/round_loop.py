@@ -65,6 +65,7 @@ class PendingBatchReview(BaseModel):
     budget_scope: str
     plan_id: str
     plan_version_text: str = ""
+    deliverable_rereview_key: str = ""
     batch: Dict[str, Any] = Field(default_factory=dict)
     review: Dict[str, Any] = Field(default_factory=dict)
     review_id: str = ""
@@ -337,6 +338,7 @@ class BatchReview(BaseModel):
     mandate_version: int = 1
     work_done: List[Dict[str, Any]] = Field(default_factory=list)
     accepted_design: Optional[Dict[str, Any]] = None
+    deliverable_coverage: Dict[str, Any] = Field(default_factory=dict)
     review_status: Literal["completed", "failed", "technical_failure"] = "completed"
     review_available: bool = True
     # Bounded record of why a model proposal was narrowed before it was shown

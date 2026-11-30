@@ -78,6 +78,19 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     ? planReviewDataFromSession(currentSession, gateProtocol)
     : null
   const messagePlanData = currentPlanMessage?.data ?? null
+  // A text plan message may omit the B8-lite checklist; the saved projection
+  // of the same plan version then supplies it so the review shows it live.
+  const messagePlanWithDeliverables = messagePlanData
+    && !(messagePlanData.plan?.deliverables?.length)
+    && sessionPlanData?.plan?.deliverables?.length
+    && sessionPlanData.plan.id === messagePlanData.plan?.id
+    ? {
+        ...messagePlanData,
+        plan: messagePlanData.plan
+          ? { ...messagePlanData.plan, deliverables: sessionPlanData.plan.deliverables }
+          : messagePlanData.plan,
+      }
+    : messagePlanData
   const planContentAvailable = Boolean(messagePlanData || sessionPlanData)
   const prepare = useGatePresentationPrepare({
     session: currentSession,
@@ -102,7 +115,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     && !planContentAvailable
     && !preparedPlanData,
   )
-  const effectivePlanData = messagePlanData ?? preparedPlanData ?? sessionPlanData
+  const effectivePlanData = messagePlanWithDeliverables ?? preparedPlanData ?? sessionPlanData
   const effectivePlanIdentity: GatePresentationIdentity | null = effectivePlanData
     ? identityFromPlanData(effectivePlanData)
     : presentationIdentityFromProtocol(gateProtocol)
@@ -135,6 +148,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
     key_decision_points: [],
     expected_runtime: '',
     status: '',
+    deliverables: [],
   }
   const planDialogData: PlanReviewData = effectivePlanData ?? {
     plan: placeholderPlan,

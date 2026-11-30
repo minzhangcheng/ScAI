@@ -204,9 +204,12 @@ def validate_gate_action(
         if kind == "modify":
             if actor != "user":
                 _err("only the user may modify a plan")
-            normalized["user_input"] = _text(
-                action.get("user_input"), "user_input", max_length=5000,
-            )
+            from backend.models.schema_parts.session import validate_plan_feedback
+            user_input = _text(action.get("user_input"), "user_input", max_length=65536)
+            try:
+                normalized["user_input"] = validate_plan_feedback(user_input)
+            except ValueError as exc:
+                _err(str(exc))
         allowed = {"action", "user_input"}
         extra = set(action) - allowed
         if extra:
