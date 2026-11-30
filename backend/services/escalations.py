@@ -43,6 +43,9 @@ def human_only_reason(state: AnalysisState, row: Any) -> Optional[Dict[str, Any]
 def validate_recovered_timer_action(state, gate, row, action):
     from backend.services.gate_actions import GateActionError, validate_gate_action
 
+    from backend.services.unattended_policy import receipt_matches
+    if (row.result_summary or {}).get("unattended_policy") and not receipt_matches(state, row):
+        raise GateActionError("The stored timer answer no longer matches its published policy.")
     reason = human_only_reason(state, row)
     if reason:
         raise GateActionError(reason["detail"])
@@ -215,6 +218,9 @@ def _start_open_timer(row: EscalationRequest, state: Optional[AnalysisState] = N
     captured window once, when it is first published.  A row without a captured
     window must not retain an old deadline either.
     """
+    from backend.services.unattended_policy import arm
+    if state is not None and arm(state, row):
+        return
     if reject_stale_timer_deadline(state, row) or row.category != "judgement" or row.hard_trigger:
         # Only an ordinary judgement question may carry a timer.
         row.deadline_at = None
@@ -682,6 +688,14 @@ def apply_expiry_checks(
             + " The captured mandate policy is unavailable; human decision required."
         )[:2000]
         return "missing_mandate_policy"
+    if (row.result_summary or {}).get("unattended_policy"):
+        from backend.services.unattended_policy import due_choice
+        selected = due_choice(state, row)
+        if selected and not early_stop_detail:
+            row.result_summary = {**row.result_summary, "policy_code": selected["policy_code"]}
+            return None
+        row.deadline_at = row.paused_remaining_seconds = row.soft_timeout_seconds = None
+        return "unattended_policy_changed"
     trigger = evaluate_predecision_triggers(state, row.gate or "", mandate)
     if trigger is None and row.gate == "annotation":
         # annotation risk is part of evaluate; no extra path.
@@ -730,7 +744,7 @@ def escalation_from_question(
     effective = mandate or getattr(state, "research_mandate", ResearchMandate())
     context = context or {}
     citations = classify_escalation(
-        effective, question.why_asking, proposed_category=proposed_category,
+        effective, question, proposed_category=proposed_category,
     )
     category = "hard" if hard_trigger else citations["category"]
     delegation_disabled = (
@@ -776,17 +790,23 @@ def escalation_from_question(
             text=question.text,
             options=opts,
             recommended=recommended,
+            cited_red_lines=question.cited_red_lines,
+            cited_objective_id=question.cited_objective_id,
             why_asking=question.why_asking,
             impact_if_wrong=question.impact_if_wrong,
         ),
         hard_trigger=hard_trigger,
         category=category,
+        unknown_authority_ids=citations["unknown_authority_ids"],
         cited_red_lines=citations["cited_red_lines"],
         cited_objective_id=citations["cited_objective_id"],
         mode=effective.autonomy,
         mandate_version=int(effective.version),
         mandate_snapshot=effective.model_copy(deep=True),
     )
+    if hard_trigger and proposed_category == "authority":
+        row.result_summary = {**(row.result_summary or {}), "proposed_category": "authority"}
+
     if (
         effective.autonomy == "tiered"
         and category == "judgement"
@@ -1017,6 +1037,7 @@ def build_safe_escalation(
     context: Optional[Dict[str, Any]] = None,
     proposed_category: Optional[str] = None,
     why_asking: str = "",
+    authority_question: Optional[EscalationQuestion] = None,
     question_text: str = "",
     options: Optional[List[Dict[str, Any]]] = None,
     budget_refused_supplementary: Optional[str] = None,
@@ -1025,11 +1046,15 @@ def build_safe_escalation(
     effective = mandate or getattr(state, "research_mandate", ResearchMandate())
     context = context or {}
     gate_value = gate
-    citations = classify_escalation(
-        effective, why_asking, proposed_category=proposed_category,
-    )
+    citation_input = {
+        "why_asking": "\n".join([why_asking, authority_question.why_asking if authority_question else ""]),
+        "cited_red_lines": authority_question.cited_red_lines if authority_question else [],
+        "cited_objective_id": authority_question.cited_objective_id if authority_question else None,
+    }
+    citations = classify_escalation(effective, citation_input, proposed_category=proposed_category)
     delegation_allowed = (
         hard_trigger is None and citations["category"] != "authority"
+        and not citations["unknown_authority_reference"]
         and effective.autonomy in ("manual", "tiered")
     )
     if gate == "plan_review":
@@ -1196,18 +1221,17 @@ def build_safe_escalation(
             ):
                 recommended = index
                 break
-    citations = classify_escalation(
-        effective, why_asking, proposed_category=proposed_category,
-    )
     category = "hard" if hard_trigger else citations["category"]
     text = question_text or (
         f"The {gate.replace('_', ' ')} gate needs the PI's decision."
     )
-    why = why_asking or reason
+    why = citation_input["why_asking"].strip() or reason
     question = EscalationQuestion(
         text=text[:2000],
         options=opts,
         recommended=recommended,
+        cited_red_lines=citation_input["cited_red_lines"],
+        cited_objective_id=citation_input["cited_objective_id"],
         why_asking=why[:2000],
         impact_if_wrong=(
             "The decision changes who proceeds and what is recorded for this gate."
@@ -1222,12 +1246,16 @@ def build_safe_escalation(
         question=question,
         hard_trigger=hard_trigger,
         category=category,
+        unknown_authority_ids=citations["unknown_authority_ids"],
         cited_red_lines=citations["cited_red_lines"],
         cited_objective_id=citations["cited_objective_id"],
         mode=effective.autonomy,
         mandate_version=int(effective.version),
         mandate_snapshot=effective.model_copy(deep=True),
     )
+    if hard_trigger and proposed_category == "authority":
+        row.result_summary = {**(row.result_summary or {}), "proposed_category": "authority"}
+
     if no_timer_fallback:
         # Documented narrow exception: no candidate direction/integration
         # action exists and authority/hard handling forbids delegation. Do not
@@ -1361,7 +1389,7 @@ def build_batch_review_escalation(
     a later session edit cannot move the inherited legacy timer.
     """
     citations = classify_escalation(
-        mandate, question.why_asking, proposed_category=proposed_category,
+        mandate, question, proposed_category=proposed_category,
     )
     category = "hard" if hard_trigger else citations["category"]
     row = EscalationRequest(
@@ -1378,6 +1406,7 @@ def build_batch_review_escalation(
         question=question,
         hard_trigger=hard_trigger,
         category=category,
+        unknown_authority_ids=citations["unknown_authority_ids"],
         cited_red_lines=citations["cited_red_lines"],
         cited_objective_id=citations["cited_objective_id"],
         mode=mandate.autonomy,
@@ -1391,6 +1420,9 @@ def build_batch_review_escalation(
             **(context_extra or {}),
         },
     )
+    if hard_trigger and proposed_category == "authority":
+        row.result_summary = {**(row.result_summary or {}), "proposed_category": "authority"}
+
     source, timeout_seconds, captured_wait = _batch_review_timeout_policy(
         state, mandate, question, category,
         citations["unknown_authority_reference"],

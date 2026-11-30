@@ -315,7 +315,13 @@ def apply_run_budget_grant(
     )
 
 
-def accepted_limitations(state: Any, row: EscalationRequest) -> List[str]:
+def accepted_limitations(
+    state: Any,
+    row: EscalationRequest,
+    *,
+    actor: str = "user",
+    policy_code: str = "",
+) -> List[str]:
     existing = list(
         (getattr(state, "sandbox_state", None) or {}).get(
             "run_budget_limitations", []
@@ -335,8 +341,10 @@ def accepted_limitations(state: Any, row: EscalationRequest) -> List[str]:
         ),
         "round_number": int(row.round_number or 0),
         "limitations": list((row.result_summary or {}).get("remaining_limitations") or []),
-        "accepted_by": "user",
+        "accepted_by": str(actor or "user"),
     }
+    if policy_code:
+        record["policy_code"] = str(policy_code)
     if record not in records:
         records.append(record)
     sandbox["run_budget_limitation_records"] = records

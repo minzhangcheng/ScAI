@@ -14,7 +14,7 @@ interface Props {
   session: Session | null
   language?: 'en' | 'zh'
   onAnswer: (action: Record<string, unknown>, hardWaitConfirmed?: boolean) => Promise<void>
-  onTextAnswer?: (text: string, hardWaitConfirmed?: boolean) => Promise<void>
+  onTextAnswer?: (text: string, hardWaitConfirmed?: boolean, confirmationToken?: string) => Promise<void>
   onReview: (gate: string) => void
 }
 
@@ -63,6 +63,14 @@ export function NeedsDecisionPanel({
     return () => clearInterval(timer)
   }, [escalation?.id, escalation?.deadlineAt])
   if (!escalation) return null
+  const stored = escalation.pendingTextProposal
+  const presentation = protocol?.gate && protocol.gate === escalation.gate
+    && protocol.instanceId === escalation.gateInstanceId ? protocol.presentationRevision ?? null : null
+  const proposal = stored && stored.scope.session_id === session?.id
+    && stored.scope.lineage_id === (session?.restoreBranchId || 'main')
+    && stored.scope.escalation_id === escalation.id && stored.scope.question_revision === escalation.questionRevision
+    && stored.scope.gate_instance_id === escalation.gateInstanceId && stored.scope.presentation_revision === presentation
+    ? stored : null
   const isBatchReview = escalation.context === 'batch_review'
   const isMidBatch = escalation.context === 'mid_batch'
   const isHostQuestion = escalation.context === 'gate'
@@ -104,6 +112,7 @@ export function NeedsDecisionPanel({
     : Math.max(0, Math.ceil((deadline - now) / 1000))
   const source = escalation.timeoutSource
   const sourceLabel = source === 'round_wait' ? t('batchReviewTimerSourceRoundWait')
+    : source === 'unattended' ? t('batchReviewTimerSourceUnattended')
     : source === 'soft' ? t('batchReviewTimerSourceSoft') : t('batchReviewTimerSourceUnknown')
   const capturedSeconds = escalation.timeoutSeconds
     ?? (source === 'round_wait' ? escalation.capturedRoundWaitSeconds : escalation.softTimeoutSeconds)
@@ -223,6 +232,16 @@ export function NeedsDecisionPanel({
           </button>
         ))}
       </div>
+      {!paused && proposal && onTextAnswer && (
+        <section aria-label={zh ? '确认解析出的动作' : 'Confirm interpreted action'} className="rounded border border-amber-400 p-3">
+          <p>{proposal.text}</p>
+          <pre className="whitespace-pre-wrap break-words text-xs">{JSON.stringify(proposal.action, null, 2)}</pre>
+          <button disabled={sending || hardWaitBlocked || (!!text.trim() && text.trim() !== proposal.text)}
+            onClick={() => void run(() => onTextAnswer(proposal.text, hardWaitConfirmed, proposal.token), true)}>
+            {zh ? '确认执行此动作' : 'Confirm this action'}
+          </button>
+        </section>
+      )}
       {!paused && onTextAnswer && (
         <div className="space-y-1">
           {hardWaitRequired && (escalation.gate === 'plan_review' || escalation.gate === 'plan_revision') && (

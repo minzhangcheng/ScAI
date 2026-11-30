@@ -628,9 +628,7 @@ def _unique_gate_policy(
             )
         except (TypeError, ValueError):
             mandate = None
-        if mandate is not None and set(ResearchMandate.model_fields) <= set(
-            context["mandate_snapshot"].keys()
-        ):
+        if mandate is not None and ResearchMandate.has_complete_snapshot(context["mandate_snapshot"]):
             snapshots[_json.dumps(
                 mandate.model_dump(mode="json"), sort_keys=True,
             )] = mandate

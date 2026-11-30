@@ -54,6 +54,7 @@ def _identity(state):
         context = gate_context(state, "annotation")
     return {
         "origin": "user",
+        "hard_wait_confirmed": True,
         "gate_instance_id": context.get("instance_id"),
         "presentation_revision": context.get("presentation_revision"),
     }
@@ -220,7 +221,7 @@ async def test_real_callback_timeout_records_timer(monkeypatch):
         {"0": ["M1"]},
         "",
         "",
-        annotation_source={"adata_var": "chosen", "cluster_key": "groups"},
+        annotation_source={"adata_var": "chosen", "cluster_key": "groups", "partition_digest": "test-partition"},
     )
     record = state.gate_decision_records[0]
     assert record.actor == "timer"
@@ -325,7 +326,7 @@ async def test_no_wait_timer_after_early_route_records_distinct_actions(
         {"0": ["M1"]},
         "",
         "",
-        annotation_source={"adata_var": "chosen", "cluster_key": "groups"},
+        annotation_source={"adata_var": "chosen", "cluster_key": "groups", "partition_digest": "test-partition"},
     )
 
     assert [record.actor for record in state.gate_decision_records] == [

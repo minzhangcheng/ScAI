@@ -102,16 +102,40 @@ async def test_interpreted_text_cannot_grant_but_can_request_a_custom_revision(m
     owner.pi_agent.interpret_escalation_answer.side_effect = [
         {"option_index": 1}, {"action": CUSTOM.copy()},
     ]
-    before = state.model_dump_json()
-    with pytest.raises(HTTPException) as exc:
-        await _submit(state, row, text="Do we need an extra cycle?")
-    assert exc.value.status_code == 422
-    assert state.model_dump_json() == before
+    text = "Do we need an extra cycle?"
+    preview = await _submit(state, row, text=text)
+    proposal = preview.data["proposal"]
+    assert preview.data["status"] == "needs_confirmation" and proposal["action"] == GRANT
+    assert row.status == "open" and row.answer is None and not state.round_loop.budget_extensions
     result = await _submit(state, row, text="Please check the sample labels.")
     assert result.success and row.answer["requested_change"] == CUSTOM["requested_change"]
     assert "extension_cycles" not in row.answer
     await batch._commit_received_batch_answer(owner, state, state.round_loop.pending_execution_review, row)
     assert row.resolution_phase == "consumed" and not state.round_loop.budget_extensions
+
+
+@pytest.mark.asyncio
+async def test_published_text_grant_requires_a_separate_human_confirmation(monkeypatch):
+    owner, state, row = await _published(monkeypatch)
+    owner.pi_agent.interpret_escalation_answer.return_value = {"option_index": 1}
+    text = "Please grant one extra cycle."
+    preview = await _submit(state, row, text=text)
+    proposal = preview.data["proposal"]
+    assert proposal["action"] == GRANT
+    assert row.status == "open" and not state.round_loop.budget_extensions
+
+    scope = proposal["scope"]
+    confirmed = await _submit(
+        state, row, text=text, confirmation_token=proposal["token"],
+        expected_question_revision=scope["question_revision"],
+        expected_gate_instance_id=scope["gate_instance_id"],
+        presentation_revision=scope["presentation_revision"],
+        origin="user", hard_wait_confirmed=True, client_request_id="confirm-cycle",
+    )
+    assert confirmed.success and row.answered_by == "user" and row.answer["extension_cycles"] == 1
+    await batch._commit_received_batch_answer(owner, state, state.round_loop.pending_execution_review, row)
+    assert row.resolution_phase == "consumed" and len(state.round_loop.budget_extensions) == 1
+    owner.pi_agent.interpret_escalation_answer.assert_awaited_once()
 
 
 async def _load_historical_answer(monkeypatch):

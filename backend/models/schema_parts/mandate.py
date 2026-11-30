@@ -58,8 +58,20 @@ class ResearchMandate(BaseModel):
     reserved_decisions: List[GateKind] = Field(default_factory=list)
     autonomy: Literal["legacy", "manual", "tiered"] = DEFAULT_AUTONOMY_MODE
     soft_escalation_timeout_seconds: int = -1
+    # Explicit unattended hard wait (0 starts after durable publication).  None inherits
+    # the previous defaults; it never bypasses human authorization of gates.
+    unattended_hard_wait_seconds: Optional[int] = Field(
+        default=None, ge=0, le=2_147_483_647, strict=True, exclude_if=lambda value: value is None,
+    )
     budget: Optional[RunBudget] = None
     cohort_authorization: Optional[CohortAuthorization] = None
     updated_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
+
+    @classmethod
+    def has_complete_snapshot(cls, value: object) -> bool:
+        # The opt-in timeout is intentionally omitted when disabled. All policy
+        # fields present before its introduction are still required for replay.
+        required = set(cls.model_fields) - {"unattended_hard_wait_seconds"}
+        return isinstance(value, dict) and required <= value.keys()

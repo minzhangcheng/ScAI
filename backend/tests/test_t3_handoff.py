@@ -13,7 +13,7 @@ from langgraph.graph import END, StateGraph
 from backend.models.api_requests import PlanReviewRequest
 from backend.models.schema_parts.round_loop import PendingDispatchIntent
 from backend.models.schemas import (
-    AnalysisPlan, AnalysisState, ResearchMandate, TaskStatus,
+    AnalysisPlan, AnalysisState, ResearchMandate, RunBudget, TaskStatus,
 )
 from backend.routes import interaction, lifecycle
 from backend.services import session_store
@@ -53,8 +53,8 @@ def _reload(path):
     return AnalysisState.model_validate_json(path.read_bytes())
 
 
-def _cold_plan_state(session_id: str = "t3-handoff"):
-    state = _plan_state()
+def _cold_plan_state(session_id: str = "t3-handoff", *, budget=None):
+    state = _plan_state(budget=budget)
     state.id = session_id
     state.plan_format = "text"
     state.lifecycle_generation = 1
@@ -76,9 +76,9 @@ def _cold_plan_state(session_id: str = "t3-handoff"):
 
 
 async def _submit_cold_plan(
-    monkeypatch, disk, action="approve", session_id="t3-handoff",
+    monkeypatch, disk, action="approve", session_id="t3-handoff", *, budget=None,
 ):
-    state, identity = _cold_plan_state(session_id)
+    state, identity = _cold_plan_state(session_id, budget=budget)
 
     async def owner(*args, **kwargs):
         return state
@@ -517,20 +517,14 @@ async def test_t3_11_budget_question_is_exact_and_dispatch_resumes_after_grant(
     monkeypatch, session_disk,
 ):
     disk = session_disk[0]
-    issue = {
-        "limit_kind": "wall_clock", "code": "wall_clock_budget_exhausted",
-        "used_seconds": 60, "limit_seconds": 1, "base_limit_minutes": 1,
-        "policy_digest": "digest",
-    }
     from backend.services.escalations import host_question_ready
     from backend.workflow.agent_nodes.run_budget_gate import run_budget_gate_node
     from backend.workflow.gate_recovery import bind_cold_gate_state
 
     # The executor service is the sole costly dependency here. Use the real
     # budget row, extension, graph checkpoint, save callback and answer route.
-    monkeypatch.setattr("backend.services.run_budget.check_run_budget",
-                        lambda st, *a, **k: [] if st.round_loop.budget_extensions else [issue])
-    approved = await _submit_cold_plan(monkeypatch, disk)
+    approved = await _submit_cold_plan(monkeypatch, disk, budget=RunBudget(max_wall_clock_minutes=1))
+    approved.budget_usage.accumulated_active_seconds = 61
     sessions[approved.id] = approved
     saver = MemorySaver()
     first = await _real_workflow(monkeypatch, approved)

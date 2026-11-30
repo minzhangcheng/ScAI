@@ -109,7 +109,7 @@ def bind_gate_mandate(
 
 def _captured_mandate(context: Dict[str, Any]) -> Optional[ResearchMandate]:
     snapshot = context.get("mandate_snapshot")
-    if not isinstance(snapshot, dict) or not set(ResearchMandate.model_fields) <= snapshot.keys():
+    if not ResearchMandate.has_complete_snapshot(snapshot):
         return None
     try:
         return ResearchMandate.model_validate(snapshot)
@@ -498,7 +498,18 @@ def native_human_reason(state: AnalysisState, gate: GateKind, trigger=None, *, i
         context.pop("timing_source", None)
     if trigger:
         context["forced_hard_trigger"] = trigger
-    return next((r for r in blocking_reasons(state, context) if r["requires_human"]), None)
+    reasons = blocking_reasons(state, context)
+    human = next((r for r in reasons if r["requires_human"]), None)
+    if human:
+        return human
+    # Legacy native displays publish no machine-readable recommended option.
+    # A conflict with the opt-in policy must therefore wait for the PI.
+    if gate in {"annotation", "direction", "round_acceptance", "integration"} and reasons:
+        mandate = effective_gate_mandate(state, gate)
+        if (getattr(mandate, "unattended_hard_wait_seconds", None) is not None
+                and effective_gate_mode(state, gate) == "legacy"):
+            return next((r for r in reasons if r["code"] in {"annotation_low_confidence", "sample_count_conflict"}), None)
+    return None
 
 
 def gate_presentation_deadline(

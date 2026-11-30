@@ -617,6 +617,7 @@ def append_batch_review(
         proposal_revision=int(proposal_revision or 0),
         rewrite_reason=str(rewrite_reason or "")[:2000],
         origin=str(review.get("origin") or ("user" if actor == "user" else "co_pi")),
+        policy_code=review.get("policy_code"),
         lineage_id=_lineage(state),
     )
     state.batch_reviews.append(record)
@@ -659,6 +660,18 @@ def _timer_batch_action(
     The recommendation is re-read from the durable question, so a saved row
     whose index no longer identifies that action arms no timer.
     """
+    if (row.result_summary or {}).get("unattended_policy"):
+        from backend.services.unattended_policy import due_choice
+        selected = due_choice(state, row)
+        if selected is None:
+            return None
+        try:
+            validate_batch_answer(selected["action"], plan_stage=state.current_plan.stage,
+                                  published_options=row.question.options, trigger=row.hard_trigger,
+                                  actor="timer", custom=False)
+        except BatchAnswerError:
+            return None
+        return selected["action"]
     if str(getattr(row, "category", "") or "") != "judgement":
         return None
     from backend.services.escalations import (
@@ -842,6 +855,9 @@ async def _apply_batch_timer_expiry(
                 "The disabled batch-review timer could not be saved",
             )
             return "wait"
+        binding = (live.result_summary or {}).get("unattended_policy")
+        if binding:
+            live.result_summary = {**live.result_summary, "policy_code": binding["policy_code"]}
         _mark_timer_answer(state, pending, live, action)
         await _commit_review_state(
             self, state, transaction,
@@ -1129,7 +1145,9 @@ def _user_answer_review(
         "reasoning": str(
             answer.get("reasoning")
             or (
-                "The soft judgement timer applied the recommended option."
+                f"The unattended policy applied the published option ({answer['policy_code']})."
+                if actor == "timer" and answer.get("policy_code")
+                else "The soft judgement timer applied the recommended option."
                 if actor == "timer"
                 else "User answered the batch review."
             )
@@ -1161,6 +1179,7 @@ def _user_answer_review(
             (pending.review or {}).get("review_diagnostics") or {}
         ),
         "origin": actor,
+        "policy_code": answer.get("policy_code") if actor == "timer" else None,
         "round_status": answer.get("round_status"),
         "round_status_reason": answer.get("round_status_reason") or "",
     }
@@ -1984,11 +2003,29 @@ async def _commit_received_batch_answer(self, state, pending, row):
     while True:
         if row.status not in {"answered", "timed_out"}:
             raise RuntimeError("The batch question has no durable answer")
-        durable = {k: v for k, v in (row.answer or {}).items() if k not in (
-            "text", "interpreted_by", "last_free_text_digest",
+        receipt = row.answer or {}
+        durable = {k: v for k, v in receipt.items() if k not in (
+            "text", "interpreted_by", "last_free_text_digest", "confirmed_proposal",
+            "confirmed_proposal_token", "confirmation_request_id",
         )}
-        actor = "interpreted" if (row.answer or {}).get("interpreted_by") else row.answered_by or "user"
+        actor = row.answered_by or "user"
+        if receipt.get("interpreted_by"):
+            from backend.services.text_answer_proposal import proposal_scope
+            proposal = receipt.get("confirmed_proposal") or {}
+            confirmed = (
+                actor == "user" and bool(receipt.get("confirmation_request_id"))
+                and bool(proposal.get("token")) and receipt.get("confirmed_proposal_token") == proposal["token"]
+                and proposal.get("text") == receipt.get("text")
+                and proposal.get("scope") == proposal_scope(state, row, answer_digest({"text": receipt.get("text")}))
+                and proposal.get("action_digest") == answer_digest(proposal.get("action")) == answer_digest(durable)
+            )
+            if not confirmed:
+                actor = "interpreted"
         try:
+            if row.answered_by == "timer" and (row.result_summary or {}).get("unattended_policy"):
+                from backend.services.unattended_policy import receipt_matches
+                if not receipt_matches(state, row):
+                    raise BatchAnswerError("The saved policy no longer matches the published batch question")
             validate_batch_answer(
                 durable, plan_stage=state.current_plan.stage, published_options=row.question.options,
                 trigger=row.hard_trigger or (row.result_summary or {}).get("trigger"),
@@ -2008,6 +2045,8 @@ async def _commit_received_batch_answer(self, state, pending, row):
         # Release its exact keys in the same durable write as consumption.
         _resume_batch_wait(state, row)
         answer = {**row.answer, "escalation_id": row.id, "answered_by": row.answered_by or "user"}
+        if row.answered_by == "timer" and (row.result_summary or {}).get("policy_code"):
+            answer["policy_code"] = row.result_summary["policy_code"]
         # Adjudicate before ``pending.review`` is replaced: only an answer that
         # matches the displayed proposal revision may keep its claims.  A
         # rewrite is archived durably here, inside the receipt transaction.
@@ -3461,6 +3500,7 @@ async def apply_text_continuation(
     continuation = ReviewContinuation(
         action=continuation_value,
         origin=str(review.get("origin") or "co_pi"),
+        policy_code=review.get("policy_code"),
         reason=str(review.get("reasoning") or "")[:6000],
         review_available=bool(review.get("review_available", True)),
         reviewed_plan_version=str(review.get("reviewed_plan_version") or getattr(plan, "id", "")),

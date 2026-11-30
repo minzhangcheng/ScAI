@@ -442,7 +442,7 @@ class _Lock:
 
 def _endpoint_state():
     """A real session state parked on the direction gate with one row."""
-    from backend.models.schemas import AnalysisState
+    from backend.models.schemas import AnalysisState, EscalationRequest
     from backend.services.gate_decisions import begin_gate_context, gate_context
 
     state = AnalysisState(
@@ -457,13 +457,12 @@ def _endpoint_state():
         "presentation_revision": 3,
         "plan_id": None,
     })
-    state.escalations.append(SimpleNamespace(
+    state.escalations.append(EscalationRequest(
         id="row-1",
         gate="direction",
         gate_instance_id="instance-old",
         question_revision=1,
-        publication_pending=False,
-        question=SimpleNamespace(options=[]),
+        question={"text": "Choose a direction", "options": [{"label": "A", "action": _DIRECTION_ACTION}]},
         result_summary={},
         status="answered",
         resolution_phase="applied",

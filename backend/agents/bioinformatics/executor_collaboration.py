@@ -273,6 +273,8 @@ async def handle_consult_pi(context, tool_call) -> ToolAction:
                 text=text[:2000],
                 options=clean_options,
                 recommended=recommended,
+                cited_red_lines=raw_question.get("cited_red_lines") or [],
+                cited_objective_id=raw_question.get("cited_objective_id"),
                 why_asking=str(
                     raw_question.get("why_asking") or ""
                 )[:2000],

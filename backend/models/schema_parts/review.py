@@ -38,6 +38,8 @@ class IndependentReviewRecord(BaseModel):
     status: Literal["pending", "settled", "uncertain", "cancelled"] = "pending"
     reviewer_available: bool = True
     reviewer_model: str = ""
+    technical_retries: List[str] = Field(default_factory=list, max_length=2)
+    completion_truncated: Optional[bool] = None
     outcome: Optional[Literal[
         "agree", "disagree", "unavailable", "failed", "malformed"
     ]] = None

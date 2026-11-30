@@ -65,7 +65,19 @@ async def test_budget_admission_accepts_unrelated_edit_through_grant(monkeypatch
     owner.pi_agent = SimpleNamespace(interpret_escalation_answer=AsyncMock(return_value={"option_index": 0}))
     monkeypatch.setattr(interaction, "require_session_ownership", AsyncMock(return_value=state))
     body = EscalationAnswerRequest(text="Grant thirty minutes", hard_wait_confirmed=True)
-    await interaction.answer_escalation(state.id, row.id, _request(), body)
+    proposed = await interaction.answer_escalation(state.id, row.id, _request(), body)
+    assert proposed.data["status"] == "needs_confirmation"
+    assert row.status == "open" and not state.round_loop.budget_extensions
+    proposal = proposed.data["proposal"]
+    scope = proposal["scope"]
+    confirmed = await interaction.answer_escalation(state.id, row.id, _request(), EscalationAnswerRequest(
+        text=proposal["text"], confirmation_token=proposal["token"],
+        client_request_id="confirm-grant", origin="user", hard_wait_confirmed=True,
+        expected_gate_instance_id=scope["gate_instance_id"],
+        expected_question_revision=scope["question_revision"],
+        presentation_revision=scope["presentation_revision"],
+    ))
+    assert confirmed.success and row.resolution_phase == "received"
     owner.pi_agent.interpret_escalation_answer.assert_awaited_once()
     restored = AnalysisState.model_validate_json(state.model_dump_json())
     result = await run_budget_gate_node(owner, {"analysis_state": restored})

@@ -130,6 +130,8 @@ def report_material(state: Any, lineage_id: str) -> Dict[str, Any]:
             ),
             "reviewer_available": bool(record.reviewer_available),
             "reviewer_model": record.reviewer_model,
+            "technical_retries": list(record.technical_retries),
+            "completion_truncated": record.completion_truncated,
             "applied": bool(record.applied),
             "application_key": record.application_key,
             "stale_reason": record.stale_reason,
@@ -194,6 +196,8 @@ def report_material(state: Any, lineage_id: str) -> Dict[str, Any]:
             "answer_checkpoint_name": park.answer_checkpoint_name,
             "checkpoint_answer_digest": park.checkpoint_answer_digest,
             "answer_digest": park.answer_digest,
+            "answered_by": park.answered_by,
+            "policy_code": park.policy_code,
             "escalation_id": park.escalation_id,
             "remaining_limitations": list(
                 (park.result_summary or {}).get("remaining_limitations") or []
@@ -211,6 +215,11 @@ def report_material(state: Any, lineage_id: str) -> Dict[str, Any]:
             getattr(state, "independent_reviewer_enabled", False)
         ),
         "independent_reviews": sorted(reviews, key=lambda item: item["id"]),
+        "reviewer_output_limit": {
+            "max_tokens": 1200,
+            "known_completions": sum(item["completion_truncated"] is not None for item in reviews),
+            "truncated": sum(item["completion_truncated"] is True for item in reviews),
+        },
         "ledger_triggers": sorted(triggers, key=lambda item: item["id"]),
         "conclusion_readiness": sorted(
             readiness, key=lambda item: item["round_number"],
@@ -776,25 +785,40 @@ async def review_decision(
             await _persist(workflow, current)
             return record
 
+        import httpx
+        from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
+
         result = None
-        technical_failure = False
-        try:
-            result = await workflow.supervisor_agent.review_independent_decision(payload)
-        except (asyncio.CancelledError, GeneratorExit):
-            raise
-        except BaseException as exc:
-            from backend.workflow.helpers import (
-                WorkflowSupersededError,
-                WorkflowTerminatedError,
-            )
-            if isinstance(exc, (WorkflowTerminatedError, WorkflowSupersededError)):
+        failure_reason = ""
+        while True:
+            try:
+                result = await workflow.supervisor_agent.review_independent_decision(payload)
+            except (WorkflowTerminatedError, WorkflowSupersededError):
                 raise
-            technical_failure = True
-            failure_reason = (
-                f"Reviewer call failed technically: {type(exc).__name__}"
-            )
-        else:
-            failure_reason = ""
+            except Exception as exc:
+                failure_reason = f"Reviewer call failed technically: {type(exc).__name__}"
+                # Connection establishment failed before the model could receive
+                # the request. Other transport failures may have produced a decision.
+                if not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, ConnectionRefusedError)):
+                    break
+                if len(record.technical_retries) >= 2:
+                    break
+                owner_state = await _require_current_owner(workflow, current)
+                if owner_state is not current or find_review_by_attempt(current, record.attempt_id) is not record:
+                    raise ReviewerBusy("Review owner changed before retry") from exc
+                if (record.status != "pending" or current.status.value == "paused"
+                        or settled_review_stale_reason(current, record)):
+                    break
+                audit = StateTransaction(current)
+                record.technical_retries.append(type(exc).__name__)
+                try:
+                    await _persist(workflow, current)
+                except BaseException as error:
+                    audit.rollback(error)
+                    raise
+            else:
+                failure_reason = ""
+                break
 
         authoritative = await _current_state_for_settlement(workflow, current)
         owner_replaced = authoritative is not current
@@ -829,13 +853,16 @@ async def review_decision(
 
         transaction = StateTransaction(authoritative)
         stale_reason = ""
-        if technical_failure:
+        if failure_reason:
             _settle(
                 current_record, "failed", reasoning=failure_reason,
             )
         else:
+            truncated = (result or {}).get("completion_truncated")
+            if type(truncated) is bool:
+                current_record.completion_truncated = truncated
             outcome = str((result or {}).get("outcome") or "malformed")
-            if outcome not in {"agree", "disagree", "malformed"}:
+            if truncated is True or outcome not in {"agree", "disagree", "malformed"}:
                 outcome = "malformed"
             _settle(
                 current_record, outcome,
@@ -959,7 +986,7 @@ def review_disclosure(record: Optional[IndependentReviewRecord]) -> str:
     issues = "; ".join(str(item) for item in (record.issues or [])[:8])
     pieces = [
         f"reviewer outcome={record.outcome or 'unavailable'}",
-        str(record.reasoning or "")[:1200],
+        str(record.reasoning or record.stale_reason or "")[:1200],
     ]
     if issues:
         pieces.append("issues: " + issues)

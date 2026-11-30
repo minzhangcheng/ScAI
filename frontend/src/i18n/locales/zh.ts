@@ -434,6 +434,7 @@ export const zh = {
     batchReviewReasoning: '评审理由',
     batchReviewContinuation: '后续动作',
     batchReviewTimerSource: '计时来源：{source} · 原定等待 {seconds} 秒',
+    batchReviewTimerSourceUnattended: '无人值守硬等待上限',
     batchReviewTimerSourceSoft: '任务书软性时限',
     batchReviewTimerSourceRoundWait: '评审开始时捕获的轮次等待',
     batchReviewTimerSourceUnknown: '未记录',

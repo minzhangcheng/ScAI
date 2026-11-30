@@ -37,6 +37,9 @@ class EscalationRequest(BaseModel):
     review_id: Optional[str] = None
     round_number: int = 0
     stage: str = ""
+    unknown_authority_ids: List[str] = Field(default_factory=list)
+    presented_acknowledgements: Dict[str, str] = Field(default_factory=dict)
+    acknowledgement_question_revision: Optional[int] = None
     question: EscalationQuestion
     hard_trigger: Optional[str] = None
     category: Literal["hard", "authority", "judgement"] = "judgement"
@@ -49,6 +52,7 @@ class EscalationRequest(BaseModel):
     answer_digest: Optional[str] = None
     # Published host/batch options can outlive the park that consumed them.
     option_receipt: Optional[Dict[str, Any]] = None
+    pending_text_proposal: Optional[Dict[str, Any]] = None
     decision_id: Optional[str] = None
     answered_by: Optional[Literal["user", "timer"]] = None
     free_text_followup_count: int = 0
@@ -63,7 +67,7 @@ class EscalationRequest(BaseModel):
     result_summary: Optional[Dict[str, Any]] = None
     question_revision: int = 1
     soft_timeout_seconds: Optional[int] = None
-    timeout_source: Optional[Literal["soft", "round_wait"]] = None
+    timeout_source: Optional[Literal["soft", "round_wait", "unattended"]] = None
     timeout_seconds: Optional[int] = None
     captured_round_wait_seconds: Optional[int] = None
     deadline_at: Optional[datetime] = None

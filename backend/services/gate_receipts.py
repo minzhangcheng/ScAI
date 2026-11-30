@@ -619,6 +619,8 @@ def mark_answer_applied(
         "decision_id": str(decision_id or answer.get("decision_id") or ""),
         "result": dict(result or {}),
     })
+    from .research_mandate import applied_acknowledgements
+    applied_acknowledgements(state, gate, applied)
     _append_receipt(state, gate, applied)
     return applied
 
@@ -794,6 +796,8 @@ def record_route_receipt(
     decision_id: Optional[str] = None,
     actor: str = "user",
     message: str = "",
+    hard_wait_confirmed: bool = False,
+    action_kind: Optional[str] = None,
     result: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Append the receipt for a click that was applied in the caller's save.
@@ -838,6 +842,8 @@ def record_route_receipt(
         "message": str(message or ""),
         "result": stored_result,
     }
+    from .research_mandate import applied_acknowledgements
+    applied_acknowledgements(state, gate, {**receipt, "hard_wait_confirmed": hard_wait_confirmed, "action": {"action": action_kind}})
     receipts = _route_store(state, gate, create=True)
     receipts.append(receipt)
     if len(receipts) > ROUTE_RECEIPT_LIMIT:

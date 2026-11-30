@@ -439,6 +439,7 @@ export const en = {
     batchReviewReasoning: 'Review reasoning',
     batchReviewContinuation: 'Continuation',
     batchReviewTimerSource: 'Timer source: {source} · configured wait: {seconds}s',
+    batchReviewTimerSourceUnattended: 'unattended hard-wait limit',
     batchReviewTimerSourceSoft: 'mandate soft limit',
     batchReviewTimerSourceRoundWait: 'review-boundary round wait',
     batchReviewTimerSourceUnknown: 'not recorded',

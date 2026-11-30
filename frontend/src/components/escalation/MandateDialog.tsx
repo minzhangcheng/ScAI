@@ -37,6 +37,10 @@ export function MandateDialog({
   const [timeout, setTimeoutSeconds] = useState(
     current?.softEscalationTimeoutSeconds ?? -1,
   )
+  const [unattendedHardWait, setUnattendedHardWait] = useState(
+    current?.unattendedHardWaitSeconds != null
+      ? String(current.unattendedHardWaitSeconds) : '',
+  )
   const [maxAdditionalCycles, setMaxAdditionalCycles] = useState(
     String(current?.budget?.maxAdditionalCycles ?? 3),
   )
@@ -60,6 +64,11 @@ export function MandateDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const wait = Number(unattendedHardWait)
+  const validHardWait = unattendedHardWait.trim() === '' || (
+    Number.isSafeInteger(wait) && wait >= 0 && wait <= 2147483647
+  )
+
   const save = async () => {
     setBusy(true)
     setError(null)
@@ -75,6 +84,8 @@ export function MandateDialog({
             reserved_decisions: reserved,
             autonomy,
             soft_escalation_timeout_seconds: timeout,
+            unattended_hard_wait_seconds: unattendedHardWait.trim() === ''
+              ? null : Number(unattendedHardWait),
             budget: {
               max_additional_cycles: parseInt(maxAdditionalCycles, 10),
               max_direction_rounds: maxDirectionRounds.trim() === ''
@@ -240,6 +251,24 @@ export function MandateDialog({
             ? 'legacy：-1 继承常规轮等待（0 立即，正数倒计时，-1 无限）；tiered：-1 无限等待；manual 不自动计时。'
             : 'Legacy: -1 inherits the round wait (0 immediate, positive countdown, -1 indefinite); tiered: -1 waits indefinitely; manual never auto-times.'}
         </p>
+        <label className="mb-1 block text-sm font-medium">
+          {zh ? '无人值守硬等待上限（秒，非负整数）' : 'Unattended hard-wait limit (seconds, 0 or more)'}
+        </label>
+        <input
+          type="number"
+          className="mb-1 w-full rounded border p-2 text-sm dark:bg-surface-800"
+          value={unattendedHardWait}
+          min={0}
+          step={1}
+          placeholder={zh ? '留空关闭' : 'Blank disables'}
+          aria-label={zh ? '无人值守硬等待上限' : 'Unattended hard-wait limit'}
+          onChange={event => setUnattendedHardWait(event.target.value)}
+        />
+        <p className="mb-3 text-xs text-slate-500">
+          {zh
+            ? '留空关闭自动处置。0 表示问题发布后即可按策略处理。涉及授权的决定始终由你答复。'
+            : 'Leave blank to disable. Zero allows eligible actions immediately after publication. Authorization always requires your answer.'}
+        </p>
         <div className="grid grid-cols-3 gap-2">
           <label className="text-xs">
             {zh ? '额外周期' : 'Extra cycles'}
@@ -285,7 +314,7 @@ export function MandateDialog({
           <button
             className="rounded bg-accent-600 px-3 py-1.5 text-sm text-white disabled:opacity-50"
             onClick={() => void save()}
-            disabled={busy || !objective.trim()}
+            disabled={busy || !objective.trim() || !validHardWait}
           >
             {busy ? 'Saving…' : (zh ? '保存' : 'Save')}
           </button>

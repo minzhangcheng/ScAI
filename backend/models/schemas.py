@@ -327,6 +327,7 @@ class AnalysisState(BaseModel):
     # Two-phase workflow state
     analysis_phase: AnalysisPhase = AnalysisPhase.EXPLORATION
     annotation_state: Optional[AnnotationConfirmationState] = None
+    annotation_gate_metrics: Dict[str, int | float] = Field(default_factory=dict)
     exploration_report: Optional[ExplorationReport] = None
     user_chosen_direction: Optional[str] = None  # User's chosen direction for innovation phase (backward compat)
     current_round_direction: str = ""  # Active direction for current innovation round (preserved after user_chosen_direction is consumed)
@@ -736,6 +737,7 @@ class AnalysisState(BaseModel):
         # annotation_confirmation message alone is too lossy to rely on
         # (replay window, stream cap, snapshot restore all drop it).
         "annotation_state": "annotation_state",
+        "annotation_gate_metrics": "annotation_gate_metrics",
         "realtime_messages": "messages",
         "custom_prompts": "custom_prompts",
         "custom_models": "custom_models",

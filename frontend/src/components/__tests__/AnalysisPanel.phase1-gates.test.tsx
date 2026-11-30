@@ -158,6 +158,34 @@ describe('Phase 1 live gate consumers', () => {
     })
   })
 
+  it('shows the stored interpreted effect before sending its confirmation token', async () => {
+    const base = makeSession()
+    const source = 'Please finish this analysis'
+    const projection = { token: 'proposal-A', text: source, action: { action: 'stop' },
+      scope: { session_id: base.id, lineage_id: 'main', escalation_id: 'row-1', gate_instance_id: 'gate-1',
+        presentation_revision: 4, question_revision: 1 } }
+    sessionMocks.apiFetch.mockImplementation(async (path: string, options?: { body: string }) => {
+      if (!path.endsWith('/row-1/answer')) return { success: true, data: {} }
+      const body = JSON.parse(options!.body)
+      return body.confirmation_token ? { success: true, data: { status: 'answered' } }
+        : { success: true, data: { status: 'needs_confirmation', proposal: projection } }
+    })
+    useAppStore.setState({ currentSession: makeSession({ gateProtocol: { ...base.gateProtocol!, presentationRevision: 4 } }), messages: [] })
+    render(<AnalysisPanel />)
+    const editor = screen.getByRole('textbox', { name: /answer|reply/i })
+    fireEvent.change(editor, { target: { value: source } })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/ }))
+    const confirm = await screen.findByRole('button', { name: 'Confirm this action' })
+    expect(screen.getByText(/"action": "stop"/)).toBeInTheDocument()
+    const calls = () => sessionMocks.apiFetch.mock.calls.filter(([path]) => path.endsWith('/row-1/answer'))
+    expect(calls()).toHaveLength(1)
+    fireEvent.click(confirm)
+    await waitFor(() => expect(calls()).toHaveLength(2))
+    expect(JSON.parse(calls()[1][1].body)).toMatchObject({ text: source, confirmation_token: 'proposal-A',
+      expected_gate_instance_id: 'gate-1', expected_question_revision: 1, presentation_revision: 4, origin: 'user' })
+    expect(JSON.parse(calls()[1][1].body)).not.toHaveProperty('action')
+  })
+
   it('binds a user supplementary request to the displayed legacy round and one click', async () => {
     const base = makeSession()
     useAppStore.setState({

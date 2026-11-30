@@ -150,9 +150,9 @@ async def test_annotation_gate_publishes_frozen_versions_before_both_decisions(t
     monkeypatch.setattr(callback, "_capture_annotation_snapshot", AsyncMock())
     await callback.review_and_confirm_annotations(wf, {
         "state": state, "result": {}, "annotations": annotations,
-    }, {"0": ["M1"]}, "", "", annotation_source={"adata_var": "chosen", "cluster_key": "groups"})
+    }, {"0": ["M1"]}, "", "", annotation_source={"adata_var": "chosen", "cluster_key": "groups", "partition_digest": "test-partition"})
     assert preview.await_count == 2
-    assert preview.call_args.args[1] == {"adata_var": "chosen", "cluster_key": "groups"}
+    assert preview.call_args.args[1] == {"adata_var": "chosen", "cluster_key": "groups", "partition_digest": "test-partition"}
     assert "First candidate preview" in state.stage_review_reports[0].html
     assert "Revised candidate preview" in state.stage_review_reports[1].html
     assert "Revised candidate preview" not in state.stage_review_reports[0].html

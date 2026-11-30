@@ -18,10 +18,10 @@ from backend.workflow import SingleCellAnalysisWorkflow, core
 from backend.workflow.state import WorkflowState
 
 
-def _plan_state():
+def _plan_state(*, budget=None):
     state = AnalysisState(id="cold-plan", user_id="owner", current_round=3,
         status=TaskStatus.WAITING_PLAN_REVIEW, plan_format="text",
-        research_mandate=ResearchMandate(objective="x", autonomy="manual"))
+        research_mandate=ResearchMandate(objective="x", autonomy="manual", budget=budget))
     state.current_plan = AnalysisPlan(phase="exploration", stage="full", overview="p",
         body="# Cold plan\n\nQC the cells.",
         cohort_declaration_draft={"scope": "full"},

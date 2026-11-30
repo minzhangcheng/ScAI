@@ -80,7 +80,7 @@ class MessagingMixin:
                 heartbeat(analysis_state)
             await analysis_state.increment_version()
 
-        from backend.services.escalations import acknowledge_host_questions, escalation_projection, host_question_ready
+        from backend.services.escalations import acknowledge_host_questions, host_question_ready
 
         publishing_host_question = any(
             row.status == "open"
@@ -131,6 +131,8 @@ class MessagingMixin:
 
     async def _publish_state_sync(self, analysis_state, change_type):
         """Publish the projection after the durable owner has acknowledged the save."""
+        from backend.services.escalations import escalation_projection
+
         if self.message_callback:
             open_row = next(
                 (

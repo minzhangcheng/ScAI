@@ -854,6 +854,20 @@ def apply_gate_action(
         effective_context=context, record_action=record_action,
         legacy_single_direction=legacy_single_direction,
     )
+    if actor == "timer" and escalation is not None and result.record is not None:
+        policy_code = (escalation.result_summary or {}).get("policy_code")
+        if policy_code:
+            from backend.services.conclusion_readiness import record_user_limitation_acceptance
+            from backend.services.research_mandate import blocking_reasons
+
+            result.record.policy_code = policy_code
+            for reason in blocking_reasons(state, escalation):
+                if reason["code"] in {"sample_count_conflict", "annotation_low_confidence"}:
+                    record_user_limitation_acceptance(
+                        state, trigger_code=reason["code"], trigger_detail=reason["detail"],
+                        round_number=escalation.round_number, lineage_id=result.record.lineage_id,
+                        decision_id=result.record.id, actor="timer", policy_code=policy_code,
+                    )
     if nonlegacy and result.record is not None and not result.already_applied:
         context.setdefault("action_intents", {})[result.record.id] = intent
     return result

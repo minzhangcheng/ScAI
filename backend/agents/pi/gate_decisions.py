@@ -210,6 +210,8 @@ plan-revision contract. Do not claim a scientific result is valid/invalid.
                 "text": str(raw_question.get("text") or "").strip()[:2000],
                 "options": options_clean,
                 "recommended": recommended,
+                "cited_red_lines": raw_question.get("cited_red_lines") or [],
+                "cited_objective_id": raw_question.get("cited_objective_id"),
                 "why_asking": str(
                     raw_question.get("why_asking") or ""
                 )[:2000],

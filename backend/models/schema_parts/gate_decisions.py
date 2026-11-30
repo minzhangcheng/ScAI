@@ -21,6 +21,7 @@ class GateDecisionRecord(BaseModel):
     stage: str = ""
     gate_instance_id: Optional[str] = None
     actor: GateActor
+    policy_code: Optional[str] = None
     delegated_by: Optional[Literal["user", "timer"]] = None
     mode: Literal["legacy", "manual", "tiered"] = "legacy"
     action: Dict[str, Any] = Field(default_factory=dict)
@@ -32,6 +33,7 @@ class GateDecisionRecord(BaseModel):
     reviewer_verdict: Optional[str] = None
     mandate_version: Optional[int] = None
     snapshot_id: Optional[str] = None
+    acknowledgement_digests: Dict[str, str] = Field(default_factory=dict)
     reversed_by: Optional[str] = None
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc)
@@ -48,6 +50,8 @@ class EscalationQuestion(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     options: List[EscalationOption] = Field(min_length=1, max_length=4)
     recommended: Optional[int] = None
+    cited_red_lines: List[str] = Field(default_factory=list, max_length=100)
+    cited_objective_id: Optional[str] = Field(default=None, max_length=200)
     why_asking: str = Field(default="", max_length=2000)
     impact_if_wrong: str = Field(default="", max_length=2000)
 

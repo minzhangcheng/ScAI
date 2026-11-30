@@ -56,12 +56,15 @@ class Job:
         self, question: dict, option_index: Optional[int] = None, *,
         client_request_id: Optional[str] = None, hard_wait_confirmed: bool = False,
         text: Optional[str] = None, annotations: Optional[list] = None,
+        confirmation_token: Optional[str] = None,
     ) -> dict:
         """Submit the displayed option or text. Retry with the same question and arguments."""
         if question.get("session_id") != self.job_id:
             raise ScaiError("The displayed question belongs to another session")
         ids = question.get("ids") or {}
         row = ids.get("escalation_id")
+        if confirmation_token and (not row or option_index is not None or not text):
+            raise ScaiError("Confirm the displayed text proposal with its original text")
         options = question.get("options") or []
         if option_index is None:
             if not row or not text or not text.strip():
@@ -80,7 +83,9 @@ class Job:
             body = {"expected_question_revision": ids["question_revision"],
                     "expected_gate_instance_id": ids.get("gate_instance_id")}
             if option_index is None:
-                body["text"] = text.strip()
+                body["text"] = text if confirmation_token else text.strip()
+                if confirmation_token:
+                    body["confirmation_token"] = confirmation_token
             else:
                 body["option_index"] = option.get("answer_body", {}).get("option_index", option_index)
         else:
@@ -107,6 +112,19 @@ class Job:
         self._check_auth(response)
         response.raise_for_status()
         return response.json()
+
+    def confirm_question(self, question: dict, proposal: dict, *, hard_wait_confirmed: bool = False,
+                         client_request_id: Optional[str] = None) -> dict:
+        """Confirm the action returned in data.proposal without interpreting the text again."""
+        scope = proposal.get("scope") or {}
+        ids = question.get("ids") or {}
+        if (not proposal.get("token") or not proposal.get("text") or scope.get("session_id") != self.job_id
+                or any(scope.get(key) != ids.get(key) for key in (
+                    "escalation_id", "gate_instance_id", "question_revision", "presentation_revision",
+                ))):
+            raise ScaiError("The proposal does not match this question")
+        return self.answer_question(question, text=proposal["text"], confirmation_token=proposal["token"],
+                                    client_request_id=client_request_id, hard_wait_confirmed=hard_wait_confirmed)
 
     def wait(self, interval: int = 60, timeout: Optional[int] = None) -> dict:
         """Poll until the job is completed.
