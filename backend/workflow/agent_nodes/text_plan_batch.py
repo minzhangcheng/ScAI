@@ -1994,6 +1994,9 @@ async def _commit_received_batch_answer(self, state, pending, row):
         await _check_review_owner(self, state, pending)
     transaction = StateTransaction(state)
     try:
+        # A restored received row skipped the live waiter's finally block.
+        # Release its exact keys in the same durable write as consumption.
+        _resume_batch_wait(state, row)
         answer = {**row.answer, "escalation_id": row.id, "answered_by": row.answered_by or "user"}
         # Adjudicate before ``pending.review`` is replaced: only an answer that
         # matches the displayed proposal revision may keep its claims.  A

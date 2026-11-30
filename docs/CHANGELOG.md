@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.3` — Resume cold host answers from their exact durable receipt, preserve the approved predecessor and latest draft when finalizing Stage 2, release settled wait clocks, and bind run-budget decisions to their displayed limits.
+
 - `0.67.2` — Validate batch answers at publication, receipt and consumption, reopen invalid historical decisions, and preserve exact native click receipts and hard-wait confirmation.
 
 - `0.67.1` — Binds batch-review claims to the accepted proposal revision and retains overridden proposals for audit. Batch reviewers can read and inspect claims, score definitions, and literature references.

@@ -952,8 +952,12 @@ def test_report_budget_projection_freezes_active_interval():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answer_action", [
+    {"guidance": "use A"},
+    {"action": "request_plan_revision", "requested_change": "Use paired design"},
+])
 async def test_real_executor_midbatch_checkpoint_resume_is_exact(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, answer_action,
 ):
     from backend.agents import bioinformatics_agent as facade
     from backend.agents.bioinformatics import executor_loop
@@ -962,6 +966,13 @@ async def test_real_executor_midbatch_checkpoint_resume_is_exact(
     from backend.tests.test_bioinfo_context_scopes import _bare_agent
     from backend.utils.settings_provider import BudgetedTextDispatch
 
+    revision_requested = (
+        answer_action.get("action") == "request_plan_revision"
+    )
+    answer_text = (
+        str(answer_action.get("requested_change"))
+        if revision_requested else "use A"
+    )
     agent = _bare_agent(monkeypatch, tmp_path)
     agent.session_id = "phase4-checkpoint-resume"
     agent.sandbox.save_session = AsyncMock(return_value=True)
@@ -985,6 +996,7 @@ async def test_real_executor_midbatch_checkpoint_resume_is_exact(
         agent, state, "Run the batch", max_steps=5,
         resume_from_checkpoint=False, dispatch_id="dispatch-mid",
     )
+    assert context.plan_revision_needed is False
     context.messages.append({
         "role": "tool", "tool_call_id": "call-mid",
         "content": "[Parked for PI input.]",
@@ -1010,7 +1022,7 @@ async def test_real_executor_midbatch_checkpoint_resume_is_exact(
     row = EscalationRequest(
         id="mid-row", context="mid_batch", gate=None,
         dispatch_id="dispatch-mid", question=question, status="answered",
-        answered_by="user", answer={"guidance": "use A"},
+        answered_by="user", answer=dict(answer_action),
         result_summary={"subcontext": "mid_batch", "park_id": "park-mid"},
     )
     park = MidBatchPark(
@@ -1019,7 +1031,7 @@ async def test_real_executor_midbatch_checkpoint_resume_is_exact(
         checkpoint_name="step_mid_park", escalation_id=row.id,
         tool_call_id="call-mid", status="answered",
         resolution_phase="received", answer_digest="adigest",
-        answer_action={"guidance": "use A"},
+        answer_action=dict(answer_action),
     )
     state.escalations = [row]
     state.round_loop.mid_batch_parks = [park]
@@ -1044,7 +1056,8 @@ async def test_real_executor_midbatch_checkpoint_resume_is_exact(
             "dispatch_id": "dispatch-mid",
             "tool_call_id": "call-mid",
             "answer_digest": "adigest",
-            "answer_guidance": "use A",
+            "answer_guidance": answer_text,
+            "answer_action": dict(answer_action),
         },
     )
     applied.assert_awaited_once()
@@ -1053,12 +1066,33 @@ async def test_real_executor_midbatch_checkpoint_resume_is_exact(
         message for message in resumed.messages
         if message.get("tool_call_id") == "call-mid"
     )
-    assert "PI Response: use A" in exact["content"]
+    assert f"PI Response: {answer_text}" in exact["content"]
     step = next(
         item for item in resumed.analysis_log
         if item.tool_call_id == "call-mid"
     )
-    assert step.pi_response == "use A"
+    assert step.pi_response == answer_text
+    # The exact answer is applied to this context, and only this context: the
+    # plan-revision flags are carried by the returned loop context.
+    assert resumed.plan_revision_needed is revision_requested
+    if revision_requested:
+        assert resumed.plan_revision_context == {
+            "origin": "mid_batch_pi_answer",
+            "park_id": "park-mid",
+            "dispatch_id": "dispatch-mid",
+            "tool_call_id": "call-mid",
+            "requested_change": "Use paired design",
+        }
+    else:
+        assert resumed.plan_revision_context == {}
+    assert context.plan_revision_needed is False
+    assert context.plan_revision_context == {}
+    # The answered park recorded exactly this answer through both receipts.
+    assert applied.await_args.kwargs["answer_digest"] == "adigest"
+    assert applied.await_args.kwargs["answer_checkpoint_name"] == (
+        "step_mid_park_answer_adigest"
+    )
+    assert consumed.await_args.kwargs["park_id"] == "park-mid"
 
     # Cold restart: a fresh executor context loads the exact answer checkpoint
     # and does not ask for a new dispatch/cycle or call the provider.
@@ -1082,14 +1116,16 @@ async def test_real_executor_midbatch_checkpoint_resume_is_exact(
             "dispatch_id": "dispatch-mid",
             "tool_call_id": "call-mid",
             "answer_digest": "adigest",
-            "answer_guidance": "use A",
+            "answer_guidance": answer_text,
+            "answer_action": dict(answer_action),
         },
     )
     cold_exact = next(
         message for message in cold.messages
         if message.get("tool_call_id") == "call-mid"
     )
-    assert "PI Response: use A" in cold_exact["content"]
+    assert f"PI Response: {answer_text}" in cold_exact["content"]
+    assert cold.plan_revision_needed is revision_requested
 
 
 @pytest.mark.asyncio

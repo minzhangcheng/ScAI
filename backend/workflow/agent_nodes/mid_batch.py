@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+from backend.services.restart_intent import settle_host_answer
 from backend.models.schemas import TaskStatus
 from backend.models.schema_parts.escalations import EscalationRequest
 from backend.models.schema_parts.gate_decisions import EscalationQuestion
@@ -661,6 +662,7 @@ async def persist_mid_batch_consumed(
                 row, "consumed",
                 {**(row.result_summary or {}), "applied": True},
             )
+            settle_host_answer(current, row)
             from backend.services.run_budget import resume as resume_budget_clock
 
             resume_budget_clock(current, "mid_batch", str(park.id))
@@ -1009,6 +1011,7 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
             {**(row.result_summary or {}), "action": canonical_action,
              "applied": True},
         )
+        settle_host_answer(analysis_state, row)
         self._set_status(analysis_state, TaskStatus.RUNNING)
         await self._send_state_sync(
             analysis_state, "mid_batch_park_stopped", raise_on_save_error=True,
@@ -1044,6 +1047,7 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                 {**(row.result_summary or {}), "action": canonical_action,
                  "applied": True},
             )
+            settle_host_answer(analysis_state, row)
             from backend.services.run_budget import (
                 resume as resume_budget_clock,
             )

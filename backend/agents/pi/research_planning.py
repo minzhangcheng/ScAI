@@ -529,15 +529,15 @@ Return JSON only:
         analysis_state: AnalysisState,
         dialogue_history: List[Dict[str, Any]],
         current_plan: Optional['AnalysisPlan'] = None,
-    ) -> 'AnalysisPlan':
+        *, planning_stage: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """P1-10: Unilaterally generate a final analysis plan based on the
         planning dialogue so far. Used when the round limit is exhausted or
         successive revisions stop changing materially — PI decides alone
         instead of looping further.
 
-        Returns an AnalysisPlan whose status is "pi_reviewing"; the workflow
-        will then mark plan_approved=True so the user-review gate sees a
-        concrete plan.
+        The latest draft supplies the plan content and execution source. The
+        pending review identifies the approved version an execution revision replaces.
         """
         from ...services.plan_format import ensure_plan_writable
 
@@ -546,6 +546,7 @@ Return JSON only:
             analysis_state,
             dialogue_history,
             current_plan=current_plan,
+            planning_stage=planning_stage,
         )
 
     async def _generate_text_final_plan_from_dialogue(
@@ -554,6 +555,7 @@ Return JSON only:
         dialogue_history: List[Dict[str, Any]],
         *,
         current_plan: Optional['AnalysisPlan'] = None,
+        planning_stage: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Commit a complete text plan or withdraw an execution revision."""
         from ...models.plan_text import derive_overview, plan_body, structured_payload_as_text
@@ -566,7 +568,7 @@ Return JSON only:
         revision = pending is not None
         phase = analysis_state.analysis_phase.value
         stage = str(
-            getattr(seed, "stage", "") or (
+            planning_stage or getattr(seed, "stage", "") or (
                 "stage1" if getattr(analysis_state, "current_round", 1) == 1 else "full"
             )
         )
@@ -578,7 +580,8 @@ Return JSON only:
         history = "\n\n".join(
             f"Round {entry.get('round', '?')}: {entry.get('pi_decision', '?')}\n"
             f"feedback={str(entry.get('pi_feedback', ''))[:1200]}\n"
-            f"modifications={json.dumps(entry.get('pi_modifications') or [], ensure_ascii=False)[:2000]}"
+            f"modifications={json.dumps(entry.get('pi_modifications') or [], ensure_ascii=False)[:2000]}\n"
+            f"draft={str((entry.get('plan') or {}).get('body') or '')[:6000]}"
             for entry in (dialogue_history or [])[-5:]
         ) or "(no prior dialogue)"
         prompt = f"""You must finalize a text analysis plan after planning stopped.
@@ -670,7 +673,7 @@ Return strict JSON only. To commit:
                                     overview=derive_overview(body),
                                     steps=[],
                                     status="user_reviewing",
-                                    revision_of=seed.id if revision and seed else None,
+                                    revision_of=pending.plan_id if pending is not None else None,
                                     change_explanation=explanation,
                                     cohort_declaration_draft=declaration.model_dump(
                                         mode="json"

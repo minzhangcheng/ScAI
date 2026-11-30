@@ -427,6 +427,11 @@ async def resume_cold_restart_intent(workflow, state, checkpoint, config):
     intent = active_restart_intent(state)
     if intent is None or not intent.target_node:
         return None
+    if intent.host_answer:
+        from backend.services.restart_intent import HOST_ANSWER_NODES, matching_host_answer
+        if (intent.target_node != HOST_ANSWER_NODES[intent.host_answer.kind]
+                or not matching_host_answer(state, intent)):
+            return state
     if restart_authorization(state) != AUTH_GRANTED:
         # Suspended between arming and reconnect: nobody advances (§6.4.2).
         logger.info(
@@ -458,6 +463,8 @@ async def resume_cold_restart_intent(workflow, state, checkpoint, config):
             getattr(workflow, "session_id", ""), intent.id,
         )
         return state
+    if intent.host_answer:
+        _activate_answered_cold_wait(state)
     logger.info(
         "[%s] Cold restart intent %s (%s) → seeding %s",
         getattr(workflow, "session_id", ""), intent.id, intent.kind,

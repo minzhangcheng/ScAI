@@ -871,6 +871,13 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
     # post-load work because deletion may have committed while it ran.
     async with get_lifecycle_lock(session_id):
         adopt_persisted_generation(state)
+        newer = await _get_cached_session(session_id)
+        if newer is not None:
+            return newer
+        from backend.services.restart_intent import recover_legacy_host_answers
+        if await recover_legacy_host_answers(state):
+            if not await _async_save_session_under_lifecycle(session_id, state, force=True):
+                raise OSError("Could not persist the recovered host answer")
         return await _install_loaded_session(session_id, state)
 
 

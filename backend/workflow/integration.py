@@ -8,6 +8,7 @@ import asyncio
 import logging
 from typing import List
 
+from backend.services.restart_intent import settle_host_answer
 from ..models.schemas import AnalysisPhase, TaskStatus, RoundResult, AgentType
 from ..services.gate_decisions import (
     begin_gate_context,
@@ -224,6 +225,7 @@ async def _apply_integration_conclusion_action(
                 "applied": True,
             },
         )
+        settle_host_answer(analysis_state, row)
         analysis_state.final_report_requested = True
         analysis_state.integration_gate_candidates = []
         analysis_state.integration_gate_literature_evidence = []

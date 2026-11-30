@@ -57,6 +57,7 @@ BINDING_FIELDS: Tuple[str, ...] = (
     "dispatch_intent_id",
     "receipt_client_request_id",
     "supplementary_request_id",
+    "host_answer",
 )
 ARM_EXTRA_FIELDS: Tuple[str, ...] = ("source", "lifecycle_generation", "created_at")
 
@@ -191,6 +192,7 @@ def _binding_snapshot(intent: RestartIntent) -> Tuple[Any, ...]:
         str(intent.dispatch_intent_id or ""),
         str(intent.receipt_client_request_id or ""),
         str(intent.supplementary_request_id or ""),
+        intent.host_answer,
     )
 
 
@@ -265,6 +267,7 @@ async def arm_restart_intent(
         dispatch_intent_id=fields.get("dispatch_intent_id"),
         receipt_client_request_id=fields.get("receipt_client_request_id"),
         supplementary_request_id=fields.get("supplementary_request_id"),
+        host_answer=fields.get("host_answer"),
         lifecycle_generation=int(generation),
         source=str(fields.get("source") or ""),
         created_at=fields.get("created_at") or _utcnow(),
@@ -291,6 +294,173 @@ async def arm_restart_intent(
     state.status = target_status
     await state.increment_version()
     return candidate
+
+
+# Shared by the exact receipt, connection startup, and crash-time reconciliation.
+HOST_ANSWER_NODES = {
+    "mid_batch": "mid_batch_park",
+    "run_budget": "run_budget_gate",
+    "integration_conclusion_readiness": "integration_synthesis",
+}
+
+
+def host_answer_kind(row):
+    if row.context == "mid_batch":
+        return "mid_batch"
+    return (row.result_summary or {}).get("subcontext")
+
+
+def host_answer_binding(state, row, *, require_owner=True):
+    """Identify one received host answer using the same owner as its graph node."""
+    from backend.models.schemas import HostAnswerBinding
+    from backend.workflow.gate_recovery import pending_integration_conclusion_owner
+    from backend.workflow.agent_nodes.mid_batch import pending_mid_batch_park
+    from backend.services.run_budget_gate import run_budget_row
+
+    kind = host_answer_kind(row)
+    if kind not in HOST_ANSWER_NODES or row.status != "answered" or not row.answer_digest:
+        return None
+    lineage = _current_lineage(state)
+    park = None
+    if kind == "mid_batch":
+        if require_owner:
+            park = pending_mid_batch_park(state)
+        else:
+            park = next((p for p in state.round_loop.mid_batch_parks if p.escalation_id == row.id), None)
+        if (park is None or park.escalation_id != row.id or park.lineage_id != lineage
+                or park.answer_digest != row.answer_digest or park.dispatch_id != row.dispatch_id
+                or park.question_revision != row.question_revision):
+            return None
+    elif kind == "run_budget":
+        identity = (row.result_summary or {}).get("admission_identity") or {}
+        if identity.get("origin_lineage_id", "main") != lineage or (require_owner and run_budget_row(state) is not row):
+            return None
+    elif kind == "integration_conclusion_readiness":
+        if (row.result_summary or {}).get("lineage_id", "main") != lineage:
+            return None
+        if require_owner:
+            owner = pending_integration_conclusion_owner(state)
+            if owner is None or owner[0] is not row:
+                return None
+    return HostAnswerBinding(
+        kind=kind, escalation_id=row.id, answer_digest=row.answer_digest,
+        question_revision=row.question_revision, park_id=park.id if park else None,
+        dispatch_id=row.dispatch_id or (row.result_summary or {}).get("intent_dispatch_id") or None,
+    )
+
+
+def settle_host_answer(state, row):
+    """Retire only the receipt that this consumer is committing as consumed."""
+    intent = active_restart_intent(state)
+    if (intent and intent.host_answer and intent.host_answer.escalation_id == row.id
+            and matching_host_answer(state, intent, applied=True)):
+        consume_restart_intent(state, consumed_by=f"host_answer:{row.id}", intent_id=intent.id)
+
+
+def matching_host_answer(state, intent, *, applied=False):
+    binding = intent.host_answer
+    row = next((r for r in state.escalations if r.id == binding.escalation_id), None)
+    if row is None or binding != host_answer_binding(state, row, require_owner=not applied):
+        return False
+    return row.resolution_phase == ("consumed" if applied else "received")
+
+
+async def arm_host_answer(state, row):
+    binding = host_answer_binding(state, row)
+    if binding is None:
+        raise ValueError("The host answer no longer belongs to the current consumer")
+    return await arm_restart_intent(
+        state, "cold_answer_redrive", target_status=TaskStatus.WAITING_INPUT,
+        target_node=HOST_ANSWER_NODES[binding.kind], gate=row.gate,
+        instance_id=row.gate_instance_id, host_answer=binding, source=binding.kind,
+    )
+
+
+async def recover_legacy_host_answers(state):
+    """Upgrade a cold 0.65.92 receipt before exposing the loaded session."""
+    if state.plan_format != "text" or state.round_loop.user_summary_requested:
+        return False
+    old = restart_intent_of(state)
+    if old and (old.consumed_at or old.revoked_at):
+        # An earlier, finished plan/review intent is not the owner of this receipt.
+        old = None
+    if old is not None:
+        if (active_restart_intent(state) is None or old.host_answer or old.kind != "cold_answer_redrive"
+                or old.source not in {"", "mid_batch", "run_budget", "integration_conclusion_readiness",
+                                      "cold_mid_batch_answer", "cold_run_budget_answer", "cold_integration_conclusion_answer"}
+                or state.status not in {TaskStatus.WAITING_INPUT, TaskStatus.PAUSED}):
+            return False
+    elif state.status != TaskStatus.WAITING_INPUT:
+        return False
+
+    candidates = [
+        row for row in state.escalations
+        if row.status == "answered" and row.resolution_phase == "received"
+        and host_answer_binding(state, row, require_owner=False) is not None
+    ]
+    if not candidates:
+        return False
+    if (len(candidates) == 1 and host_answer_binding(state, candidates[0]) is not None
+            and not any(row.status in {"open", "queued"} for row in state.escalations)
+            and (not old or (
+                (not old.instance_id or old.instance_id == candidates[0].gate_instance_id)
+                and (not old.gate or old.gate == candidates[0].gate)
+                and (not old.decision_id or old.decision_id == candidates[0].decision_id)
+                and (not old.target_node or old.target_node == HOST_ANSWER_NODES[host_answer_kind(candidates[0])])
+            ))):
+        await arm_host_answer(state, candidates[0])
+        return True
+
+    # An old receipt lacked a unique consumer. Retain the old human decision
+    # for audit and publish a fresh revision for each still-owned question.
+    owners = [row for row in candidates if host_answer_binding(state, row) is not None]
+    if not owners:
+        return False
+    if old:
+        revoke_restart_intent(state, revoked_by="ambiguous_host_answer")
+    state.status = TaskStatus.WAITING_INPUT
+    already_open = any(row.status == "open" for row in state.escalations)
+    for row in candidates:
+        summary = dict(row.result_summary or {})
+        summary["previous_host_answer"] = {
+            "answer": row.answer, "digest": row.answer_digest, "revision": row.question_revision,
+        }
+        if all(row is not other for other in owners):
+            row.status = "withdrawn"
+            row.result_summary = summary
+            continue
+        row.status = "queued" if already_open else "open"
+        already_open = True
+        row.answer = row.answer_digest = row.answered_by = row.answered_at = None
+        row.resolution_phase = None
+        row.question_revision += 1
+        row.free_text_followup_count = 0
+        row.last_free_text_digest = row.followup_question = None
+        # A recovered, ambiguous receipt requires a new human decision even
+        # if the old judgement row had a recommended option and a soft timer.
+        row.hard_trigger = "recovery_requires_user"
+        row.category = "hard"
+        row.deadline_at = row.paused_remaining_seconds = None
+        row.soft_timeout_seconds = row.timeout_seconds = row.timeout_source = None
+        row.question.recommended = None
+        for key in ("action", "answer_digest", "answered_by"):
+            summary.pop(key, None)
+        row.result_summary = {
+            **summary, "status": row.status, "applied": False, "answer_received": False,
+            "phase": "ready" if row.status == "open" else "queued", "ready_question_revision": row.question_revision,
+        }
+        if row.context == "mid_batch":
+            from backend.workflow.agent_nodes.mid_batch import pending_mid_batch_park
+            park = pending_mid_batch_park(state)
+            park.status = "pending"
+            park.resolution_phase = park.answer_digest = park.answered_by = park.answered_at = None
+            park.answer_option_index = None
+            park.answer_action = {}
+            park.answer_text = ""
+            park.question_revision = row.question_revision
+            park.result_summary = {}
+    await state.increment_version()
+    return True
 
 
 def _revoke_receipt_authorization(state: Any) -> None:
@@ -756,6 +926,8 @@ def handoff_result(state: Any, intent: RestartIntent) -> Optional[str]:
             return f"supplementary:{intent.supplementary_request_id}"
         return None
     if intent.kind == "cold_answer_redrive":
+        if intent.host_answer:
+            return f"host_answer:{intent.host_answer.escalation_id}" if matching_host_answer(state, intent, applied=True) else None
         decision_id = str(intent.decision_id or "")
         if decision_id and _decision_applied(state, intent):
             return f"decision:{decision_id}"
@@ -952,6 +1124,20 @@ def connection_start_action(state: Any, *, config: Any = None) -> str:
     5. otherwise use report-only inference, resume, or run.
     """
     intent = active_restart_intent(state)
+    retained = restart_intent_of(state)
+    if (intent is None and retained and retained.host_answer and not retained.consumed_at
+            and not retained.revoked_at):
+        return START_HOLD
+    if intent is not None and intent.host_answer:
+        if state.status in {TaskStatus.STOPPED, TaskStatus.FAILED, TaskStatus.COMPLETED}:
+            return START_HOLD
+        if matching_host_answer(state, intent):
+            return START_RESUME
+        if not matching_host_answer(state, intent, applied=True):
+            return START_HOLD
+        # This node has already consumed the answer. Its ordinary successor
+        # owns restart, including a report that the node committed.
+        intent = None
     if intent is not None:
         return START_REPORT_ONLY if intent.kind == "cold_report" else START_RESUME
     if getattr(state, "status", None) == TaskStatus.PAUSED:

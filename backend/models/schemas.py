@@ -202,6 +202,15 @@ RestartIntentKind = Literal[
 ]
 
 
+class HostAnswerBinding(BaseModel):
+    kind: Literal["mid_batch", "run_budget", "integration_conclusion_readiness"]
+    escalation_id: str
+    answer_digest: str
+    question_revision: int
+    park_id: Optional[str] = None
+    dispatch_id: Optional[str] = None
+
+
 class RestartIntent(BaseModel):
     """The one durable authority a cold decision leaves behind (§6.1).
 
@@ -235,6 +244,7 @@ class RestartIntent(BaseModel):
     dispatch_intent_id: Optional[str] = None
     receipt_client_request_id: Optional[str] = None
     supplementary_request_id: Optional[str] = None
+    host_answer: Optional[HostAnswerBinding] = None
     #: Ownership.
     lifecycle_generation: int = 0
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

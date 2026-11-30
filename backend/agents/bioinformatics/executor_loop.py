@@ -2112,8 +2112,8 @@ async def prepare_loop_context(
         exact_consult_step.pi_response = answer_text[:2000]
         answer_action = dict(resume.get("answer_action") or {})
         if str(answer_action.get("action") or "") == "request_plan_revision":
-            context.plan_revision_needed = True
-            context.plan_revision_context = {
+            loop_context.plan_revision_needed = True
+            loop_context.plan_revision_context = {
                 "origin": "mid_batch_pi_answer",
                 "park_id": park_id,
                 "dispatch_id": str(resume.get("dispatch_id") or ""),

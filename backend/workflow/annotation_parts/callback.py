@@ -33,7 +33,8 @@ from ..gate_protocol import (
     call_gate_model, decision_gate_context, escalation_for_decision,
     predecision_trigger, publish_gate_question,
     publish_native_presentation, republish_gate_question, send_decision_notice,
-    wait_for_escalation_or_pause, wait_for_gate_presentation_or_pause,
+    pause_in_progress, wait_for_escalation_or_pause,
+    wait_for_gate_presentation_or_pause, wait_until_resumed,
 )
 from ...models.schemas import GateDecision
 from ...agents.bioinformatics.executor_checkpoint import (
@@ -932,8 +933,8 @@ async def review_and_confirm_annotations(
                 pre_signaled = False
             if mode != "legacy" and recovered_supplementary is None:
                 nonlegacy_action = await _annotation_gate_action(self, state)
-                if state.status == TaskStatus.PAUSED:
-                    await self._pause_event.wait()
+                if pause_in_progress(self, state):
+                    await wait_until_resumed(self, state)
                     continue
                 if (
                     gate_context(state, "annotation").get("stop_recorded")
@@ -950,8 +951,8 @@ async def review_and_confirm_annotations(
                 if kind == "auto_accept":
                     if not resume_parked:
                         await _capture_annotation_snapshot(self, state)
-                    if state.status == TaskStatus.PAUSED:
-                        await self._pause_event.wait()
+                    if pause_in_progress(self, state):
+                        await wait_until_resumed(self, state)
                         continue
                     if (
                         gate_context(state, "annotation").get("stop_recorded")
@@ -1013,8 +1014,8 @@ async def review_and_confirm_annotations(
                     break
                 if kind == "supplementary":
                     await _capture_annotation_snapshot(self, state)
-                    if state.status == TaskStatus.PAUSED:
-                        await self._pause_event.wait()
+                    if pause_in_progress(self, state):
+                        await wait_until_resumed(self, state)
                         continue
                     if (
                         gate_context(state, "annotation").get("stop_recorded")
@@ -1198,9 +1199,6 @@ async def review_and_confirm_annotations(
                             state, "native_gate",
                             f"annotation:{annotation_wait_owner}",
                         )
-                    if outcome == "paused":
-                        await self._pause_event.wait()
-                        continue
                     signaled = outcome == "signaled"
                 else:
                     from ...services.run_budget import (
@@ -1231,7 +1229,10 @@ async def review_and_confirm_annotations(
                                 state, "escalation", str(row.id),
                             )
                     if outcome == "paused":
-                        await self._pause_event.wait()
+                        # Re-arm only after a durable Resume actually released
+                        # the Pause; yielding during the landing window would
+                        # restart a timer the Pause had frozen.
+                        await wait_until_resumed(self, state)
                         rearm_paused_timer(row)
                         continue
                     if outcome == "timeout":
