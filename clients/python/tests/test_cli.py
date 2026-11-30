@@ -342,3 +342,75 @@ def test_watch_keeps_an_old_server_b5b_hard_prompt_manual(monkeypatch):
         AssertionError("must not sleep")))
 
     assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 3
+
+
+# --- repeated timer observations are announced once per distinct clock -------
+
+def test_watch_reports_each_distinct_armed_timer_once(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    job = _FakeJob([
+        _timed_status(ids={"presentation_revision": 1}),
+        _timed_status(ids={"presentation_revision": 1}),
+        _timed_status(ids={"presentation_revision": 2}),
+        _timed_status(
+            timeout_source="unattended",
+            deadline_at="2000-01-01T00:05:00+00:00",
+        ),
+        {"status": "completed", "run_state": "completed"},
+    ])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: None)
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 0
+    _out, err = capsys.readouterr()
+    # Same question/revision/source/deadline: announced once. A changed
+    # source and deadline is a new observation and is announced again.
+    assert err.count("Waiting for soft timer") == 2
+    assert err.count("2000-01-01T00:00:00+00:00") == 2
+    assert err.count("Waiting for unattended timer") == 1
+    assert "2000-01-01T00:05:00+00:00" in err
+
+
+def test_watch_reports_the_timer_again_after_leaving_it(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    waiting = {"status": "waiting_input", "run_state": "waiting_input", "blocking": None}
+    job = _FakeJob([
+        _timed_status(),
+        waiting,
+        _timed_status(),
+        {"status": "completed", "run_state": "completed"},
+    ])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: None)
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=10)) == 0
+    _out, err = capsys.readouterr()
+    assert err.count("Waiting for soft timer") == 2
+
+
+def test_watch_no_consumer_asks_for_recovery_not_an_answer(capsys, monkeypatch):
+    from scai_client.cli import commands
+
+    status = _question_status()
+    status["blocking"].update({
+        "requires_human": False,
+        "requires_confirmation": True,
+        "hard_wait": True,
+        "timeout_source": None,
+        "deadline_at": None,
+        "timer_unavailable": "no_consumer",
+    })
+    job = _FakeJob([status])
+    monkeypatch.setattr(commands, "_client", lambda _a: _FakeClient(job))
+    monkeypatch.setattr(commands.time, "sleep", lambda _s: (_ for _ in ()).throw(
+        AssertionError("must not keep polling")))
+
+    assert commands.cmd_watch(_args(poll=1, watch_timeout=0)) == 3
+    _out, err = capsys.readouterr()
+    assert "Which annotations should be used?" in err
+    assert "No workflow is running" in err
+    assert "Resume the workflow" in err
+    assert "Use Job.answer_question" not in err
+    assert "explicit confirmation" in err

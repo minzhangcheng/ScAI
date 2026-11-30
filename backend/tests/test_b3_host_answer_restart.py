@@ -65,7 +65,8 @@ def _bind(monkeypatch, state):
 
     monkeypatch.setitem(sessions, state.id, state)
     monkeypatch.setattr(interaction, "require_session_ownership", AsyncMock(side_effect=lambda **kw: sessions[state.id]))
-    idle = SimpleNamespace(compiled_graph=None, session_id=state.id, signal_batch_review_answer=Mock())
+    idle = SimpleNamespace(compiled_graph=None, session_id=state.id, signal_batch_review_answer=Mock(),
+                           close=AsyncMock(return_value=True))
     # The startup slot is the process-wide registry, not a route-local view of
     # it; keep the idle object where the wake path actually looks, and leave
     # the actual reservation to the consumer test.

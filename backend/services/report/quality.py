@@ -778,10 +778,20 @@ def build_quality_disclosures(state: Any) -> Dict[str, Any]:
         cautions.append("Historical active execution time is unavailable for this lineage.")
     disclosed = set()
     for record in budget.get("limitation_records") or []:
-        who = (f"the timer ({record.get('policy_code')})"
-               if record.get("accepted_by") == "timer" else "the user")
+        policy_code = str(record.get("policy_code") or "")
+        if record.get("accepted_by") != "timer":
+            authority = "Run budget limitation accepted by the user"
+        elif policy_code == "ordinary_timer":
+            # The structured record keeps the policy code; prose names what
+            # the reader could observe instead of exposing an internal token.
+            authority = ("Run budget limitation accepted when the ordinary "
+                         "countdown expired")
+        elif policy_code:
+            authority = f"Run budget limitation accepted by the timer ({policy_code})"
+        else:
+            authority = "Run budget limitation accepted by the timer"
         for limitation in record.get("limitations") or []:
-            cautions.append(f"Run budget limitation accepted by {who}: {limitation}")
+            cautions.append(f"{authority}: {limitation}")
             disclosed.add(limitation)
     for limitation in budget.get("limitations") or []:
         if limitation not in disclosed:
@@ -790,16 +800,18 @@ def build_quality_disclosures(state: Any) -> Dict[str, Any]:
         cautions.append(f"Historical run budget limitation (source scope unavailable): {limitation}")
     for limitation in phase4.get("conclusion_limitations", []):
         if isinstance(limitation, dict):
+            policy_code = str(limitation.get("policy_code") or "")
             if limitation.get("accepted_by") != "timer":
                 authority = (
                     "User accepted a conclusion-readiness/core-contradiction "
                     "limitation: "
                 )
-            elif limitation.get("policy_code"):
-                authority = (
-                    f"Timer ({limitation.get('policy_code')}) accepted a "
-                    "limitation: "
-                )
+            elif policy_code == "ordinary_timer":
+                # The structured audit above retains ``ordinary_timer``.  The
+                # reader gets the observable event, not the internal token.
+                authority = "Ordinary countdown expired. The system recorded this limitation: "
+            elif policy_code:
+                authority = f"Timer ({policy_code}) accepted a limitation: "
             else:
                 authority = "Timer accepted a limitation: "
             cautions.append(

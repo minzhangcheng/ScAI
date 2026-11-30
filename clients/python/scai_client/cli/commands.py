@@ -102,10 +102,21 @@ def _print_question(status: Dict[str, Any]) -> None:
     for index, option in enumerate(options):
         label = (option.get("label") if isinstance(option, dict) else None) or ""
         log(f"  [{index}] {label}")
-    if options:
+    no_consumer = blocking.get("timer_unavailable") == "no_consumer"
+    if options and not no_consumer:
         log("Use Job.answer_question with the displayed question and option index.")
+    if no_consumer:
+        log("No workflow is running to apply the timer. Resume the workflow, then watch again.")
     if blocking.get("requires_confirmation", blocking.get("hard_wait")):
-        log("this is a hard wait: answering requires explicit confirmation")
+        log("Answering this question manually requires explicit confirmation.")
+
+
+def _timer_signature(blocking: Dict[str, Any]) -> tuple:
+    """Identity of one observation of an armed timer, for stderr de-duplication."""
+    ids = blocking.get("ids") if isinstance(blocking.get("ids"), dict) else {}
+    return (blocking.get("gate"), ids.get("escalation_id"), ids.get("gate_instance_id"),
+            ids.get("question_revision"), ids.get("presentation_revision"),
+            blocking.get("timeout_source"), blocking["deadline_at"])
 
 
 def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -> int:
@@ -113,9 +124,12 @@ def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -
 
     An armed server timer is polled until the server consumes or reclassifies
     it, even after its deadline. The caller timeout still bounds that polling.
-    A manual question, or a timer revoked on a later poll, exits 3.
+    Its deadline is reported once per distinct question/revision/source/
+    deadline. A manual question, a consumer-less timer, or a timer revoked on
+    a later poll exits 3; recovery is the caller's decision.
     """
     expires_at = None if timeout is None else time.monotonic() + timeout
+    observed_timer = None
     while True:
         job = client.get_job(session_id)
         status = job.status()
@@ -137,9 +151,18 @@ def _watch(client: Client, session_id: str, poll: int, timeout: Optional[int]) -
             )
             log(f"{'stopped' if state == 'stopped' else 'failed'}: {detail}")
             return 1
-        if state == "needs_decision" and not blocking_timer_armed(status.get("blocking")):
-            _print_question(status)
-            return 3
+        if state == "needs_decision":
+            blocking = status.get("blocking")
+            if not blocking_timer_armed(blocking):
+                _print_question(status)
+                return 3
+            signature = _timer_signature(blocking)
+            if signature != observed_timer:
+                observed_timer = signature
+                source = blocking.get("timeout_source") or "server"
+                log(f"Waiting for {source} timer. Deadline {blocking['deadline_at']}")
+        else:
+            observed_timer = None
         if state == "paused":
             _print_question(status)
             log(f"paused: {status.get('error') or status.get('paused_reason') or 'see status'}")

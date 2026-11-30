@@ -159,7 +159,7 @@ Public `Job` methods:
 | Method | Behavior |
 |---|---|
 | `status() -> dict` | Fetch current job status and metadata. |
-| `wait(interval=60, timeout=None, *, return_on_block=False) -> dict` | Poll until `completed`. Poll an armed server timer through its deadline until the server adjudicates; raise `JobNeedsDecision` for a manual question, `JobPaused` for a pause, `JobFailed` for failed or stopped jobs, and `TimeoutError` after the limit. |
+| `wait(interval=60, timeout=None, *, return_on_block=False) -> dict` | Poll until `completed`. Poll an armed server timer through its deadline until the server adjudicates; raise `JobNeedsDecision` for a manual question or a timer awaiting workflow recovery, `JobPaused` for a pause, `JobFailed` for failed or stopped jobs, and `TimeoutError` after the limit. |
 | `artifacts() -> list` | Return the current artifact list. |
 | `download_artifact(name, dest) -> Path` | Download one artifact. |
 | `download_export(dest) -> Path` | Download the ZIP returned by the V1 job export endpoint. |
@@ -175,9 +175,11 @@ By default `Job.wait()` returns only a completed job. It raises:
 
 A blocking question is timed when `blocking.timeout_source` is explicitly `round_wait`, `soft`, or `unattended`, and `blocking.deadline_at` is a usable timestamp. `wait()` then keeps polling until the server consumes or reclassifies the question, including after the deadline has passed: the client never decides that an expired clock has won. `blocking.requires_confirmation` is independent of the clock, so a genuine unattended hard prompt can still be timed while requiring explicit confirmation when it is answered. If a later poll reports the question as manual or the timer as revoked, `wait()` raises `JobNeedsDecision`.
 
-The caller's `timeout` remains authoritative while a timed question is polled; it is never bypassed because the client is waiting for server adjudication. It applies to the whole wait, and `timeout=0` raises `TimeoutError` rather than continuing. `scai watch` follows the same rule: it keeps polling an armed timer, exits `2` on the caller timeout, and exits `3` only for a question that is manual or no longer timed.
+The caller's `timeout` remains authoritative while a timed question is polled; it is never bypassed because the client is waiting for server adjudication. It applies to the whole wait, and `timeout=0` raises `TimeoutError` rather than continuing. `scai watch` follows the same rule: it keeps polling an armed timer, exits `2` on the caller timeout, and exits `3` for a manual question, a revoked timer, or a timer awaiting workflow recovery. It prints the deadline to stderr when it first sees a timed question and when its revision or deadline changes.
 
-Older V1 servers omit `timeout_source`. The client treats such a question as timed only when it is unambiguous: `hard_wait` is explicitly `False`, `deadline_at` is usable, and neither `requires_human` nor `requires_confirmation` is set. An old B5b unattended hard prompt carries a confirmation hold (and usually `hard_wait`), so it remains a human decision and `wait()` raises `JobNeedsDecision` even when a stale deadline is present. A `timeout_source` that is present but `None` or unknown never uses this inference.
+When `blocking.timer_unavailable == "no_consumer"`, the timer is eligible but no active workflow can apply it. Restore the workflow through the session recovery flow, then call `wait()` again. The server withholds the deadline until an active workflow can act.
+
+Older V1 servers omit `timeout_source`. The client treats such a question as timed only when it is unambiguous: `hard_wait` is explicitly `False`, `deadline_at` is usable, and neither `requires_human` nor `requires_confirmation` is set. An old B5b unattended hard prompt carries a confirmation hold (and usually `hard_wait`), so the client raises `JobNeedsDecision` even when a stale deadline is present. A `timeout_source` that is present but `None` or unknown never uses this inference.
 
 Interactive callers can pass `return_on_block=True` to receive any blocking status dict — including a timed question — instead of `JobNeedsDecision` or `JobPaused`; it does not keep polling the timer. Failed and stopped jobs still raise `JobFailed` when this option is enabled.
 
@@ -205,6 +207,8 @@ with Client("http://localhost:3000", api_key="scai_your_key_here") as client:
     try:
         final_status = job.wait(interval=10, timeout=24 * 3600)
     except JobNeedsDecision as pending:
+        if pending.blocking.get("timer_unavailable") == "no_consumer":
+            raise SystemExit(pending.reason)
         print(pending.reason, pending.blocking["question_text"])
         index, acknowledged = choose_and_confirm(pending.blocking)
         job.answer_question(
@@ -220,6 +224,8 @@ The same loop can be written in opt-in form; `answer_question()` takes the quest
 status = job.wait(interval=10, timeout=24 * 3600, return_on_block=True)
 if status["run_state"] == "needs_decision":
     question = status["blocking"]
+    if question.get("timer_unavailable") == "no_consumer":
+        raise SystemExit("Resume the workflow to continue waiting for this timer.")
     index, acknowledged = choose_and_confirm(question)
     job.answer_question(question, index, hard_wait_confirmed=acknowledged)
 elif status["run_state"] == "paused":
@@ -293,7 +299,7 @@ SDK exceptions derive from `ScaiError`:
 | `FileIntegrityError` | Server-side SHA-256 verification failed. |
 | `UploadError` | Upload initialization, chunk transfer, or completion failed. |
 | `JobBlocked` | Base class for the two blocking-state errors below. |
-| `JobNeedsDecision` | `wait()` reached a manual `needs_decision`; exposes `status` and `blocking`. |
+| `JobNeedsDecision` | `wait()` reached a question needing a decision or workflow recovery; exposes `status` and `blocking`. |
 | `JobPaused` | `wait()` reached `paused`; exposes `status` and `reason`. |
 | `JobFailed` | A polled analysis failed or stopped, including both stop representations. |
 | `ImportFailed` | An import reached `failed` or `cancelled`. |

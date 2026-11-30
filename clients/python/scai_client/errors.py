@@ -50,6 +50,8 @@ def _blocked_reason(status: dict, blocking: Optional[dict]) -> str:
         if value:
             return str(value)
     if isinstance(blocking, dict):
+        if blocking.get("timer_unavailable") == "no_consumer":
+            return "No workflow is running to apply the timer. Resume the workflow to continue waiting."
         for reason in blocking.get("reasons") or []:
             if isinstance(reason, dict):
                 detail = reason.get("detail") or reason.get("code")
@@ -81,7 +83,7 @@ class JobBlocked(ScaiError):
 
 
 class JobNeedsDecision(JobBlocked):
-    """Raised by default for a human decision with no armed server timer."""
+    """Raised for a published question requiring a decision or workflow recovery."""
 
     _state_label = "needs a decision"
 
