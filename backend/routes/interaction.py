@@ -18,7 +18,7 @@ from backend.services.session_save_receipt import require_session_write
 from backend.models.api_requests import (
     HumanInputRequest, HumanInputWithdrawRequest, AnnotationConfirmation,
     SupplementaryAnalysisRequest, DirectionChoice, IntegrationFinalizeRequest,
-    PlanReviewRequest, SpeciesInputRequest, EscalationAnswerRequest,
+    PlanReviewRequest, SpeciesInputRequest, EscalationAnswerRequest, DeadlineExtensionRequest,
 )
 from backend.models.schemas import AnalysisPhase, APIResponse, TaskStatus
 from backend.services.escalations import (
@@ -4387,6 +4387,101 @@ def _native_prepare_data(
     if retry_after_ms is not None:
         data["retry_after_ms"] = int(retry_after_ms)
     return data
+
+
+@router.post("/{session_id}/deadline/extend")
+async def extend_deadline(session_id: str, request: Request, body: DeadlineExtensionRequest):
+    """Extend the exact displayed countdown by one captured positive window."""
+    from backend.services.gate_decisions import parse_utc_datetime
+    from backend.services.gate_receipts import ROUTE_RECEIPT_LIMIT
+    from backend.services.supplementary_authority import presentation_retired
+    from backend.workflow.gate_protocol import pause_in_progress
+
+    validate_session_id(session_id)
+    user_id = getattr(request.state, "user_id", "")
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
+        state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        _ensure_writable(state)
+        identity = {**body.model_dump(mode="json"), "session_id": session_id,
+                    "lineage_id": state.restore_branch_id or "main"}
+        key = str(body.client_request_id)
+        receipts = (state.pending_gate_context or {}).get("_deadline_extensions", {})
+        previous = receipts.get(key)
+        if previous:
+            if previous["identity"] != identity:
+                raise HTTPException(409, "client_request_id_conflict")
+            return APIResponse(success=True, message="Deadline extended", data=previous["result"])
+        if pause_in_progress(workflows.get(session_id), state):
+            raise HTTPException(409, "deadline_paused")
+        protocol = state.public_gate_protocol()
+        row = open_escalation(state)
+        context = gate_context(state, protocol["gate"]) if protocol["gate"] else {}
+        same_native = bool(context and (not row or
+                           (row.gate == protocol["gate"] and row.gate_instance_id == protocol["instance_id"])))
+        if row is not None:
+            if (row.id != body.escalation_id or row.question_revision != body.question_revision
+                    or row.publication_pending or row.resolution_phase
+                    or row.gate_instance_id != body.gate_instance_id):
+                raise HTTPException(409, "stale_question")
+            await _validate_free_text_target(state, row)
+            if row.category in {"hard", "authority"} or row.hard_trigger or row.paused_remaining_seconds is not None:
+                raise HTTPException(409, "deadline_unavailable")
+            deadline = row.deadline_at
+            window = row.timeout_seconds if row.timeout_seconds is not None else row.soft_timeout_seconds
+        else:
+            if body.escalation_id or body.question_revision is not None or not same_native:
+                raise HTTPException(409, "stale_presentation")
+            from backend.constants import WaitInputReason
+            if (state.wait_input_reason in tuple(WaitInputReason)
+                    or context.get("round_number") != state.current_round
+                    or protocol["mode"] != "legacy" or not protocol["presentation_ready"]
+                    or state.status != _WAIT_STATUS_BY_GATE.get(body.gate)):
+                raise HTTPException(409, "deadline_unavailable")
+            deadline = parse_utc_datetime(context.get("deadline_at"))
+            window = context.get("wait_seconds")
+        if same_native:
+            if (protocol["gate"] != body.gate or protocol["instance_id"] != body.gate_instance_id
+                    or protocol["presentation_revision"] != body.presentation_revision
+                    or protocol["hard_wait"] or protocol.get("requires_explicit_user") or protocol["answer_state"]
+                    or context.get("terminal_recorded") or context.get("presentation_resolved")
+                    or context.get("stop_recorded") or context.get("paused_remaining_seconds") is not None
+                    or presentation_retired(context)):
+                raise HTTPException(409, "stale_presentation")
+        elif body.gate is not None or body.presentation_revision is not None:
+            raise HTTPException(409, "stale_presentation")
+        from backend.services.research_mandate import blocking_reasons
+        reasons = blocking_reasons(state, row if row else {**context, "gate": body.gate})
+        if any(reason["requires_human"] for reason in reasons):
+            raise HTTPException(409, "deadline_unavailable")
+        if deadline is None or not isinstance(window, int) or window <= 0:
+            raise HTTPException(409, "deadline_unavailable")
+        deadline = deadline.replace(tzinfo=deadline.tzinfo or timezone.utc)
+        if body.observed_deadline != deadline:
+            raise HTTPException(409, "stale_deadline")
+        if deadline <= utcnow():
+            raise HTTPException(409, "deadline_expired")
+        new_deadline = deadline + timedelta(seconds=window)
+        result = {**body.model_dump(mode="json"), "deadline_at": new_deadline.isoformat()}
+        transaction = StateTransaction(state)
+        try:
+            receipts = {**receipts, key: {"identity": identity, "result": result}}
+            # An evicted old click cannot apply again: observed_deadline must
+            # still match the current authoritative deadline on a fresh write.
+            state.pending_gate_context["_deadline_extensions"] = dict(list(receipts.items())[-ROUTE_RECEIPT_LIMIT:])
+            if row:
+                row.deadline_at = new_deadline
+            if same_native and (not row or context.get("deadline_at")):
+                context["deadline_at"] = result["deadline_at"]
+            await state.increment_version()
+            await require_session_write(async_save_session(session_id, state, force=True))
+        except BaseException as exc:
+            transaction.rollback(exc)
+            if not durable_state_commit_confirmed(exc) and isinstance(exc, Exception):
+                raise HTTPException(503, "Could not persist the extended deadline") from exc
+            raise
+        await _update_session_cache(session_id, state)
+        await _send_gate_state_sync(session_id, state, "gate_deadline_extended")
+        return APIResponse(success=True, message="Deadline extended", data=result)
 
 
 @router.post("/{session_id}/gate-presentation/prepare")

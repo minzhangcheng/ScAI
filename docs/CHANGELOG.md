@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.7` — Round-trip research mandates with portable group grants, migrate unused legacy sessions, and allow authenticated extensions of a published decision deadline while retaining user drafts.
+
 - `0.67.6` — Expose published human decisions and all blocking reasons in V1, SDK, CLI, and the UI, with revision-bound answers, durable retry receipts and protected manual waits.
 
 - `0.67.5` — Vectorize per-sample design summaries, reserve available working-memory space, and include execution errors in lineage-filtered recall and handoffs.

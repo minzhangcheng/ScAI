@@ -85,14 +85,15 @@ async def _create_pending_session(request: Request):
     except ValidationError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"errors": e.errors()},
+            detail={"errors": e.errors(include_context=False, include_input=False)},
         )
 
     state = apply_config_to_session(config, user_id=user_id)
-    from backend.config import SystemConfig
+    if config.research_mandate is None:
+        from backend.config import SystemConfig
 
-    resolved_config = await resolve_config_for_user(user_id) or SystemConfig()
-    apply_resolved_mandate_defaults(state, resolved_config)
+        resolved_config = await resolve_config_for_user(user_id) or SystemConfig()
+        apply_resolved_mandate_defaults(state, resolved_config)
     session_id = state.id
     from backend.services.session_lifecycle import register_new_session_generation
     from backend.services.session_deletion import delete_session_generation

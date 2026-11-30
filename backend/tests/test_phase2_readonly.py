@@ -110,3 +110,26 @@ def test_read_only_keeps_permitted_report_generation_status():
     assert apply_structured_read_only(state) is True
     assert state.status == TaskStatus.GENERATING_REPORT
     assert state.sandbox_state["plan_read_only_notice"]
+
+
+def test_loaded_upload_only_legacy_session_can_start():
+    from backend.models.schemas import TreatmentGroup
+    state = AnalysisState(user_id="u", treatment_groups=[TreatmentGroup(name="A", sample_count=2)])
+    assert sanitize_legacy_state(state)
+    assert state.plan_format == "text"
+    ensure_plan_writable(state)
+    assert not sanitize_legacy_state(state)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("current_plan", AnalysisPlan(phase="exploration", status="draft")),
+    ("plan_dialogue_history", [{"comment": "planned previously"}]),
+    ("current_round", 1),
+])
+def test_legacy_pending_history_survives_normalization_as_read_only(field, value):
+    state = AnalysisState(user_id="u")
+    setattr(state, field, value)
+    sanitize_legacy_state(state)
+    assert state.plan_format == "structured"
+    with pytest.raises(StructuredReadOnlyError):
+        ensure_plan_writable(state)

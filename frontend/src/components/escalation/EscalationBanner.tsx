@@ -1,4 +1,5 @@
 import type { EscalationRequest } from '../../stores/domain'
+import { budgetQuestionText } from './budgetQuestionText'
 import { gateLabel } from '../../utils/escalations'
 
 interface Props {
@@ -13,8 +14,16 @@ const CATEGORY_LABEL: Record<string, string> = {
   judgement: 'Co-PI judgement',
 }
 
+const GATE_ZH: Record<string, string> = {
+  plan_review: '计划审查', plan_revision: '计划修订', annotation: '细胞注释', direction: '研究方向',
+  run_budget: '运行预算', round_acceptance: '本轮审查', integration: '跨方向整合', batch_review: '批次审查', mid_batch: '批次中途请示',
+}
+
 export function EscalationBanner({ escalation, language = 'en', countdown }: Props) {
   const zh = language === 'zh'
+  const kind = escalation.subcontext === 'run_budget' ? 'run_budget' : escalation.gate || escalation.context || ''
+  const categoryZh = { hard: '必须人工处理', authority: '需要授权', judgement: '协作研究员请示' }
+  const localize = (text: string) => budgetQuestionText(escalation, text, language)
   const question = escalation.question
   const recommended = question.recommended
   const recommendedOption = recommended != null
@@ -27,11 +36,11 @@ export function EscalationBanner({ escalation, language = 'en', countdown }: Pro
           {zh ? '需要您决定' : 'Needs your decision'}
         </span>
         <span className="text-xs text-amber-800 dark:text-amber-200">
-          {gateLabel(escalation.gate || '')} · {CATEGORY_LABEL[escalation.category] || escalation.category}
+          {zh ? (GATE_ZH[kind] || kind) : gateLabel(kind)} · {zh ? categoryZh[escalation.category] : CATEGORY_LABEL[escalation.category]}
         </span>
         {escalation.hardTrigger && (
           <span className="text-xs text-amber-800 dark:text-amber-200">
-            {escalation.hardTrigger.replace(/_/g, ' ')}
+            {zh && escalation.hardTrigger === 'run_budget_exhausted' ? '运行预算已用尽' : escalation.hardTrigger.replace(/_/g, ' ')}
           </span>
         )}
         {countdown != null && countdown >= 0 && escalation.deadlineAt && (
@@ -40,23 +49,23 @@ export function EscalationBanner({ escalation, language = 'en', countdown }: Pro
           </span>
         )}
       </div>
-      <p className="mt-2 font-medium text-amber-950 dark:text-amber-50">{question.text}</p>
+      <p className="mt-2 font-medium text-amber-950 dark:text-amber-50">{localize(question.text)}</p>
       {question.whyAsking && (
         <p className="mt-1 text-amber-900 dark:text-amber-100">
           <span className="font-medium">{zh ? '原因' : 'Why'}: </span>
-          {question.whyAsking}
+          {localize(question.whyAsking)}
         </p>
       )}
       {question.impactIfWrong && (
         <p className="mt-1 text-amber-900 dark:text-amber-100">
           <span className="font-medium">{zh ? '影响' : 'Impact'}: </span>
-          {question.impactIfWrong}
+          {localize(question.impactIfWrong)}
         </p>
       )}
       {recommendedOption && (
         <p className="mt-1 text-amber-900 dark:text-amber-100">
           <span className="font-medium">{zh ? '建议' : 'Recommended'}: </span>
-          {recommendedOption.label}
+          {localize(recommendedOption.label)}
         </p>
       )}
       {escalation.followupQuestion && (

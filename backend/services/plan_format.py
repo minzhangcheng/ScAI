@@ -176,6 +176,38 @@ def structured_artifacts_present(state: Any) -> bool:
     return False
 
 
+def _unused_pending_session(state: Any) -> bool:
+    if getattr(state, "status", None) != "pending" or getattr(state, "analysis_phase", None) != "exploration":
+        return False
+    if not hasattr(state, "model_dump"):
+        return False
+    # Only setup metadata and the original inputs may differ from a new
+    # session. Unknown execution fields retain the read-only classification.
+    setup_fields = {
+        "id", "user_id", "name", "created_at", "updated_at", "last_sync_timestamp",
+        "scai_version", "state_version", "lifecycle_generation", "artifact_registry_version",
+        "data_files", "treatment_groups", "biochemistry_indicators", "generic_upload_receipts",
+        "detected_sample_counts", "bulk_input_profiles", "initial_instruction", "research_mandate",
+        "max_rounds", "round_wait_seconds", "max_directions_per_gate", "plan_review_wait_seconds",
+        "auto_approve_plans", "max_integration_cycles", "independent_reviewer_enabled",
+        "custom_prompts", "custom_models", "custom_temperatures", "agent_server_configs",
+        "deg_thresholds", "agent_vision_settings", "literature_config", "config_snapshot",
+        "sandbox_state", "round_loop", "budget_usage",
+    }
+    if state.model_dump(exclude_defaults=True, exclude=setup_fields):
+        return False
+    if state.budget_usage.model_dump(exclude_defaults=True, exclude={"updated_at"}):
+        return False
+    sandbox = getattr(state, "sandbox_state", None) or {}
+    loop = state.round_loop.model_dump(exclude_defaults=True)
+    if loop and not (loop == {"phase": "closed"} and sandbox.get("plan_read_only_notice")):
+        return False
+    return (
+        not sandbox.get("runtime_revision") and not sandbox.get("saved_runtime_revision")
+        and not (sandbox.keys() - {"plan_read_only_notice", "runtime_revision", "saved_runtime_revision"})
+    )
+
+
 def is_structured_read_only(state: Any) -> bool:
     if plan_format(state) != "text":
         return True
@@ -196,6 +228,12 @@ def apply_structured_read_only(state: Any) -> bool:
     Returns whether anything actually changed, so a load path only persists a
     session whose stored state was not already normalized.
     """
+    if plan_format(state) == "structured" and _unused_pending_session(state):
+        state.plan_format = "text"
+        sandbox = getattr(state, "sandbox_state", None)
+        if sandbox:
+            sandbox.pop("plan_read_only_notice", None)
+        return True
     if not is_structured_read_only(state):
         return False
     from backend.models.schemas import TaskStatus
