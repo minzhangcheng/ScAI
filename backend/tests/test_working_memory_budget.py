@@ -65,6 +65,18 @@ def test_floor_and_zero_budget():
     assert plan.reason
 
 
+def test_memory_minimum_respects_available_transcript_room():
+    args = dict(context_window=100_000, fixed_tokens=16_808, base_dynamic_tokens=0)
+    roomy = compute_memory_budget(**args)
+    assert roomy.formula_budget == 0
+    assert roomy.memory_budget > 0 and not roomy.reason
+    for remaining in (0, 1):
+        limit = roomy.fixed_tokens + roomy.transcript_floor + remaining
+        constrained = compute_memory_budget(**args, post_compaction_target=limit)
+        assert constrained.memory_budget == remaining
+        assert bool(constrained.reason) == (remaining == 0)
+
+
 def test_layer_shares_and_redistribution():
     allocation = allocate_layer_budgets(
         {"kernel": 100, "lineage": 600, "handoff": 50, "findings": 10},

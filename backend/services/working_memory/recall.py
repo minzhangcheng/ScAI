@@ -38,12 +38,13 @@ def _receipt_lines(state: Any, visibility: MemoryVisibility, identifier: str, qu
     for receipt in reversed(visibility.receipts.values()):
         rid = str(getattr(receipt, "id", "") or "")
         description = _find_description(state, rid, visibility)
+        error_tail = str(getattr(receipt, "error", "") or "")[-600:]
         if identifier:
             if rid != identifier:
                 continue
         elif not _matches(
             query, rid, getattr(receipt, "code", ""), description,
-            getattr(receipt, "output", ""),
+            getattr(receipt, "output", ""), error_tail,
         ):
             continue
         diff = getattr(receipt, "kernel_diff", None)
@@ -62,6 +63,7 @@ def _receipt_lines(state: Any, visibility: MemoryVisibility, identifier: str, qu
             f"{diff_text}\n"
             f"code:\n{_bounded(getattr(receipt, 'code', ''), 4000)}\n"
             f"output tail:\n{_bounded((getattr(receipt, 'output', '') or '')[-1500:], 1500)}"
+            + (f"\nerror tail:\n{error_tail}" if error_tail else "")
         )
         if len(lines) >= MAX_RESULTS:
             break

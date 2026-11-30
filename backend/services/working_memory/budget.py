@@ -9,6 +9,7 @@ from ...utils.context_budget import estimate_text_tokens
 
 MEMORY_MAX_CONTEXT_FRACTION = 0.20
 MEMORY_MAX_TOKENS = 24_000
+MEMORY_GUARANTEED_TOKENS = 2_000
 MEMORY_INPUT_FRACTION = 0.25
 TRANSCRIPT_FLOOR_FRACTION = 0.40
 EXECUTOR_COMPLETION_RESERVE = 32_768
@@ -69,16 +70,17 @@ def compute_memory_budget(
         ),
     )
     floor_ceiling = max(0, target - floor - protected)
+    guarantee = min(MEMORY_GUARANTEED_TOKENS, int(context_window * MEMORY_MAX_CONTEXT_FRACTION), MEMORY_MAX_TOKENS)
+    budget = min(max(formula, guarantee), floor_ceiling)
     reason = ""
     if available <= 0:
         reason = "completion reserve consumes the context window"
     elif protected > target - floor:
         reason = "transcript floor already unreachable without memory"
-    elif formula <= 0:
-        reason = "measured formula has no room after fixed inputs"
     elif floor_ceiling <= 0:
         reason = "measured transcript floor has no memory room"
-    budget = min(formula, floor_ceiling)
+    elif budget == 0:
+        reason = "memory fraction has no room"
     return MemoryBudgetPlan(
         context_window=context_window,
         available_input=available,

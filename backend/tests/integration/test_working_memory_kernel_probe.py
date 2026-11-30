@@ -128,3 +128,20 @@ async def test_inventory_cap_counts_other_objects_and_omissions(sandbox):
     assert payload["complete"] is False
     assert payload["omitted_object_count"] >= 1
     assert any(item["kind"] == "other" for item in payload["objects"])
+
+
+@pytest.mark.asyncio
+async def test_filter_without_design_map_retains_canonical_cohort_change(sandbox_with_adata, analysis_state):
+    from backend.services.cohort_identity import probe_canonical_cohort, record_cohort_transition
+
+    sb = sandbox_with_adata
+    before = await probe_canonical_cohort(sb)
+    result = await sb.execute("adata = adata[:7].copy()", records_history=False)
+    assert result.success, result.error
+    after = await probe_canonical_cohort(sb)
+    probe = await probe_kernel(sb, {"design_maps": []})
+    assert probe.ok and not probe.probe["design_views"]
+    identity = record_cohort_transition(analysis_state, before, after)
+    assert identity["parent_cohort_digest"] == before["cohort_digest"]
+    assert identity["cohort_digest"] == after["cohort_digest"] != before["cohort_digest"]
+    assert analysis_state.sandbox_state["cohort_transition_notice"]["reason"] == "canonical_cohort_changed"

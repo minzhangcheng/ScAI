@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.5` — Vectorize per-sample design summaries, reserve available working-memory space, and include execution errors in lineage-filtered recall and handoffs.
+
 - `0.67.4` — Verify group exclusions against observed membership and user authority, restore Pydantic transaction state, and filter working memory by lineage before rendering and handoff.
 
 - `0.67.3` — Resume cold host answers from their exact durable receipt, preserve the approved predecessor and latest draft when finalizing Stage 2, release settled wait clocks, and bind run-budget decisions to their displayed limits.
