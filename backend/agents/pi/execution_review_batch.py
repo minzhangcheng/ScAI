@@ -899,28 +899,12 @@ def _normalize_work_done(values: Any) -> List[Dict[str, Any]]:
 
 
 def _legal_option_action(action: Any, plan_stage: str) -> bool:
-    if not isinstance(action, dict):
+    from backend.services.batch_answer_validation import BatchAnswerError, validate_batch_answer
+    try:
+        validate_batch_answer(action, plan_stage=plan_stage, actor="model")
+    except BatchAnswerError:
         return False
-    control = str(action.get("control_action") or action.get("action") or "")
-    if control == "request_changes":
-        return True
-    if control == "close_review":
-        continuation = str(action.get("continuation") or "")
-        legal = (
-            {"stage2_planning", "end_analysis"}
-            if plan_stage == "stage1"
-            else {"continue_workflow", "end_analysis"}
-        )
-        return continuation in legal
-    if control == "close_with_limitations":
-        continuation = str(action.get("continuation") or "")
-        legal = (
-            {"stage2_planning", "end_analysis"}
-            if plan_stage == "stage1"
-            else {"continue_workflow", "end_analysis"}
-        )
-        return continuation in legal
-    return False
+    return True
 
 
 def normalize_escalation_question(

@@ -365,7 +365,7 @@ def _execution(state, dispatch_id, execution_id="exec-existing"):
     )
 
 
-async def _answer_open_batch_review(harness, action, monkeypatch, timeout=5.0):
+async def _answer_open_batch_review(harness, option_label, monkeypatch, timeout=5.0):
     from backend.routes import interaction
 
     monkeypatch.setattr(
@@ -392,7 +392,10 @@ async def _answer_open_batch_review(harness, action, monkeypatch, timeout=5.0):
                 )
                 if row is not None:
                     await interaction._answer_batch_review_locked(
-                        harness.wf.session_id, state, row, action=dict(action),
+                        harness.wf.session_id, state, row, option_index=next(
+                            i for i, option in enumerate(row.question.options)
+                            if option.label == option_label
+                        ),
                     )
                     return row
             await asyncio.sleep(0.01)
@@ -462,12 +465,7 @@ async def test_graph_budget_exhaustion_asks_user_and_never_admits_fifth_dispatch
     harness = _GraphHarness(state, ["request_changes"])
     run_task = asyncio.create_task(harness.run(state, timeout=8.0))
     answer_task = asyncio.create_task(_answer_open_batch_review(
-        harness, {
-            "control_action": "close_review",
-            "continuation": "end_analysis",
-            "answer_reason": "No extension.",
-        },
-        monkeypatch,
+        harness, "Stop and report stored results", monkeypatch,
     ))
     try:
         result, row = await asyncio.wait_for(
@@ -608,11 +606,7 @@ async def test_cold_open_question_waits_for_authorized_answer_without_replay(mon
     harness = _GraphHarness(state, [])
     run_task = asyncio.create_task(harness.run(state, timeout=8.0))
     answer_task = asyncio.create_task(_answer_open_batch_review(
-        harness, {
-            "control_action": "close_review",
-            "continuation": "end_analysis",
-        },
-        monkeypatch,
+        harness, "Close", monkeypatch,
     ))
     try:
         result, answered = await asyncio.wait_for(

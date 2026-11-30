@@ -11,7 +11,7 @@ interface Props {
   session: Session | null
   language?: 'en' | 'zh'
   onAnswer: (action: Record<string, unknown>, hardWaitConfirmed?: boolean) => Promise<void>
-  onTextAnswer?: (text: string) => Promise<void>
+  onTextAnswer?: (text: string, hardWaitConfirmed?: boolean) => Promise<void>
   onReview: (gate: string) => void
 }
 
@@ -150,7 +150,11 @@ export function NeedsDecisionPanel({
   }
   const sendText = async () => {
     if (!onTextAnswer || !text.trim() || hardWaitBlocked) return
-    await run(() => onTextAnswer(text.trim()), true)
+    await run(() => (
+      hardWaitRequired
+        ? onTextAnswer(text.trim(), hardWaitConfirmed)
+        : onTextAnswer(text.trim())
+    ), true)
   }
   // D1: the published cause belongs to the same gate instance the row answers.
   const timingSource = protocol?.gate && protocol.gate === escalation.gate
@@ -215,29 +219,42 @@ export function NeedsDecisionPanel({
         ))}
       </div>
       {!paused && onTextAnswer && (
-        <div className="flex gap-2">
-          <input
-            className="min-w-0 flex-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-sm dark:bg-surface-800"
-            value={text}
-            onChange={event => setText(event.target.value)}
-            onKeyDown={event => {
-              if (event.key === 'Enter') void sendText()
-            }}
-            placeholder={
-              escalation.followupQuestion
-                ? (zh ? '回答上面的澄清问题' : 'Answer the clarification above')
-                : (zh ? '或用自己的话回答' : 'Or answer in your own words')
-            }
-            aria-label={zh ? '文字回答' : 'Text answer'}
-            disabled={sending}
-          />
-          <button
-            className="rounded-lg border border-amber-400 px-3 py-1.5 text-sm text-amber-900 hover:bg-amber-100 disabled:opacity-50 dark:text-amber-100 dark:hover:bg-amber-900/40"
-            onClick={() => void sendText()}
-            disabled={!text.trim() || sending || hardWaitBlocked}
-          >
-            {sending ? '…' : (zh ? '发送' : 'Send')}
-          </button>
+        <div className="space-y-1">
+          {hardWaitRequired && (escalation.gate === 'plan_review' || escalation.gate === 'plan_revision') && (
+            <p
+              role="note"
+              data-testid="hard-wait-use-option"
+              className="text-xs text-amber-700 dark:text-amber-200"
+            >
+              {zh
+                ? '硬性计划审批请使用上方的选项按钮完成。'
+                : 'For hard plan approval, use the option buttons above.'}
+            </p>
+          )}
+          <div className="flex gap-2">
+            <input
+              className="min-w-0 flex-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-sm dark:bg-surface-800"
+              value={text}
+              onChange={event => setText(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === 'Enter') void sendText()
+              }}
+              placeholder={
+                escalation.followupQuestion
+                  ? (zh ? '回答上面的澄清问题' : 'Answer the clarification above')
+                  : (zh ? '或用自己的话回答' : 'Or answer in your own words')
+              }
+              aria-label={zh ? '文字回答' : 'Text answer'}
+              disabled={sending}
+            />
+            <button
+              className="rounded-lg border border-amber-400 px-3 py-1.5 text-sm text-amber-900 hover:bg-amber-100 disabled:opacity-50 dark:text-amber-100 dark:hover:bg-amber-900/40"
+              onClick={() => void sendText()}
+              disabled={!text.trim() || sending || hardWaitBlocked}
+            >
+              {sending ? '…' : (zh ? '发送' : 'Send')}
+            </button>
+          </div>
         </div>
       )}
     </div>

@@ -509,6 +509,7 @@ def _record_route_click(
     decision_id: Optional[str],
     message: str,
     actor: str = "user",
+    result: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Append this click's receipt inside the caller's one forced save."""
     context = gate_context(state, gate)
@@ -527,7 +528,7 @@ def _record_route_click(
         presentation_revision=revision,
         decision_id=decision_id,
         actor=actor,
-        message=message,
+        message=message, result=result,
     )
 
 
@@ -1371,6 +1372,20 @@ def _signal_batch_answer(workflow, row):
         signal(str(row.id))
 
 
+def _check_reopened_batch_receipt(row, body):
+    if row.context != "batch_review":
+        return
+    invalidated = (row.result_summary or {}).get("invalidated_answers") or {}
+    if invalidated and (
+        body.expected_question_revision is None
+        or str(body.expected_question_revision) in invalidated
+        or (body.client_request_id and any(
+            receipt.get("request_id") == body.client_request_id for receipt in invalidated.values()
+        ))
+    ):
+        raise HTTPException(409, "batch_answer_invalidated_reanswer")
+
+
 async def _answer_batch_review_locked(
     session_id: str,
     state,
@@ -1380,6 +1395,7 @@ async def _answer_batch_review_locked(
     action=None,
     text=None,
     answer_extra=None,
+    client_request_id=None,
 ):
     """Store a batch-review answer for the parked co-PI owner to consume."""
     _ensure_writable(state)
@@ -1391,66 +1407,16 @@ async def _answer_batch_review_locked(
         if not (0 <= option_index < len(row.question.options)):
             raise HTTPException(422, "option_index is out of range")
         action = dict(row.question.options[option_index].action)
-    if action is None:
-        raise HTTPException(422, "a structured batch-review answer is required")
-    if not isinstance(action, dict) or not action:
-        raise HTTPException(422, "batch-review answer must be a non-empty object")
-    # Validate and canonicalize before hashing so an exact retry after the
-    # owner has consumed the question compares the same decision bytes.
-    control = str(action.get("control_action") or action.get("action") or "")
-    if control in {"continue", "close_with_limitations"}:
-        control = "close_review"
-    if control in {"stop", "end_analysis"}:
-        control = "close_review"
-        action = {**action, "continuation": "end_analysis"}
-    if control not in {"close_review", "request_changes"}:
-        raise HTTPException(422, "unsupported batch-review control action")
-    stage = str(
-        getattr(row, "stage", "")
-        or getattr(getattr(state.current_plan, "stage", ""), "value", None)
-        or getattr(state.current_plan, "stage", "")
-        or ""
-    )
-    if control == "close_review":
-        legal = (
-            {"stage2_planning", "end_analysis"}
-            if stage == "stage1"
-            else {"continue_workflow", "end_analysis"}
+    from backend.services.batch_answer_validation import BatchAnswerError, validate_batch_answer
+    try:
+        action = validate_batch_answer(
+            action, plan_stage=row.stage or getattr(state.current_plan, "stage", ""),
+            published_options=row.question.options, trigger=row.hard_trigger or (row.result_summary or {}).get("trigger"),
+            actor="interpreted" if answer_extra else "user",
         )
-        continuation = str(action.get("continuation") or "")
-        if stage == "stage1" and continuation == "continue_workflow":
-            continuation = "stage2_planning"
-        if continuation not in legal:
-            raise HTTPException(422, "batch-review close has no legal continuation")
-        action = {
-            **action,
-            "control_action": "close_review",
-            "continuation": continuation,
-        }
-    else:
-        if not str(
-            action.get("requested_change") or action.get("requested_changes") or ""
-        ).strip():
-            raise HTTPException(422, "request_changes requires a requested change")
-        action = {
-            **action, "control_action": "request_changes",
-            "requested_change": action.get("requested_change") or action.get("requested_changes"),
-        }
+    except BatchAnswerError as exc:
+        raise HTTPException(422, str(exc)) from exc
     # Hash the canonical decision, not the spelling of legacy aliases.
-    action.pop("action", None)
-    action.pop("requested_changes", None)
-    extra = int(action.get("extension_cycles") or 0)
-    if extra and not (1 <= extra <= 3):
-        raise HTTPException(422, "extension_cycles must be between 1 and 3")
-    if extra:
-        trigger = str((row.result_summary or {}).get("trigger") or "")
-        if trigger not in {
-            "execution_cycle_budget_exhausted", "execution_readiness",
-        }:
-            raise HTTPException(
-                422,
-                "a budget extension is only legal on an exhaustion/readiness decision",
-            )
     digest = answer_digest({
         "action": action,
         "answer_extra": answer_extra or {},
@@ -1495,6 +1461,7 @@ async def _answer_batch_review_locked(
         **dict(row.result_summary or {}),
         "escalation_id": row.id,
         "status": "answered",
+        "client_request_id": client_request_id,
         "gate": None,
         "context": "batch_review",
         "dispatch_id": row.dispatch_id,
@@ -1621,6 +1588,7 @@ async def _answer_escalation_locked(
     origin: str | None = None,
     hard_wait_confirmed: bool = False,
     client_request_id: str | None = None,
+    native_click=None,
 ):
     _ensure_writable(state)
     if row.publication_pending:
@@ -1830,6 +1798,13 @@ async def _answer_escalation_locked(
                     )
             else:
                 await mark_gate_action_received(state)
+            if native_click is not None and client_request_id:
+                body, click_digest = native_click
+                summary = _record_route_click(
+                    state, row.gate, body, click_digest,
+                    decision_id=summary.get("decision_id"), actor=row.answered_by or "user",
+                    message="Answer applied", result=summary,
+                )
             await _update_session_cache(session_id, state)
             try:
                 saved = await async_save_session(session_id, state, force=True)
@@ -2761,6 +2736,16 @@ async def _send_human_input_locked(
         files = [f.model_dump() for f in body.uploaded_files]
         round_context = gate_context(state, "round_acceptance")
         digest, receipt_action = _round_receipt_digest(body, files)
+        origin = getattr(body, "origin", None)
+        confirmed = bool(getattr(body, "hard_wait_confirmed", False))
+        click_digest = _route_click_digest({
+            "answer": digest, "target_agent": body.target_agent,
+            "origin": origin, "hard_wait_confirmed": confirmed,
+        })
+        if origin != "client_countdown":
+            replay = _route_click_replay(state, "round_acceptance", body, click_digest)
+            if replay is not None:
+                return replay
         # Idempotent replay and same-display conflicts are answered before any
         # status, writability or terminal-state check: a response lost after
         # the receipt was saved must still return its original result after
@@ -2838,6 +2823,16 @@ async def _send_human_input_locked(
                 for option in row.question.options
             ):
                 raise HTTPException(409, "this decision requires a listed option")
+            from backend.services.gate_presentation import presentation_error
+            code = presentation_error(
+                state, "round_acceptance", origin=origin,
+                gate_instance_id=getattr(body, "gate_instance_id", None),
+                presentation_revision=getattr(body, "presentation_revision", None),
+            )
+            if code:
+                raise HTTPException(409, code)
+            if origin == "client_countdown":
+                raise HTTPException(409, "countdown_not_allowed")
             uploads = [f.model_dump() for f in body.uploaded_files]
             timestamp = datetime.now().isoformat()
             history_entry = {
@@ -2863,6 +2858,8 @@ async def _send_human_input_locked(
                 clear_queue=body.clear_queue,
                 human_history_entry=history_entry,
                 human_notification=notification,
+                origin=origin, hard_wait_confirmed=confirmed,
+                client_request_id=getattr(body, "client_request_id", None), native_click=(body, click_digest),
             )
 
         # The snapshot-failure gate parks the session on WAITING_INPUT — the
@@ -3443,7 +3440,8 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
             return await _answer_escalation_locked(
                 session_id, state, nonlegacy_row,
                 action=prepared,
-                client_request_id=getattr(body, "client_request_id", None),
+                origin=body.origin, hard_wait_confirmed=bool(body.hard_wait_confirmed),
+                client_request_id=body.client_request_id, native_click=(body, click_digest),
             )
         if (
             gate_context(state, "annotation")
@@ -3965,7 +3963,8 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
             return await _answer_escalation_locked(
                 session_id, state, row,
                 action=answer_action,
-                client_request_id=getattr(body, "client_request_id", None),
+                origin=body.origin, hard_wait_confirmed=bool(body.hard_wait_confirmed),
+                client_request_id=body.client_request_id, native_click=(body, click_digest),
             )
 
         if integration_gate:
@@ -4176,7 +4175,8 @@ async def finalize_from_integration(
             return await _answer_escalation_locked(
                 session_id, state, row,
                 action={"action": "finalize"},
-                client_request_id=getattr(body, "client_request_id", None),
+                origin=body.origin, hard_wait_confirmed=bool(body.hard_wait_confirmed),
+                client_request_id=body.client_request_id, native_click=(body, click_digest),
             )
 
         # §6.8.1: the finalize decision, this click's receipt,
@@ -5407,6 +5407,7 @@ async def answer_escalation(
                 session_id=session_id, user_id=user_id,
             )
             row = _find_escalation(state, escalation_id)
+            _check_reopened_batch_receipt(row, body)
             # T5 §8.2.2: a retried structured click is answered from its
             # durable receipt *before* the presentation/row/status guards.
             # A lost response may arrive after the row was applied or after a
@@ -5490,7 +5491,7 @@ async def answer_escalation(
                 )
             if row.context == "batch_review":
                 return await _answer_batch_review_locked(
-                    session_id, state, row,
+                    session_id, state, row, client_request_id=body.client_request_id,
                     option_index=body.option_index, action=body.action,
                 )
             if str(row.gate) in _PLAN_GATE_KINDS:
@@ -5535,6 +5536,7 @@ async def answer_escalation(
             session_id=session_id, user_id=user_id,
         )
         row = _find_escalation(state, escalation_id)
+        _check_reopened_batch_receipt(row, body)
         # T5 §8.2: this exact free-text click replays its recorded result before
         # the row/question-revision/presentation guards, so a lost response is
         # still that click's one result after a successor was published.
@@ -5650,6 +5652,7 @@ async def answer_escalation(
             session_id=session_id, user_id=user_id,
         )
         row = _find_escalation(state, escalation_id)
+        _check_reopened_batch_receipt(row, body)
         if (
             row.status != captured["status"]
             or row.question_revision != captured["question_revision"]
@@ -6048,7 +6051,7 @@ async def answer_escalation(
                     },
                 }
             return await _answer_batch_review_locked(
-                session_id, state, row,
+                session_id, state, row, client_request_id=body.client_request_id,
                 action=action,
                 answer_extra={
                     "text": text,

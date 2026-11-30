@@ -25,6 +25,7 @@ from backend.models.schemas import (
     ResearchMandate,
     TaskStatus,
 )
+from backend.services.batch_answer_validation import BatchAnswerError, validate_batch_answer
 from backend.services.batch_dossier import build_batch_dossier
 from backend.services.cohort_design import (
     accepted_declaration_baseline,
@@ -1391,6 +1392,52 @@ def _model_question(review: Dict[str, Any]) -> Optional[EscalationQuestion]:
     )
 
 
+async def _reopen_invalid_stored_answer(self, state, pending, row, reason):
+    """Invalidate the old receipt and publish the replacement in one write."""
+    old = row.result_summary or {}
+    tx = StateTransaction(state)
+    try:
+        invalidated = dict(old.get("invalidated_answers") or {})
+        invalidated[str(row.question_revision)] = {
+            "reason": reason, "request_id": old.get("client_request_id"),
+            "digest": row.answer_digest, "answer": row.answer,
+            "actor": row.answered_by, "at": _utcnow_iso(),
+        }
+        row.question_revision += 1
+        row.result_summary = {
+            **{k: v for k, v in old.items() if k not in (
+                "answer", "action", "actor", "client_request_id", "applied",
+            )},
+            "status": "open", "invalidated_answers": invalidated,
+        }
+        row.status = "open"
+        row.answered_by = None
+        row.answered_at = None
+        row.answer = None
+        row.answer_digest = None
+        row.resolution_phase = None
+        row.deadline_at = row.soft_timeout_seconds = row.paused_remaining_seconds = None
+        row.timeout_seconds = row.timeout_source = None
+        row.question.recommended = None
+        row.last_free_text_digest = row.followup_question = None
+        row.free_text_followup_count = 0
+        state.status = TaskStatus.WAITING_INPUT
+        context = state.pending_gate_context.get(batch_review_context_key(pending.dispatch_id, pending.review_id))
+        if isinstance(context, dict):
+            context.update(ready=True, terminal_recorded=False)
+        state.round_loop.phase = "reviewing"
+        _park_batch_wait(state, row)
+        with row.publishing():
+            if not await persist_review_state(self, state):
+                raise RuntimeError("The reopened batch question could not be saved")
+    except BaseException as exc:
+        tx.rollback(exc)
+        raise
+    send_sync = getattr(self, "_send_state_sync", None)
+    if callable(send_sync):
+        await send_sync(state, "gate_protocol_ready", persist=False)
+
+
 def _record_extension_from_answer(
     state: Any,
     pending: PendingBatchReview,
@@ -1924,8 +1971,27 @@ def _question_validation_stage(row):
 async def _commit_received_batch_answer(self, state, pending, row):
     """Apply one durable receipt and its validation cursor in the same write."""
     await _check_review_owner(self, state, pending)
-    if row.status not in {"answered", "timed_out"} or not row.answer:
-        raise RuntimeError("The batch question has no durable answer")
+    while True:
+        if row.status not in {"answered", "timed_out"}:
+            raise RuntimeError("The batch question has no durable answer")
+        durable = {k: v for k, v in (row.answer or {}).items() if k not in (
+            "text", "interpreted_by", "last_free_text_digest",
+        )}
+        actor = "interpreted" if (row.answer or {}).get("interpreted_by") else row.answered_by or "user"
+        try:
+            validate_batch_answer(
+                durable, plan_stage=state.current_plan.stage, published_options=row.question.options,
+                trigger=row.hard_trigger or (row.result_summary or {}).get("trigger"),
+                actor=actor, custom=actor != "timer",
+            )
+            break
+        except BatchAnswerError as exc:
+            await _reopen_invalid_stored_answer(self, state, pending, row, str(exc))
+        try:
+            await _wait_for_batch_answer(self, state, row, pending)
+        finally:
+            _resume_batch_wait(state, row)
+        await _check_review_owner(self, state, pending)
     transaction = StateTransaction(state)
     try:
         answer = {**row.answer, "escalation_id": row.id, "answered_by": row.answered_by or "user"}

@@ -539,13 +539,9 @@ async def test_budget_exhausted_request_changes_requires_durable_extension(
     monkeypatch.setattr(interaction, "_send_gate_state_sync", AsyncMock())
 
     async def answer(owner, st, row, pending):
+        selected = next(opt for opt in row.question.options if opt.action.get("extension_cycles") == 1)
         await interaction._answer_batch_review_locked(
-            st.id, st, row, action={
-                "control_action": "request_changes",
-                "requested_change": "one revised plan",
-                "extension_cycles": 1,
-                "reasoning": "explicit user budget grant",
-            },
+            st.id, st, row, action=selected.action,
         )
 
     monkeypatch.setattr(text_plan_batch, "persist_review_state", persist)

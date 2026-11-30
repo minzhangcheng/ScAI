@@ -381,8 +381,10 @@ export function useAnalysisPanelController() {
   ) => {
     await gateActions.submitEscalationAnswer({ action }, hardWaitConfirmed)
   }, [gateActions.submitEscalationAnswer])
-  const handleEscalationTextAnswer = useCallback(async (text: string) => {
-    await gateActions.submitEscalationAnswer({ text: text.trim() })
+  const handleEscalationTextAnswer = useCallback(async (
+    text: string, hardWaitConfirmed = false,
+  ) => {
+    await gateActions.submitEscalationAnswer({ text: text.trim() }, hardWaitConfirmed)
   }, [gateActions.submitEscalationAnswer])
   const handleReviewGate = useCallback((gate: string) => {
     if (gate === 'annotation') setShowAnnotationDialog(true)
