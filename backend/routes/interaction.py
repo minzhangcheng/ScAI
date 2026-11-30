@@ -925,6 +925,24 @@ def _sanitize_gate_action(state, gate: str, action: dict) -> dict:
     return clean
 
 
+def _normalized_interpreted_batch_action(state, row, action):
+    """Ignore plain interpreter commentary on custom revision requests only."""
+    control = "control_action" if "control_action" in action else "action"
+    body = "requested_change" if "requested_change" in action else "requested_changes"
+    if (set(action) != {control, body, "reasoning"} or action[control] != "request_changes"
+            or not isinstance(action["reasoning"], str)):
+        return action
+    from backend.services.batch_answer_validation import BatchAnswerError, validate_batch_answer
+
+    try:
+        validate_batch_answer(action, plan_stage=row.stage or getattr(state.current_plan, "stage", ""),
+                              published_options=row.question.options, custom=False,
+                              trigger=row.hard_trigger or (row.result_summary or {}).get("trigger"))
+    except BatchAnswerError:
+        return {key: value for key, value in action.items() if key != "reasoning"}
+    return action  # A published explanation is part of the selected option.
+
+
 def _remember_option_receipt(state, row, body, result):
     if body is not None and body.client_request_id:
         row.option_receipt = {
@@ -6245,7 +6263,9 @@ async def answer_escalation(
                         else:
                             malformed = True
                     elif has_action:
-                        action = dict(raw_action)
+                        action = _normalized_interpreted_batch_action(
+                            state, row, dict(raw_action),
+                        )
                     else:
                         followup = raw_followup.strip()[:1000]
             else:

@@ -8,7 +8,7 @@ from typing import Optional
 import httpx
 
 from . import endpoints
-from .errors import JobFailed, AuthError, ScaiError
+from .errors import AuthError, JobFailed, JobNeedsDecision, JobPaused, ScaiError
 
 
 class Job:
@@ -18,6 +18,10 @@ class Job:
         job = client.submit("config.json")
         job.wait(timeout=3600)
         job.download_export("results.zip")
+
+    Interactive callers that answer questions in a loop can pass
+    ``return_on_block=True`` to receive a blocking status instead of the typed
+    :class:`JobNeedsDecision` / :class:`JobPaused` error.
     """
 
     def __init__(self, client: httpx.Client, job_id: str):
@@ -58,7 +62,13 @@ class Job:
         text: Optional[str] = None, annotations: Optional[list] = None,
         confirmation_token: Optional[str] = None,
     ) -> dict:
-        """Submit the displayed option or text. Retry with the same question and arguments."""
+        """Submit the displayed option or text. Retry with the same question and arguments.
+
+        Select the option by its displayed index and set
+        ``hard_wait_confirmed=True`` only after a person has inspected this
+        question and explicitly acknowledged the decision.  Do not answer a
+        hard wait automatically.
+        """
         if question.get("session_id") != self.job_id:
             raise ScaiError("The displayed question belongs to another session")
         ids = question.get("ids") or {}
@@ -126,18 +136,36 @@ class Job:
         return self.answer_question(question, text=proposal["text"], confirmation_token=proposal["token"],
                                     client_request_id=client_request_id, hard_wait_confirmed=hard_wait_confirmed)
 
-    def wait(self, interval: int = 60, timeout: Optional[int] = None) -> dict:
+    def wait(self, interval: int = 60, timeout: Optional[int] = None, *,
+             return_on_block: bool = False) -> dict:
         """Poll until the job is completed.
+
+        By default only a completed job returns normally. A job waiting for a
+        published human decision raises :class:`JobNeedsDecision`; an explicit
+        pause raises :class:`JobPaused`. Both errors carry ``job_id``, the full
+        status response, the blocking question (``blocking``), and a
+        human-readable ``reason``. Interactive callers can set
+        ``return_on_block=True`` to receive that status dict instead.
+
+        Both representations of a stop — a raw ``stopped`` status and the
+        legacy ``paused`` status whose ``run_state`` is ``stopped`` — raise
+        :class:`JobFailed` even when ``return_on_block=True``.
 
         Args:
             interval: Seconds between status checks
             timeout: Maximum seconds to wait (None = unlimited)
+            return_on_block: Return the current status for ``needs_decision``
+                and ``paused`` instead of raising. Failed and stopped jobs
+                still raise.
 
         Returns:
-            Final status dict
+            Final status dict (completed, or a blocking status when opted in)
 
         Raises:
-            JobFailed: If the job ends in 'failed' status
+            JobFailed: If the job fails or is stopped
+            JobNeedsDecision: If the job waits for a human decision and
+                ``return_on_block`` is False
+            JobPaused: If the job is paused and ``return_on_block`` is False
             AuthError: If authentication fails
             TimeoutError: If timeout is exceeded
         """
@@ -145,16 +173,35 @@ class Job:
         while True:
             s = self._poll_status()
             st = s.get("status", "unknown")
-            run_state = s.get("run_state", st)
-            if st == "completed" or run_state in {"needs_decision", "paused"} or (st == "paused" and run_state == "stopped"):
-                return s
-            if st in {"failed", "stopped"}:
+            run_state = s.get("run_state") or st
+            # Failed and stopped are authoritative in either projection, even
+            # when the other one still looks completed or paused.
+            if st in {"failed", "stopped"} or run_state in {"failed", "stopped"}:
+                # Name the authoritative terminal state, not a projection that
+                # still says "paused" or "completed".
+                terminal = "failed" if "failed" in {st, run_state} else "stopped"
                 raise JobFailed(
                     self.job_id,
                     s.get("error")
                     or s.get("termination_reason")
-                    or st,
+                    or s.get("paused_reason")
+                    or terminal,
+                    status=s,
+                    blocking=s.get("blocking"),
                 )
+            # A blocking projection is never reported as a normal completion.
+            if run_state == "needs_decision":
+                if return_on_block:
+                    return s
+                raise JobNeedsDecision(self.job_id, s, blocking=s.get("blocking"))
+            if run_state == "paused":
+                if return_on_block:
+                    return s
+                raise JobPaused(self.job_id, s, blocking=s.get("blocking"))
+            # Only the status itself counts as completion; a derived projection
+            # alone must not turn another durable state into success.
+            if st == "completed":
+                return s
             if timeout is not None and (time.time() - start) >= timeout:
                 raise TimeoutError(
                     f"Job {self.job_id} did not complete within {timeout}s"

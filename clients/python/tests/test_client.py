@@ -1,11 +1,19 @@
 """Unit tests for scai_client — uses httpx mock transport."""
 import json
 import pytest
+import httpx
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 from scai_client import Client, Job
-from scai_client.errors import FileIntegrityError, JobFailed
+from scai_client.errors import (
+    AuthError,
+    FileIntegrityError,
+    JobBlocked,
+    JobFailed,
+    JobNeedsDecision,
+    JobPaused,
+)
 
 
 def test_top_level_exports_auth_and_scai_errors():
@@ -13,6 +21,15 @@ def test_top_level_exports_auth_and_scai_errors():
     from scai_client import AuthError, ScaiError
 
     assert issubclass(AuthError, ScaiError)
+
+
+def test_top_level_exports_typed_blocking_errors():
+    from scai_client import JobBlocked, JobNeedsDecision, JobPaused
+    from scai_client.errors import JobBlocked as ErrorsJobBlocked
+
+    assert JobBlocked is ErrorsJobBlocked
+    assert issubclass(JobNeedsDecision, JobBlocked)
+    assert issubclass(JobPaused, JobBlocked)
 
 
 def test_client_init_without_credentials_raises_auth_error():
@@ -104,3 +121,149 @@ def test_job_wait_stopped_raises_job_failed():
             with patch("time.sleep", side_effect=AssertionError("must not poll")):
                 with pytest.raises(JobFailed):
                     job.wait(interval=1)
+
+
+def _status_response(payload, status_code=200):
+    response = MagicMock()
+    response.status_code = status_code
+    response.raise_for_status = MagicMock()
+    response.json.return_value = payload
+    return response
+
+
+def test_job_wait_needs_decision_raises_typed_error_with_full_status():
+    blocking = {
+        "ids": {"question_revision": 3},
+        "question_text": "Which direction?",
+        "reasons": [{"code": "reserved_decision",
+                     "detail": "direction is reserved",
+                     "requires_human": True}],
+        "hard_wait": True,
+    }
+    payload = {
+        "status": "waiting_input",
+        "run_state": "needs_decision",
+        "blocking": blocking,
+    }
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with pytest.raises(JobNeedsDecision) as caught:
+                job.wait(interval=1, timeout=0)
+
+    error = caught.value
+    assert isinstance(error, JobBlocked)
+    assert error.job_id == "test-job-id"
+    assert error.status is payload and error.status["run_state"] == "needs_decision"
+    assert error.blocking is blocking
+    assert error.run_state == "needs_decision"
+    assert error.reason == "direction is reserved"
+    assert "test-job-id" in str(error) and "direction is reserved" in str(error)
+
+
+def test_job_wait_paused_raises_typed_error_with_reason():
+    payload = {"status": "paused", "run_state": "paused",
+               "paused_reason": "operator paused this run"}
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with pytest.raises(JobPaused) as caught:
+                job.wait(interval=1, timeout=0)
+
+    error = caught.value
+    assert isinstance(error, JobBlocked)
+    assert error.job_id == "test-job-id"
+    assert error.status is payload
+    assert error.blocking is None
+    assert error.run_state == "paused"
+    assert error.reason == "operator paused this run"
+    assert "is paused" in str(error)
+
+
+def test_job_wait_return_on_block_returns_the_blocking_status():
+    decision = {"status": "waiting_input", "run_state": "needs_decision",
+                "blocking": {"question_text": "Which direction?"}}
+    paused = {"status": "paused", "run_state": "paused"}
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with pytest.raises(TypeError):
+            job.wait(1, 0, True)  # return_on_block is keyword-only
+        with patch.object(c._http, "get", return_value=_status_response(decision)):
+            assert job.wait(interval=1, timeout=0, return_on_block=True) is decision
+        with patch.object(c._http, "get", return_value=_status_response(paused)):
+            assert job.wait(interval=1, timeout=0, return_on_block=True) is paused
+
+
+@pytest.mark.parametrize("payload,expected_error", [
+    ({"status": "stopped", "run_state": "stopped",
+      "termination_reason": "user stopped"}, "user stopped"),
+    # Immediate Stop is durable but projects as paused + run_state stopped.
+    ({"status": "paused", "run_state": "stopped"}, "stopped"),
+    ({"status": "paused", "run_state": "stopped",
+      "error": "User terminated analysis"}, "User terminated analysis"),
+])
+def test_job_wait_treats_both_stop_forms_as_failure_even_when_opted_in(
+    payload, expected_error,
+):
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            for kwargs in ({}, {"return_on_block": True}):
+                with pytest.raises(JobFailed) as caught:
+                    job.wait(interval=1, timeout=0, **kwargs)
+                assert caught.value.job_id == "test-job-id"
+                assert caught.value.status is payload
+                assert caught.value.error == expected_error
+
+
+def test_job_wait_still_raises_failed_when_opted_in():
+    payload = {"status": "failed", "run_state": "failed", "error": "OOM"}
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response(payload)):
+            with pytest.raises(JobFailed):
+                job.wait(interval=1, timeout=0, return_on_block=True)
+
+
+def test_job_wait_preserves_auth_timeout_and_network_errors():
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        job = Job(c._http, "test-job-id")
+        with patch.object(c._http, "get", return_value=_status_response({}, status_code=401)):
+            with pytest.raises(AuthError):
+                job.wait(interval=1, timeout=0)
+        with patch.object(c._http, "get",
+                          return_value=_status_response({"status": "running"})):
+            with patch("time.sleep", side_effect=AssertionError("must not poll")):
+                with pytest.raises(TimeoutError):
+                    job.wait(interval=1, timeout=0)
+        with patch.object(c._http, "get",
+                          side_effect=httpx.ConnectError("network down")):
+            with pytest.raises(httpx.ConnectError):
+                job.wait(interval=1, timeout=0)
+
+
+def test_completed_wait_still_downloads_export(tmp_path):
+    """The pre-existing wait-then-download script must keep working."""
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/export"):
+            return httpx.Response(200, content=b"zip-bytes")
+        return httpx.Response(200, json={"status": "completed",
+                                         "run_state": "completed"})
+
+    c = Client(base_url="http://test", api_key="scai_test")
+    c._http.close()
+    c._http = httpx.Client(
+        base_url="http://test",
+        headers={"Authorization": "Bearer scai_test"},
+        transport=httpx.MockTransport(handler),
+    )
+    with c:
+        job = Job(c._http, "job-1")
+        assert job.wait(interval=1, timeout=5)["run_state"] == "completed"
+        dest = job.download_export(tmp_path / "results.zip")
+
+    assert dest.read_bytes() == b"zip-bytes"
+    assert sum(path.endswith("/export") for path in paths) == 1

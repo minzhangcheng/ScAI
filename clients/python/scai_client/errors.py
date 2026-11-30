@@ -1,4 +1,5 @@
 """Custom exception types for the ScAI SDK."""
+from typing import Optional
 
 
 class ScaiError(Exception):
@@ -28,12 +29,67 @@ class UploadError(ScaiError):
 
 
 class JobFailed(ScaiError):
-    """Raised when a job ends in 'failed' status."""
+    """Raised when a job ends in 'failed' status, or in either stopped form.
 
-    def __init__(self, job_id: str, error: str = "unknown"):
+    ``status`` and ``blocking`` are keyword-only and optional so existing
+    ``JobFailed(job_id, error)`` callers keep working.
+    """
+
+    def __init__(self, job_id: str, error: str = "unknown", *,
+                 status: Optional[dict] = None, blocking: Optional[dict] = None):
         self.job_id = job_id
         self.error = error
+        self.status = status
+        self.blocking = blocking if blocking is not None else (status or {}).get("blocking")
         super().__init__(f"Job {job_id} failed: {error}")
+
+
+def _blocked_reason(status: dict, blocking: Optional[dict]) -> str:
+    for key in ("error", "paused_reason", "termination_reason"):
+        value = status.get(key)
+        if value:
+            return str(value)
+    if isinstance(blocking, dict):
+        for reason in blocking.get("reasons") or []:
+            if isinstance(reason, dict):
+                detail = reason.get("detail") or reason.get("code")
+                if detail:
+                    return str(detail)
+        text = blocking.get("question_text")
+        if text:
+            return str(text)
+    return str(status.get("run_state") or status.get("status") or "unknown")
+
+
+class JobBlocked(ScaiError):
+    """Base for ``Job.wait()`` ending at a blocking state.
+
+    Carries the job id, the full status response, the published blocking
+    question (when the server provides one), and a human-readable reason.
+    """
+
+    _state_label = "is blocked"
+
+    def __init__(self, job_id: str, status: dict, *,
+                 blocking: Optional[dict] = None, reason: Optional[str] = None):
+        self.job_id = job_id
+        self.status = status
+        self.blocking = blocking if blocking is not None else status.get("blocking")
+        self.run_state = status.get("run_state") or status.get("status")
+        self.reason = reason or _blocked_reason(status, self.blocking)
+        super().__init__(f"Job {job_id} {self._state_label}: {self.reason}")
+
+
+class JobNeedsDecision(JobBlocked):
+    """Raised by default when a job waits for a published human decision."""
+
+    _state_label = "needs a decision"
+
+
+class JobPaused(JobBlocked):
+    """Raised by default when a job is paused."""
+
+    _state_label = "is paused"
 
 
 class ImportFailed(ScaiError):

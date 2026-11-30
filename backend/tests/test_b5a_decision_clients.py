@@ -16,6 +16,7 @@ from backend.tests.test_phase1_escalation_routes import _state, _patch_answer_ro
 _CLIENT_ROOT = str(Path(__file__).resolve().parents[2] / "clients/python")
 sys.path.insert(0, _CLIENT_ROOT)
 try:
+    from scai_client.errors import JobFailed, JobNeedsDecision, JobPaused
     from scai_client.job import Job
 finally:
     sys.path.remove(_CLIENT_ROOT)
@@ -40,7 +41,17 @@ def test_sdk_can_answer_each_human_hold(monkeypatch, tmp_path, code):
     if code not in {"authority_reference", "reserved_decision"}:
         row.hard_trigger = code
     job, workflow = _job(monkeypatch, state, tmp_path)
-    stale = job.wait(timeout=0)["blocking"]
+    with pytest.raises(JobNeedsDecision) as pending:
+        job.wait(timeout=0)
+    assert pending.value.job_id == state.id
+    assert pending.value.status["job_id"] == state.id
+    assert pending.value.status["run_state"] == "needs_decision"
+    assert pending.value.status["blocking"] is pending.value.blocking
+    assert pending.value.blocking["ids"]["question_revision"] == row.question_revision
+    assert any(reason["code"] == code and reason["requires_human"]
+               for reason in pending.value.blocking["reasons"])
+    stale = job.wait(timeout=0, return_on_block=True)["blocking"]
+    assert stale == pending.value.blocking
     row.question_revision += 1
     with pytest.raises(httpx.HTTPStatusError) as rejected:
         job.answer_question(stale, 0, hard_wait_confirmed=True)
@@ -81,11 +92,40 @@ def test_sdk_poll_stops_on_pause_stop_and_completed(monkeypatch, tmp_path):
     with row.publishing():
         assert job.status()["blocking"] is None
     state.status = TaskStatus.PAUSED
-    assert job.wait(timeout=0)["run_state"] == "paused"
+    with pytest.raises(JobPaused) as paused:
+        job.wait(timeout=0)
+    assert paused.value.job_id == state.id
+    assert paused.value.status["run_state"] == "paused"
+    assert paused.value.blocking is None and paused.value.reason == "paused"
+    assert job.wait(timeout=0, return_on_block=True)["run_state"] == "paused"
     state.stop_decisions = [{"action": "stop"}]
-    assert job.wait(timeout=0)["run_state"] == "stopped"
+    with pytest.raises(JobFailed) as immediate_stop:
+        job.wait(timeout=0)
+    assert immediate_stop.value.status["run_state"] == "stopped"
+    assert immediate_stop.value.error == "stopped"
+    with pytest.raises(JobFailed):
+        job.wait(timeout=0, return_on_block=True)
+    state.status = TaskStatus.STOPPED
+    with pytest.raises(JobFailed) as legacy_stop:
+        job.wait(timeout=0)
+    assert legacy_stop.value.status["status"] == "stopped"
+    assert legacy_stop.value.error == "stopped"
+    with pytest.raises(JobFailed):
+        job.wait(timeout=0, return_on_block=True)
     state.status = TaskStatus.COMPLETED
     assert job.wait(timeout=0)["run_state"] == "completed"
+
+
+def test_sdk_completed_wait_still_downloads_published_artifacts(monkeypatch, tmp_path):
+    """The pre-decision script that waits and then downloads keeps working."""
+    state, _ = _state()
+    state.status = TaskStatus.COMPLETED
+    (tmp_path / "report.html").write_text("<html>done</html>")
+    job, _ = _job(monkeypatch, state, tmp_path)
+    assert job.wait(timeout=0)["run_state"] == "completed"
+    assert job.artifacts() == [{"name": "report.html", "size": len("<html>done</html>")}]
+    dest = job.download_artifact("report.html", tmp_path / "downloads" / "report.html")
+    assert dest.read_text() == "<html>done</html>"
 
 
 def test_default_mid_batch_question_can_be_answered_and_retried_after_consumption(monkeypatch, tmp_path):
@@ -100,7 +140,7 @@ def test_default_mid_batch_question_can_be_answered_and_retried_after_consumptio
         round_number=state.current_round, stage=park.stage, budget_scope="r1:stage1",
     )]
     job, _ = _job(monkeypatch, state, tmp_path)
-    waiting = job.wait(timeout=0)
+    waiting = job.wait(timeout=0, return_on_block=True)
     assert state.research_mandate.autonomy == "legacy"
     assert waiting["run_state"] == "needs_decision" and waiting["blocking"]["hard_wait"]
     question = waiting["blocking"]
@@ -158,7 +198,7 @@ def test_sdk_budget_answer_reaches_report_through_headless_runner(monkeypatch, t
     workflow.resume = resume
     monkeypatch.setattr(workflow_runner, "_build_workflow_for_session", AsyncMock(return_value=(workflow, state)))
     with job._client:
-        question = job.wait(timeout=0)["blocking"]
+        question = job.wait(timeout=0, return_on_block=True)["blocking"]
         index = next(i for i, item in enumerate(question["options"])
                      if item["action"]["action"] == "accept_run_budget_limitations")
         assert job.answer_question(question, index, hard_wait_confirmed=True)["success"]

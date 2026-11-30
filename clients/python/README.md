@@ -77,6 +77,8 @@ with Client("http://localhost:3000", api_key="scai_your_key_here") as client:
     job.download_artifact("report.html", "downloads/report.html")
 ```
 
+`job.wait()` returns normally only when the analysis is `completed`, so this wait-then-download sequence is unchanged for unattended scripts. A run that needs a human decision or is paused raises a typed error by default; see [Wait for Completion or a Human Decision](#wait-for-completion-or-a-human-decision).
+
 Local paths in `data.files[].local_path` are resolved relative to the config file. The current client silently skips a referenced file that does not exist, while the server may still start the analysis. Validate every local path before submission to avoid an incomplete or later-failing analysis.
 
 Uploads use 10 MiB chunks, retry failed chunks up to three times after the initial attempt, and complete with server-side SHA-256 verification.
@@ -157,13 +159,68 @@ Public `Job` methods:
 | Method | Behavior |
 |---|---|
 | `status() -> dict` | Fetch current job status and metadata. |
-| `wait(interval=60, timeout=None) -> dict` | Poll until `completed`; raise `JobFailed` only for `failed`. |
+| `wait(interval=60, timeout=None, *, return_on_block=False) -> dict` | Poll until `completed`. Raise `JobFailed` for failed or stopped jobs, `JobNeedsDecision` or `JobPaused` for blocking states, and `TimeoutError` after the limit. |
 | `artifacts() -> list` | Return the current artifact list. |
 | `download_artifact(name, dest) -> Path` | Download one artifact. |
 | `download_export(dest) -> Path` | Download the ZIP returned by the V1 job export endpoint. |
 | `delete() -> dict` | Delete when the server has no active or initializing workflow for the job. |
 
-`Job.wait()` does not treat `paused`, `stopped`, or any `waiting_*` state as terminal. With `timeout=None`, it may poll indefinitely while the workflow waits for human input. Automation should use a finite timeout or call `status()` and handle all workflow states explicitly.
+### Wait for Completion or a Human Decision
+
+By default `Job.wait()` returns only a completed job. It raises:
+
+- `JobNeedsDecision` when `run_state` is `needs_decision`. The exception exposes `job_id`, the full `status` mapping, the published question in `blocking`, and a human-readable `reason`.
+- `JobPaused` when `run_state` is `paused`, with the same `job_id`, `status`, `blocking`, and `reason` attributes.
+- `JobFailed` for a failed job, and for either stop representation: a raw `stopped` status and the legacy `paused` status whose `run_state` is `stopped`.
+
+Interactive callers can pass `return_on_block=True` to receive the blocking status dict instead of `JobNeedsDecision` or `JobPaused`. Failed and stopped jobs still raise `JobFailed` when this option is enabled.
+
+A hard wait is answered by a person, not by the script. Print or render the published options, let the person choose one, and set `hard_wait_confirmed=True` only after that person explicitly acknowledges this exact decision.
+
+```python
+from scai_client import Client, JobNeedsDecision, JobPaused
+
+def choose_and_confirm(question: dict) -> tuple[int, bool]:
+    """A person inspects the question and makes the decision."""
+    for index, option in enumerate(question["options"]):
+        print(f"[{index}] {option['label']}")
+    index = int(input("Select an option: "))
+    acknowledged = False
+    if question.get("requires_confirmation") or question.get("hard_wait"):
+        acknowledged = input(
+            "Type 'confirm' to acknowledge this exact decision: "
+        ).strip().lower() == "confirm"
+        if not acknowledged:
+            raise SystemExit("Decision not acknowledged")
+    return index, acknowledged
+
+with Client("http://localhost:3000", api_key="scai_your_key_here") as client:
+    job = client.submit("analysis-config.json")
+    try:
+        final_status = job.wait(interval=10, timeout=24 * 3600)
+    except JobNeedsDecision as pending:
+        print(pending.reason, pending.blocking["question_text"])
+        index, acknowledged = choose_and_confirm(pending.blocking)
+        job.answer_question(
+            pending.blocking, index, hard_wait_confirmed=acknowledged,
+        )
+    except JobPaused as paused:
+        print(paused.reason)
+```
+
+The same loop can be written in opt-in form; `answer_question()` takes the question snapshot from `status["blocking"]`:
+
+```python
+status = job.wait(interval=10, timeout=24 * 3600, return_on_block=True)
+if status["run_state"] == "needs_decision":
+    question = status["blocking"]
+    index, acknowledged = choose_and_confirm(question)
+    job.answer_question(question, index, hard_wait_confirmed=acknowledged)
+elif status["run_state"] == "paused":
+    print(status.get("paused_reason") or "paused")
+```
+
+Other `waiting_*` states without a published decision are not terminal; `Job.wait()` keeps polling them. With `timeout=None` that can still be indefinite, so automation should use a finite timeout. Network and HTTP errors, including `AuthError`, propagate unchanged.
 
 `Job.download_export()` is intended for the V1 job output. If the workspace already contains a top-level ZIP, the endpoint may return that file; otherwise it builds a ZIP from the session directory. Use `Client.export_session()` when you specifically need an ordinary portable session archive.
 
@@ -229,13 +286,22 @@ SDK exceptions derive from `ScaiError`:
 | `AuthError` | Missing or rejected API key/JWT, including HTTP 401 responses. |
 | `FileIntegrityError` | Server-side SHA-256 verification failed. |
 | `UploadError` | Upload initialization, chunk transfer, or completion failed. |
-| `JobFailed` | A polled analysis reached `failed`. |
+| `JobBlocked` | Base class for the two blocking-state errors below. |
+| `JobNeedsDecision` | `wait()` reached `needs_decision`; exposes `status` and `blocking`. |
+| `JobPaused` | `wait()` reached `paused`; exposes `status` and `reason`. |
+| `JobFailed` | A polled analysis failed or stopped, including both stop representations. |
 | `ImportFailed` | An import reached `failed` or `cancelled`. |
 
 Standard exceptions may also surface, including `FileNotFoundError`, `json.JSONDecodeError`, `TimeoutError`, `OSError`, and `httpx` network or HTTP errors.
 
 ```python
-from scai_client import AuthError, JobFailed, ScaiError
+from scai_client import (
+    AuthError,
+    JobFailed,
+    JobNeedsDecision,
+    JobPaused,
+    ScaiError,
+)
 
 try:
     with Client("http://localhost:3000", api_key="scai_your_key_here") as client:
@@ -243,6 +309,10 @@ try:
         job.wait(timeout=24 * 3600)
 except AuthError:
     print("Check the ScAI API key and base URL")
+except JobNeedsDecision as exc:
+    print(exc.job_id, exc.reason, exc.blocking)
+except JobPaused as exc:
+    print(exc.job_id, exc.reason)
 except JobFailed as exc:
     print(exc.job_id, exc.error)
 except ScaiError as exc:

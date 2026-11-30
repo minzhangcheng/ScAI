@@ -127,3 +127,19 @@ def test_published_batch_authorization_requires_real_second_click(monkeypatch, t
     assert row.answer["confirmed_proposal_token"] == proposed["proposal"]["token"]
     assert row.answered_by == "user" and row.status == "answered"
     interpreter.assert_awaited_once()
+
+
+def test_budget_limitation_confirmation_rechecks_the_displayed_limitations():
+    from backend.services.text_answer_proposal import validated_proposal_action
+    from backend.tests.test_b3_host_answer_restart import _fixture
+
+    state, row = _fixture("run_budget")
+    option = next(item.action for item in row.question.options
+                  if item.action["action"] == "accept_run_budget_limitations")
+    displayed = validated_proposal_action(state, row, option)
+    assert displayed["remaining_limitations"]
+    assert validated_proposal_action(state, row, displayed) == displayed
+
+    row.result_summary["issues"] = [{"code": "a different limitation"}]
+    with pytest.raises(ValueError):
+        validated_proposal_action(state, row, displayed)
