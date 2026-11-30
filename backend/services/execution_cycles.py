@@ -491,16 +491,29 @@ def _cancel_runnable_work(analysis_state: Any, *, reason: str = "") -> None:
     loop.pending_execution_review = None
 
 
-def record_user_summary_request(analysis_state: Any, *, reason: str = "") -> None:
-    """Persist a user stop before cancelling runtime work and routing to report."""
+def record_user_summary_request(
+    analysis_state: Any,
+    *,
+    reason: str = "",
+    actor: str = "user",
+    policy_code: str = "",
+) -> None:
+    """Persist a user stop before cancelling runtime work and routing to report.
+
+    ``actor`` is ``"user"`` for every existing caller.  A decision an
+    unattended policy reached on the user's published question passes
+    ``actor="timer"`` plus its ``policy_code``; it never records user authority.
+    """
+    actor = str(actor or "user")
     loop = _loop(analysis_state)
     loop.user_summary_requested = True
-    loop.summary_request_origin = "user"
+    loop.summary_request_origin = actor
     _cancel_runnable_work(analysis_state, reason=reason)
     loop.phase = "stopped"
     loop.execution_review_continuation = ReviewContinuation(
         action="end_analysis",
-        origin="user",
+        origin=actor,
+        policy_code=policy_code or None,
         reason=str(reason or "User requested a stop and summary.")[:6000],
         review_available=False,
     )

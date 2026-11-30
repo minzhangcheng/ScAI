@@ -608,6 +608,7 @@ export interface RoundSummary {
 }
 
 export interface RawResearchMandate {
+  unattended_hard_wait_seconds?: number | null
   version: number
   objective_id: string
   objective: string
@@ -642,6 +643,7 @@ export interface RawEscalationQuestion {
 export interface RawBlockingReason { code: string; detail: string; requires_human: boolean }
 
 export interface RawEscalationRequest {
+  pending_text_proposal?: import('./stores/domain').TextAnswerProposal | null
   reasons?: RawBlockingReason[]
   id: string
   context: 'gate' | 'batch_review' | 'mid_batch'
@@ -667,7 +669,7 @@ export interface RawEscalationRequest {
   mandate_version: number
   question_revision: number
   soft_timeout_seconds?: number | null
-  timeout_source?: 'soft' | 'round_wait' | null
+  timeout_source?: 'soft' | 'round_wait' | 'unattended' | null
   timeout_seconds?: number | null
   captured_round_wait_seconds?: number | null
   deadline_at?: string | null

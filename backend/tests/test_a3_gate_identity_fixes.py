@@ -61,6 +61,7 @@ def _annotation_state():
         status=TaskStatus.WAITING_ANNOTATION,
     )
     state.annotation_state = AnnotationConfirmationState(
+        annotation_source={"partition_digest": "test-partition"},
         cluster_annotations=[
             ClusterAnnotation(
                 cluster_id="0", cell_type="T cell", confidence="high",

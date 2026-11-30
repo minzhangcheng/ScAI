@@ -31,7 +31,7 @@ from backend.services.agent_default_secrets import (
 )
 from backend.services.session_store import async_save_session, ensure_session_loaded, update_session_cache
 from backend.services.state_transaction import StateTransaction
-from backend.state import get_session_lock, workflows
+from backend.state import get_receipt_lock, get_session_lock, workflows
 from backend.utils.auth import (
     get_db,
     require_auth,
@@ -493,7 +493,7 @@ async def update_research_mandate(
             raise HTTPException(400, f"{gate!r} is not a Phase 1 gate")
         if gate not in reserved:
             reserved.append(gate)
-    async with get_session_lock(session_id):
+    async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(session_id=session_id, user_id=user_id)
         reject_pause_landing(workflows.get(session_id))
         transaction = StateTransaction(state)
@@ -507,6 +507,10 @@ async def update_research_mandate(
         updated.soft_escalation_timeout_seconds = (
             body.soft_escalation_timeout_seconds
         )
+        if "unattended_hard_wait_seconds" in body.model_fields_set:
+            updated.unattended_hard_wait_seconds = (
+                body.unattended_hard_wait_seconds
+            )
         updated.cohort_authorization = (
             body.cohort_authorization.model_copy(deep=True)
             if body.cohort_authorization is not None else None
@@ -542,6 +546,10 @@ async def update_research_mandate(
                     ),
                 )
         updated.updated_at = datetime.now(timezone.utc)
+        if ("unattended_hard_wait_seconds" in body.model_fields_set
+                and updated.unattended_hard_wait_seconds is None):
+            from backend.services.unattended_policy import revoke_unattended_timers
+            revoke_unattended_timers(state)
         state.research_mandate = updated
         await state.increment_version()
         try:

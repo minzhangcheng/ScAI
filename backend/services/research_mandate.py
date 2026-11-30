@@ -1,6 +1,8 @@
 """Pure mandate policy: citations, host triggers, and authority classification."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any, Dict, List, Optional
 
@@ -10,8 +12,8 @@ MANDATE_GATES = (
     "plan_review", "plan_revision", "annotation", "direction",
     "round_acceptance", "integration",
 )
-_RED_LINE_RE = re.compile(r"\[red_line:([^\]\s]+)\]")
-_OBJECTIVE_RE = re.compile(r"\[objective(?::([^\]\s]+))?\]")
+_RED_LINE_RE = re.compile(r"\[\s*red_line\s*:\s*([^\]\s]+)\s*\]")
+_OBJECTIVE_RE = re.compile(r"\[\s*objective(?:\s*:\s*([^\]\s]+))?\s*\]")
 
 # Only enumerated, understood reasons can be eligible for a policy timer.
 # Individual gate owners still enforce their own category and action rules.
@@ -46,28 +48,32 @@ def prompt_mandate_lines(mandate: ResearchMandate) -> str:
         )
     lines.append(
         "To request authority, put [red_line:<id>] or "
-        "[objective:<objective_id>] in why_asking. Authority questions never timeout."
+        "[objective:<objective_id>] in why_asking, or set cited_red_lines and cited_objective_id on the question. Authority questions never timeout."
     )
     return "\n".join(lines)
 
 
 def scan_citations(
-    mandate: ResearchMandate, why_asking: str,
+    mandate: ResearchMandate, why_asking: Any,
 ) -> Dict[str, Any]:
-    text = str(why_asking or "")
+    question = why_asking
+    get = question.get if isinstance(question, dict) else lambda k, d=None: getattr(question, k, d)
+    text = question if isinstance(question, str) else str(get("why_asking") or "")
+    structured = get("cited_red_lines") or []
+    objective = get("cited_objective_id")
     known = {line.id for line in mandate.red_lines}
     cited = []
     unknown_ids: List[str] = []
-    for match in _RED_LINE_RE.finditer(text):
-        value = match.group(1)
+    for value in [*structured, *_RED_LINE_RE.findall(text)]:
+        value = str(value).strip()
         if value in known:
             if value not in cited:
                 cited.append(value)
         elif value not in unknown_ids:
             unknown_ids.append(value)
     objective_id: Optional[str] = None
-    for match in _OBJECTIVE_RE.finditer(text):
-        value = match.group(1)
+    objectives = [objective.strip()] if isinstance(objective, str) and objective.strip() else []
+    for value in [*objectives, *(match.group(1) for match in _OBJECTIVE_RE.finditer(text))]:
         if value is None or value == mandate.objective_id:
             objective_id = mandate.objective_id
             continue
@@ -85,7 +91,7 @@ def scan_citations(
 
 def classify_escalation(
     mandate: ResearchMandate,
-    why_asking: str,
+    why_asking: Any,
     proposed_category: Optional[str] = None,
 ) -> Dict[str, Any]:
     citations = scan_citations(mandate, why_asking)
@@ -114,7 +120,8 @@ def _annotation_risk_reasons(state: AnalysisState) -> List[Dict[str, Any]]:
         reasons.append(_reason(
             "annotation_low_confidence",
             "low-confidence labels not raised by validation: "
-            + ", ".join(str(item) for item in lows[:20]),
+            + ", ".join(str(item) for item in lows[:20])
+            + (f" (first 20 of {len(lows)} clusters)" if len(lows) > 20 else ""),
         ))
     status = str(getattr(ann, "validation_status", "") or "")
     if status in {"failed", "partial"}:
@@ -148,6 +155,102 @@ def sample_count_conflict_details(state: AnalysisState) -> List[str]:
     ]
 
 
+def _signature(payload: Any) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _sample_conflict_signature(state: AnalysisState) -> str:
+    file_fields = {"id", "filename", "file_path", "group_id", "sample_number", "section", "data_type"}
+    files = [{k: getattr(f, k, None) for k in file_fields} for f in state.data_files]
+    groups = [[g.id, g.sample_count] for g in state.treatment_groups]
+    conflicts = [
+        dict(vars(rec)) for rec in state.detected_sample_counts if rec.conflicts
+    ]
+    return _signature([sorted(rows, key=_signature) for rows in (files, groups, conflicts)])
+
+
+def _annotation_signature(state: AnalysisState) -> Optional[str]:
+    annotation = state.annotation_state
+    if annotation is None:
+        return None
+    source = annotation.annotation_source or {}
+    partition = source.get("partition_digest") if isinstance(source, dict) else None
+    if not isinstance(partition, str) or not partition.strip():
+        return None
+    low_clusters = sorted({
+        c.cluster_id for c in annotation.cluster_annotations if str(c.confidence).lower() == "low"
+    })
+    return _signature([partition, low_clusters, annotation.validation_status])
+
+
+def presented_acknowledgements(trigger: Any) -> Dict[str, str]:
+    return {
+        item["code"]: item["acknowledgement_digest"]
+        for item in (trigger or {}).get("reasons") or []
+        if isinstance(item, dict) and item.get("code") in {"annotation_low_confidence", "sample_count_conflict"}
+        and isinstance(item.get("acknowledgement_digest"), str)
+    }
+
+
+def applied_acknowledgements(state, gate, answer) -> None:
+    """Bind the host's presented input identity to a committed human decision."""
+    if answer.get("actor") != "user" or answer.get("hard_wait_confirmed") is not True:
+        return
+    from .gate_decisions import gate_context
+    from .lineage_visibility import current_lineage_id
+
+    context = gate_context(state, gate)
+    instance = answer.get("instance_id")
+    revision = answer.get("presentation_revision")
+    if (not instance or instance != context.get("instance_id")
+            or answer.get("session_id") != str(state.id)
+            or answer.get("lineage_id") != current_lineage_id(state)):
+        return
+    decision = next((r for r in reversed(state.gate_decision_records) if r.id == answer.get("decision_id")), None)
+    if (decision is None or decision.actor != "user" or decision.gate != gate
+            or decision.gate_instance_id != instance or decision.reversed_by
+            or decision.lineage_id != current_lineage_id(state)):
+        return
+    action = (answer.get("action") or {}).get("action") or decision.action.get("action")
+    if action not in {"approve", "confirm", "continue", "select", "finalize"}:
+        return
+    if decision.action.get("applied") is False or (answer.get("result") or {}).get("applied") is False:
+        return
+    row_id = answer.get("escalation_id") or decision.escalation_id
+    if row_id:
+        row = next((r for r in state.escalations if r.id == row_id), None)
+        if (row is None or row.gate != gate or row.gate_instance_id != instance
+                or row.question_revision != row.acknowledgement_question_revision
+                or answer.get("question_revision") != row.question_revision
+                or decision.escalation_id and decision.escalation_id != row.id):
+            return
+        digests = row.presented_acknowledgements
+    else:
+        if not revision or revision != context.get("presentation_revision"):
+            return
+        digests = presented_acknowledgements({"reasons": context.get("trigger_reasons")})
+    if digests:
+        decision.acknowledgement_digests = dict(digests)
+
+
+def observe_annotation_gate(state: AnalysisState, context: dict, trigger: Any) -> None:
+    """One host-policy evaluation per presented nonlegacy annotation gate."""
+    instance = context.get("instance_id")
+    if not instance or context.get("annotation_metrics_instance") == instance:
+        return
+    metrics = state.annotation_gate_metrics
+    evaluated = int(metrics.get("evaluated", 0)) + 1
+    codes = {r["code"] for r in (trigger or {}).get("reasons") or []}
+    triggered = int(metrics.get("triggered", 0)) + int(any(c.startswith("annotation_") for c in codes))
+    low = int(metrics.get("low_confidence_triggered", 0)) + int("annotation_low_confidence" in codes)
+    state.annotation_gate_metrics = {
+        "evaluated": evaluated, "triggered": triggered, "trigger_rate": triggered / evaluated,
+        "low_confidence_triggered": low, "low_confidence_trigger_rate": low / evaluated,
+    }
+    context["annotation_metrics_instance"] = instance
+
+
 def _evaluate_trigger_reasons(
     state: AnalysisState,
     gate: str,
@@ -177,6 +280,24 @@ def _evaluate_trigger_reasons(
         reasons.extend(_annotation_risk_reasons(state))
     for item in sample_count_conflict_details(state):
         reasons.append(_reason("sample_count_conflict", f"sample-count conflict: {item}"))
+    from .lineage_visibility import current_lineage_id
+
+    lineage = current_lineage_id(state)
+    acknowledged = {
+        (code, digest) for record in getattr(state, "gate_decision_records", [])
+        if record.actor == "user" and record.lineage_id == lineage and not record.reversed_by
+        for code, digest in record.acknowledgement_digests.items()
+    }
+    signatures = {}
+    for reason in reasons:
+        code = reason["code"]
+        if code == "sample_count_conflict" and code not in signatures:
+            signatures[code] = _sample_conflict_signature(state)
+        elif code == "annotation_low_confidence" and code not in signatures:
+            signatures[code] = _annotation_signature(state)
+        if signatures.get(code):
+            reason["acknowledgement_digest"] = signatures[code]
+    reasons = [r for r in reasons if (r["code"], r.get("acknowledgement_digest")) not in acknowledged]
     readiness = None
     readiness_checked = False
     readiness_failure = ""
@@ -367,7 +488,7 @@ def blocking_reasons(state: AnalysisState, row: Any) -> List[Dict[str, Any]]:
     mandate = get("mandate_snapshot") or context.get("mandate_snapshot")
     if isinstance(mandate, dict):
         try:
-            if not set(ResearchMandate.model_fields) <= mandate.keys():
+            if not ResearchMandate.has_complete_snapshot(mandate):
                 raise ValueError("incomplete mandate snapshot")
             mandate = ResearchMandate.model_validate(mandate)
         except ValueError:
@@ -383,6 +504,9 @@ def blocking_reasons(state: AnalysisState, row: Any) -> List[Dict[str, Any]]:
     )
     if current and gate in MANDATE_GATES:
         reasons.extend(_evaluate_trigger_reasons(state, gate, mandate, persist=False))
+    if gate in mandate.reserved_decisions or (gate == "plan_revision" and "plan_review" in mandate.reserved_decisions):
+        if not any(r["code"] == "reserved_decision" for r in reasons):
+            reasons.append(_reason("reserved_decision", f"Reserved decision: {gate}"))
     summary = get("result_summary") or {}
     forced = context.get("forced_hard_trigger") or {}
     sources = [context, summary, forced] if isinstance(forced, dict) else [context, summary]
@@ -411,16 +535,17 @@ def blocking_reasons(state: AnalysisState, row: Any) -> List[Dict[str, Any]]:
         if not any(r["code"] == code for r in reasons):
             reasons.append(_reason(code, str(detail or code)))
     question = get("question")
-    why = question.get("why_asking") if isinstance(question, dict) else getattr(question, "why_asking", "")
-    citations = scan_citations(mandate, why)
-    red_lines = list(dict.fromkeys([*(get("cited_red_lines") or []), *citations["cited_red_lines"]]))
-    objective = get("cited_objective_id") or citations["cited_objective_id"]
+    citations = scan_citations(mandate, question)
+    stored = scan_citations(mandate, {"cited_red_lines": get("cited_red_lines"), "cited_objective_id": get("cited_objective_id")})
+    red_lines = list(dict.fromkeys([*stored["cited_red_lines"], *citations["cited_red_lines"]]))
+    objective = stored["cited_objective_id"] or citations["cited_objective_id"]
     authority = [f"[red_line:{item}]" for item in red_lines]
     if objective:
         authority.append(f"[objective:{objective}]")
-    if authority or get("category") == "authority" or context.get("hard_wait_reason") == "authority":
+    if (authority or get("category") == "authority" or summary.get("proposed_category") == "authority"
+            or context.get("hard_wait_reason") == "authority"):
         reasons.append(_reason("authority_reference", ", ".join(authority) or "PI authorization requested."))
-    for unknown in citations["unknown_authority_ids"]:
+    for unknown in dict.fromkeys([*(get("unknown_authority_ids") or []), *stored["unknown_authority_ids"], *citations["unknown_authority_ids"]]):
         reasons.append(_reason("unknown_authority_reference", f"Unknown authority reference: {unknown}"))
     if get("category") == "hard" and not (get("hard_trigger") or any(code for code, _detail in triggers)):
         reasons.append(_reason("unknown_hard_trigger", "The original hard trigger is unavailable."))

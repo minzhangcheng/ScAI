@@ -355,10 +355,10 @@ class RunBudgetUpdate(BaseModel):
 
     max_additional_cycles: int = Field(default=3, ge=0, strict=True)
     max_direction_rounds: Optional[int] = Field(
-        default=None, gt=0, strict=True,
+        default=None, ge=0, strict=True,
     )
     max_wall_clock_minutes: Optional[int] = Field(
-        default=None, gt=0, strict=True,
+        default=None, ge=0, strict=True,
     )
 
 
@@ -369,6 +369,11 @@ class MandateUpdateRequest(BaseModel):
     reserved_decisions: List[GateKind] = Field(default_factory=list)
     autonomy: Literal["legacy", "manual", "tiered"] = "legacy"
     soft_escalation_timeout_seconds: int = Field(default=-1, ge=-1)
+    # Omitted preserves the stored value; explicit null clears it so previous
+    # default waits apply again.  Authorization of gates always stays human.
+    unattended_hard_wait_seconds: Optional[int] = Field(
+        default=None, ge=0, le=2_147_483_647, strict=True,
+    )
     cohort_authorization: Optional[CohortAuthorization] = None
     # Omitted preserves the existing budget; explicit null clears optional
     # direction/time limits while preserving cycle configuration.
@@ -388,6 +393,7 @@ class DeadlineExtensionRequest(BaseModel):
 
 
 class EscalationAnswerRequest(BaseModel):
+    confirmation_token: Optional[str] = Field(default=None, min_length=1, max_length=80)
     client_request_id: Optional[str] = None
     option_index: Optional[int] = None
     action: Optional[Dict[str, Any]] = None

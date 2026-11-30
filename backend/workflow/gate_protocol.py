@@ -394,6 +394,7 @@ def escalation_for_decision(
             decision.proposed_category if decision is not None else None
         ),
         why_asking=why,
+        authority_question=decision.question if decision else None,
         question_text=question_text,
         options=host_options,
         budget_refused_supplementary=budget_refused_supplementary,
@@ -404,6 +405,10 @@ def escalation_for_decision(
 def attach_trigger_context(state: AnalysisState, row, trigger) -> None:
     if row is None or not trigger:
         return
+    from backend.services.research_mandate import presented_acknowledgements
+
+    row.presented_acknowledgements = presented_acknowledgements(trigger)
+    row.acknowledgement_question_revision = row.question_revision
     row.result_summary = {
         **(row.result_summary or {}),
         "trigger_code": str(trigger.get("code") or ""),
@@ -473,6 +478,8 @@ async def publish_gate_question(
             trigger=trigger,
             question_revision=row.question_revision,
         )
+    from backend.services.unattended_policy import arm
+    arm(state, row)
     with row.publishing():
         mark_gate_protocol_ready(
             state, gate, ready=row.status == "open",

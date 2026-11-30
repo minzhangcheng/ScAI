@@ -618,6 +618,7 @@ describe('MandateDialog', () => {
             reservedDecisions: [],
             autonomy: 'manual',
             softEscalationTimeoutSeconds: -1,
+            unattendedHardWaitSeconds: null,
             updatedAt: '2026-11-12T00:00:00Z',
           },
         })}
@@ -639,6 +640,23 @@ describe('MandateDialog', () => {
       )
       expect(onClose).toHaveBeenCalled()
     })
+  })
+
+  it.each([['', null], ['0', 0], ['45', 45]])('submits the hard wait %j', async (value, expected) => {
+    render(<MandateDialog session={session()} onClose={vi.fn()} onSaved={vi.fn()} />)
+    const input = screen.getByLabelText('Unattended hard-wait limit')
+    fireEvent.change(input, { target: { value: '120' } })
+    fireEvent.change(input, { target: { value } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(JSON.parse(apiMocks.apiFetch.mock.calls[0][1].body).unattended_hard_wait_seconds).toBe(expected)
+    })
+  })
+
+  it.each(['-1', '0.5', '2147483648'])('rejects an invalid hard wait %s', value => {
+    render(<MandateDialog session={session()} onClose={vi.fn()} onSaved={vi.fn()} />)
+    fireEvent.change(screen.getByLabelText('Unattended hard-wait limit'), { target: { value } })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
   })
 
   it('disables save for an empty objective', () => {

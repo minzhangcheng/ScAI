@@ -98,12 +98,14 @@ class SupervisorAgent(
             "source_valid fields are technical record-resolution diagnostics, "
             "not scientific truth. Return strict JSON only."
         )
-        serialized = json.dumps(payload, ensure_ascii=False, default=str)
-        if len(serialized) > 60_000:
+        from backend.services.reviewer_material import compact_review_material, completion_truncated
+
+        serialized = compact_review_material(payload)
+        if serialized is None:
             return {
                 "outcome": "malformed",
                 "reasoning": (
-                    "The complete bounded decision payload exceeds the reviewer "
+                    "Review materials incomplete: the decision targets exceed the reviewer "
                     "input limit; no target may be silently omitted."
                 ),
                 "issues": ["review_payload_exceeds_bounded_limit"],
@@ -128,11 +130,13 @@ class SupervisorAgent(
             prefer_stream=False,
         )
         parsed = safe_parse_json(getattr(response, "content", "") or "", default={})
+        truncated = completion_truncated(response)
         if not isinstance(parsed, dict):
-            return {"outcome": "malformed", "reasoning": "", "issues": []}
+            return {"completion_truncated": truncated, "outcome": "malformed", "reasoning": "", "issues": []}
         outcome = str(parsed.get("outcome") or "").strip().lower()
         if outcome not in {"agree", "disagree"}:
             return {
+                "completion_truncated": truncated,
                 "outcome": "malformed",
                 "reasoning": str(parsed.get("reasoning") or "")[:4000],
                 "issues": [
@@ -142,6 +146,7 @@ class SupervisorAgent(
                 ],
             }
         return {
+            "completion_truncated": truncated,
             "outcome": outcome,
             "reasoning": str(parsed.get("reasoning") or "")[:4000],
             "issues": [

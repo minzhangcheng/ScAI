@@ -118,6 +118,13 @@ async def _wait_for_integration_answer(
             continue
         if row.status == "withdrawn":
             return "stopped"
+        if row.status == "timed_out":
+            from backend.services.unattended_policy import receipt_matches, reopen_unverified_receipt
+            if await reopen_unverified_receipt(workflow, analysis_state, row):
+                continue
+            if not receipt_matches(analysis_state, row):
+                raise WorkflowSupersededError("The stored integration timer cannot be verified")
+            return "answered"
         if row.status == "answered" and row.answer:
             return "answered"
         if row.status not in {"queued", "open"}:
@@ -161,6 +168,9 @@ async def _wait_for_integration_answer(
                 workflow, analysis_state, promoted, transaction,
             )
             continue
+        from backend.services.unattended_policy import expire_host_question
+        if await expire_host_question(workflow, analysis_state, row):
+            return "answered"
         event = getattr(workflow, "_batch_review_event", None)
         if event is None:
             raise WorkflowSupersededError("Integration question has no live answer owner")
@@ -194,10 +204,12 @@ async def _apply_integration_conclusion_action(
     transaction = StateTransaction(analysis_state)
     try:
         if action == "finalize_with_limitations":
+            actor = row.answered_by or "user"
+            policy_code = str((row.result_summary or {}).get("policy_code") or "") if actor == "timer" else ""
+            authority = f"the timer ({policy_code}) finalized" if actor == "timer" else "the user explicitly finalized"
             limitation = (
                 "Conclusion readiness was incomplete at the integration "
-                "cap/no-candidate path; the user explicitly finalized with "
-                "limitations: "
+                f"cap/no-candidate path; {authority} with limitations: "
                 + "; ".join(list(readiness.missing or [])[:20])
             )[:4000]
             notes = list(getattr(result, "evidence_notes", None) or [])
@@ -208,6 +220,7 @@ async def _apply_integration_conclusion_action(
             # here too gives a cold answered row the same provenance.
             record_user_limitation_acceptance(
                 analysis_state,
+                actor=actor, policy_code=policy_code,
                 trigger_code="conclusion_not_ready",
                 trigger_detail=str(
                     (row.result_summary or {}).get("trigger_detail") or ""

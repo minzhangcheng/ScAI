@@ -503,6 +503,7 @@ def _record_route_click(
     decision_id: Optional[str],
     message: str,
     actor: str = "user",
+    action_kind: Optional[str] = None,
     result: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Append this click's receipt inside the caller's one forced save."""
@@ -522,6 +523,8 @@ def _record_route_click(
         presentation_revision=revision,
         decision_id=decision_id,
         actor=actor,
+        hard_wait_confirmed=getattr(body, "hard_wait_confirmed", False),
+        action_kind=action_kind,
         message=message, result=result,
     )
 
@@ -1438,7 +1441,7 @@ async def _answer_batch_review_locked(
         action = validate_batch_answer(
             action, plan_stage=row.stage or getattr(state.current_plan, "stage", ""),
             published_options=row.question.options, trigger=row.hard_trigger or (row.result_summary or {}).get("trigger"),
-            actor="interpreted" if answer_extra else "user",
+            actor="interpreted" if answer_extra and not answer_extra.get("confirmed_proposal_token") else "user",
         )
     except BatchAnswerError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -3548,6 +3551,7 @@ async def confirm_annotations(session_id: str, request: Request, body: Annotatio
             data = _record_route_click(
                 state, gate, body, click_digest,
                 decision_id=decision_id,
+                action_kind="confirm",
                 message="Annotations confirmed",
                 actor="timer" if countdown else "user",
             )
@@ -4094,6 +4098,7 @@ async def _choose_direction_locked(session_id: str, user_id: str, body: Directio
         data = _record_route_click(
             state, gate_kind, body, click_digest,
             decision_id=decision_id,
+            action_kind="let_pi_decide" if body.let_pi_decide else "select",
             message=message,
         )
         await _update_session_cache(session_id, state)
@@ -5513,6 +5518,71 @@ async def species_input(session_id: str, request: Request, body: SpeciesInputReq
     return APIResponse(success=True, message="Species input received")
 
 
+def _proposal_response(proposal):
+    return APIResponse(success=True, message="Confirm the interpreted decision", data={
+        "status": "needs_confirmation", "proposal": proposal,
+    })
+
+
+async def _propose_text_if_needed(session_id, state, row, action, text, scope):
+    from backend.services.text_answer_proposal import high_impact, build_proposal
+    if not high_impact(row, action):
+        return None
+    try:
+        proposal = build_proposal(state, row, action, text, scope)
+    except (ValueError, GateActionError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    transaction = StateTransaction(state)
+    try:
+        row.pending_text_proposal = proposal
+        await state.increment_version()
+        await require_session_write(async_save_session(session_id, state, force=True))
+    except BaseException as exc:
+        transaction.rollback(exc)
+        if not durable_state_commit_confirmed(exc) and isinstance(exc, Exception):
+            raise HTTPException(503, "Could not persist the proposed decision") from exc
+        raise
+    await _update_session_cache(session_id, state)
+    await _send_gate_state_sync(session_id, state, "gate_text_confirmation")
+    return _proposal_response(proposal)
+
+
+def _confirmed_text_body(state, row, body):
+    from backend.services.text_answer_proposal import high_impact, proposal_scope, validated_proposal_action
+    previous = row.answer or {}
+    proposal = (previous.get("confirmed_proposal") if row.status == "answered" else row.pending_text_proposal) or {}
+    text = str(body.text or "")
+    digest = answer_digest({"text": text})
+    scope = proposal.get("scope") or {}
+    if (not isinstance(scope, dict) or not text.strip() or body.action is not None or body.option_index is not None or body.origin != "user"
+            or not body.client_request_id or proposal.get("token") != body.confirmation_token
+            or scope.get("session_id") != str(state.id) or scope.get("lineage_id") != (state.restore_branch_id or "main")
+            or scope.get("text_digest") != digest or scope.get("escalation_id") != row.id
+            or scope.get("question_revision") != body.expected_question_revision
+            or scope.get("gate_instance_id") != body.expected_gate_instance_id
+            or scope.get("presentation_revision") != body.presentation_revision):
+        raise HTTPException(409, "stale_text_proposal")
+    if row.status == "answered":
+        if (previous.get("confirmed_proposal_token") != body.confirmation_token
+                or previous.get("confirmation_request_id") != body.client_request_id):
+            raise HTTPException(409, "stale_text_proposal")
+    elif row.status != "open" or proposal_scope(state, row, digest) != scope:
+        raise HTTPException(409, "stale_text_proposal")
+    action = proposal.get("action")
+    if not isinstance(action, dict) or proposal.get("action_digest") != answer_digest(action) or not high_impact(row, action):
+        raise HTTPException(409, "stale_text_proposal")
+    if row.status == "open":
+        try:
+            action = validated_proposal_action(state, row, action)
+        except ValueError as exc:
+            raise HTTPException(409, "stale_text_proposal") from exc
+    return body.model_copy(update={"text": None, "action": action}), {
+        "text": text, "interpreted_by": "co_pi", "last_free_text_digest": answer_digest(text),
+        "confirmed_proposal": proposal,
+        "confirmed_proposal_token": body.confirmation_token, "confirmation_request_id": body.client_request_id,
+    }
+
+
 @router.post("/{session_id}/escalations/{escalation_id}/answer")
 async def answer_escalation(
     session_id: str, escalation_id: str, request: Request,
@@ -5521,12 +5591,15 @@ async def answer_escalation(
     """Answer one durable gate escalation, live or cold."""
     validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
-    if body.text is None:
+    if body.text is None or body.confirmation_token:
         async with get_receipt_lock(session_id), get_session_lock(session_id):
             state = await require_session_ownership(
                 session_id=session_id, user_id=user_id,
             )
             row = _find_escalation(state, escalation_id)
+            confirmed_text = None
+            if body.confirmation_token:
+                body, confirmed_text = _confirmed_text_body(state, row, body)
             _check_reopened_question(row, body)
             option_replay = _replay_option_receipt(state, row, body)
             if option_replay is not None:
@@ -5593,7 +5666,7 @@ async def answer_escalation(
             if subcontext == "integration_readiness":
                 return await _answer_integration_readiness_locked(
                     session_id, state, row,
-                    click_body=body, option_index=body.option_index, action=body.action,
+                    answer_extra=confirmed_text, click_body=body, option_index=body.option_index, action=body.action,
                 )
             if (
                 (row.result_summary or {}).get("subcontext")
@@ -5601,22 +5674,22 @@ async def answer_escalation(
             ):
                 return await _answer_integration_conclusion_readiness_locked(
                     session_id, state, row,
-                    click_body=body, option_index=body.option_index, action=body.action,
+                    answer_extra=confirmed_text, click_body=body, option_index=body.option_index, action=body.action,
                 )
             if (row.result_summary or {}).get("subcontext") == "run_budget":
                 return await _answer_run_budget_locked(
                     session_id, state, row,
-                    click_body=body, option_index=body.option_index, action=body.action,
+                    answer_extra=confirmed_text, click_body=body, option_index=body.option_index, action=body.action,
                 )
             if row.context == "mid_batch":
                 return await _answer_mid_batch_locked(
                     session_id, state, row,
-                    click_body=body, option_index=body.option_index, action=body.action,
+                    answer_extra=confirmed_text, click_body=body, option_index=body.option_index, action=body.action,
                 )
             if row.context == "batch_review":
                 return await _answer_batch_review_locked(
                     session_id, state, row, client_request_id=body.client_request_id,
-                    click_body=body, option_index=body.option_index, action=body.action,
+                    answer_extra=confirmed_text, click_body=body, option_index=body.option_index, action=body.action,
                 )
             if str(row.gate) in _PLAN_GATE_KINDS:
                 async with _state_lock:
@@ -5644,7 +5717,7 @@ async def answer_escalation(
                 raise HTTPException(409, answer_error)
             return await _answer_escalation_locked(
                 session_id, state, row,
-                option_index=body.option_index, action=body.action,
+                option_index=body.option_index, action=body.action, answer_extra=confirmed_text,
                 origin=body.origin,
                 hard_wait_confirmed=bool(body.hard_wait_confirmed),
                 client_request_id=body.client_request_id,
@@ -5655,6 +5728,8 @@ async def answer_escalation(
     if body.option_index is not None or body.action is not None:
         raise HTTPException(422, "choose one answer form")
     text_digest = answer_digest(text)
+    proposal_text = str(body.text)
+    proposal_digest = answer_digest({"text": proposal_text})
     async with get_receipt_lock(session_id), get_session_lock(session_id):
         state = await require_session_ownership(
             session_id=session_id, user_id=user_id,
@@ -5734,6 +5809,11 @@ async def answer_escalation(
                     "followup_question": row.followup_question,
                 },
             }
+        from backend.services.text_answer_proposal import proposal_scope
+        scope = proposal_scope(state, row, proposal_digest)
+        previous_proposal = row.pending_text_proposal or {}
+        if previous_proposal.get("scope") == scope:
+            return _proposal_response(previous_proposal)
         async with _state_lock:
             workflow = workflows.get(session_id)
         cold_client = None
@@ -5788,8 +5868,14 @@ async def answer_escalation(
         )
         row = _find_escalation(state, escalation_id)
         _check_reopened_question(row, body)
+        current_proposal = row.pending_text_proposal or {}
+        if (row.status == "open" and current_proposal.get("scope") == scope
+                and proposal_scope(state, row, proposal_digest) == scope):
+            return _proposal_response(current_proposal)
         if (
-            row.status != captured["status"]
+            proposal_scope(state, row, proposal_digest) != scope
+            or current_proposal.get("token") != previous_proposal.get("token")
+            or row.status != captured["status"]
             or row.question_revision != captured["question_revision"]
             or row.gate_instance_id != captured["gate_instance_id"]
             or row.free_text_followup_count
@@ -5851,6 +5937,9 @@ async def answer_escalation(
             else:
                 malformed = True
             if action is not None and not malformed:
+                preview = await _propose_text_if_needed(session_id, state, row, action, proposal_text, scope)
+                if preview is not None:
+                    return preview
                 return await _answer_integration_readiness_locked(
                     session_id, state, row,
                     action=action,
@@ -5920,6 +6009,9 @@ async def answer_escalation(
                 action = None
                 followup = None
             if action is not None:
+                preview = await _propose_text_if_needed(session_id, state, row, action, proposal_text, scope)
+                if preview is not None:
+                    return preview
                 return await _answer_integration_conclusion_readiness_locked(
                     session_id, state, row,
                     action=action,
@@ -5993,6 +6085,9 @@ async def answer_escalation(
                 action = None
                 followup = None
             if action is not None:
+                preview = await _propose_text_if_needed(session_id, state, row, action, proposal_text, scope)
+                if preview is not None:
+                    return preview
                 return await _answer_run_budget_locked(
                     session_id, state, row,
                     action=action,
@@ -6065,6 +6160,9 @@ async def answer_escalation(
                 action = None
                 followup = None
             if action is not None:
+                preview = await _propose_text_if_needed(session_id, state, row, action, proposal_text, scope)
+                if preview is not None:
+                    return preview
                 return await _answer_mid_batch_locked(
                     session_id, state, row,
                     action=action,
@@ -6185,6 +6283,9 @@ async def answer_escalation(
                         "followup_question": row.followup_question,
                     },
                 }
+            preview = await _propose_text_if_needed(session_id, state, row, action, proposal_text, scope)
+            if preview is not None:
+                return preview
             return await _answer_batch_review_locked(
                 session_id, state, row, client_request_id=body.client_request_id,
                 action=action,
@@ -6284,6 +6385,9 @@ async def answer_escalation(
                 },
             }
 
+        preview = await _propose_text_if_needed(session_id, state, row, action, proposal_text, scope)
+        if preview is not None:
+            return preview
         return await _answer_escalation_locked(
             session_id, state, row,
             action=action,

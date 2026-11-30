@@ -115,7 +115,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     ownerKey: string | null,
     row: { id: string; questionRevision?: number; gateInstanceId?: string | null },
     presentationRevision: number | null | undefined,
-    payload: { action?: Record<string, unknown>; text?: string },
+    payload: { action?: Record<string, unknown>; text?: string; confirmation_token?: string },
     hardWaitConfirmed: boolean,
   ) => JSON.stringify([
     ownerKey,
@@ -125,11 +125,12 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
     presentationRevision ?? null,
     payload.action ?? null,
     payload.text ?? null,
+    payload.confirmation_token ?? null,
     hardWaitConfirmed,
   ]), [])
 
   const submitEscalationAnswer = useCallback(async (
-    payload: { action?: Record<string, unknown>; text?: string },
+    payload: { action?: Record<string, unknown>; text?: string; confirmation_token?: string },
     hardWaitConfirmed = false,
     clientRequestId?: string,
   ) => {
@@ -215,6 +216,7 @@ export function useAnalysisPanelGateActions(options: GateActionOptions) {
           status: data?.status === 'answered' ? 'answered' : item.status,
           decisionId: data?.decision_id ?? item.decisionId,
           followupQuestion: data?.followup_question ?? item.followupQuestion,
+          pendingTextProposal: data?.status === 'needs_confirmation' ? data.proposal : item.pendingTextProposal,
         } : item),
       }
       if (data?.record?.id) {

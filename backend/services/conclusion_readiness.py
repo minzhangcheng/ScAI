@@ -244,10 +244,17 @@ def record_user_limitation_acceptance(
     round_number: int,
     lineage_id: str,
     decision_id: str = "",
+    actor: str = "user",
+    policy_code: str = "",
 ) -> None:
-    """Record user authority without changing readiness/claim status."""
+    """Record user authority without changing readiness/claim status.
+
+    ``actor`` stays ``"user"`` for every existing caller; an unattended
+    policy that finalized the disclosed limitation passes ``actor="timer"``
+    and its ``policy_code`` so the record never claims user authority.
+    """
     if trigger_code not in {
-        "conclusion_not_ready", "core_claim_contradiction",
+        "conclusion_not_ready", "core_claim_contradiction", "sample_count_conflict", "annotation_low_confidence",
     }:
         return
     sandbox = dict(getattr(state, "sandbox_state", None) or {})
@@ -258,8 +265,10 @@ def record_user_limitation_acceptance(
         "round_number": int(round_number or 0),
         "lineage_id": str(lineage_id or "main"),
         "decision_id": str(decision_id or ""),
-        "accepted_by": "user",
+        "accepted_by": str(actor or "user"),
     }
+    if policy_code:
+        entry["policy_code"] = str(policy_code)
     if entry not in rows:
         rows.append(entry)
     sandbox["conclusion_limitations"] = rows[-40:]

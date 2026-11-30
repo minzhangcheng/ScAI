@@ -165,6 +165,8 @@ async def _annotation_gate_action(self, state):
         return {"kind": "terminal"}
     gate_ctx = decision_gate_context(state, "annotation")
     trigger = predecision_trigger(state, "annotation")
+    from backend.services.research_mandate import observe_annotation_gate
+    observe_annotation_gate(state, context, trigger)
     supplementary_blocked = bool(context.get("supplementary_budget_blocked"))
     if supplementary_blocked:
         trigger = {
@@ -336,6 +338,7 @@ async def _annotation_gate_action(self, state):
         hard_trigger=trigger, reason="annotation_policy",
         supplementary_blocked=supplementary_blocked,
     )
+    attach_trigger_context(state, row, trigger)
     return {"kind": "escalation", "row": row}
 
 
@@ -804,7 +807,7 @@ async def review_and_confirm_annotations(
                     continue
                 transaction = StateTransaction(state)
                 try:
-                    result = apply_gate_action(
+                    gate_result = apply_gate_action(
                         state, "annotation", validated,
                         actor="timer",
                         decision_id=gate_decision_id(
@@ -814,7 +817,7 @@ async def review_and_confirm_annotations(
                         escalation=timed_out_row,
                     )
                     timed_out_row.decision_id = (
-                        result.record.id if result.record else None
+                        gate_result.record.id if gate_result.record else None
                     )
                     mark_gate_protocol_ready(
                         state, "annotation", ready=False,
@@ -977,7 +980,7 @@ async def review_and_confirm_annotations(
                     )
                     transaction = StateTransaction(state)
                     try:
-                        result = apply_gate_action(
+                        gate_result = apply_gate_action(
                             state, "annotation",
                             {"action": "accept_pi_labels"},
                             actor="co_pi", decision_id=decision_id,
@@ -990,7 +993,7 @@ async def review_and_confirm_annotations(
                                 attach_review_to_gate_record,
                             )
                             attach_review_to_gate_record(
-                                state, result.record, review.id,
+                                state, gate_result.record, review.id,
                                 review.outcome,
                                 gate="annotation",
                                 gate_instance_id=gate_context(
@@ -1005,7 +1008,7 @@ async def review_and_confirm_annotations(
                     except BaseException as exc:
                         transaction.rollback(exc)
                         raise
-                    await send_decision_notice(self, result.record)
+                    await send_decision_notice(self, gate_result.record)
                     break
                 if kind == "supplementary":
                     await _capture_annotation_snapshot(self, state)
@@ -1038,7 +1041,7 @@ async def review_and_confirm_annotations(
                     budget_refusal = None
                     transaction = StateTransaction(state)
                     try:
-                        result = apply_gate_action(
+                        gate_result = apply_gate_action(
                             state, "annotation",
                             nonlegacy_action["validated"],
                             actor="co_pi", decision_id=None,
@@ -1051,7 +1054,7 @@ async def review_and_confirm_annotations(
                                 attach_review_to_gate_record,
                             )
                             attach_review_to_gate_record(
-                                state, result.record, review.id,
+                                state, gate_result.record, review.id,
                                 review.outcome,
                                 gate="annotation",
                                 gate_instance_id=gate_context(
@@ -1107,11 +1110,11 @@ async def review_and_confirm_annotations(
                         pre_signaled = False
                         signaled = False
                     else:
-                        await send_decision_notice(self, result.record)
-                        if result.supplementary_request_id:
+                        await send_decision_notice(self, gate_result.record)
+                        if gate_result.supplementary_request_id:
                             self.signal_supplementary_analysis(
-                                result.supplementary_request_id, "annotation",
-                                request_id=result.supplementary_request_id,
+                                gate_result.supplementary_request_id, "annotation",
+                                request_id=gate_result.supplementary_request_id,
                             )
                         pre_signaled = True
                         signaled = True
@@ -1210,6 +1213,7 @@ async def review_and_confirm_annotations(
                     )
                     if row is not None:
                         budget_park(state, "escalation", str(row.id))
+                    waited_revision = row.question_revision
                     try:
                         outcome = await wait_for_escalation_or_pause(
                             self, self._annotation_event, state, row,
@@ -1231,79 +1235,88 @@ async def review_and_confirm_annotations(
                         rearm_paused_timer(row, state)
                         continue
                     if outcome == "timeout":
-                        expiry_transaction = StateTransaction(state)
-                        hard = apply_expiry_checks(state, row)
-                        recommended = recommended_timer_action(
-                            row, "annotation",
-                        )
-                        if hard or recommended is None:
-                            if recommended is None:
+                        from backend.state import get_receipt_lock, sessions
+                        async with get_receipt_lock(str(state.id)):
+                            ctx = gate_context(state, "annotation")
+                            live = escalation_for_gate(state, "annotation", ctx.get("instance_id"))
+                            owner = sessions.get(str(state.id))
+                            if (owner is not None and owner is not state or live is not row
+                                    or live.status != "open" or row.question_revision != waited_revision
+                                    or state.round_loop.user_summary_requested or pause_in_progress(self, state)):
+                                continue
+                            expiry_transaction = StateTransaction(state)
+                            hard = apply_expiry_checks(state, row)
+                            recommended = recommended_timer_action(
+                                row, "annotation",
+                            )
+                            if hard or recommended is None:
+                                if recommended is None:
+                                    row.deadline_at = None
+                                    row.paused_remaining_seconds = None
+                                    row.soft_timeout_seconds = None
+                                row.question_revision += 1
+                                await republish_gate_question(
+                                    self, state, "annotation", row, expiry_transaction,
+                                )
+                                continue
+                            try:
+                                validated = validate_gate_action(
+                                    state, "annotation", recommended,
+                                    actor="timer",
+                                )
+                            except GateActionError:
                                 row.deadline_at = None
-                                row.paused_remaining_seconds = None
-                                row.soft_timeout_seconds = None
-                            row.question_revision += 1
-                            await republish_gate_question(
-                                self, state, "annotation", row, expiry_transaction,
-                            )
-                            continue
-                        try:
-                            validated = validate_gate_action(
-                                state, "annotation", recommended,
-                                actor="timer",
-                            )
-                        except GateActionError:
-                            row.deadline_at = None
-                            await republish_gate_question(
-                                self, state, "annotation", row, expiry_transaction,
-                            )
-                            continue
-                        transaction = StateTransaction(state)
-                        try:
-                            row.status = "timed_out"
-                            row.answered_by = "timer"
-                            row.answered_at = utcnow()
-                            row.answer = dict(validated)
-                            result = apply_gate_action(
-                                state, "annotation",
-                                validated,
-                                actor="timer",
-                                decision_id=gate_decision_id(
-                                    state, "annotation", "timer",
-                                ),
-                                effective_context=gate_context(
+                                await republish_gate_question(
+                                    self, state, "annotation", row, expiry_transaction,
+                                )
+                                continue
+                            transaction = StateTransaction(state)
+                            try:
+                                row.status = "timed_out"
+                                row.answered_by = "timer"
+                                row.answered_at = utcnow()
+                                row.answer = dict(validated)
+                                gate_result = apply_gate_action(
                                     state, "annotation",
-                                ),
-                                escalation=row,
-                            )
-                            row.decision_id = (
-                                result.record.id if result.record else None
-                            )
-                            mark_gate_protocol_ready(
-                                state, "annotation", ready=False,
-                            )
-                            promoted = promote_next_queued_escalation(state)
-                            if promoted is not None:
-                                # Same forced save as the timer answer: open
-                                # row, deadline and ready projection together.
-                                from ..agent_nodes.text_plan_batch import (
-                                    prepare_promoted_question,
+                                    validated,
+                                    actor="timer",
+                                    decision_id=gate_decision_id(
+                                        state, "annotation", "timer",
+                                    ),
+                                    effective_context=gate_context(
+                                        state, "annotation",
+                                    ),
+                                    escalation=row,
                                 )
+                                row.decision_id = (
+                                    gate_result.record.id if gate_result.record else None
+                                )
+                                mark_gate_protocol_ready(
+                                    state, "annotation", ready=False,
+                                )
+                                promoted = promote_next_queued_escalation(state)
+                                if promoted is not None:
+                                    # Same forced save as the timer answer: open
+                                    # row, deadline and ready projection together.
+                                    from ..agent_nodes.text_plan_batch import (
+                                        prepare_promoted_question,
+                                    )
 
-                                prepare_promoted_question(
-                                    state, promoted, transaction,
+                                    prepare_promoted_question(
+                                        state, promoted, transaction,
+                                    )
+                                record_resolution(
+                                    row, "consumed", row.result_summary or {},
                                 )
-                            record_resolution(
-                                row, "consumed", row.result_summary or {},
-                            )
-                            state.status = original_status
-                            await self._send_state_sync(
-                                state, "annotation_timer_decided",
-                                raise_on_save_error=True,
-                            )
-                        except BaseException as exc:
-                            transaction.rollback(exc)
-                            raise
-                        break
+                                state.status = original_status
+                                await self._send_state_sync(
+                                    state, "annotation_timer_decided",
+                                    raise_on_save_error=True,
+                                )
+                            except BaseException as exc:
+                                transaction.rollback(exc)
+                                raise
+                            break
                     if outcome == "resolved":
                         row = escalation_for_gate(
                             state, "annotation",

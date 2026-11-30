@@ -816,10 +816,14 @@ action.
   review actions.  Use this when the decision needs user authority.
 {consult_rule}- Round status: only {projected_round_status!r} may be changed.  For a partial batch
   you may return completed/partial/failed and a reason; otherwise leave it empty.
-- `work_done` lists bounded technical work facts with successful execution IDs
-  and an explicit `kind`: `qc`, `clustering`, or `other`. The host checks that
-  kind against the cited receipts; it does not parse your prose. These are facts
-  you observed, never a scientific completion verdict.
+- `work_done` lists bounded technical work facts with successful execution IDs.
+  QC and clustering must be reported as SEPARATE entries, each with its own
+  explicit `kind` (`qc` or `clustering`; use `other` only for different work).
+  Do not merge QC and clustering into one entry, and do not infer one from the
+  other. Every entry must reference at least one successful receipt execution ID;
+  the host checks `kind` against those cited receipts and does not parse your
+  prose. If no successful receipt supports a kind, omit that entry rather than
+  claiming it. These are facts you observed, never a scientific completion verdict.
 - Vision is {'available' if vision_enabled else 'unavailable'}; requested figures
   without readable pixels return `image_unavailable` and the text review continues.
 
@@ -981,6 +985,8 @@ def normalize_escalation_question(
         "text": text[:2_000],
         "options": options,
         "recommended": recommended,
+        "cited_red_lines": raw.get("cited_red_lines") or [],
+        "cited_objective_id": raw.get("cited_objective_id"),
         "why_asking": str(raw.get("why_asking") or "")[:2_000],
         "impact_if_wrong": str(raw.get("impact_if_wrong") or "")[:2_000],
     }

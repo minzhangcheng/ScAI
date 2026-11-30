@@ -319,6 +319,10 @@ export function transformResearchMandate(raw: RawResearchMandate) {
     autonomy: raw.autonomy || 'legacy',
     softEscalationTimeoutSeconds:
       raw.soft_escalation_timeout_seconds ?? -1,
+    unattendedHardWaitSeconds:
+      typeof raw.unattended_hard_wait_seconds === 'number'
+        ? Number(raw.unattended_hard_wait_seconds)
+        : null,
     budget: {
       maxAdditionalCycles: Number(
         (raw.budget as Record<string, unknown> | null | undefined)
@@ -495,6 +499,7 @@ export function transformEscalation(raw: RawEscalationRequest) {
   return {
     id: raw.id,
     reasons: transformBlockingReasons(raw.reasons),
+    pendingTextProposal: raw.pending_text_proposal ?? null,
     context: raw.context ?? 'gate',
     subcontext: String(raw.result_summary?.subcontext ?? ''),
     publicationReady: raw.result_summary?.phase === 'ready'
@@ -528,7 +533,7 @@ export function transformEscalation(raw: RawEscalationRequest) {
     mandateVersion: raw.mandate_version || 1,
     questionRevision: raw.question_revision || 1,
     softTimeoutSeconds: raw.soft_timeout_seconds ?? null,
-    timeoutSource: raw.timeout_source === 'soft' || raw.timeout_source === 'round_wait'
+    timeoutSource: raw.timeout_source === 'unattended' || raw.timeout_source === 'soft' || raw.timeout_source === 'round_wait'
       ? raw.timeout_source
       : null,
     timeoutSeconds: raw.timeout_seconds ?? null,

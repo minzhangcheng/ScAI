@@ -11,6 +11,7 @@ from backend.services.supplementary_authority import presentation_retired
 from backend.services.escalations import host_question_ready, open_escalation
 from backend.services.gate_decisions import gate_context
 from backend.services.research_mandate import blocking_reasons
+from backend.services.text_answer_proposal import current_text_proposal
 
 
 def _ready_row(state, row, protocol):
@@ -83,6 +84,7 @@ def _blocking(state, protocol):
             "subcontext": (row.result_summary or {}).get("subcontext"), "primary_trigger": row.hard_trigger,
             "question_text": row.followup_question or row.question.text, "options": options,
             "question": row.question.model_dump(mode="json"),
+            "pending_proposal": current_text_proposal(state, row),
             "reasons": reasons, "requires_human": human, "requires_confirmation": confirm,
             "hard_wait": confirm or row.deadline_at is None,
             "deadline_at": row.deadline_at.isoformat() if row.deadline_at and not confirm else None,

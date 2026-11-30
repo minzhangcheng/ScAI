@@ -20,6 +20,7 @@ from backend.services.escalations import (
     timer_remaining_seconds,
 )
 from backend.services.execution_cycles import update_dispatch
+from backend.services.unattended_policy import due_choice, reopen_unverified_receipt
 from backend.services.research_mandate import classify_escalation
 from backend.services.state_transaction import StateTransaction
 from backend.workflow.gate_protocol import pause_in_progress, wait_until_resumed
@@ -257,7 +258,7 @@ async def persist_mid_batch_park(
     )
     citations = classify_escalation(
         mandate,
-        question.why_asking,
+        question,
         proposed_category=str(
             data.get("proposed_category") or "judgement"
         ),
@@ -277,6 +278,7 @@ async def persist_mid_batch_park(
         question=question,
         hard_trigger=None,
         category=category,
+        unknown_authority_ids=citations["unknown_authority_ids"],
         cited_red_lines=list(citations["cited_red_lines"]),
         cited_objective_id=citations["cited_objective_id"],
         mode=str(getattr(mandate, "autonomy", "manual") or "manual"),
@@ -494,7 +496,10 @@ async def _persist_mid_batch_mutation(
             remaining = timer_remaining_seconds(row)
             if remaining is None or remaining > 0:
                 return False
-        if apply_timer_answer and human_only_reason(state, row):
+        if apply_timer_answer and (
+            human_only_reason(state, row) or ((row.result_summary or {}).get("unattended_policy")
+                                               and due_choice(state, row) is None)
+        ):
             return False
         if park.answer_digest or row.answer_digest:
             # A user answer (or an earlier timer) already owns this question.
@@ -709,6 +714,7 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
             "The mid-batch park owner changed before publication; the stale "
             "graph copy was not published."
         )
+    await reopen_unverified_receipt(self, analysis_state, row, park=park)
     if (
         row is not None
         and row.status == "open"
@@ -824,6 +830,8 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                 if (
                     str(getattr(row, "category", "") or "") != "judgement"
                     or human_only_reason(analysis_state, row)
+                    or (getattr(row.mandate_snapshot, "unattended_hard_wait_seconds", None) is not None
+                        and due_choice(analysis_state, row) is None)
                 ):
                     def _disable_timer():
                         # Human-only rows too: the timer is dismissed, the
@@ -918,6 +926,10 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
                 })
 
                 def _apply_timer_answer():
+                    binding = (row.result_summary or {}).get("unattended_policy") or {}
+                    if binding:
+                        row.result_summary = {**row.result_summary, "actor": "timer", "policy_code": binding["policy_code"]}
+                        park.policy_code = binding["policy_code"]
                     park.status = "answered"
                     park.answered_by = "timer"
                     park.answered_at = _utcnow()

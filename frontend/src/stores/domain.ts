@@ -271,7 +271,16 @@ export interface EscalationQuestion {
 
 export interface BlockingReason { code: string; detail: string; requiresHuman: boolean }
 
+export interface TextAnswerProposal {
+  token: string
+  text: string
+  action: Record<string, unknown>
+  scope: { session_id: string; lineage_id: string; escalation_id: string; gate_instance_id: string | null;
+    question_revision: number; presentation_revision: number | null }
+}
+
 export interface EscalationRequest {
+  pendingTextProposal?: TextAnswerProposal | null
   reasons?: BlockingReason[]
   id: string
   context?: 'gate' | 'batch_review' | 'mid_batch'
@@ -299,7 +308,7 @@ export interface EscalationRequest {
   // Frozen batch-review timer policy captured when the review began.  The
   // source and window never change while the row waits, so the UI can explain
   // an inherited legacy round wait or a soft limit without re-deriving it.
-  timeoutSource?: 'soft' | 'round_wait' | null
+  timeoutSource?: 'soft' | 'round_wait' | 'unattended' | null
   timeoutSeconds?: number | null
   capturedRoundWaitSeconds?: number | null
   deadlineAt?: string | null
@@ -315,6 +324,7 @@ export interface ResearchMandate {
   reservedDecisions: string[]
   autonomy: 'legacy' | 'manual' | 'tiered'
   softEscalationTimeoutSeconds: number
+  unattendedHardWaitSeconds: number | null
   budget?: {
     maxAdditionalCycles: number
     maxDirectionRounds: number | null

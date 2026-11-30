@@ -132,6 +132,7 @@ class ReviewContinuation(BaseModel):
         "continue_workflow", "stage2_planning", "end_analysis"
     ]
     origin: str = "co_pi"
+    policy_code: Optional[str] = None
     reason: str = ""
     review_available: bool = True
     reviewed_plan_version: str = ""
@@ -387,6 +388,7 @@ class MidBatchPark(BaseModel):
     answer_action: Dict[str, Any] = Field(default_factory=dict)
     answer_digest: Optional[str] = None
     answer_text: str = ""
+    policy_code: Optional[str] = None
     answered_by: Optional[Literal["user", "timer"]] = None
     result_summary: Dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(

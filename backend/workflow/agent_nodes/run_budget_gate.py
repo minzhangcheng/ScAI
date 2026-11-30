@@ -74,6 +74,10 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                 ):
                     await asyncio.sleep(0.05)
                     continue
+                from backend.services.unattended_policy import reopen_unverified_receipt
+                if await reopen_unverified_receipt(self, analysis_state, row):
+                    published = False
+                    continue
                 if row.status not in {"queued", "open"}:
                     return
                 if row.status == "queued":
@@ -131,6 +135,9 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
                     await _publish_ready_question()
                     published = True
                     continue
+                from backend.services.unattended_policy import expire_host_question
+                if await expire_host_question(self, analysis_state, row):
+                    return
                 event = getattr(self, "_batch_review_event", None)
                 if event is None:
                     return
@@ -280,6 +287,13 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
         != str(analysis_state.current_round_direction or "")
     ):
         raise RuntimeError("The run-budget question's current direction changed")
+    actor = row.answered_by or "user"
+    policy_code = ""
+    if actor == "timer":
+        from backend.services.unattended_policy import receipt_matches
+        if not receipt_matches(analysis_state, row):
+            raise RuntimeError("The saved budget timer is no longer bound to this question")
+        policy_code = row.result_summary["policy_code"]
     action = dict(row.answer)
     transaction = StateTransaction(analysis_state)
     try:
@@ -287,7 +301,7 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
         if action_name == "extend_run_budget":
             apply_run_budget_grant(analysis_state, row, action)
         elif action_name == "accept_run_budget_limitations":
-            accepted_limitations(analysis_state, row)
+            accepted_limitations(analysis_state, row, actor=actor, policy_code=policy_code)
         if action_name in {
             "accept_run_budget_limitations", "stop_run_budget",
         }:
@@ -300,9 +314,10 @@ async def run_budget_gate_node(self: Any, state: Dict[str, Any]) -> Dict[str, An
             )
 
             record_user_summary_request(
-                analysis_state,
+                analysis_state, actor=actor, policy_code=policy_code,
                 reason=(
-                    "User accepted the run-budget limitations before dispatch; "
+                    ("The unattended policy" if actor == "timer" else "User") +
+                    " accepted the run-budget limitations before dispatch; "
                     "the pending dispatch intent and review were cancelled."
                     if action_name == "accept_run_budget_limitations"
                     else "User stopped at the run-budget gate before dispatch; "

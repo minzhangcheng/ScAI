@@ -776,15 +776,25 @@ def build_quality_disclosures(state: Any) -> Dict[str, Any]:
     budget = phase4.get("run_budget") or {}
     if budget.get("budget_observation_available") is False:
         cautions.append("Historical active execution time is unavailable for this lineage.")
+    disclosed = set()
+    for record in budget.get("limitation_records") or []:
+        who = (f"the timer ({record.get('policy_code')})"
+               if record.get("accepted_by") == "timer" else "the user")
+        for limitation in record.get("limitations") or []:
+            cautions.append(f"Run budget limitation accepted by {who}: {limitation}")
+            disclosed.add(limitation)
     for limitation in budget.get("limitations") or []:
-        cautions.append(f"Run budget limitation accepted by the user: {limitation}")
+        if limitation not in disclosed:
+            cautions.append(f"Run budget limitation accepted by the user: {limitation}")
     for limitation in budget.get("unattributed_limitations") or []:
         cautions.append(f"Historical run budget limitation (source scope unavailable): {limitation}")
     for limitation in phase4.get("conclusion_limitations", []):
         if isinstance(limitation, dict):
+            authority = (f"Timer ({limitation.get('policy_code')}) accepted a limitation: "
+                         if limitation.get("accepted_by") == "timer"
+                         else "User accepted a conclusion-readiness/core-contradiction limitation: ")
             cautions.append(
-                "User accepted a conclusion-readiness/core-contradiction "
-                "limitation: "
+                authority
                 + str(limitation.get("trigger") or "conclusion")
                 + " — "
                 + str(limitation.get("detail") or "")[:800]
@@ -796,6 +806,7 @@ def build_quality_disclosures(state: Any) -> Dict[str, Any]:
                 f"{park.get('id')} status={park.get('status')} "
                 f"checkpoint={park.get('checkpoint_name')}; "
                 "completed tool effects were not replayed."
+                + (f" The timer applied {park['policy_code']}." if park.get("policy_code") else "")
             )
     blocking = _texts(blocking, limit=100)
     cautions = _texts(cautions, limit=100)

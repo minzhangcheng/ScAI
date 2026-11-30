@@ -958,7 +958,7 @@ async def test_annotation_supplementary_runs_and_repark_keeps_identity(monkeypat
         wf,
         {"state": state, "result": {}, "annotations": annotations},
         {"0": ["M1"]}, "", "",
-        annotation_source={"adata_var": "chosen", "cluster_key": "groups"},
+        annotation_source={"adata_var": "chosen", "cluster_key": "groups", "partition_digest": "test-partition"},
     ))
     for _ in range(100):
         await asyncio.sleep(0)
@@ -1074,7 +1074,7 @@ async def test_annotation_stop_does_not_reopen_gate_or_confirm(monkeypatch):
         {"0": ["M1"]},
         "",
         "",
-        annotation_source={"adata_var": "chosen", "cluster_key": "groups"},
+        annotation_source={"adata_var": "chosen", "cluster_key": "groups", "partition_digest": "test-partition"},
     )
     assert wf.pi_agent.review_cluster_annotations.await_count == 1
     assert state.annotation_state.confirmed is False

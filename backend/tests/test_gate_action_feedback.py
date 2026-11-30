@@ -184,6 +184,7 @@ async def test_persisted_gates_sync_running_before_signalling(
     publish_gate_presentation(state, gate, wait_seconds=-1)
     identity = {
         "origin": "user",
+        "hard_wait_confirmed": True,
         "gate_instance_id": gate_context(state, gate).get("instance_id"),
         "presentation_revision": gate_context(
             state, gate,
