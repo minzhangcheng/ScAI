@@ -454,6 +454,39 @@ export interface Session {
   unifiedReviewHistory?: UnifiedReviewHistoryEntry[]
 }
 
+/** One B8-lite checklist item the approved plan version commits to. */
+export interface PlanDeliverable {
+  id: string
+  kind: 'figure' | 'table' | 'method'
+  text: string
+}
+
+export const MAX_PLAN_DELIVERABLES = 20
+
+/**
+ * Keep only well-formed B8-lite checklist items: trimmed non-blank id and text,
+ * a known kind, unique ids and at most 20 entries. Older plans have none.
+ */
+export function normalizePlanDeliverables(raw: unknown): PlanDeliverable[] {
+  if (!Array.isArray(raw)) return []
+  const items: PlanDeliverable[] = []
+  const seen = new Set<string>()
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    const id = typeof record.id === 'string' ? record.id.trim() : ''
+    const text = typeof record.text === 'string' ? record.text.trim() : ''
+    const kind = record.kind
+    if (!id || !text) continue
+    if (kind !== 'figure' && kind !== 'table' && kind !== 'method') continue
+    if (seen.has(id)) continue
+    seen.add(id)
+    items.push({ id, kind, text })
+    if (items.length >= MAX_PLAN_DELIVERABLES) break
+  }
+  return items
+}
+
 export interface CurrentPlanSummary {
   id: string
   stage: string
@@ -462,6 +495,8 @@ export interface CurrentPlanSummary {
   changeExplanation?: string | null
   approvedBy?: string | null
   cohortDeclarationId?: string | null
+  /** Empty on older plans; B8-lite coverage is then inactive. */
+  deliverables?: PlanDeliverable[]
 }
 
 export interface BatchReviewPublic {

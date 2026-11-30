@@ -52,6 +52,10 @@ async def generate_html_report(
         used_tables=used_tables, toc_items=toc_items,
         sections_html=sections_html, bindings=bindings,
     )
+    from backend.services.deliverable_coverage import coverage_report
+    deliverables = coverage_report(state)
+    if deliverables:
+        sections_html.append('<section id="plan-deliverables">' + bindings.markdown_to_html(deliverables) + '</section>')
     _append_followups_section(
         report, toc_items=toc_items, sections_html=sections_html, bindings=bindings,
     )

@@ -1228,6 +1228,7 @@ class AnalysisState(BaseModel):
                 "created_at": plan.created_at,
                 "approved_at": plan.approved_at,
                 "body_length": len(body),
+                "deliverables": [item.model_dump(mode="json") for item in plan.deliverables],
                 "plan_format": "text" if body else "structured",
             })
         return result

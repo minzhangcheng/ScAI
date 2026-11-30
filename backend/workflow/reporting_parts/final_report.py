@@ -3,6 +3,7 @@
 """Reporting mixin — final report, graphic abstract, and detailed report generation."""
 import asyncio
 import logging
+from backend.services.deliverable_coverage import coverage_report
 import os
 import uuid
 from datetime import datetime
@@ -332,6 +333,7 @@ class FinalReportMixin:
                     integrated_report,
                     pending.figure_refs,
                     pending.reporting_limitations,
+                    deliverables=coverage_report(analysis_state),
                 )
                 publication = IntegratedReportPublication(
                     generation_id=pending.generation_id,

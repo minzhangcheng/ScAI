@@ -561,7 +561,11 @@ Return JSON only:
         from ...models.plan_text import derive_overview, plan_body, structured_payload_as_text
         from ...models.schema_parts.cohort import CohortDeclarationDraft
         from ...models.schemas import AnalysisPlan
-        from ..bioinformatics.planning import PlanGenerationFailure
+        from ..bioinformatics.planning import (
+            PlanGenerationFailure,
+            _resolve_revised_deliverables,
+            _render_deliverables,
+        )
 
         seed = current_plan or analysis_state.current_plan
         pending = analysis_state.round_loop.pending_execution_review
@@ -577,6 +581,7 @@ Return JSON only:
             if stage == "stage1"
             else {"continue_workflow", "end_analysis"}
         )
+
         history = "\n\n".join(
             f"Round {entry.get('round', '?')}: {entry.get('pi_decision', '?')}\n"
             f"feedback={str(entry.get('pi_feedback', ''))[:1200]}\n"
@@ -593,6 +598,9 @@ The approved plan is a complete Markdown document, not a step schema.
 ## Current plan
 {plan_body(seed) if seed is not None else "(none)"}
 
+## Current deliverable checklist
+{_render_deliverables(seed) or '(none)'}
+
 ## Dialogue history
 {history}
 
@@ -601,7 +609,12 @@ Return strict JSON only. To commit:
 {{"decision":"commit","body":"<complete Markdown plan>",
   "change_explanation":"<required for an execution-requested revision>",
   "cohort_declaration":{{"scope":"full","excluded_samples":[],
-    "excluded_groups":[],"regrouping":null,"subset_rule":null}}}}
+    "excluded_groups":[],"regrouping":null,"subset_rule":null}},
+  "deliverables":[{{"id":"<unique id>","kind":"figure|table|method","text":"<requirement>"}}]}}
+
+`deliverables` is the B8-lite checklist: at most 20 items with unique non-blank
+ids and non-blank text. When revising, omit it to keep the current checklist or
+send the full replacement list (an empty list clears it).
 """
         if revision:
             prompt += (
@@ -660,7 +673,16 @@ Return strict JSON only. To commit:
                             explanation = str(
                                 payload.get("change_explanation") or ""
                             ).strip() or None
-                            if revision and not explanation:
+                            try:
+                                deliverables = _resolve_revised_deliverables(
+                                    payload, previous=seed,
+                                )
+                            except PlanGenerationFailure as exc:
+                                last_error = str(exc)
+                                deliverables = None
+                            if deliverables is None:
+                                pass
+                            elif revision and not explanation:
                                 last_error = (
                                     "an execution-requested revision must explain "
                                     "what changed"
@@ -672,6 +694,7 @@ Return strict JSON only. To commit:
                                     body=body,
                                     overview=derive_overview(body),
                                     steps=[],
+                                    deliverables=deliverables,
                                     status="user_reviewing",
                                     revision_of=pending.plan_id if pending is not None else None,
                                     change_explanation=explanation,
@@ -734,11 +757,18 @@ Return strict JSON only. To commit:
             f"  Step {s.id}: {s.title} — {s.method}"
             for s in current_plan.steps
         )
+        deliverables_summary = "\n".join(
+            f"  {d.id} [{d.kind}]: {d.text}"
+            for d in (getattr(current_plan, "deliverables", None) or [])
+        )
 
         prompt = f"""A user has reviewed a bioinformatics analysis plan and provided feedback.
 
 ## Current Plan Summary
-{steps_summary}
+{steps_summary or '(none)'}
+
+## Current Deliverable Checklist
+{deliverables_summary or '(none)'}
 
 ## User's Feedback
 {user_input}
@@ -759,6 +789,7 @@ Then, based on intent, decide your ACTION:
 - Do NOT overthink — if user says "好的" or "可以" or "go", just confirm
 - Only classify as **modify** if the user gives SPECIFIC change requests
 - Only classify as **unclear** if genuinely ambiguous
+- A request to add, remove, reword or reorder checklist deliverables (figures/tables/methods) is a **modify**; put the exact checklist change in guidance_for_bioinfo
 
 Respond in JSON:
 {{

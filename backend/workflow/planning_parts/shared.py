@@ -84,6 +84,8 @@ def plans_materially_equivalent(
     """Conservatively identify a revision that only rephrases the same plan."""
     if previous is None or current is None:
         return False
+    if getattr(previous, "deliverables", []) != getattr(current, "deliverables", []):
+        return False
     previous_body = str(getattr(previous, "body", "") or "")
     current_body = str(getattr(current, "body", "") or "")
     if previous_body or current_body:

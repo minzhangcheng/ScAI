@@ -8,7 +8,7 @@ from uuid import UUID
 
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 from backend.models.schemas import (
     DEFAULT_ROUND_WAIT_SECONDS,
@@ -305,7 +305,14 @@ class PlanReviewRequest(BaseModel):
     instance id and revision identify the presentation the user actually saw.
     """
     action: Literal["approve", "skip", "modify"] = "skip"
-    user_input: str = Field(default="", max_length=5000)
+    user_input: str = Field(default="", max_length=65536)
+
+    @field_validator("user_input")
+    @classmethod
+    def _valid_feedback(cls, value):
+        from .schema_parts.session import validate_plan_feedback
+        return validate_plan_feedback(value)
+
     origin: Optional[Literal["user", "client_countdown"]] = None
     gate_instance_id: Optional[str] = None
     presentation_revision: Optional[int] = None

@@ -636,7 +636,14 @@ def _plan_feedback_outcome(pi_judgment, *, user_input: str, hard: bool) -> dict:
 
 
 async def _interpret_plan_feedback(self, analysis_state, plan, user_input: str):
-    """Run the PI's modify interpretation with the shared LLM-failure loop."""
+    """Apply explicit checklist edits or ask the PI to interpret ordinary feedback."""
+    from backend.models.schema_parts.session import plan_checklist_edit
+
+    edit = plan_checklist_edit(user_input)
+    if edit is not None:
+        if edit.plan_id != plan.id:
+            return {"action": "clarify_with_user", "clarification_question": "Reopen the current plan before editing its checklist."}
+        return {"action": "modify", "guidance_for_bioinfo": user_input}
     while True:
         try:
             return await self.pi_agent.process_user_plan_feedback(

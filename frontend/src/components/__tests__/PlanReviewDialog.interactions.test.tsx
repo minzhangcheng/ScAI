@@ -45,6 +45,25 @@ afterEach(() => {
 
 describe('PlanReviewDialog interactions', () => {
 
+  it('submits an exact checklist edit under the displayed plan without approving it', async () => {
+    useAppStore.setState({ language: 'en' })
+    const onModify = vi.fn().mockResolvedValue(undefined)
+    const entry = { id: 'fig-1', kind: 'figure' as const, text: 'Volcano plot' }
+    const current = { ...plan(), deliverables: [entry] }
+    render(<PlanReviewDialog {...baseProps} plan={current} countdownSeconds={-1} hardWait onModify={onModify} />)
+    expect(screen.getByText(/Volcano plot/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^modify$/i }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Deliverable description' }),
+      { target: { value: 'MA plot' } })
+    fireEvent.click(screen.getByRole('button', { name: /submit feedback/i }))
+    await waitFor(() => expect(onModify).toHaveBeenCalledOnce())
+    expect(JSON.parse(onModify.mock.calls[0][0])).toEqual({
+      type: 'edit_plan_deliverables', plan_id: current.id, feedback: '',
+      deliverables: [{ ...entry, text: 'MA plot' }],
+    })
+    expect(baseProps.onApprove).not.toHaveBeenCalled()
+  })
+
   it('lets the user ask for a change without first consenting to the hard plan', async () => {
     useAppStore.setState({ language: 'en' })
     const onModify = vi.fn().mockResolvedValue(undefined)

@@ -19,7 +19,11 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
     setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t, timerDisplay,
     timerUrgent, toggleStep, userInput, escalation, actionReadiness,
     contentLoading, timingSource, paused, triggerCode, triggerDetail, sampleConflicts, onRetryAnswer, onWithdrawAnswer, onPause, onResume, onStopSummarize,
+    deliverableRows, deliverableError, deliverableRowsDirty, hasDeliverableBaseline,
+    updateDeliverableRow, addDeliverableRow, removeDeliverableRow, clearDeliverables,
+    resetDeliverables, deliverableKinds, maxDeliverables, canSubmitModify,
   } = controller
+  const deliverables = plan?.deliverables ?? []
   const actionsReady = actionReadiness === 'ready' && !paused
   if (!plan) return null
   if (contentLoading) {
@@ -168,6 +172,21 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
               </ul>
             </aside>
           )}
+          {deliverables.length > 0 && (
+            <div className="mt-3 rounded border border-slate-200 p-3 text-xs dark:border-slate-700">
+              <h4 className="font-medium text-slate-800 dark:text-slate-200">
+                {t('planReviewDeliverables')} ({deliverables.length})
+              </h4>
+              <ul className="mt-1 list-disc space-y-0.5 pl-5 text-slate-600 dark:text-slate-300">
+                {deliverables.map(item => (
+                  <li key={item.id}>
+                    <span className="font-mono text-slate-500">{item.id}</span>
+                    {' · '}{item.kind}{' · '}{item.text}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {hasTextBody && (
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
               <h3 className="text-sm font-medium text-gray-900 dark:text-gray-100 mb-2">
@@ -180,6 +199,7 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
                   {plan.change_explanation}
                 </div>
               )}
+
               {plan.approved_by && (
                 <p className="mt-2 text-xs text-gray-500">
                   {t('planReviewApprovedBy')}: {plan.approved_by}
@@ -348,16 +368,94 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
                 rows={3}
                 className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none resize-none"
               />
+              <div className="rounded-lg border border-gray-200 p-3 dark:border-gray-700">
+                <div className="mb-2 flex items-center justify-between">
+                  <h4 className="text-sm font-medium text-gray-900 dark:text-gray-100">
+                    {t('planReviewDeliverables')} ({deliverableRows.length}/{maxDeliverables})
+                  </h4>
+                  <div className="flex gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={addDeliverableRow}
+                      disabled={deliverableRows.length >= maxDeliverables || deliverableRows.some(r => r.remove)}
+                      className="text-blue-700 hover:underline disabled:opacity-50"
+                    >
+                      {t('planReviewDeliverableAdd')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearDeliverables}
+                      disabled={!hasDeliverableBaseline}
+                      className="text-amber-700 hover:underline disabled:opacity-50"
+                    >
+                      {t('planReviewDeliverableClear')}
+                    </button>
+                    {deliverableRowsDirty && (
+                      <button type="button" onClick={resetDeliverables} className="text-gray-600 hover:underline">
+                        {t('planReviewDeliverableReset')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  {deliverableRows.map((row) => (
+                    <div key={row.key} className="flex items-center gap-2">
+                      <input
+                        value={row.id}
+                        onChange={e => updateDeliverableRow(row.key, { id: e.target.value })}
+                        placeholder="id"
+                        aria-label={t('planReviewDeliverableId')}
+                        maxLength={80}
+                        disabled={row.remove}
+                        className="w-28 rounded border border-gray-300 px-2 py-1 text-xs disabled:bg-gray-100"
+                      />
+                      <select
+                        value={row.kind}
+                        onChange={e => updateDeliverableRow(row.key, { kind: e.target.value as typeof row.kind })}
+                        aria-label={t('planReviewDeliverableKind')}
+                        disabled={row.remove}
+                        className="rounded border border-gray-300 px-1 py-1 text-xs disabled:bg-gray-100"
+                      >
+                        {deliverableKinds.map(kind => <option key={kind} value={kind}>{kind}</option>)}
+                      </select>
+                      <input
+                        value={row.remove ? '' : row.text}
+                        onChange={e => updateDeliverableRow(row.key, { text: e.target.value })}
+                        placeholder={row.remove ? t('planReviewDeliverableClearPending') : t('planReviewDeliverableText')}
+                        aria-label={t('planReviewDeliverableText')}
+                        maxLength={500}
+                        disabled={row.remove}
+                        className="flex-1 rounded border border-gray-300 px-2 py-1 text-xs disabled:bg-gray-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => (row.remove ? resetDeliverables() : removeDeliverableRow(row.key))}
+                        className="px-1 text-xs text-gray-500 hover:text-red-600"
+                      >
+                        {row.remove ? t('planReviewDeliverableReset') : t('planReviewDeliverableRemove')}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                {deliverableError && (
+                  <p className="mt-2 text-xs text-red-600">{t('planReviewDeliverableInvalid')}: {deliverableError}</p>
+                )}
+                {!deliverableError && deliverableRowsDirty && (
+                  <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+                    {t('planReviewDeliverableDirtyHint')}
+                  </p>
+                )}
+              </div>
               <div className="flex justify-end gap-2">
                 <button
-                  onClick={() => { setShowModifyInput(false); setUserInput('') }}
+                  onClick={() => { setShowModifyInput(false); setUserInput(''); resetDeliverables() }}
                   className="px-3 py-1.5 text-sm text-gray-600 hover:text-gray-900 transition-colors"
                 >
                   {t('planReviewCancel')}
                 </button>
                 <button
                   onClick={handleSubmitModify}
-                  disabled={submitting || !userInput.trim() || !actionsReady}
+                  disabled={submitting || !canSubmitModify || !actionsReady}
                   className="px-4 py-1.5 text-sm bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                 >
                   {submitting ? t('planReviewSubmitting') : t('planReviewSubmitFeedback')}

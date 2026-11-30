@@ -2,8 +2,12 @@ import type { Message } from '../stores/domain'
 import type {
   CurrentPlanSummary, GateProtocol, GateTimingSource, Session,
 } from '../stores/domain'
+import { normalizePlanDeliverables } from '../stores/domain'
+import type { PlanDeliverable } from '../stores/domain'
 import type { RawGateProtocol } from '../types'
 import { normalizeTimingSource, transformGateProtocol } from './transformLoadResponse'
+
+
 
 /**
  * Presentation identity shared by a gate protocol, a gate message and a
@@ -51,6 +55,8 @@ export interface PlanPresentationPlan {
   key_decision_points: string[]
   expected_runtime: string
   status: string
+  /** B8-lite checklist shown in the user plan review; empty when inactive. */
+  deliverables?: PlanDeliverable[]
 }
 
 /** The plan-gate material needed to render one concrete presentation. */
@@ -420,6 +426,7 @@ function normalizePlan(
       ? raw.key_decision_points.map(String) : [],
     expected_runtime: String(raw.expected_runtime ?? ''),
     status: String(raw.status ?? ''),
+    deliverables: normalizePlanDeliverables(raw.deliverables),
   }
 }
 
@@ -485,6 +492,7 @@ export function planReviewDataFromSession(
       key_decision_points: [],
       expected_runtime: '',
       status: plan.status,
+      deliverables: normalizePlanDeliverables(plan.deliverables),
     },
     dialogue_html: '',
     phase: session?.analysisPhase ?? '',

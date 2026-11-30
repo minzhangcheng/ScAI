@@ -31,6 +31,7 @@ async def test_stage2_fallback_dispatches_latest_draft_under_correct_plan_identi
         )
     draft = _plan(
         id="draft-plan", stage="stage2", status="draft", body="Latest draft for Stage 2",
+        deliverables=[{"id": "qc", "kind": "figure", "text": "QC panel"}],
         adata_source=AdataSourceSelection(mode="checkpoint_copy", checkpoint_id="draft-checkpoint"),
         adata_source_preparation_id="draft-preparation", bioinformatics_run_scope_id="draft-run",
         bioinformatics_settlement_scope_id="draft-settlement",
@@ -56,6 +57,7 @@ async def test_stage2_fallback_dispatches_latest_draft_under_correct_plan_identi
     prompt = pi.chat_without_history.await_args.args[0]
     assert draft.body in prompt and "Earlier proposal" in prompt and "END-OF-DRAFT" not in prompt
     assert final.stage == "stage2" and final.body == "Final plan"
+    assert final.deliverables == draft.deliverables
     assert final.adata_source == draft.adata_source
     assert final.adata_source_preparation_id == "draft-preparation"
     assert final.bioinformatics_run_scope_id == "draft-run"

@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation } from '../../i18n/translations'
 import { useAppStore } from '../../stores/appStore'
-import type { GateTimingSource } from '../../stores/domain'
+import { MAX_PLAN_DELIVERABLES } from '../../stores/domain'
+import type { GateTimingSource, PlanDeliverable } from '../../stores/domain'
 import type { GateActionReadiness } from '../analysisPanel/types'
 
 interface FigureRequirement {
@@ -40,6 +41,67 @@ export interface AnalysisPlan {
   key_decision_points: string[]
   expected_runtime: string
   status: string
+  deliverables?: PlanDeliverable[]
+}
+
+export type DeliverableKind = PlanDeliverable['kind']
+
+/** One editable checklist row; empty rows are ignored unless marker ``remove``. */
+export interface DeliverableDraftRow {
+  key: string
+  id: string
+  kind: DeliverableKind
+  text: string
+  /** Marker only: an explicit empty checklist the user asked to clear. */
+  remove?: boolean
+}
+
+export const DELIVERABLE_KINDS: DeliverableKind[] = ['figure', 'table', 'method']
+
+export function newDeliverableRow(): DeliverableDraftRow {
+  return { key: `draft-${Math.random().toString(36).slice(2)}`, id: '', kind: 'figure', text: '' }
+}
+
+function rowsFromDeliverables(items: PlanDeliverable[] | undefined): DeliverableDraftRow[] {
+  return (items || []).map((item, index) => ({
+    key: `${index}-${item.id}`, id: item.id, kind: item.kind, text: item.text,
+  }))
+}
+
+function isBlankRow(row: DeliverableDraftRow): boolean {
+  return !row.id.trim() && !row.text.trim()
+}
+
+/** Remove blank rows; report an error for too many, duplicate or blank fields. */
+function validateRows(rows: DeliverableDraftRow[]): string | null {
+  const kept = rows.filter(row => !isBlankRow(row))
+  if (kept.length > MAX_PLAN_DELIVERABLES) return `too_many (max ${MAX_PLAN_DELIVERABLES})`
+  const seen = new Set<string>()
+  for (const row of kept) {
+    const id = row.id.trim()
+    if (!id) return 'missing_id'
+    if (seen.has(id)) return `duplicate_id:${id}`
+    seen.add(id)
+    if (!row.text.trim()) return `missing_text:${id}`
+  }
+  return null
+}
+
+function deliverablesChanged(
+  rows: DeliverableDraftRow[],
+  baseline: PlanDeliverable[] | undefined,
+): boolean {
+  const kept = rows.filter(row => !isBlankRow(row) || row.remove)
+  if (kept.some(row => row.remove)) return true
+  const base = baseline || []
+  if (kept.length !== base.length) return true
+  return kept.some((row, index) => {
+    const other = base[index]
+    return !other
+      || row.id.trim() !== other.id
+      || row.kind !== other.kind
+      || row.text.trim() !== other.text
+  })
 }
 
 export interface PlanReviewDialogProps {
@@ -114,13 +176,55 @@ export function usePlanReviewController({
   const [submitting, setSubmitting] = useState(false)
   const [showModifyInput, setShowModifyInput] = useState(false)
   const [hardWaitConfirmed, setHardWaitConfirmed] = useState(false)
+  const [deliverableRows, setDeliverableRows] = useState<DeliverableDraftRow[]>([])
+  const [deliverableError, setDeliverableError] = useState<string | null>(null)
   const expiredRef = useRef(false)
+  const planDeliverables = plan?.deliverables
+  const deliverablesSnapshot = JSON.stringify(planDeliverables || [])
+  const planId = plan?.id
   useEffect(() => {
     if (open) {
       expiredRef.current = false
       setHardWaitConfirmed(false)
     }
   }, [open, countdownSeconds, hardWait, presentationIdentityKey])
+  useEffect(() => {
+    // Each presentation starts from its own checklist; edits that were never
+    // submitted are dropped rather than carried into another plan version.
+    const parsed = deliverablesSnapshot ? JSON.parse(deliverablesSnapshot) as PlanDeliverable[] : []
+    setDeliverableRows(rowsFromDeliverables(parsed))
+    setDeliverableError(null)
+  }, [presentationIdentityKey, planId, deliverablesSnapshot])
+  const hasDeliverableBaseline = Boolean(planDeliverables && planDeliverables.length > 0)
+  const deliverableRowsDirty = deliverablesChanged(deliverableRows, planDeliverables)
+  const updateDeliverableRow = useCallback((
+    key: string, patch: Partial<Pick<DeliverableDraftRow, 'id' | 'kind' | 'text'>>,
+  ) => {
+    setDeliverableRows(prev => prev.map(row => (
+      row.key === key ? { ...row, ...patch, remove: false } : row
+    )))
+    setDeliverableError(null)
+  }, [])
+  const addDeliverableRow = useCallback(() => {
+    setDeliverableRows(prev => (
+      prev.length >= MAX_PLAN_DELIVERABLES ? prev : [...prev, newDeliverableRow()]
+    ))
+    setDeliverableError(null)
+  }, [])
+  const removeDeliverableRow = useCallback((key: string) => {
+    setDeliverableRows(prev => prev.filter(row => row.key !== key))
+    setDeliverableError(null)
+  }, [])
+  const clearDeliverables = useCallback(() => {
+    // An explicit clear is a request, not a blank form; keep one marker row so
+    // the submission guidance says "no deliverables" rather than nothing.
+    setDeliverableRows([{ ...newDeliverableRow(), remove: true }])
+    setDeliverableError(null)
+  }, [])
+  const resetDeliverables = useCallback(() => {
+    setDeliverableRows(rowsFromDeliverables(planDeliverables))
+    setDeliverableError(null)
+  }, [planDeliverables])
   const handleAutoSkip = useCallback(() => {
     // An offline-expired or unverifiable clock is a manual decision; the
     // browser must never submit one on the user's behalf.
@@ -133,9 +237,9 @@ export function usePlanReviewController({
       void onSkip('client_countdown').catch(() => { expiredRef.current = false })
     }
   }, [actionReadiness, actionsReady, autoSkipEnabled, hardWait, onSkip, paused, submitting, timingSource])
-  const planFingerprint = plan
+  const planFingerprint = (plan
     ? `${plan.id}|${plan.status}|${plan.stage}|${digestText(plan.body || '')}|${(plan.body || '').length}|${plan.steps.map(s => `${s.id}:${s.status}`).join(',')}`
-    : 'no-plan'
+    : 'no-plan') + `|${deliverablesSnapshot}`
   const { timeRemaining: countdown, hasCountdown } = useCountdownTimer({
     countdownSeconds: hardWait ? -1 : countdownSeconds,
     onExpire: handleAutoSkip,
@@ -196,13 +300,27 @@ export function usePlanReviewController({
     }
   }
   const handleSubmitModify = async () => {
-    if (!userInput.trim() || !actionsReady) return
+    const rowsChanged = deliverablesChanged(deliverableRows, planDeliverables)
+    if ((!userInput.trim() && !rowsChanged) || !actionsReady) return
+    let guidance = userInput.trim()
+    if (rowsChanged) {
+      const problem = validateRows(deliverableRows)
+      if (problem) {
+        setDeliverableError(problem)
+        return
+      }
+      guidance = JSON.stringify({
+        type: 'edit_plan_deliverables', plan_id: plan?.id, feedback: guidance,
+        deliverables: deliverableRows.filter(row => !row.remove && !isBlankRow(row))
+          .map(row => ({ id: row.id.trim(), kind: row.kind, text: row.text.trim() })),
+      })
+    }
     // Asking for a change is not an approval: it stays available while the
     // hard-wait consent box is unchecked. The server interprets the text and
     // refuses to turn an inferred approval into a decision without consent.
     setSubmitting(true)
     try {
-      await onModify(userInput.trim(), hardWait ? hardWaitConfirmed : false)
+      await onModify(guidance, hardWait ? hardWaitConfirmed : false)
       setShowModifyInput(false)
     } catch {
       // The submission hook reports the failure. Keep the user's feedback ready to retry.
@@ -216,6 +334,10 @@ export function usePlanReviewController({
     setHardWaitConfirmed, setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
     timerDisplay, timerUrgent, toggleStep, userInput, escalation, actionReadiness,
     contentLoading, timingSource, paused, triggerCode, triggerDetail, sampleConflicts, onRetryAnswer, onWithdrawAnswer, onPause, onResume, onStopSummarize,
+    deliverableRows, deliverableError, deliverableRowsDirty, hasDeliverableBaseline,
+    deliverableKinds: DELIVERABLE_KINDS, maxDeliverables: MAX_PLAN_DELIVERABLES,
+    updateDeliverableRow, addDeliverableRow, removeDeliverableRow, clearDeliverables,
+    resetDeliverables, canSubmitModify: Boolean(userInput.trim()) || deliverableRowsDirty,
   }
 }
 

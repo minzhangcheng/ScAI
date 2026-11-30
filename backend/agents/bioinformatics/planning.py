@@ -317,6 +317,44 @@ def _validate_text_plan_envelope(payload: Dict[str, Any]) -> Tuple[str, Dict[str
     return body, raw_draft
 
 
+def _plan_deliverables(raw: Any) -> List[Any]:
+    """Validate raw B8-lite checklist items through the AnalysisPlan model."""
+    from ...models.schema_parts.session import normalize_plan_deliverables
+
+    try:
+        return normalize_plan_deliverables(raw)
+    except ValueError as exc:
+        raise PlanGenerationFailure(f"invalid plan deliverables: {exc}") from exc
+
+
+def _resolve_revised_deliverables(
+    payload: Dict[str, Any],
+    *,
+    previous: Any,
+) -> List[Any]:
+    """Revised checklist: omitted keeps the previous one, [] clears it."""
+    if "deliverables" not in payload:
+        if previous is None:
+            return []
+        return _plan_deliverables(getattr(previous, "deliverables", []))
+    return _plan_deliverables(payload.get("deliverables"))
+
+
+def _render_deliverables(plan: Any) -> str:
+    """Render a plan's checklist for the planner prompt (no-op when empty)."""
+    items = list(getattr(plan, "deliverables", None) or []) if plan is not None else []
+    lines: List[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            item_id, kind, text = item.get("id"), item.get("kind"), item.get("text")
+        else:
+            item_id = getattr(item, "id", "")
+            kind = getattr(item, "kind", "")
+            text = getattr(item, "text", "")
+        lines.append(f"- {item_id} [{kind}]: {text}")
+    return "\n".join(lines)
+
+
 class PlanningMixin:
     """Analysis-plan generation, incremental revision, and checkpoint discovery."""
 
@@ -875,16 +913,26 @@ Every plan version must also include a host-owned cohort declaration draft:
 - subset_rule: cell-type/cluster subset of the same samples, or null
 Do not invent plan ids or plan versions; the host binds them.
 
+Also emit an approved deliverable checklist `deliverables`: at most 20 items,
+each {{"id": "<unique short slug or id>", "kind": "figure" | "table" | "method",
+"text": "<what the deliverable must show>"}}. Ids must be unique and non-blank;
+text must be non-blank. On a revision, omit `deliverables` to keep the current
+plan's checklist, or send the full replacement list (an empty list clears it).
+
 Return strict JSON:
 {{"body": "<complete Markdown plan document>",
   "change_explanation": {"required for a revision" if revision else "null for an initial plan"},
   "cohort_declaration": {{"scope":"full", "excluded_samples":[],
-    "excluded_groups":[], "regrouping":null, "subset_rule":null}}}}
+    "excluded_groups":[], "regrouping":null, "subset_rule":null}},
+  "deliverables": [{{"id":"fig-1", "kind":"figure", "text":"..."}}]}}
 """
         if revision:
             prompt += f"""
 ## Plan being revised
 {existing_text}
+
+## Current deliverable checklist
+{_render_deliverables(existing_plan) or '(none)'}
 
 Return the complete revised document, not a patch. Record a non-empty
 change_explanation describing what changed and why.
@@ -900,6 +948,9 @@ change_explanation describing what changed and why.
 
         try:
             body, raw_draft = _validate_text_plan_envelope(payload)
+            deliverables = _resolve_revised_deliverables(
+                payload, previous=existing_plan,
+            )
         except PlanGenerationFailure as exc:
             raise PlanGenerationFailure(
                 str(exc), phase=phase, stage=planning_stage,
@@ -928,6 +979,7 @@ change_explanation describing what changed and why.
             body=body,
             overview=derive_overview(body),
             steps=[],
+            deliverables=deliverables,
             key_decision_points=[],
             expected_runtime="",
             status="draft",
@@ -993,17 +1045,26 @@ change_explanation describing what changed and why.
 
 {modifications}
 
+## Current deliverable checklist
+{_render_deliverables(current_plan) or '(none)'}
+
 Return the COMPLETE revised Markdown plan in `body`, a non-empty
 `change_explanation`, and the full updated cohort declaration draft. Do not
 return a patch or a legacy JSON step array. The plan must stay within this
 stage and address every requested change; retain prior work unless the change
 requires revising it.
 
+Also return `deliverables`: at most 20 items, each {{"id": "<unique non-blank id>",
+"kind": "figure" | "table" | "method", "text": "<non-blank requirement>"}}.
+Omit `deliverables` to keep the current checklist unchanged; send the full
+replacement list to change it, and an empty list to clear it.
+
 Return strict JSON:
 {{"body":"<complete Markdown plan>",
   "change_explanation":"<what changed and why>",
   "cohort_declaration":{{"scope":"full", "excluded_samples":[],
-    "excluded_groups":[], "regrouping":null, "subset_rule":null}}}}
+    "excluded_groups":[], "regrouping":null, "subset_rule":null}},
+  "deliverables":[{{"id":"fig-1", "kind":"figure", "text":"..."}}]}}
 """
         payload = await self._call_text_plan_json(
             prompt,
@@ -1016,6 +1077,9 @@ Return strict JSON:
 
         try:
             body, raw_draft = _validate_text_plan_envelope(payload)
+            deliverables = _resolve_revised_deliverables(
+                payload, previous=current_plan,
+            )
         except PlanGenerationFailure as exc:
             raise PlanGenerationFailure(
                 str(exc),
@@ -1045,6 +1109,7 @@ Return strict JSON:
             body=body,
             overview=derive_overview(body),
             steps=[],
+            deliverables=deliverables,
             key_decision_points=[],
             expected_runtime="",
             status="draft",

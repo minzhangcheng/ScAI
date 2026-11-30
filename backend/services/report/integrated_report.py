@@ -259,6 +259,11 @@ def integrated_report_source_fingerprint(state: object, lineage_id: str) -> str:
 
     from backend.services.independent_review import report_material
 
+    coverage = [
+        value(row, "deliverable_coverage", {}) for row in value(state, "batch_reviews", []) or []
+        if value(row, "deliverable_coverage", {}) and _material_scope(str(value(row, "lineage_id", "main")), row)
+    ]
+
     payload = {
         "lineage_id": target,
         "phase4": report_material(state, target),
@@ -272,6 +277,7 @@ def integrated_report_source_fingerprint(state: object, lineage_id: str) -> str:
             revision_notes, key=lambda item: str(item[0]),
         ),
         "batch_reviews": reviews,
+        **({"deliverable_coverage": coverage} if coverage else {}),
         "claims": sorted(claims, key=lambda item: item[0]),
         "evidence_links": sorted(evidence, key=lambda item: item[0]),
         "claim_relations": sorted(relations),
@@ -541,10 +547,13 @@ def sanitize_integrated_report(
     markdown: str,
     figure_refs: Sequence[IntegratedReportFigureRef],
     reporting_limitations: Iterable[str] = (),
+    *, deliverables: str = "",
 ) -> str:
     """Apply the Integrated Report structural and citation-only contract."""
     text = _strip_forbidden_sections(markdown or "")
     text = _normalize_figure_links(text, {ref.number for ref in figure_refs})
     # Keep reporting_limitations in the persisted publication contract, not in
     # the reader-facing narrative.
+    if deliverables and not text.rstrip().endswith(deliverables):
+        text = text.rstrip() + "\n\n" + deliverables
     return text.strip()
