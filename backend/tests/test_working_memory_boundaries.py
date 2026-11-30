@@ -275,3 +275,27 @@ def test_probe_accepts_its_own_omitted_anndata_detail(capsys):
     assert payload is not None and not payload['complete']
     assert len(payload['object_names']) == MAX_ANNDATA_DETAIL + 1
     assert any(obj.get('detail_omitted') for obj in payload['objects'])
+
+
+def test_vectorized_sample_views_preserve_first_seen_identity_and_row_caps(capsys):
+    import hashlib
+    import anndata
+    import numpy as np
+    from backend.services.working_memory.probe import MAX_DESIGN_SAMPLES
+
+    long_name = "x" * 301
+    samples = [long_name] * 10 + [f"s{i}" for i in range(MAX_DESIGN_SAMPLES)] + ["s499", "s0"]
+    groups = [f"g{i}" for i in range(10)] + ["repeat"] * (len(samples) - 10)
+    adata = anndata.AnnData(np.zeros((len(samples), 1)))
+    adata.obs["sample"] = samples
+    adata.obs["group"] = groups
+    spec = {"design_maps": [{"map_id": "map", "object_name": "adata",
+                              "sample_key": {"kind": "obs_column", "value": "sample"}, "group_key": "group"}]}
+    exec(build_probe_code(spec), {"adata": adata})
+    output = capsys.readouterr().out
+    payload = json.loads(next(line[len(MARKER):] for line in output.splitlines() if line.startswith(MARKER)))
+    view = next(view for view in payload["design_views"] if view["map_id"] == "map")
+    first = "sha256:" + hashlib.sha256(long_name.encode()).hexdigest()
+    assert not view["complete"] and view["omitted_samples"] == 2
+    assert view["samples"] == {first: 10, **{f"s{i}": 2 if i == 0 else 1 for i in range(499)}}
+    assert view["sample_groups"][first] == [f"g{i}" for i in range(8)]

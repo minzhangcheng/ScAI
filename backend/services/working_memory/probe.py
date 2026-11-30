@@ -112,6 +112,28 @@ def _scai_wm_series_hash(_series):
 def _scai_wm_axis_hash(_labels):
     return _scai_wm_hash_values(list(_labels))
 
+def _scai_wm_design_view(_samples, _group_values=None):
+    _labels = _scai_wm_pd.Series([str(_v) for _v in _samples], dtype=object)
+    _long = _labels.str.len() > {MAX_DESIGN_SAMPLE_CHARS}
+    if _long.any():
+        _hashes = {{
+            _s: "sha256:" + _scai_wm_hashlib.sha256(_s.encode("utf-8", "surrogatepass")).hexdigest()
+            for _s in _labels[_long].unique()
+        }}
+        _labels.loc[_long] = _labels[_long].map(_hashes)
+    _codes, _unique = _scai_wm_pd.factorize(_labels, sort=False)
+    _keep = _codes < {MAX_DESIGN_SAMPLES}
+    _counts = dict(zip(_unique[:{MAX_DESIGN_SAMPLES}], _scai_wm_np.bincount(_codes[_keep]).tolist()))
+    _omitted = int((~_keep).sum())
+    _groups = {{}}
+    if _group_values is not None:
+        _pairs = _scai_wm_pd.DataFrame({{
+            "sample": _labels, "group": [str(_v) for _v in _group_values],
+        }})[_keep].drop_duplicates()
+        for _sid, _group in _pairs.groupby("sample", sort=False)["group"]:
+            _groups[_sid] = _group.iloc[:8].tolist()
+    return _counts, _groups, _omitted, not (_long.any() or _omitted)
+
 def _scai_wm_design_views(_name, _o, _kind):
     _views = []
     for _map in _scai_wm_maps:
@@ -152,29 +174,15 @@ def _scai_wm_design_views(_name, _o, _kind):
                 elif _kind_key == "matrix_axis" and _value in ("rows", "columns"):
                     _measurable = False
             if _measurable and _samples is not None:
-                _counts = {{}}
-                _omitted_samples = 0
-                _view_complete = True
                 _gkey = str(_map.get("group_key") or "")
-                for _index, _s in enumerate(_samples):
-                    _raw_sample = str(_s)
-                    if len(_raw_sample) > {MAX_DESIGN_SAMPLE_CHARS}:
-                        _sid = "sha256:" + _scai_wm_hashlib.sha256(
-                            _raw_sample.encode("utf-8", "surrogatepass")
-                        ).hexdigest()
-                        _view_complete = False
-                    else:
-                        _sid = _raw_sample
-                    if _sid not in _counts and len(_counts) >= {MAX_DESIGN_SAMPLES}:
-                        _omitted_samples += 1
-                        _view_complete = False
-                        continue
-                    _counts[_sid] = _counts.get(_sid, 0) + 1
-                    if _gkey and _kind == "anndata" and _gkey in _o.obs.columns:
-                        _gv = str(_o.obs[_gkey].iloc[_index])
-                        _groups.setdefault(_sid, [])
-                        if _gv not in _groups[_sid] and len(_groups[_sid]) < 8:
-                            _groups[_sid].append(_gv)
+                # Group columns are read positionally and aligned once with the
+                # sample rows; without a DesignMap group key nothing is grouped.
+                _group_values = None
+                if _gkey and _kind == "anndata" and _gkey in _o.obs.columns:
+                    _group_values = _o.obs[_gkey]
+                _counts, _groups, _omitted_samples, _view_complete = (
+                    _scai_wm_design_view(_samples, _group_values)
+                )
                 _matched_by = "named_object" if _named else "key_present"
                 _views.append({{
                     "map_id": str(_map.get("map_id") or ""),

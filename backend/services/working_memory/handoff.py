@@ -109,6 +109,7 @@ def _bounded_receipts(context: Any, visibility: MemoryVisibility) -> List[Dict[s
             "status": str(getattr(receipt, "execution_status", "") or ""),
             "purpose": str(getattr(receipt, "execution_purpose", "") or ""),
             "output_tail": str(getattr(receipt, "output", "") or "")[-600:],
+            "error_tail": str(getattr(receipt, "error", "") or "")[-600:],
         })
         if len(receipts) >= 24:
             break

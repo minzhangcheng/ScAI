@@ -221,3 +221,24 @@ async def test_chat_caller_merges_receipts_before_persisting_handoff(monkeypatch
     restored = AnalysisState.model_validate_json(get_session_metadata_path(state.id).read_text())
     assert restored.analysis_journal.handoffs[0].items[0].execution_ids == [receipt.id]
     assert restored.code_history[0].id == receipt.id
+
+
+@pytest.mark.asyncio
+async def test_error_tail_is_recalled_and_presented_to_handoff():
+    from backend.services.working_memory.recall import recall_text
+    seen = []
+
+    async def callback(request):
+        seen.append(request)
+        return {"items": []}
+
+    context = _context(callback=callback)
+    receipt = context.analysis_state.code_history[0]
+    receipt.error = "old-stack-" + "x" * 1200 + "final failure"
+    receipt.output = "stdout"
+    await maybe_record_handoff(context)
+    displayed = seen[0]["receipts"][0]
+    assert displayed["output_tail"] == "stdout"
+    assert displayed["error_tail"] == receipt.error[-600:]
+    remembered = recall_text(context.analysis_state, kind="receipt", query="final failure")
+    assert "final failure" in remembered and "old-stack-" not in remembered
