@@ -132,6 +132,8 @@ def _consultation_projection(
 
 
 def _score_projection(state: Any) -> List[Dict[str, Any]]:
+    from backend.services.lineage_visibility import record_visible_for_state
+
     return [
         {
             "score_id": str(score.id),
@@ -142,8 +144,55 @@ def _score_projection(state: Any) -> List[Dict[str, Any]]:
             "is_current": bool(score.is_current),
             "round_number": int(score.round_number or 0),
         }
-        for score in (getattr(state, "score_definitions", None) or [])[-20:]
-    ]
+        for score in (getattr(state, "score_definitions", None) or [])
+        if record_visible_for_state(score, state)
+    ][-20:]
+
+
+def _rewritten_proposal_projection(state: Any) -> List[Dict[str, Any]]:
+    """Rewrite audits from durable records, never from pending review state.
+
+    Lineage visibility is the durable scope: a plan revision may advance the
+    round, and the next review must still be able to see (without auto
+    restoring) the proposal the user replaced.
+    """
+    from backend.services.lineage_visibility import record_visible_for_state
+
+    values = []
+    for record in getattr(state, "batch_reviews", None) or []:
+        if str(getattr(record, "origin", "") or "") != "proposal_rewrite":
+            continue
+        if not record_visible_for_state(record, state):
+            continue
+        values.append({
+            "id": str(getattr(record, "id", "") or ""),
+            "dispatch_id": str(getattr(record, "dispatch_id", "") or ""),
+            "round_number": int(getattr(record, "round_number", 0) or 0),
+            "plan_id": str(getattr(record, "plan_id", "") or ""),
+            "proposal_revision": int(
+                getattr(record, "proposal_revision", 0) or 0
+            ),
+            "actor": str(getattr(record, "actor", "") or ""),
+            "rewrite_reason": _excerpt(
+                getattr(record, "rewrite_reason", ""), 1_000,
+            ),
+            "control_action": str(
+                getattr(record, "control_action", "") or ""
+            ),
+            "continuation": getattr(record, "continuation", None),
+            "requested_changes": _excerpt(
+                getattr(record, "requested_changes", None), 2_000,
+            ),
+            "reasoning": _excerpt(getattr(record, "reasoning", ""), 2_000),
+            "proposed_claims": list(
+                getattr(record, "proposed_claims", None) or []
+            )[:40],
+            "claim_relations": list(
+                getattr(record, "claim_relations", None) or []
+            )[:100],
+            "created_at": getattr(record, "created_at", None),
+        })
+    return values[-8:]
 
 
 def _receipt(state: Any, execution: Any, *, current_plan_id: str) -> Dict[str, Any]:
@@ -276,8 +325,10 @@ def _fit_dossier(payload: Dict[str, Any], max_chars: int) -> Dict[str, Any]:
             )
             refresh()
     for key, kind, id_key in (
+        ("rewritten_proposals", "review", "id"),
         ("claims", "claim", "id"),
         ("literature_references", "reference", "reference_id"),
+        ("score_definitions", "score", "score_id"),
     ):
         values = payload.get(key) or []
         while size() > max_chars and values:
@@ -527,6 +578,9 @@ def build_batch_dossier(
             analysis_state, review_id=review_id,
         ),
         "score_definitions": _score_projection(analysis_state),
+        "rewritten_proposals": _rewritten_proposal_projection(
+            analysis_state,
+        ),
     }
     omitted: Dict[str, List[str]] = {}
     for finding in all_finding_records[MAX_FINDINGS:]:

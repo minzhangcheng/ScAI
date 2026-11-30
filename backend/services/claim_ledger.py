@@ -802,6 +802,17 @@ def apply_review_claims(
     *,
     review_action_id: str,
 ) -> LedgerWriteResult:
+    """Write a review's claims only when that exact proposal was accepted.
+
+    ``claim.status`` is the co-PI's scientific assessment, never a user
+    acceptance receipt.  A proposal that a user/timer answer or a later model
+    revision replaced must stay audit-only.
+    """
+    revision = int(getattr(pending, "proposal_revision", 0) or 0)
+    accepted = int(getattr(pending, "accepted_proposal_revision", -1))
+    rewritten = int(getattr(pending, "rewritten_proposal_revision", -1))
+    if accepted != revision or rewritten == revision:
+        return LedgerWriteResult(warnings=["proposal_not_accepted"])
     context = _context_for_review(state, pending)
     context = LedgerContext(
         **{**context.__dict__, "assessed_in": str(review_action_id),

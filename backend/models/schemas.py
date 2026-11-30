@@ -1224,7 +1224,8 @@ class AnalysisState(BaseModel):
         result = []
         visible_reviews = [
             review for review in (self.batch_reviews or [])
-            if record_visible_for_state(review, self)
+            if str(getattr(review, "origin", "") or "") != "proposal_rewrite"
+            and record_visible_for_state(review, self)
         ]
         for review in visible_reviews[-20:]:
             result.append({
@@ -1290,6 +1291,9 @@ class AnalysisState(BaseModel):
         reviews_by_dispatch: Dict[str, Any] = {}
         for review in self.batch_reviews or []:
             if int(review.round_number or 0) != target_round:
+                continue
+            if str(getattr(review, "origin", "") or "") == "proposal_rewrite":
+                # Audit-only proposal preservation, never a batch decision.
                 continue
             if not record_visible_for_state(review, self):
                 continue

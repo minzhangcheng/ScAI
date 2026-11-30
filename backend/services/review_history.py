@@ -97,6 +97,10 @@ def iter_review_history(
         converted = _batch_record_dict(record)
         if not converted:
             continue
+        if str(converted.get("origin") or "") == "proposal_rewrite":
+            # An audit-only preservation of a replaced proposal is not a
+            # review action: it is never an approval, retry or closure.
+            continue
         if include_all_visible:
             if not record_visible_for_state(record, state):
                 continue

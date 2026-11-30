@@ -103,6 +103,18 @@ class PendingBatchReview(BaseModel):
     # Incremented once whenever a newly returned model proposal is durably
     # stored. User answers and replay do not increment it.
     proposal_revision: int = 0
+    # Normalized decision digest of each stored proposal, keyed by its string
+    # ``proposal_revision``.  The digest covers the whole decision body, so two
+    # ``request_changes`` proposals with different ``requested_change`` text are
+    # never treated as the same proposal.  It is written with the revision bump
+    # and survives a clear/rebuild of the pending review only through the
+    # durable escalation row and batch-review audit.
+    proposal_summary: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    # The revision whose proposal the received answer matched exactly, and the
+    # revision that answer rewrote.  ``-1`` means "none".  Only an accepted
+    # revision may write its proposed claims into the ledger.
+    accepted_proposal_revision: int = -1
+    rewritten_proposal_revision: int = -1
     # Captured once when this pending review opens its plan-revision gate.
     # Re-entry must not replace it with a later edited mandate.
     revision_mandate_snapshot: Optional[ResearchMandate] = None
@@ -331,6 +343,11 @@ class BatchReview(BaseModel):
     # default keeps older archives loadable; an absent diagnostic means none
     # was recorded, never that everything was accepted.
     review_diagnostics: Dict[str, Any] = Field(default_factory=dict)
+    # Present on an audit-only record that preserves the original proposal a
+    # received answer replaced.  Such a record is never an approval, retry or
+    # closure: consumers exclude ``origin == "proposal_rewrite"``.
+    proposal_revision: int = 0
+    rewrite_reason: str = ""
     origin: str = "co_pi"
     lineage_id: str = "main"
     created_at: datetime = Field(
