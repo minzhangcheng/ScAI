@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -25,6 +26,8 @@ from backend.services.execution_evidence import (
 )
 from backend.services.figure_contract import collect_plan_figure_requirements
 
+
+logger = logging.getLogger(__name__)
 
 SCOPE_CONTRACT_VERSION = 1
 _MAX_INVENTORIES = 8
@@ -70,6 +73,7 @@ class PlanScopeValidationResult:
     inventory: Optional[AcceptedFoundationInventory] = None
     detail: str = ""
     corrected: bool = False
+    corrected_by: Optional[str] = None
     recovered: bool = False
 
     @property
@@ -112,6 +116,7 @@ class PlanScopeValidationResult:
             ),
             "detail": self.detail,
             "corrected": bool(self.corrected),
+            "corrected_by": self.corrected_by,
             "recovered": bool(self.recovered),
             "executable": self.executable,
             "scope_correctable": self.scope_correctable,
@@ -191,6 +196,225 @@ def _valid_foundation_receipts(
     }
 
 
+def _plan_effective_round(plan: Any, *, round_hint: Any = None) -> int:
+    plan_round = int(getattr(plan, "round_number", 0) or 0)
+    if plan_round:
+        return plan_round
+    try:
+        return int(round_hint or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _accepted_round1_foundation_plan(
+    state: Any,
+    lineage_id: str,
+) -> Optional[AnalysisPlan]:
+    """Return the one accepted Round 1 plan that owns the foundation.
+
+    Text plans carry no step ids, so the receipt selector must identify the
+    exact accepted version. Falling back to any version that happens to have
+    receipts would bind a superseded revision to the current foundation.
+    """
+    candidates: list[AnalysisPlan] = []
+    seen: set[str] = set()
+    retained_round1_ids: set[str] = set()
+
+    def add(raw: Any, *, round_hint: Any = None) -> None:
+        if raw is None:
+            return
+        try:
+            if hasattr(raw, "model_dump"):
+                plan = AnalysisPlan.model_validate(raw.model_dump(mode="python"))
+            elif isinstance(raw, dict):
+                plan = AnalysisPlan.model_validate(raw)
+            else:
+                return
+        except Exception:
+            return
+        plan_id = str(getattr(plan, "id", "") or "")
+        if not plan_id:
+            return
+        effective_round = _plan_effective_round(plan, round_hint=round_hint)
+        if effective_round in (0, 1):
+            retained_round1_ids.add(plan_id)
+        if effective_round not in (0, 1) or plan_id in seen:
+            return
+        seen.add(plan_id)
+        candidates.append(plan)
+
+    current = getattr(state, "current_plan", None)
+    if current is not None and str(
+        getattr(current, "status", "") or ""
+    ) in {"approved", "executing", "completed"}:
+        add(current)
+    for entry in getattr(state, "plan_versions", None) or []:
+        add(entry)
+
+    # Old sessions retained only the approved plan in dialogue history. Use
+    # that source only when neither current_plan nor plan_versions records any
+    # Round 1 plan at all (including another branch's plan).
+    if not retained_round1_ids:
+        for entry in reversed(getattr(state, "plan_dialogue_history", None) or []):
+            if not isinstance(entry, dict) or entry.get("pi_decision") != "approved":
+                continue
+            add(entry.get("plan"), round_hint=entry.get("round"))
+
+    candidates = [
+        plan
+        for plan in candidates
+        if (str(getattr(plan, "branch_id", None) or "main") == lineage_id)
+    ]
+    superseded = {
+        str(getattr(plan, "revision_of", "") or "")
+        for plan in candidates
+        if str(getattr(plan, "revision_of", "") or "")
+    }
+    candidates = [
+        plan for plan in candidates
+        if str(getattr(plan, "id", "") or "") not in superseded
+    ]
+    for stage in ("stage1", "full"):
+        staged = [
+            plan for plan in candidates
+            if str(getattr(plan, "stage", "") or "") == stage
+        ]
+        if not staged:
+            continue
+        if len(staged) > 1:
+            logger.warning(
+                "Multiple accepted Round 1 %s plans exist for lineage %s; "
+                "foundation evidence stays pending instead of guessing",
+                stage,
+                lineage_id,
+            )
+            return None
+        return staged[0]
+    return None
+
+
+def _eligible_foundation_receipts(
+    state: Any,
+    *,
+    plan_id: str,
+    round_number: int,
+    lineage_id: str,
+    restrict_to: Optional[Iterable[str]] = None,
+) -> list[str]:
+    """Return every receipt that may evidence this exact plan's foundation.
+
+    The selector is shared by capture and both reconstruction paths so a
+    checkpoint can never widen the set it was captured with. The complete set
+    is returned untruncated; bounding happens when an inventory is written.
+    """
+    allowed = (
+        {str(value) for value in restrict_to if str(value or "")}
+        if restrict_to is not None else None
+    )
+    receipts: list[str] = []
+    for receipt in getattr(state, "code_history", None) or []:
+        receipt_id = str(getattr(receipt, "id", "") or "")
+        if not receipt_id:
+            continue
+        if allowed is not None and receipt_id not in allowed:
+            continue
+        if str(getattr(receipt, "executor_run_kind", "") or "") != "ordinary":
+            continue
+        if str(getattr(receipt, "execution_purpose", "") or "") == "supplementary":
+            continue
+        if str(getattr(receipt, "plan_binding_status", "") or "") == "supplementary":
+            continue
+        if getattr(receipt, "error", None):
+            continue
+        if not execution_is_current_receipt(
+            receipt,
+            round_number=round_number,
+            plan_id=plan_id,
+            lineage_id=lineage_id,
+        ):
+            continue
+        receipts.append(receipt_id)
+    return list(dict.fromkeys(receipts))
+
+
+def _receipt_supports_plan_level_bulk(state: Any, receipt: Any) -> bool:
+    modalities = {
+        str(value)
+        for value in (getattr(receipt, "analysis_modalities", None) or [])
+        if str(value)
+    }
+    if "bulk_rna_seq" in modalities:
+        return True
+    profile_ids = {
+        str(value)
+        for value in (getattr(receipt, "input_profile_ids", None) or [])
+        if str(value)
+    }
+    known_profiles = {
+        str(getattr(profile, "id", "") or "")
+        for profile in (getattr(state, "bulk_input_profiles", None) or [])
+    }
+    return bool(profile_ids & known_profiles)
+
+
+def _plan_level_bulk_support(
+    state: Any,
+    execution_ids: Iterable[str],
+) -> bool:
+    """Whether the complete plan-level receipt set supports a bulk foundation."""
+    by_id = {
+        str(getattr(receipt, "id", "") or ""): receipt
+        for receipt in (getattr(state, "code_history", None) or [])
+    }
+    selected = [
+        by_id[str(execution_id)]
+        for execution_id in execution_ids
+        if str(execution_id) in by_id
+    ]
+    if not selected:
+        return False
+    has_bulk = False
+    for receipt in selected:
+        modalities = {
+            str(value)
+            for value in (getattr(receipt, "analysis_modalities", None) or [])
+            if str(value)
+        }
+        if "single_cell" in modalities:
+            return False
+        if _receipt_supports_plan_level_bulk(state, receipt):
+            has_bulk = True
+    return has_bulk
+
+
+def _bounded_plan_level_execution_ids(
+    state: Any,
+    execution_ids: Iterable[str],
+) -> list[str]:
+    """Bound an inventory's plan-level ids while retaining bulk evidence."""
+    ids = list(dict.fromkeys(
+        str(execution_id)
+        for execution_id in execution_ids
+        if str(execution_id or "").strip()
+    ))
+    if len(ids) <= 512:
+        return ids
+    by_id = {
+        str(getattr(receipt, "id", "") or ""): receipt
+        for receipt in (getattr(state, "code_history", None) or [])
+    }
+    bulk_ids = [
+        execution_id for execution_id in ids
+        if execution_id in by_id
+        and _receipt_supports_plan_level_bulk(state, by_id[execution_id])
+    ]
+    bulk_set = set(bulk_ids)
+    remainder = [
+        execution_id for execution_id in ids if execution_id not in bulk_set
+    ]
+    return (bulk_ids + remainder)[:512]
+
+
 def _figure_keys_by_step(plan: Any) -> dict[int, list[str]]:
     result: dict[int, list[str]] = {}
     try:
@@ -214,6 +438,7 @@ def capture_accepted_foundation_inventory(
     checkpoint: Any,
     *,
     provenance: str = "captured",
+    plan_level_execution_ids: Optional[list[str]] = None,
 ) -> AcceptedFoundationInventory:
     """Create an idempotent Round 1 inventory from a successful checkpoint.
 
@@ -275,17 +500,23 @@ def capture_accepted_foundation_inventory(
     cohort = active_cohort_identity(state)
     cohort_digest = str(cohort.get("cohort_digest") or "") or None
     inventory_id = _inventory_identity(lineage_id, plan_id, checkpoint_id)
-    plan_level_execution_ids: list[str] = []
-    if not list(getattr(plan, "steps", None) or []):
-        plan_level_execution_ids = sorted({
-            str(getattr(receipt, "id", "") or "")
-            for receipt in (getattr(state, "code_history", None) or [])
-            if str(getattr(receipt, "plan_id", "") or "") == plan_id
-            and int(getattr(receipt, "round_number", 0) or 0) == round_number
-            and str(getattr(receipt, "lineage_id", None) or "main") == lineage_id
-            and str(getattr(receipt, "execution_status", "") or "") == "succeeded"
-            and not getattr(receipt, "error", None)
-        })
+    if plan_level_execution_ids is not None:
+        selected_ids = list(plan_level_execution_ids)
+    elif not list(getattr(plan, "steps", None) or []):
+        # The checkpoint records the exact attempt set this boundary covers.
+        # Re-scanning the whole history would also admit later and chat runs.
+        selected_ids = _eligible_foundation_receipts(
+            state,
+            plan_id=plan_id,
+            round_number=round_number,
+            lineage_id=lineage_id,
+            restrict_to=(
+                getattr(checkpoint, "attempt_execution_ids_at_capture", None)
+                or None
+            ),
+        )
+    else:
+        selected_ids = []
     inventory = AcceptedFoundationInventory(
         inventory_id=inventory_id,
         round_number=round_number,
@@ -306,7 +537,9 @@ def capture_accepted_foundation_inventory(
         )[:32],
         cohort_digest=cohort_digest,
         steps=foundation_steps[:128],
-        evidence_execution_ids=plan_level_execution_ids[:512],
+        evidence_execution_ids=_bounded_plan_level_execution_ids(
+            state, selected_ids
+        ),
         # Structure keys are not currently captured at this boundary. Do not
         # issue a second scientific/runtime probe just to populate this field.
         observed_adata_structure={},
@@ -536,15 +769,20 @@ def _reconstruct_bulk_foundation_inventory(
     """Rebuild a pure-bulk foundation from a retained plan and bulk receipts.
 
     No AnnData checkpoint is created or implied. If the retained Host records do
-    not carry a successful bulk receipt for a plan, the evidence stays pending.
+    not carry a successful bulk receipt for the exact accepted Round 1 plan, the
+    evidence stays pending instead of borrowing a superseded version's receipts.
     """
     if not _state_is_pure_bulk(state):
         return None
     lineage_id = current_lineage_id(state)
-    for plan in _round1_plan_candidates(state, require_approval=True):
-        plan_id = str(getattr(plan, "id", "") or "")
-        if not plan_id:
-            continue
+    plan = _accepted_round1_foundation_plan(state, lineage_id)
+    if plan is None:
+        return None
+    plan_id = str(getattr(plan, "id", "") or "")
+    if not plan_id:
+        return None
+    has_steps = bool(list(getattr(plan, "steps", None) or []))
+    if has_steps:
         receipts_by_step = _valid_foundation_receipts(
             state,
             round_number=1,
@@ -552,14 +790,14 @@ def _reconstruct_bulk_foundation_inventory(
             lineage_id=lineage_id,
         )
         if not receipts_by_step:
-            continue
+            return None
         all_execution_ids = [
             execution_id
             for execution_ids in receipts_by_step.values()
             for execution_id in execution_ids
         ]
         if not _receipts_support_bulk(state, all_execution_ids):
-            continue
+            return None
         figure_keys = _figure_keys_by_step(plan)
         steps = []
         for step in getattr(plan, "steps", None) or []:
@@ -581,48 +819,64 @@ def _reconstruct_bulk_foundation_inventory(
                 figure_requirement_keys=figure_keys.get(step_id, []),
             ))
         if not steps:
-            continue
-        receipt_map = {
-            str(getattr(receipt, "id", "") or ""): receipt
-            for receipt in (getattr(state, "code_history", None) or [])
-        }
-        cohort_digests = {
-            str(getattr(receipt_map.get(execution_id), "cohort_digest", "") or "")
-            for execution_id in all_execution_ids
-            if str(
-                getattr(receipt_map.get(execution_id), "cohort_digest", "") or ""
-            )
-        }
-        inventory = AcceptedFoundationInventory(
-            inventory_id=_inventory_identity(
-                lineage_id, plan_id, "bulk-foundation"
-            ),
-            round_number=1,
+            return None
+        evidence_execution_ids: list[str] = []
+    else:
+        all_execution_ids = _eligible_foundation_receipts(
+            state,
             plan_id=plan_id,
-            planning_stage=str(getattr(plan, "stage", "full") or "full"),
+            round_number=1,
             lineage_id=lineage_id,
-            provenance="reconstructed",
-            adata_checkpoint_id=None,
-            adata_source_preparation_ids=[],
-            cohort_digest=(
-                next(iter(cohort_digests)) if len(cohort_digests) == 1 else None
-            ),
-            steps=steps[:128],
-            observed_adata_structure={},
-            accepted_at=datetime.now(),
         )
-        inventories = [
-            existing for existing in (
-                getattr(state, "accepted_foundation_inventories", None) or []
-            )
-            if str(getattr(existing, "inventory_id", ""))
-            != inventory.inventory_id
-        ]
-        state.accepted_foundation_inventories = (
-            inventories + [inventory]
-        )[-_MAX_INVENTORIES:]
-        return inventory
-    return None
+        if not all_execution_ids:
+            return None
+        if not _plan_level_bulk_support(state, all_execution_ids):
+            return None
+        steps = []
+        evidence_execution_ids = _bounded_plan_level_execution_ids(
+            state, all_execution_ids
+        )
+    receipt_map = {
+        str(getattr(receipt, "id", "") or ""): receipt
+        for receipt in (getattr(state, "code_history", None) or [])
+    }
+    cohort_digests = {
+        str(getattr(receipt_map.get(execution_id), "cohort_digest", "") or "")
+        for execution_id in all_execution_ids
+        if str(
+            getattr(receipt_map.get(execution_id), "cohort_digest", "") or ""
+        )
+    }
+    inventory = AcceptedFoundationInventory(
+        inventory_id=_inventory_identity(
+            lineage_id, plan_id, "bulk-foundation"
+        ),
+        round_number=1,
+        plan_id=plan_id,
+        planning_stage=str(getattr(plan, "stage", "full") or "full"),
+        lineage_id=lineage_id,
+        provenance="reconstructed",
+        adata_checkpoint_id=None,
+        adata_source_preparation_ids=[],
+        cohort_digest=(
+            next(iter(cohort_digests)) if len(cohort_digests) == 1 else None
+        ),
+        steps=steps[:128],
+        evidence_execution_ids=evidence_execution_ids,
+        observed_adata_structure={},
+        accepted_at=datetime.now(),
+    )
+    inventories = [
+        existing for existing in (
+            getattr(state, "accepted_foundation_inventories", None) or []
+        )
+        if str(getattr(existing, "inventory_id", ""))
+        != inventory.inventory_id
+    ]
+    state.accepted_foundation_inventories = (
+        inventories + [inventory]
+    )[-_MAX_INVENTORIES:]
+    return inventory
 
 
 def reconstruct_foundation_inventory(state: Any) -> Optional[AcceptedFoundationInventory]:
@@ -675,23 +929,47 @@ def reconstruct_foundation_inventory(state: Any) -> Optional[AcceptedFoundationI
                 for step_id, execution_ids in receipts_by_step.items()
                 if execution_ids
             }
-        # Reconstruction requires retained execution linkage; a plan alone is
-        # not enough to invent accepted work.
-        if not receipts_by_step:
+        if receipts_by_step:
+            if plan is None:
+                return _reconstruct_inventory_from_checkpoint(
+                    state, checkpoint, receipts_by_step
+                )
+            for step in plan.steps:
+                if int(getattr(step, "id", 0) or 0) in receipts_by_step:
+                    step.status = "completed"
+            try:
+                inventory = capture_accepted_foundation_inventory(
+                    state,
+                    plan,
+                    checkpoint,
+                    provenance="reconstructed",
+                )
+            except (FoundationInventoryError, ValueError):
+                continue
+            return inventory
+        # A text plan has no step ids. Its checkpoint still records the exact
+        # attempt set this boundary covered; never widen that set by rescanning.
+        if plan is None or list(getattr(plan, "steps", None) or []):
             continue
-        if plan is None:
-            return _reconstruct_inventory_from_checkpoint(
-                state, checkpoint, receipts_by_step
-            )
-        for step in plan.steps:
-            if int(getattr(step, "id", 0) or 0) in receipts_by_step:
-                step.status = "completed"
+        plan_level_ids = _eligible_foundation_receipts(
+            state,
+            plan_id=plan_id,
+            round_number=1,
+            lineage_id=lineage_id,
+            restrict_to=(
+                getattr(checkpoint, "attempt_execution_ids_at_capture", None)
+                or None
+            ),
+        )
+        if not plan_level_ids:
+            continue
         try:
             inventory = capture_accepted_foundation_inventory(
                 state,
                 plan,
                 checkpoint,
                 provenance="reconstructed",
+                plan_level_execution_ids=plan_level_ids,
             )
         except (FoundationInventoryError, ValueError):
             continue
@@ -1115,39 +1393,40 @@ def _foundation_missing_items(state: Any) -> list[str]:
     missing: list[str] = []
     if not list(getattr(state, "accepted_foundation_inventories", None) or []):
         missing.append("accepted Round 1 foundation inventory")
-    candidates = _round1_plan_candidates(state, require_approval=_state_is_pure_bulk(state))
-    if not candidates:
+    lineage_id = current_lineage_id(state)
+    plan = _accepted_round1_foundation_plan(state, lineage_id)
+    has_steps = bool(plan is not None and list(getattr(plan, "steps", None) or []))
+    receipt_ids: list[str] = []
+    if plan is None:
         missing.append("approved Round 1 plan")
-    if not any(
-        int(getattr(receipt, "round_number", 0) or 0) == 1
-        and str(getattr(receipt, "executor_run_kind", "") or "") == "ordinary"
-        and str(getattr(receipt, "execution_status", "") or "")
-        in {"succeeded", "partial"}
-        for receipt in (getattr(state, "code_history", None) or [])
-    ):
+    elif has_steps:
+        receipts_by_step = _valid_foundation_receipts(
+            state,
+            round_number=1,
+            plan_id=str(getattr(plan, "id", "") or ""),
+            lineage_id=lineage_id,
+        )
+        receipt_ids = list(dict.fromkeys(
+            execution_id
+            for execution_ids in receipts_by_step.values()
+            for execution_id in execution_ids
+        ))
+    else:
+        receipt_ids = _eligible_foundation_receipts(
+            state,
+            plan_id=str(getattr(plan, "id", "") or ""),
+            round_number=1,
+            lineage_id=lineage_id,
+        )
+    if not receipt_ids:
         missing.append("successful Round 1 execution receipts")
     if _state_is_pure_bulk(state):
-        known_profiles = {
-            str(getattr(profile, "id", "") or "")
-            for profile in (getattr(state, "bulk_input_profiles", None) or [])
-        }
-        has_bulk_evidence = False
-        for receipt in getattr(state, "code_history", None) or []:
-            if int(getattr(receipt, "round_number", 0) or 0) != 1:
-                continue
-            modalities = set(
-                getattr(receipt, "analysis_modalities", None) or []
-            )
-            profile_ids = {
-                str(value)
-                for value in (getattr(receipt, "input_profile_ids", None) or [])
-                if str(value)
-            }
-            if "bulk_rna_seq" in modalities or (
-                not modalities and profile_ids & known_profiles
-            ):
-                has_bulk_evidence = True
-                break
+        if plan is None:
+            has_bulk_evidence = False
+        elif has_steps:
+            has_bulk_evidence = _receipts_support_bulk(state, receipt_ids)
+        else:
+            has_bulk_evidence = _plan_level_bulk_support(state, receipt_ids)
         if not has_bulk_evidence:
             missing.append("bulk RNA-seq execution evidence")
     elif not any(
@@ -1382,8 +1661,20 @@ def validate_plan_scope_for_approval(
             inventory=inventory,
         )
         result.recovered = True
-    if result.scope_correctable and consume_correction:
-        if consume_plan_scope_correction(state, plan, task_key=task_key):
+    if result.scope_correctable:
+        from backend.models.plan_text import plan_body
+
+        text_plan = (
+            bool(str(plan_body(plan) or "").strip())
+            and not list(getattr(plan, "steps", None) or [])
+        )
+        host_binding = text_plan and set(result.error_codes or []) <= {
+            "scope_contract_version", "foundation_inventory_id",
+        }
+        if host_binding:
+            # A text plan has no structured reference the model could repair.
+            # The Host writes the two technical identities directly and does
+            # not spend the bounded scope-correction budget.
             recovered = bool(result.recovered)
             inventory = result.inventory
             correct_innovation_plan_scope(state, plan, result)
@@ -1395,24 +1686,40 @@ def validate_plan_scope_for_approval(
                 inventory=inventory,
             )
             result.corrected = True
+            result.corrected_by = "host_text_plan_binding"
             result.recovered = recovered
-        else:
-            result = PlanScopeValidationResult(
-                status=PlanScopeStatus.INVALID,
-                errors=list(result.errors) + [
-                    "The one-shot Innovation scope correction budget for this "
-                    "lineage/round/stage/task is already spent."
-                ],
-                error_codes=list(result.error_codes) + [
-                    "scope_correction_exhausted"
-                ],
-                inventory=result.inventory,
-                detail=(
-                    result.detail
-                    + "\nThe one-shot Innovation scope correction budget for this "
-                    "lineage/round/stage/task is already spent."
-                ),
-            )
+        elif consume_correction:
+            if consume_plan_scope_correction(state, plan, task_key=task_key):
+                recovered = bool(result.recovered)
+                inventory = result.inventory
+                correct_innovation_plan_scope(state, plan, result)
+                result = _evaluate_innovation_plan_scope(
+                    state,
+                    plan,
+                    allow_legacy_approved=allow_legacy_approved,
+                    recover=False,
+                    inventory=inventory,
+                )
+                result.corrected = True
+                result.corrected_by = "bounded_correction"
+                result.recovered = recovered
+            else:
+                result = PlanScopeValidationResult(
+                    status=PlanScopeStatus.INVALID,
+                    errors=list(result.errors) + [
+                        "The one-shot Innovation scope correction budget for this "
+                        "lineage/round/stage/task is already spent."
+                    ],
+                    error_codes=list(result.error_codes) + [
+                        "scope_correction_exhausted"
+                    ],
+                    inventory=result.inventory,
+                    detail=(
+                        result.detail
+                        + "\nThe one-shot Innovation scope correction budget for this "
+                        "lineage/round/stage/task is already spent."
+                    ),
+                )
     return result
 
 

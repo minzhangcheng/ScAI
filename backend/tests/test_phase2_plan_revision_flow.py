@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from backend.models.schemas import AnalysisPlan, AnalysisState, ResearchMandate
+from backend.models.schemas import (
+    AcceptedFoundationInventory, AnalysisPlan, AnalysisState, ResearchMandate,
+)
 from backend.models.schema_parts.round_loop import (
     DispatchRecord, PendingBatchReview,
 )
@@ -26,6 +28,15 @@ def _state(autonomy: str) -> AnalysisState:
         id="plan-1", phase="innovation", stage="stage2",
         body="# Old", status="approved",
     )
+    state.accepted_foundation_inventories = [AcceptedFoundationInventory(
+        inventory_id="foundation-v1-r1",
+        round_number=1,
+        plan_id="round1-plan",
+        planning_stage="stage1",
+        lineage_id="main",
+        adata_checkpoint_id="checkpoint-r1",
+        steps=[],
+    )]
     state.round_loop.additional_execution_dispatches = [DispatchRecord(
         dispatch_id="d1", round_number=2, budget_scope="r2:stage2",
         stage="stage2", plan_id="plan-1", plan_version="plan-1",

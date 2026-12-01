@@ -24,6 +24,7 @@ from ...services.gate_actions import (
 from ...services.plan_approval import (
     PlanCohortTriggerError,
     PlanPreparationError,
+    PlanScopeApprovalError,
     complete_text_plan_approval,
     prepare_plan_approval,
 )
@@ -388,7 +389,9 @@ async def _approve_plan_impl(
     state["plan_scope_missing"] = list(decision.missing)
     state["plan_scope_available_sources"] = list(decision.available_sources)
     state["plan_scope_next_action"] = decision.next_action
-    state["plan_scope_correction_used"] = bool(decision.corrected)
+    state["plan_scope_correction_used"] = (
+        decision.corrected_by == "bounded_correction"
+    )
 
     if not decision.valid:
         detail = (decision.detail or "\n".join(decision.errors))[:1200]
@@ -558,6 +561,7 @@ async def _approve_plan_impl(
                     analysis_state, "plan_scope_validation_failed",
                 )
                 return False
+        approval_scope_transaction = StateTransaction([state, analysis_state])
         try:
             complete_text_plan_approval(
                 analysis_state,
@@ -574,11 +578,27 @@ async def _approve_plan_impl(
                     getattr(escalation, "id", None)
                     if escalation is not None else None
                 ),
+                allow_legacy_approved=allow_legacy_approved,
             )
         except PlanCohortTriggerError as exc:
             state["plan_approved"] = False
             state["user_plan_feedback"] = str(exc)
             await save_rejection("plan_cohort_trigger")
+            return False
+        except PlanScopeApprovalError as exc:
+            # The pre-validation above normally catches this first. If the
+            # shared boundary still refuses, undo any approval write before
+            # recording the rejection so an approved state can never persist.
+            approval_scope_transaction.rollback()
+            detail = str(
+                exc.decision.detail or "\n".join(exc.decision.errors or [])
+            )[:1200]
+            state["plan_approved"] = False
+            state["user_plan_feedback"] = (
+                "Host technical validation rejected the Innovation scope: "
+                + detail
+            )
+            await save_rejection("plan_scope_validation_failed")
             return False
         except PlanPreparationError as exc:
             detail = str(exc)[:1200]

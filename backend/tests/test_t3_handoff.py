@@ -13,7 +13,8 @@ from langgraph.graph import END, StateGraph
 from backend.models.api_requests import PlanReviewRequest
 from backend.models.schema_parts.round_loop import PendingDispatchIntent
 from backend.models.schemas import (
-    AnalysisPlan, AnalysisState, ResearchMandate, RunBudget, TaskStatus,
+    AcceptedFoundationInventory, AnalysisPlan, AnalysisState, ResearchMandate,
+    RunBudget, TaskStatus,
 )
 from backend.routes import interaction, lifecycle
 from backend.services import session_store
@@ -58,6 +59,15 @@ def _cold_plan_state(session_id: str = "t3-handoff", *, budget=None):
     state.id = session_id
     state.plan_format = "text"
     state.lifecycle_generation = 1
+    state.accepted_foundation_inventories = [AcceptedFoundationInventory(
+        inventory_id="foundation-v1-r1",
+        round_number=1,
+        plan_id="round1-plan",
+        planning_stage="stage1",
+        lineage_id="main",
+        adata_checkpoint_id="checkpoint-r1",
+        steps=[],
+    )]
     context = gate_context(state, "plan_review")
     shown = publish_gate_presentation(
         state, "plan_review", wait_seconds=-1,

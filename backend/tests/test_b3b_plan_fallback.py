@@ -5,11 +5,23 @@ import pytest
 
 from backend.agents.pi.research_planning import ResearchPlanningMixin
 from backend.models.schema_parts.round_loop import PendingBatchReview, ReviewContinuation
-from backend.models.schemas import AdataSourceSelection
+from backend.models.schemas import AcceptedFoundationInventory, AdataSourceSelection
 from backend.services.plan_approval import complete_text_plan_approval, prepare_plan_approval
 from backend.tests.test_phase2_plan_lifecycle import _plan, _state
 from backend.workflow import planning
 from backend.workflow.planning_parts import dialogue
+
+
+def _foundation_inventory() -> AcceptedFoundationInventory:
+    return AcceptedFoundationInventory(
+        inventory_id="foundation-v1-r1",
+        round_number=1,
+        plan_id="round1-plan",
+        planning_stage="stage1",
+        lineage_id="main",
+        adata_checkpoint_id="checkpoint-r1",
+        steps=[],
+    )
 
 
 @pytest.mark.asyncio
@@ -17,6 +29,7 @@ from backend.workflow.planning_parts import dialogue
 async def test_stage2_fallback_dispatches_latest_draft_under_correct_plan_identity(revision):
     dialogue.bind_facade(planning)
     state = _state(autonomy="legacy")
+    state.accepted_foundation_inventories = [_foundation_inventory()]
     state.current_round = 1
     predecessor = _plan(id="approved-plan", stage="stage2", status="approved")
     if revision:

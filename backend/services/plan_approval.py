@@ -19,6 +19,25 @@ class PlanCohortTriggerError(PlanPreparationError):
         )
 
 
+class PlanScopeApprovalError(PlanPreparationError):
+    """The shared approval boundary refused the plan's Host scope contract."""
+
+    def __init__(self, decision: Any) -> None:
+        self.decision = decision
+        self.code = (
+            "plan_scope_evidence_missing"
+            if getattr(decision, "evidence_missing", False)
+            else "plan_scope_invalid"
+        )
+        super().__init__(
+            str(
+                getattr(decision, "detail", "")
+                or "\n".join(getattr(decision, "errors", None) or [])
+                or "the Innovation plan scope is invalid"
+            )[:1200]
+        )
+
+
 def prepare_plan_approval(
     state: Any,
     plan: Any,
@@ -79,13 +98,14 @@ def complete_text_plan_approval(
     mandate: Any,
     planning_stage: str,
     escalation_id: Optional[str] = None,
+    allow_legacy_approved: bool = False,
 ) -> Any:
     """Shared live/cold text approval after ``prepare_plan_approval``.
 
-    Validates the declaration and cohort trigger before any approval write,
-    installs a revision through the sole installer, accepts the declaration,
-    records the version/revision decision, creates the dispatch intent and
-    consumes a Stage 2 continuation exactly once.
+    Validates the declaration, cohort trigger and Host plan scope before any
+    approval write, installs a revision through the sole installer, accepts the
+    declaration, records the version/revision decision, creates the dispatch
+    intent and consumes a Stage 2 continuation exactly once.
     """
     from backend.models.plan_text import plan_body
     from backend.services.cohort_design import (
@@ -135,6 +155,19 @@ def complete_text_plan_approval(
     )
     if trigger is not None and approval_actor != "user":
         raise PlanCohortTriggerError(trigger)
+
+    # The same Host scope decision guards every approval entry point, including
+    # cold and Co-PI approval. It runs before install_revision/bind/approved so
+    # a rejected plan cannot leave an approved or dispatchable record behind.
+    from backend.services.plan_scope import validate_plan_scope_for_approval
+
+    scope_decision = validate_plan_scope_for_approval(
+        state,
+        plan,
+        allow_legacy_approved=allow_legacy_approved,
+    )
+    if not scope_decision.valid:
+        raise PlanScopeApprovalError(scope_decision)
 
     previous = (
         plan_version_by_id(state, getattr(plan, "revision_of", None))
