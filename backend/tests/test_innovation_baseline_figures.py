@@ -227,3 +227,348 @@ def test_service_probe_allowlist_comes_from_current_receipt_outputs():
 # differential frames with `sc.get.rank_genes_groups_df`, whose columns are
 # names / scores / logfoldchanges / pvals / pvals_adj -- and every defect below
 # was invisible precisely because no fixture used them.
+
+
+def _probe_with_de(var="deg_results", n_rows=300):
+    return {
+        "var": "", "n_obs": 0, "group_key": None, "group_levels": [],
+        "score_keys": [], "enrichment_tables": [],
+        "de_tables": [{
+            "var": var, "lfc": "log2FoldChange", "pval": "padj",
+            "gene": "gene", "n_rows": n_rows,
+        }],
+    }
+
+
+def _probe_with_enrichment(var="go_bp", n_rows=40):
+    return {
+        "var": "", "n_obs": 0, "group_key": None, "group_levels": [],
+        "score_keys": [], "de_tables": [],
+        "enrichment_tables": [{
+            "var": var, "term": "Term", "pval": "Adjusted P-value",
+            "n_rows": n_rows,
+        }],
+    }
+
+
+def _exec_spec(spec, namespace):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.close("all")
+    exec(compile(spec.code, f"<{spec.name}>", "exec"), namespace, namespace)
+    assert len(plt.get_fignums()) == 1, spec.name
+    return plt.figure(plt.get_fignums()[0])
+
+
+def _offsets(ax):
+    import numpy as np
+    return np.ma.getdata(ax.collections[0].get_offsets()).astype(float)
+
+
+def test_volcano_maps_zero_only_on_the_plot_copy_and_reports_counts():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+
+    frame = pd.DataFrame({
+        "gene": ["z_first", "z_second", "positive", "missing", "over", "under", "inf"],
+        "log2FoldChange": [2.0, -2.0, 1.0, 3.0, 4.0, 5.0, np.inf],
+        "padj": [0.0, 0.0, 0.01, np.nan, 1.5, -0.1, 0.5],
+    })
+    untouched = frame.copy(deep=True)
+    spec = build_innovation_baseline_figure_specs(
+        _probe_with_de(), round_number=2
+    )[0]
+    figure = _exec_spec(spec, {"deg_results": frame})
+    ax = figure.axes[0]
+    points = _offsets(ax)
+
+    # Valid rows only; stable sort by the ORIGINAL p keeps the two zero rows in
+    # source order, then the 0.01 row.
+    assert points[:, 0].tolist() == [2.0, -2.0, 1.0]
+    assert points[:, 1].tolist() == pytest.approx([3.0, 3.0, 2.0])
+    # The zero position is max finite -log10(p) + 1 = 3, not a special value
+    # switched into the frame.
+    assert points[0, 1] == points[1, 1] == pytest.approx(3.0)
+    pd.testing.assert_frame_equal(frame, untouched)
+
+    caption = "\n".join(text.get_text() for text in ax.figure.texts)
+    assert "valid rows: 3" in caption
+    assert "displayed: 3 of 3" in caption
+    assert "zero-p rows: 2" in caption
+    assert "boundary ties omitted: 0" in caption
+    assert "original table records zero" in caption
+    assert "原表记录为零" not in caption
+
+
+def test_volcano_all_zero_uses_an_independent_scale_and_still_draws():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+
+    frame = pd.DataFrame({
+        "gene": ["g1", "g2", "g3"],
+        "log2FoldChange": [1.0, -1.0, 2.0],
+        "padj": [0.0, 0.0, 0.0],
+    })
+    spec = build_innovation_baseline_figure_specs(
+        _probe_with_de(), round_number=2
+    )[0]
+    figure = _exec_spec(spec, {"deg_results": frame})
+    ax = figure.axes[0]
+    points = _offsets(ax)
+
+    assert len(points) == 3
+    assert points[:, 1].tolist() == pytest.approx([1.0, 1.0, 1.0])
+    assert ax.get_ylim() == pytest.approx((0.0, 2.0))
+    caption = "\n".join(text.get_text() for text in ax.figure.texts)
+    assert "zero-p rows: 3" in caption
+    assert "independent scale" in caption
+    assert "original table records zero" in caption
+
+
+def test_nullable_p_dtype_reads_pd_na_as_missing():
+    pd = pytest.importorskip("pandas")
+
+    # The probe's differential-table entry point requires _MIN_DE_ROWS (50)
+    # rows; three rows is not a differential landscape. The fixture therefore
+    # keeps a real table size while 58 of its padj cells are pd.NA, so this
+    # still tests nullable conversion rather than the entry threshold.
+    n_rows = 60
+    frame = pd.DataFrame({
+        "gene": [f"g{i}" for i in range(n_rows)],
+        "log2FoldChange": [1.0, -1.0] + [0.5] * (n_rows - 2),
+        "padj": pd.array(
+            [0.0, 0.01] + [None] * (n_rows - 2), dtype="Float64"
+        ),
+    })
+    untouched = frame.copy(deep=True)
+    probe = _exec_probe({"deg_results": frame}, ["deg_results"])
+    assert probe is not None
+    assert probe["de_tables"][0]["pval"] == "padj"
+
+    spec = build_innovation_baseline_figure_specs(probe, round_number=2)[0]
+    figure = _exec_spec(spec, {"deg_results": frame})
+    ax = figure.axes[0]
+    points = _offsets(ax)
+
+    assert len(points) == 2
+    assert points[:, 1].tolist() == pytest.approx([3.0, 2.0])
+    caption = "\n".join(text.get_text() for text in ax.figure.texts)
+    assert "valid rows: 2" in caption
+    assert "zero-p rows: 1" in caption
+    pd.testing.assert_frame_equal(frame, untouched)
+
+
+def test_short_differential_table_is_not_offered_as_a_landscape():
+    """A three-row frame is not a differential landscape; the fixture was wrong.
+
+    The nullable-dtype test above was originally three rows and could never
+    reach the probe's DE entry point. That minimum is a scientific shape
+    requirement, not a number to lower for a test.
+    """
+    pd = pytest.importorskip("pandas")
+
+    frame = pd.DataFrame({
+        "gene": ["zero", "positive", "missing"],
+        "log2FoldChange": [1.0, -1.0, 2.0],
+        "padj": pd.array([0.0, 0.01, None], dtype="Float64"),
+    })
+    assert _exec_probe({"deg_results": frame}, ["deg_results"]) is None
+
+
+def test_volcano_stable_top_k_reports_boundary_ties():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+    import backend.agents.bioinformatics.innovation_baseline_figures as module
+
+    frame = pd.DataFrame({
+        "gene": [f"g{i}" for i in range(5)],
+        "log2FoldChange": [1.0, 2.0, 3.0, 4.0, 5.0],
+        "padj": [0.01, 0.01, 0.01, 0.01, 0.5],
+    })
+    original = module._MAX_SCATTER_POINTS
+    module._MAX_SCATTER_POINTS = 3
+    try:
+        spec = build_innovation_baseline_figure_specs(
+            _probe_with_de(), round_number=2
+        )[0]
+    finally:
+        module._MAX_SCATTER_POINTS = original
+
+    figure = _exec_spec(spec, {"deg_results": frame})
+    ax = figure.axes[0]
+    points = _offsets(ax)
+    assert points[:, 0].tolist() == [1.0, 2.0, 3.0]
+    caption = "\n".join(text.get_text() for text in ax.figure.texts)
+    assert "valid rows: 5" in caption
+    assert "displayed: 3 of 5" in caption
+    assert "boundary ties omitted: 1" in caption
+
+
+def test_all_missing_p_values_are_not_offered_and_render_empty():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+
+    frame = pd.DataFrame({
+        "gene": ["g1", "g2"],
+        "log2FoldChange": [1.0, 2.0],
+        "padj": [np.nan, np.nan],
+        # A legal raw column must not be used row-by-row as a fallback.
+        "pvalue": [0.01, 0.02],
+    })
+    assert _exec_probe({"deg_results": frame}, ["deg_results"]) is None
+
+    spec = build_innovation_baseline_figure_specs(
+        _probe_with_de(), round_number=2
+    )[0]
+    figure = _exec_spec(spec, {"deg_results": frame})
+    ax = figure.axes[0]
+    assert ax.axison is False
+    assert list(ax.collections) == []
+
+
+def test_volcano_does_not_fill_missing_adjusted_p_from_the_raw_column():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+
+    frame = pd.DataFrame({
+        "gene": ["kept", "missing_adjusted"],
+        "log2FoldChange": [1.0, 2.0],
+        "padj": [0.01, np.nan],
+        # A legal raw column must not be consulted row-by-row.
+        "pvalue": [0.02, 0.03],
+    })
+    spec = build_innovation_baseline_figure_specs(
+        _probe_with_de(), round_number=2
+    )[0]
+    figure = _exec_spec(spec, {"deg_results": frame})
+    ax = figure.axes[0]
+    points = _offsets(ax)
+
+    assert len(points) == 1
+    assert points[0, 0] == pytest.approx(1.0)
+    assert points[0, 1] == pytest.approx(2.0)
+    caption = "\n".join(text.get_text() for text in ax.figure.texts)
+    assert "valid rows: 1" in caption
+    assert "displayed: 1 of 1" in caption
+
+
+def test_volcano_requires_a_finite_effect_at_first_identification():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+
+    frame = pd.DataFrame({
+        "gene": [f"g{i}" for i in range(60)],
+        "log2FoldChange": [np.nan] * 60,
+        "padj": [0.01] * 60,
+    })
+    assert _exec_probe({"deg_results": frame}, ["deg_results"]) is None
+
+
+def test_enrichment_rejects_invalid_terms_and_stably_keeps_tied_top_k():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+
+    terms = [f"term_{i:02d}" for i in range(20)]
+    frame = pd.DataFrame({
+        "Term": terms + [np.nan, "", "  ", "N/A"],
+        "Adjusted P-value": [0.0] * 20 + [0.01, 0.02, 0.03, 0.04],
+    })
+    probe = _exec_probe({"go_bp": frame}, ["go_bp"])
+    assert probe is not None
+    spec = build_innovation_baseline_figure_specs(probe, round_number=2)[0]
+    figure = _exec_spec(spec, {"go_bp": frame})
+    ax = figure.axes[0]
+
+    # 20 valid zero-p terms; 15 shown; the 5 omitted at the cutoff are tied.
+    assert len(ax.patches) == 15
+    assert ax.get_xlim() == pytest.approx((0.0, 2.0))
+    labels = [tick.get_text() for tick in ax.get_yticklabels()]
+    assert labels[-1] == "term_00"  # most significant, drawn at the top
+    assert labels[0] == "term_14"   # first 15 in stable source order, reversed
+    assert all(label.startswith("term_") for label in labels)
+    caption = "\n".join(text.get_text() for text in ax.figure.texts)
+    assert "valid rows: 20" in caption
+    assert "displayed: 15 of 20" in caption
+    assert "zero-p rows: 20" in caption
+    assert "boundary ties omitted: 5" in caption
+    assert "original table records zero" in caption
+    assert "原表记录为零" not in caption
+
+
+def test_enrichment_maps_zero_with_positive_values_and_reports_counts():
+    pd = pytest.importorskip("pandas")
+
+    frame = pd.DataFrame({
+        "Term": ["zero_first", "positive_small", "zero_second", "positive_large"],
+        "Adjusted P-value": [0.0, 0.01, 0.0, 0.2],
+    })
+    untouched = frame.copy(deep=True)
+    spec = build_innovation_baseline_figure_specs(
+        _probe_with_enrichment(), round_number=2
+    )[0]
+    figure = _exec_spec(spec, {"go_bp": frame})
+    ax = figure.axes[0]
+
+    # Stable order by the original p: zero_first, zero_second,
+    # positive_small, positive_large; barh plots that reversed. Zero rows use
+    # max finite -log10(p) + 1 = 3, not an invented p. A horizontal bar reports
+    # its score as width; every patch's height is just the bar thickness.
+    widths = [patch.get_width() for patch in ax.patches]
+    assert widths == pytest.approx([0.69897, 2.0, 3.0, 3.0])
+    assert [patch.get_height() for patch in ax.patches] == pytest.approx(
+        [0.8] * 4
+    )
+    labels = [tick.get_text() for tick in ax.get_yticklabels()]
+    assert labels == [
+        "positive_large", "positive_small", "zero_second", "zero_first",
+    ]
+
+    ax.figure.canvas.draw()
+    renderer = ax.figure.canvas.get_renderer()
+    assert ax.figure.texts[0].get_window_extent(renderer).y1 < ax.get_window_extent(renderer).y0
+    caption = "\n".join(text.get_text() for text in ax.figure.texts)
+    assert "valid rows: 4" in caption
+    assert "displayed: 4 of 4" in caption
+    assert "zero-p rows: 2" in caption
+    assert "boundary ties omitted: 0" in caption
+    assert "zero rows plotted at 3.00" in caption
+    assert "original table records zero" in caption
+    pd.testing.assert_frame_equal(frame, untouched)
+
+
+def test_zero_p_values_are_legal_at_first_identification():
+    pd = pytest.importorskip("pandas")
+
+    frame = pd.DataFrame({
+        "gene": [f"g{i}" for i in range(60)],
+        "log2FoldChange": [0.5] * 60,
+        "padj": [0.0] * 60,
+    })
+    probe = _exec_probe({"deg_results": frame}, ["deg_results"])
+    assert probe is not None
+    assert probe["de_tables"][0]["pval"] == "padj"
+
+
+def test_nonfinite_and_out_of_range_p_values_are_not_offered():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+
+    values = [np.nan, np.inf, -np.inf, 1.5, -0.1]
+    frame = pd.DataFrame({
+        "gene": [f"g{i}" for i in range(60)],
+        "log2FoldChange": [1.0] * 60,
+        "padj": [values[i % len(values)] for i in range(60)],
+    })
+    assert _exec_probe({"deg_results": frame}, ["deg_results"]) is None
+
+
+def test_enrichment_with_only_invalid_terms_is_not_offered():
+    pd = pytest.importorskip("pandas")
+
+    frame = pd.DataFrame({
+        "Term": [None, "", "NaN"],
+        "Adjusted P-value": [0.01, 0.02, 0.03],
+    })
+    assert _exec_probe({"go_bp": frame}, ["go_bp"]) is None

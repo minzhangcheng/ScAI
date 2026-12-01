@@ -13,7 +13,7 @@ from cryptography.fernet import InvalidToken
 from backend.utils import crypto
 from backend.utils.secret_redaction import mask_api_key
 from backend.utils.settings_provider import MASKED_SECRET_VALUE
-from backend.utils.url_validation import validated_http_url
+from backend.utils.url_validation import validated_http_url, validated_proxy_url
 from backend.services.agent_default_secrets import (
     agent_default_secrets_lock,
     load_agent_default_secrets,
@@ -67,6 +67,17 @@ def _validate_url(url: str, field_name: str) -> None:
         raise HTTPException(400, str(exc)) from exc
 
 
+def _validate_proxy(url: str, field_name: str = "proxy_url") -> None:
+    if not url:
+        return
+    try:
+        # Ordinary users share the admin contract: http(s) and socks5 are
+        # supported; socks5h (remote DNS) is deliberately not accepted.
+        validated_proxy_url(url, field_name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _decrypt_masked(row: dict, field_name: str) -> tuple[bool, str]:
     """Decrypt an encrypted field and return (has_value, masked_value)."""
     encrypted = row.get(field_name)
@@ -83,6 +94,29 @@ def _has_decryptable_value(row: dict, field_name: str) -> bool:
     """Return True if the encrypted field decrypts to a non-empty string."""
     has, _ = _decrypt_masked(row, field_name)
     return has
+
+
+def _public_validation_result(result: dict) -> dict:
+    """Expose only the typed validation outcome to the authenticated user.
+
+    Probe internals (request URL/headers/body, raw provider text) are never
+    part of this contract: a provider error body can echo the submitted key, a
+    URL query string or a proxy address.  The probe already strips those, and
+    this allow-list keeps the route safe even if a caller passes a richer
+    mapping.
+    """
+    public = {
+        "valid": bool(result.get("valid")),
+        "uncertain": bool(result.get("uncertain")),
+        "reason": str(result.get("reason") or ""),
+    }
+    message = result.get("message")
+    if message:
+        public["message"] = str(message)
+    status_code = result.get("status_code")
+    if isinstance(status_code, int):
+        public["status_code"] = status_code
+    return public
 
 @router.get("/config")
 async def get_user_config(
@@ -189,7 +223,7 @@ async def set_user_config(
     if body.llm_base_url:
         _validate_url(body.llm_base_url, "llm_base_url")
     if body.proxy_url and body.proxy_url != MASKED_PROXY_URL:
-        _validate_url(body.proxy_url, "proxy_url")
+        _validate_proxy(body.proxy_url, "proxy_url")
 
     existing = await db.get_user_llm_config(user_id)
     existing_plaintext = ""
@@ -257,10 +291,10 @@ async def validate_user_config(
     """Validate the given api_key against the LLM provider's /models endpoint. Requires active user."""
     _validate_url(body.llm_base_url, "llm_base_url")
     if body.proxy_url:
-        _validate_url(body.proxy_url, "proxy_url")
+        _validate_proxy(body.proxy_url, "proxy_url")
 
     result = await validate_llm_credentials(body.api_key, body.llm_base_url, body.proxy_url)
-    return result
+    return _public_validation_result(result)
 
 
 @router.post("/config/validate-saved")
@@ -278,4 +312,4 @@ async def validate_saved_user_config(
     result = await validate_llm_credentials(
         cfg.api.api_key, cfg.api.llm_base_url, cfg.api.proxy_url
     )
-    return result
+    return _public_validation_result(result)

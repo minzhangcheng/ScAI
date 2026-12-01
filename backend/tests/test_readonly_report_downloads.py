@@ -81,13 +81,21 @@ def test_readonly_report_bundles_preserve_results_and_ownership(readonly_downloa
     assert not list(downloads.UPLOAD_TEMP_DIR.iterdir())
 
 
-def test_reproducibility_html_link_downloads_without_auth_header(readonly_downloads):
+def test_reproducibility_html_link_requires_auth_header(readonly_downloads):
     client, state, _, _ = readonly_downloads
     html = sections.SectionsMixin()._build_reproducibility_section_html(state)
     link = re.search(r'<a href="([^"]+)" download', html)
     assert link is not None
-    # A browser follows the report's anchor without an Authorization header.
+    # A raw report anchor carries no Authorization header: it must not deliver
+    # the bundle anonymously.  The retained in-app download entry uses an
+    # authenticated fetch instead.
     client.headers.pop("Authorization")
+    response = client.get(link.group(1))
+    assert response.status_code == 401
+
+    client.headers["Authorization"] = "Bearer " + auth.create_access_token(
+        "reader", "reader",
+    )
     response = client.get(link.group(1))
     assert response.status_code == 200, response.text
     assert response.headers["content-type"] == "application/zip"

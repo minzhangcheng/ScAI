@@ -12,7 +12,7 @@ type AuthActionKeys =
 function clearSignedOutSecrets(state: AppState, authReady: boolean) {
   return {
     agentServerConfigs: {},
-    apiConfig: { ...state.apiConfig, apiKey: '' },
+    apiConfig: { ...state.apiConfig, apiKey: '', proxyUrl: '' },
     deepResearchApiKey: '',
     googleApiKey: '',
     authUser: null,

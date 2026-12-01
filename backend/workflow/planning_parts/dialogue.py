@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+from copy import deepcopy
 from datetime import datetime
 from ..helpers import WorkflowTerminatedError
 from ...services.state_transaction import StateTransaction
@@ -218,6 +219,85 @@ async def prepare_planning_dialogue(self, state):
         if skip is not None:
             return skip
 
+    # Innovation planning starts from Host evidence, not from a model guess.
+    # Check the durable Round 1 record before assembling prompts or sending a
+    # request. Recovery runs once inside foundation_evidence_report.
+    _phase_value = str(
+        getattr(getattr(analysis_state, "analysis_phase", None), "value", "")
+        or ""
+    ).lower()
+    _innovation_planning = _phase_value == "innovation" or int(
+        getattr(analysis_state, "current_round", 0) or 0
+    ) > 1
+    if _innovation_planning:
+        from ...services.plan_scope import (
+            foundation_evidence_report,
+            plan_scope_correction_key,
+        )
+
+        evidence = foundation_evidence_report(analysis_state)
+        if not evidence.get("available"):
+            analysis_state.foundation_evidence_pending = evidence
+            state["plan_scope_status"] = "evidence_missing"
+            state["plan_scope_missing"] = list(evidence.get("missing") or [])
+            state["plan_scope_available_sources"] = list(
+                evidence.get("available_sources") or []
+            )
+            state["plan_scope_next_action"] = "wait_for_input"
+            state["plan_scope_waiting_for_input"] = True
+            state["plan_approved"] = False
+            state["plan_scope_failure"] = evidence
+            state["plan_scope_correction_used"] = False
+            analysis_state.plan_scope_approval_records = (
+                list(analysis_state.plan_scope_approval_records or [])
+                + [{
+                    **evidence,
+                    "budget_context_key": plan_scope_correction_key(
+                        analysis_state,
+                    ),
+                    "recorded_at": datetime.now().isoformat(),
+                }]
+            )[-16:]
+            missing_text = "\n".join(
+                f"- {item}" for item in (
+                    evidence.get("missing") or ["Round 1 evidence"]
+                )
+            )
+            sources_text = "\n".join(
+                f"- {item}" for item in (
+                    evidence.get("available_sources") or []
+                )
+            ) or "- (none recorded)"
+            try:
+                # Budget, cause, sources, and next action are on AnalysisState
+                # before the disclosure leaves this process.
+                await self._send_state_sync(
+                    analysis_state,
+                    "plan_scope_evidence_missing",
+                    raise_on_save_error=True,
+                )
+            except Exception:
+                state["plan_scope_save_failed"] = True
+                state["should_continue"] = False
+                state["failed_node"] = "plan_scope_persistence"
+                return state
+            await self._send_message(
+                "error",
+                "Innovation planning is waiting for real Round 1 evidence.\n"
+                f"Missing:\n{missing_text}\n"
+                f"Available Host sources:\n{sources_text}\n"
+                "No planner model request was sent.",
+                AgentType.PI,
+            )
+            return state
+        # Evidence became available (for example after a real source upload or
+        # a successful Host reconstruction). Clear the previous parking flag so
+        # the conditional edge does not send this planning run back to the wait
+        # node with stale state.
+        state["plan_scope_waiting_for_input"] = False
+        state["plan_scope_failure"] = None
+        analysis_state.foundation_evidence_pending = None
+
     pi_instructions = state.get("pi_instructions", {})
     bioinf_tasks = pi_instructions.get("bioinformatics_tasks", [])
     overview = pi_instructions.get("overview", "")
@@ -362,6 +442,140 @@ async def run_planning_dialogue_rounds(self, ctx, state):
                 populate_plan_scope(plan, analysis_state)
                 break  # success, exit inner retry loop
             except (UpstreamExhaustedError, PlanGenerationFailure) as e:
+                # A planning failure in an Innovation context is checked
+                # against the Host's Round 1 record before it is treated as a
+                # model/parse problem. Missing evidence waits for a real source;
+                # no intervention/model retry is offered for invented input.
+                if isinstance(e, PlanGenerationFailure):
+                    _phase = str(
+                        getattr(
+                            getattr(analysis_state, "analysis_phase", None),
+                            "value", "",
+                        ) or ""
+                    ).lower()
+                    _innovation = _phase == "innovation" or int(
+                        getattr(analysis_state, "current_round", 0) or 0
+                    ) > 1
+                    if _innovation:
+                        from ...services.plan_scope import (
+                            foundation_evidence_report,
+                            plan_scope_correction_key,
+                        )
+
+                        evidence = foundation_evidence_report(analysis_state)
+                        if not evidence.get("available"):
+                            evidence_snapshot = {
+                                "foundation_evidence_pending": deepcopy(
+                                    getattr(
+                                        analysis_state,
+                                        "foundation_evidence_pending",
+                                        None,
+                                    )
+                                ),
+                                "plan_scope_approval_records": deepcopy(
+                                    getattr(
+                                        analysis_state,
+                                        "plan_scope_approval_records",
+                                        None,
+                                    )
+                                    or []
+                                ),
+                                "state_version": int(
+                                    getattr(
+                                        analysis_state, "state_version", 0
+                                    ) or 0
+                                ),
+                            }
+                            analysis_state.foundation_evidence_pending = evidence
+                            state["plan_scope_status"] = "evidence_missing"
+                            state["plan_scope_missing"] = list(
+                                evidence.get("missing") or []
+                            )
+                            state["plan_scope_available_sources"] = list(
+                                evidence.get("available_sources") or []
+                            )
+                            state["plan_scope_next_action"] = "wait_for_input"
+                            state["plan_scope_waiting_for_input"] = True
+                            state["plan_scope_failure"] = evidence
+                            state["plan_approved"] = False
+                            state["planning_result"] = {
+                                "error": str(e),
+                                "findings": [],
+                                "status": "waiting_foundation_evidence",
+                            }
+                            evidence_record = {
+                                **evidence,
+                                "budget_context_key": (
+                                    plan_scope_correction_key(
+                                        analysis_state
+                                    )
+                                ),
+                                "recorded_at": datetime.now().isoformat(),
+                            }
+                            analysis_state.plan_scope_approval_records = (
+                                list(
+                                    analysis_state.plan_scope_approval_records
+                                    or []
+                                )
+                                + [evidence_record]
+                            )[-16:]
+                            missing_text = "\n".join(
+                                f"- {item}" for item in (
+                                    evidence.get("missing")
+                                    or ["Round 1 evidence"]
+                                )
+                            )
+                            sources_text = "\n".join(
+                                f"- {item}" for item in (
+                                    evidence.get("available_sources") or []
+                                )
+                            ) or "- (none recorded)"
+                            try:
+                                await self._send_state_sync(
+                                    analysis_state,
+                                    "plan_scope_evidence_missing",
+                                    raise_on_save_error=True,
+                                )
+                            except Exception as exc:
+                                analysis_state.foundation_evidence_pending = (
+                                    evidence_snapshot[
+                                        "foundation_evidence_pending"
+                                    ]
+                                )
+                                analysis_state.plan_scope_approval_records = (
+                                    deepcopy(
+                                        evidence_snapshot[
+                                            "plan_scope_approval_records"
+                                        ]
+                                    )
+                                )
+                                analysis_state.state_version = evidence_snapshot[
+                                    "state_version"
+                                ]
+                                state["plan_scope_save_failed"] = True
+                                state["plan_scope_waiting_for_input"] = False
+                                state["plan_approved"] = False
+                                state["should_continue"] = False
+                                state["failed_node"] = "plan_scope_persistence"
+                                logger.exception(
+                                    "[%s] Evidence-gap decision was not "
+                                    "persisted; no notification or planner "
+                                    "request was scheduled: %s",
+                                    getattr(self, "session_id", "?"),
+                                    exc,
+                                )
+                                return state
+                            await self._send_message(
+                                "error",
+                                "Planning failed before a plan could be "
+                                "validated, and the Host has no complete "
+                                "Round 1 evidence to recover from.\n"
+                                f"Missing:\n{missing_text}\n"
+                                f"Available Host sources:\n{sources_text}\n"
+                                "No planner retry was started.",
+                                AgentType.PI,
+                            )
+                            return state
                 error = e if isinstance(e, UpstreamExhaustedError) else UpstreamExhaustedError(
                     str(e), agent_name="bioinformatics", model=self.bioinformatics_agent.model,
                     failure_kind="parse_error",
@@ -724,8 +938,6 @@ async def _finalize_text_plan_from_dialogue(
                 "PI finalized the text plan; it still requires the plan gate.",
                 AgentType.PI,
             )
-    except WorkflowTerminatedError:
-        raise
     except WorkflowTerminatedError:
         raise
     except Exception as exc:

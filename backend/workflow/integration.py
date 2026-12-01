@@ -768,18 +768,48 @@ class IntegrationMixin:
             analysis_state, directions_with_results
         )
 
-        try:
-            new_literature = await self.literature_agent.integration_literature_search(
-                analysis_state,
-                integration_report,
-                pi_plan_fn=self.pi_agent.plan_literature_search,
-                pi_review_fn=self.pi_agent.review_literature_search,
+        disabled_check = getattr(self.literature_agent, "is_literature_disabled", None)
+        checked_disabled = (
+            disabled_check(state=analysis_state) if callable(disabled_check) else None
+        )
+        if isinstance(checked_disabled, bool):
+            literature_is_disabled = checked_disabled
+        elif isinstance(disabled_check, bool):
+            literature_is_disabled = disabled_check
+        else:
+            effective = getattr(self.literature_agent, "effective_mode", None)
+            effective_value = (
+                effective(state=analysis_state) if callable(effective) else None
             )
-        except (UpstreamExhaustedError, WorkflowSupersededError, WorkflowTerminatedError, asyncio.CancelledError):
-            raise
-        except Exception as e:
-            logger.warning(f"[{session_id}] Integration literature search failed (non-critical): {e}")
-            new_literature = ""
+            literature_is_disabled = (
+                effective_value == "disabled"
+                if isinstance(effective_value, str)
+                else str(getattr(self.literature_agent, "literature_mode", "")).strip().lower()
+                == "disabled"
+            )
+        literature_disabled_notice = (
+            "本轮文献验证已禁用 (literature verification is disabled for this round). "
+            "Candidate generation continues from the existing scientific inputs; "
+            "no literature model or PubMed search was used."
+        )
+        if literature_is_disabled:
+            await self._send_message(
+                "status", literature_disabled_notice, AgentType.PI
+            )
+            new_literature = literature_disabled_notice
+        else:
+            try:
+                new_literature = await self.literature_agent.integration_literature_search(
+                    analysis_state,
+                    integration_report,
+                    pi_plan_fn=self.pi_agent.plan_literature_search,
+                    pi_review_fn=self.pi_agent.review_literature_search,
+                )
+            except (UpstreamExhaustedError, WorkflowSupersededError, WorkflowTerminatedError, asyncio.CancelledError):
+                raise
+            except Exception as e:
+                logger.warning(f"[{session_id}] Integration literature search failed (non-critical): {e}")
+                new_literature = ""
 
         cumulative_rounds = self._cumulative_innovation_rounds(analysis_state)
         raw_candidates = await self.pi_agent.generate_integration_direction_candidates(
@@ -816,32 +846,42 @@ class IntegrationMixin:
         scored_candidates = []
         literature_evidence = []
         if raw_candidates:
-            try:
-                literature_evidence = await self.literature_agent.evaluate_direction_literature_search(
+            if literature_is_disabled:
+                literature_evidence = build_fallback_direction_evidence(
                     raw_candidates,
-                    state=analysis_state,
-                    pi_plan_fn=self.pi_agent.plan_direction_literature_search,
-                    pi_review_fn=self.pi_agent.review_direction_literature_search,
-                    intervention_fn=self._wait_for_llm_intervention,
-                    phase="integration",
+                    status="skipped",
+                    reason=literature_disabled_notice,
+                    limitations=[
+                        "Direction-level literature verification was disabled; candidates were retained."
+                    ],
                 )
-            except (UpstreamExhaustedError, WorkflowSupersededError, WorkflowTerminatedError, asyncio.CancelledError):
-                raise
-            except Exception as e:
-                logger.warning(f"[{session_id}] Integration novelty gate failed: {e}")
-                checkpoint_projection = getattr(
-                    self.literature_agent, "direction_evidence_from_checkpoint", None
-                )
-                literature_evidence = (
-                    checkpoint_projection(raw_candidates, analysis_state, phase="integration")
-                    if callable(checkpoint_projection)
-                    else build_fallback_direction_evidence(
+            else:
+                try:
+                    literature_evidence = await self.literature_agent.evaluate_direction_literature_search(
                         raw_candidates,
-                        status="failed",
-                        reason=f"Direction-level literature verification failed technically: {e}",
-                        limitations=["PI-directed literature assessment was unavailable; candidates were retained."],
+                        state=analysis_state,
+                        pi_plan_fn=self.pi_agent.plan_direction_literature_search,
+                        pi_review_fn=self.pi_agent.review_direction_literature_search,
+                        intervention_fn=self._wait_for_llm_intervention,
+                        phase="integration",
                     )
-                )
+                except (UpstreamExhaustedError, WorkflowSupersededError, WorkflowTerminatedError, asyncio.CancelledError):
+                    raise
+                except Exception as e:
+                    logger.warning(f"[{session_id}] Integration novelty gate failed: {e}")
+                    checkpoint_projection = getattr(
+                        self.literature_agent, "direction_evidence_from_checkpoint", None
+                    )
+                    literature_evidence = (
+                        checkpoint_projection(raw_candidates, analysis_state, phase="integration")
+                        if callable(checkpoint_projection)
+                        else build_fallback_direction_evidence(
+                            raw_candidates,
+                            status="failed",
+                            reason=f"Direction-level literature verification failed technically: {e}",
+                            limitations=["PI-directed literature assessment was unavailable; candidates were retained."],
+                        )
+                    )
             scored_candidates = await self.pi_agent.score_integration_directions_with_evidence(
                 analysis_state, raw_candidates, literature_evidence
             )
@@ -930,6 +970,8 @@ class IntegrationMixin:
             ),
         )
         derive_round_completion_status({"analysis_state": analysis_state}, integration_result)
+        if literature_is_disabled:
+            integration_result.evidence_notes.append(literature_disabled_notice)
         if source_inputs_partial:
             integration_result.round_status = "partial"
             integration_result.evidence_notes.append(

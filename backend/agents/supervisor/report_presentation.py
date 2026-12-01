@@ -13,6 +13,18 @@ def bind_facade(facade) -> None:
         {name: value for name, value in vars(facade).items() if not name.startswith("__")}
     )
 
+
+def render_chart_text(text: str, *, trusted_html: bool) -> str:
+    """Render chart text according to its explicit source.
+
+    Record-backed descriptions/interpretations are plain text and must be
+    escaped.  Only captions captured after the controlled markdown renderer
+    may retain their markup.
+    """
+    import html as html_module
+
+    return text if trusted_html else html_module.escape(text)
+
 async def build_report_figures(self, ctx, analysis_state):
     _progress = ctx["_progress"]
     workspace_path = ctx["workspace_path"]
@@ -299,16 +311,10 @@ def prepare_html_render(
 ):
     import html as html_module
 
-    def _maybe_escape_html(text: str) -> str:
-        """Return *text* as-is if it already contains HTML tags, otherwise escape it.
-
-        Caption text from [FIGURE_CAPTION:]/[TABLE_CAPTION:] markers has been
-        through _markdown_to_html() and may contain safe HTML.  Captions from
-        pub_fig_descriptions are plain text and need escaping.
-        """
-        if '<' in text and '>' in text:
-            return text
-        return html_module.escape(text)
+    # Text provenance is explicit.  Publication-record descriptions and
+    # interpretations are plain text and are always escaped.  Only the
+    # [FIGURE_CAPTION:]/[TABLE_CAPTION:] fallback, which was produced by the
+    # controlled markdown renderer, may be inserted as HTML.
 
     # Build figure base64 cache for embedding
     figure_b64_cache: Dict[str, str] = {}
@@ -428,8 +434,12 @@ def prepare_html_render(
             fig_desc.get("reservation_notice")
         )
         reservation_html += fig_desc.get("drift_notice_html", "")
+        interpretation_is_controlled_html = False
         if not description and not interpretation:
+            # ``caption`` is the captured tail of a section that has already
+            # passed through _markdown_to_html(), so its markup is controlled.
             interpretation = caption
+            interpretation_is_controlled_html = bool(caption)
 
         # Description paragraph
         desc_html = ""
@@ -443,10 +453,14 @@ def prepare_html_render(
                 "</p>"
             )
 
-        # Interpretation block
+        # Interpretation block.  Record-backed interpretation is plain text;
+        # only the already-rendered caption fallback is trusted markup.
         interp_html = ""
         if interpretation:
-            interp_content = _maybe_escape_html(interpretation)
+            interp_content = render_chart_text(
+                interpretation,
+                trusted_html=interpretation_is_controlled_html,
+            )
             interp_html = (
                 f'<div class="figure-interpretation">'
                 f'<strong>Interpretation</strong>'
@@ -542,10 +556,13 @@ def prepare_html_render(
 
         caption_html = ""
         if caption:
+            # Table captions arrive only from the controlled markdown renderer
+            # (the [TABLE_CAPTION:] marker tail); plain record text never takes
+            # this branch.
             caption_html = (
                 f'<div class="table-interpretation">'
                 f'<strong>Interpretation</strong>'
-                f'<p>{_maybe_escape_html(caption)}</p>'
+                f'<p>{caption}</p>'
                 f'</div>'
             )
 

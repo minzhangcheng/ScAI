@@ -44,6 +44,28 @@ class WorkflowState(TypedDict, total=False):
     plan_revision_resume: bool  # True when mid-execution revision is approved, route back to bioinfo
     plan_revision_gate: bool  # revision decision uses the plan_revision gate identity
     plan_revision_gate_instance_id: Optional[str]
+    # Bounded Innovation scope decision. These are declared routing fields, not
+    # free-form notes: LangGraph drops undeclared channels before a conditional
+    # edge reads them.
+    plan_scope_status: Optional[str]  # valid | scope_correctable | evidence_missing | invalid
+    plan_scope_missing: List[str]
+    plan_scope_available_sources: List[str]
+    plan_scope_next_action: Optional[str]  # execute | correct_scope | revise_plan | wait_for_input
+    plan_scope_waiting_for_input: bool
+    plan_scope_correction_used: bool
+    plan_scope_failure: Optional[Dict[str, Any]]
+    plan_scope_save_failed: bool
+    # Stable identity of the execution attempt whose failure spends the bounded
+    # revision budget. Allocated and persisted before the model/executor request.
+    execution_revision_attempt_id: Optional[str]
+    execution_revision_budget_key: Optional[str]
+    execution_revision_budget: Optional[Dict[str, Any]]
+    execution_revision_save_failed: bool
+    # An early executor return (for example adata_source_error) still consumes
+    # the same budget and must not be treated as a successful stage summary.
+    bioinformatics_early_return: Optional[str]
+    bioinformatics_failed_source: Optional[str]
+    bioinformatics_available_sources: List[str]
     # Report validation fields
     report_blocked: bool
     # Integration loop routing (set by _integration_synthesis, read by _after_integration)
@@ -97,6 +119,14 @@ def make_initial_workflow_state(analysis_state: AnalysisState, current_round: in
         "messages": [],
         "plan_approved": plan_approved,
         "planning_stage": planning_stage,
+        # Declared routing defaults. A cold-loaded graph state may omit them;
+        # initializing them here keeps conditional-edge reads type-stable.
+        "plan_scope_waiting_for_input": False,
+        "plan_scope_save_failed": False,
+        "plan_scope_missing": [],
+        "plan_scope_available_sources": [],
+        "bioinformatics_available_sources": [],
+        "execution_revision_save_failed": False,
     }
     # Graph-node restore: preserve the target node in the workflow state so
     # _should_continue_after_init can route directly to it, bypassing the

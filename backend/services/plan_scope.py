@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from typing import Any, Iterable, Optional
 
 from backend.models.schema_parts.session import (
@@ -28,10 +30,95 @@ SCOPE_CONTRACT_VERSION = 1
 _MAX_INVENTORIES = 8
 _MAX_STEP_RECEIPTS = 64
 _MAX_FOUNDATION_REFERENCES = 16
+# Scope correction is a Host-owned repair of technical identity fields. It is
+# deliberately independent of the executor revision budget and may run once per
+# (lineage, round, stage, logical task) context.
+MAX_PLAN_SCOPE_CORRECTION_ATTEMPTS = 1
 
 
 class FoundationInventoryError(ValueError):
     """A Round 1 foundation cannot be identified from durable Host records."""
+
+
+class PlanScopeValidationError(ValueError):
+    """A plan's structured scope references violate the technical contract."""
+
+
+class PlanScopeStatus(str, Enum):
+    """Typed outcome of one scope check, never inferred from prose."""
+
+    VALID = "valid"
+    SCOPE_CORRECTABLE = "scope_correctable"
+    EVIDENCE_MISSING = "evidence_missing"
+    INVALID = "invalid"
+
+
+@dataclass
+class PlanScopeValidationResult:
+    """One typed scope decision shared by approval and finalization.
+
+    ``missing`` and ``available_sources`` are populated from Host records, not
+    from model output, so a caller can wait for real evidence instead of asking
+    a model to guess it.
+    """
+
+    status: PlanScopeStatus
+    errors: list[str] = field(default_factory=list)
+    error_codes: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    available_sources: list[str] = field(default_factory=list)
+    inventory: Optional[AcceptedFoundationInventory] = None
+    detail: str = ""
+    corrected: bool = False
+    recovered: bool = False
+
+    @property
+    def valid(self) -> bool:
+        return self.status is PlanScopeStatus.VALID
+
+    @property
+    def executable(self) -> bool:
+        """The plan may proceed to execution."""
+        return self.valid
+
+    @property
+    def scope_correctable(self) -> bool:
+        return self.status is PlanScopeStatus.SCOPE_CORRECTABLE
+
+    @property
+    def evidence_missing(self) -> bool:
+        return self.status is PlanScopeStatus.EVIDENCE_MISSING
+
+    @property
+    def next_action(self) -> str:
+        if self.valid:
+            return "execute"
+        if self.status is PlanScopeStatus.SCOPE_CORRECTABLE:
+            return "correct_scope"
+        if self.status is PlanScopeStatus.EVIDENCE_MISSING:
+            return "wait_for_input"
+        return "revise_plan"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status.value,
+            "errors": list(self.errors),
+            "error_codes": list(self.error_codes),
+            "missing": list(self.missing),
+            "available_sources": list(self.available_sources),
+            "inventory_id": (
+                self.inventory.inventory_id
+                if self.inventory is not None else None
+            ),
+            "detail": self.detail,
+            "corrected": bool(self.corrected),
+            "recovered": bool(self.recovered),
+            "executable": self.executable,
+            "scope_correctable": self.scope_correctable,
+            "evidence_missing": self.evidence_missing,
+            "next_action": self.next_action,
+        }
+
 
 def current_lineage_id(state: Any) -> str:
     return str(getattr(state, "restore_branch_id", None) or "main")
@@ -328,6 +415,216 @@ def _reconstruct_inventory_from_checkpoint(
     return inventory
 
 
+def _round1_plan_candidates(state: Any, *, require_approval: bool = False) -> list[AnalysisPlan]:
+    """Return retained Round 1 plans without inventing one from prose."""
+    candidates: list[AnalysisPlan] = []
+    seen: set[str] = set()
+
+    def add(raw: Any, *, round_hint: Optional[int] = None) -> None:
+        if raw is None:
+            return
+        try:
+            if hasattr(raw, "model_dump"):
+                plan = AnalysisPlan.model_validate(raw.model_dump(mode="python"))
+            elif isinstance(raw, dict):
+                plan = AnalysisPlan.model_validate(raw)
+            else:
+                return
+        except Exception:
+            return
+        plan_id = str(getattr(plan, "id", "") or "")
+        if not plan_id or plan_id in seen:
+            return
+        plan_round = int(getattr(plan, "round_number", 0) or 0)
+        effective_round = plan_round or int(round_hint or 0)
+        if effective_round not in (0, 1):
+            return
+        seen.add(plan_id)
+        candidates.append(plan)
+
+    current = getattr(state, "current_plan", None)
+    if current is not None and (not require_approval or current.status in {"approved", "executing"}):
+        add(current)
+    for entry in reversed(getattr(state, "plan_dialogue_history", None) or []):
+        if not isinstance(entry, dict) or entry.get("pi_decision") != "approved":
+            continue
+        add(entry.get("plan"), round_hint=entry.get("round"))
+    return candidates
+
+
+def _state_is_pure_bulk(state: Any) -> bool:
+    """Whether the session has bulk inputs and no single-cell input/evidence."""
+    data_files = list(getattr(state, "data_files", None) or [])
+    sequencing = [
+        item for item in data_files
+        if str(getattr(item, "section", "") or "") == "sequencing"
+    ]
+    has_bulk = False
+    has_single_cell = False
+    for item in sequencing:
+        data_type = str(getattr(item, "data_type", "") or "")
+        if data_type == "bulk RNA-seq":
+            has_bulk = True
+        elif data_type in {"scRNA-seq", "loom"}:
+            has_single_cell = True
+    if has_single_cell:
+        return False
+    if has_bulk:
+        return True
+    # Old sessions may no longer retain data_files. Only an explicit bulk
+    # input/receipt set can stand in for the upload contract; absence is pending.
+    modalities: set[str] = set()
+    for receipt in getattr(state, "code_history", None) or []:
+        modalities.update(
+            str(value)
+            for value in (getattr(receipt, "analysis_modalities", None) or [])
+            if str(value)
+        )
+    if "single_cell" in modalities:
+        return False
+    return bool(getattr(state, "bulk_input_profiles", None)) or (
+        bool(modalities) and "bulk_rna_seq" in modalities
+    )
+
+
+def _receipts_support_bulk(state: Any, execution_ids: Iterable[str]) -> bool:
+    """Accept only receipts whose Host-derived modality is bulk RNA-seq."""
+    by_id = {
+        str(getattr(receipt, "id", "") or ""): receipt
+        for receipt in (getattr(state, "code_history", None) or [])
+    }
+    selected = [
+        by_id.get(str(execution_id))
+        for execution_id in execution_ids
+        if str(execution_id)
+    ]
+    selected = [receipt for receipt in selected if receipt is not None]
+    if not selected:
+        return False
+    known_profiles = {
+        str(getattr(profile, "id", "") or "")
+        for profile in (getattr(state, "bulk_input_profiles", None) or [])
+    }
+    for receipt in selected:
+        modalities = {
+            str(value)
+            for value in (getattr(receipt, "analysis_modalities", None) or [])
+            if str(value)
+        }
+        if modalities:
+            if "bulk_rna_seq" not in modalities:
+                return False
+            if "single_cell" in modalities:
+                return False
+            continue
+        # Empty modality is accepted only when the existing Host bulk-input
+        # contract supplies the profile identity. Unclassified code alone is
+        # not promoted to a non-AnnData foundation.
+        profile_ids = {
+            str(value)
+            for value in (getattr(receipt, "input_profile_ids", None) or [])
+            if str(value)
+        }
+        if not profile_ids or not (profile_ids & known_profiles):
+            return False
+    return True
+
+
+def _reconstruct_bulk_foundation_inventory(
+    state: Any,
+) -> Optional[AcceptedFoundationInventory]:
+    """Rebuild a pure-bulk foundation from a retained plan and bulk receipts.
+
+    No AnnData checkpoint is created or implied. If the retained Host records do
+    not carry a successful bulk receipt for a plan, the evidence stays pending.
+    """
+    if not _state_is_pure_bulk(state):
+        return None
+    lineage_id = current_lineage_id(state)
+    for plan in _round1_plan_candidates(state, require_approval=True):
+        plan_id = str(getattr(plan, "id", "") or "")
+        if not plan_id:
+            continue
+        receipts_by_step = _valid_foundation_receipts(
+            state,
+            round_number=1,
+            plan_id=plan_id,
+            lineage_id=lineage_id,
+        )
+        if not receipts_by_step:
+            continue
+        all_execution_ids = [
+            execution_id
+            for execution_ids in receipts_by_step.values()
+            for execution_id in execution_ids
+        ]
+        if not _receipts_support_bulk(state, all_execution_ids):
+            continue
+        figure_keys = _figure_keys_by_step(plan)
+        steps = []
+        for step in getattr(plan, "steps", None) or []:
+            try:
+                step_id = int(getattr(step, "id", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            step_receipts = receipts_by_step.get(step_id, [])
+            # A bulk foundation is reconstructed only from retained successful
+            # receipts. A completed status without its receipt is pending raw
+            # evidence, not a substitute for it.
+            if step_id <= 0 or not step_receipts:
+                continue
+            steps.append(AcceptedFoundationStep(
+                plan_step_id=step_id,
+                title=str(getattr(step, "title", "") or "")[:300],
+                method=str(getattr(step, "method", "") or "")[:600],
+                evidence_execution_ids=step_receipts,
+                figure_requirement_keys=figure_keys.get(step_id, []),
+            ))
+        if not steps:
+            continue
+        receipt_map = {
+            str(getattr(receipt, "id", "") or ""): receipt
+            for receipt in (getattr(state, "code_history", None) or [])
+        }
+        cohort_digests = {
+            str(getattr(receipt_map.get(execution_id), "cohort_digest", "") or "")
+            for execution_id in all_execution_ids
+            if str(
+                getattr(receipt_map.get(execution_id), "cohort_digest", "") or ""
+            )
+        }
+        inventory = AcceptedFoundationInventory(
+            inventory_id=_inventory_identity(
+                lineage_id, plan_id, "bulk-foundation"
+            ),
+            round_number=1,
+            plan_id=plan_id,
+            planning_stage=str(getattr(plan, "stage", "full") or "full"),
+            lineage_id=lineage_id,
+            provenance="reconstructed",
+            adata_checkpoint_id=None,
+            adata_source_preparation_ids=[],
+            cohort_digest=(
+                next(iter(cohort_digests)) if len(cohort_digests) == 1 else None
+            ),
+            steps=steps[:128],
+            observed_adata_structure={},
+            accepted_at=datetime.now(),
+        )
+        inventories = [
+            existing for existing in (
+                getattr(state, "accepted_foundation_inventories", None) or []
+            )
+            if str(getattr(existing, "inventory_id", ""))
+            != inventory.inventory_id
+        ]
+        state.accepted_foundation_inventories = (
+            inventories + [inventory]
+        )[-_MAX_INVENTORIES:]
+        return inventory
+    return None
+
+
 def reconstruct_foundation_inventory(state: Any) -> Optional[AcceptedFoundationInventory]:
     """Rebuild legacy identity from a retained plan or successful Host boundary."""
     lineage_id = current_lineage_id(state)
@@ -399,7 +696,14 @@ def reconstruct_foundation_inventory(state: Any) -> Optional[AcceptedFoundationI
         except (FoundationInventoryError, ValueError):
             continue
         return inventory
-    return None
+    # Pure-bulk sessions have no AnnData checkpoint by contract. They may still
+    # have a retained approved plan and successful bulk execution receipts; that
+    # is the only non-AnnData evidence accepted here. A missing receipt leaves
+    # the foundation pending instead of fabricating checkpoint identity.
+    try:
+        return _reconstruct_bulk_foundation_inventory(state)
+    except (FoundationInventoryError, ValueError):
+        return None
 
 
 def resolve_foundation_inventory(
@@ -589,6 +893,553 @@ disclosed, never reconstructed from prose.
 
 {identity}
 """.strip()
+def _normalize_reference(reference: Any) -> dict[str, Any]:
+    if hasattr(reference, "model_dump"):
+        return reference.model_dump(mode="python")
+    if isinstance(reference, dict):
+        return reference
+    raise PlanScopeValidationError("foundation reference must be an object")
+
+
+def _validate_reference(
+    reference: Any,
+    inventory: AcceptedFoundationInventory,
+) -> None:
+    data = _normalize_reference(reference)
+    errors = []
+    if str(data.get("inventory_id") or "") != inventory.inventory_id:
+        errors.append(
+            "foundation reference names an unknown inventory_id: "
+            f"received {data.get('inventory_id')!r}; "
+            f"expected {inventory.inventory_id!r}. Copy the complete ID exactly."
+        )
+    if int(data.get("round_number", 0) or 0) != inventory.round_number:
+        errors.append(
+            f"foundation reference round_number does not match inventory; expected {inventory.round_number}"
+        )
+    if str(data.get("plan_id") or "") != inventory.plan_id:
+        errors.append(
+            f"foundation reference plan_id does not match inventory; expected {inventory.plan_id!r}"
+        )
+
+    inventory_steps = {step.plan_step_id: step for step in inventory.steps}
+    step_ids = [int(value) for value in (data.get("plan_step_ids") or [])]
+    execution_ids = [str(value) for value in (data.get("execution_ids") or [])]
+    if len(step_ids) != len(set(step_ids)):
+        errors.append("foundation reference has duplicate plan_step_ids")
+    if len(execution_ids) != len(set(execution_ids)):
+        errors.append("foundation reference has duplicate execution_ids")
+    unknown_steps = sorted(set(step_ids) - set(inventory_steps))
+    if unknown_steps:
+        errors.append(
+            f"foundation reference names unknown plan_step_ids: {unknown_steps}; "
+            f"available plan_step_ids: {sorted(inventory_steps)}"
+        )
+    available_execution_ids = {
+        value
+        for step in inventory.steps
+        for value in step.evidence_execution_ids
+    }
+    unknown_executions = sorted(set(execution_ids) - available_execution_ids)
+    if unknown_executions:
+        errors.append(
+            "foundation reference names execution_ids not retained by the inventory: "
+            f"{unknown_executions}"
+        )
+    if step_ids and execution_ids:
+        selected_execution_ids = {
+            value
+            for step_id in step_ids if step_id in inventory_steps
+            for value in inventory_steps[step_id].evidence_execution_ids
+        }
+        mismatched = set(execution_ids) - selected_execution_ids - set(unknown_executions)
+        if mismatched:
+            errors.append(
+                "foundation execution_ids do not belong to the referenced plan_step_ids: "
+                f"{sorted(mismatched)}"
+            )
+        if unknown_executions or mismatched:
+            errors.append(
+                "Available execution_ids for the referenced plan_step_ids: "
+                f"{sorted(selected_execution_ids)[:12]}. Copy a retained ID exactly, "
+                "or use the exact plan_step_ids with execution_ids=[]; do not guess IDs."
+            )
+    checkpoint_id = data.get("checkpoint_id")
+    if checkpoint_id is not None and str(checkpoint_id) != str(
+        inventory.adata_checkpoint_id or ""
+    ):
+        errors.append(
+            "foundation checkpoint_id does not match inventory; "
+            f"expected {inventory.adata_checkpoint_id!r}"
+        )
+    if not step_ids and not execution_ids and not checkpoint_id:
+        errors.append(
+            "foundation reference must identify a plan step, execution, or checkpoint"
+        )
+    if errors:
+        raise PlanScopeValidationError("; ".join(errors))
+
+
+def _collect_scope_errors(
+    state: Any,
+    plan: Any,
+    inventory: AcceptedFoundationInventory,
+) -> tuple[list[str], list[str]]:
+    """Collect errors with Host-owned codes alongside human-readable text.
+
+    Callers decide from ``error_codes``; the text is for the planner/user and is
+    never parsed back into a decision.
+    """
+    errors: list[str] = []
+    codes: list[str] = []
+    if getattr(plan, "scope_contract_version", None) != SCOPE_CONTRACT_VERSION:
+        errors.append(
+            "Innovation plan must use scope_contract_version=1 before approval"
+        )
+        codes.append("scope_contract_version")
+    if str(getattr(plan, "foundation_inventory_id", "") or "") != inventory.inventory_id:
+        errors.append(
+            "Innovation plan foundation_inventory_id does not resolve in the current lineage"
+        )
+        codes.append("foundation_inventory_id")
+    if (inventory.lineage_id or "main") != current_lineage_id(state):
+        errors.append(
+            "Accepted foundation inventory belongs to another lineage"
+        )
+        codes.append("foundation_lineage")
+
+    for step in getattr(plan, "steps", None) or []:
+        scope = getattr(step, "analysis_scope", None)
+        step_label = f"Innovation step {getattr(step, 'id', '?')}"
+        if scope is None:
+            errors.append(f"{step_label} is missing analysis_scope")
+            codes.append("analysis_scope")
+            continue
+        refs = list(getattr(scope, "foundation_refs", None) or [])
+        if len(refs) > _MAX_FOUNDATION_REFERENCES:
+            errors.append(f"{step_label} analysis_scope has too many foundation references")
+            codes.append("foundation_reference")
+            continue
+        ref_keys = []
+        for reference_index, reference in enumerate(refs):
+            try:
+                data = _normalize_reference(reference)
+            except PlanScopeValidationError as exc:
+                errors.append(
+                    f"{step_label} "
+                    f"analysis_scope.foundation_refs[{reference_index}]: {exc}"
+                )
+                codes.append("foundation_reference")
+                continue
+            key = (
+                str(data.get("inventory_id") or ""),
+                str(data.get("plan_id") or ""),
+                tuple(data.get("plan_step_ids") or []),
+                tuple(data.get("execution_ids") or []),
+                str(data.get("checkpoint_id") or ""),
+            )
+            ref_keys.append(key)
+            try:
+                _validate_reference(reference, inventory)
+            except PlanScopeValidationError as exc:
+                errors.append(
+                    f"{step_label} "
+                    f"analysis_scope.foundation_refs[{reference_index}]: {exc}"
+                )
+                codes.append("foundation_reference")
+        if len(ref_keys) != len(set(ref_keys)):
+            errors.append(f"{step_label} analysis_scope has duplicate foundation references")
+            codes.append("foundation_reference")
+        relationship = str(getattr(scope, "relationship", "") or "")
+        # Reuse and revision may concern results outside the foundation inventory.
+        # Validate every claimed identity, without inventing a foundation link.
+        if relationship == "revise":
+            if getattr(scope, "requested_by", None) not in {"user", "pi"}:
+                errors.append(
+                    f"{step_label} revises prior work "
+                    "without requested_by='user' or 'pi'"
+                )
+                codes.append("revision_authority")
+            if not str(getattr(scope, "reason", "") or "").strip():
+                errors.append(
+                    f"{step_label} revises prior work "
+                    "without a reason"
+                )
+                codes.append("revision_authority")
+    return errors, list(dict.fromkeys(codes))
+
+
+def _available_foundation_sources(state: Any) -> list[str]:
+    """List Host records a person could use to supply missing Round 1 evidence."""
+    sources: list[str] = []
+    for inventory in reversed(
+        list(getattr(state, "accepted_foundation_inventories", None) or [])
+    ):
+        sources.append(
+            "accepted_foundation_inventory:"
+            + str(getattr(inventory, "inventory_id", "") or "unknown")
+        )
+    for plan in _round1_plan_candidates(state):
+        sources.append("approved_round1_plan:" + str(plan.id))
+    for checkpoint in getattr(state, "adata_checkpoints", None) or []:
+        if str(getattr(checkpoint, "status", "") or "") == "available" and int(
+            getattr(checkpoint, "round_number", 0) or 0
+        ) == 1:
+            sources.append(
+                "adata_checkpoint:"
+                + str(getattr(checkpoint, "checkpoint_id", "") or "unknown")
+            )
+    for receipt in getattr(state, "code_history", None) or []:
+        if (
+            str(getattr(receipt, "executor_run_kind", "") or "") == "ordinary"
+            and int(getattr(receipt, "round_number", 0) or 0) == 1
+            and str(getattr(receipt, "execution_status", "") or "")
+            in {"succeeded", "partial"}
+        ):
+            sources.append(
+                "execution_receipt:" + str(getattr(receipt, "id", "") or "unknown")
+            )
+    for profile in getattr(state, "bulk_input_profiles", None) or []:
+        sources.append(
+            "bulk_input_profile:" + str(getattr(profile, "id", "") or "unknown")
+        )
+    for preparation in getattr(state, "adata_source_preparations", None) or []:
+        sources.append(
+            "adata_source_preparation:"
+            + str(getattr(preparation, "preparation_id", "") or "unknown")
+        )
+    return list(dict.fromkeys(sources))[:48]
+
+
+def _foundation_missing_items(state: Any) -> list[str]:
+    missing: list[str] = []
+    if not list(getattr(state, "accepted_foundation_inventories", None) or []):
+        missing.append("accepted Round 1 foundation inventory")
+    candidates = _round1_plan_candidates(state, require_approval=_state_is_pure_bulk(state))
+    if not candidates:
+        missing.append("approved Round 1 plan")
+    if not any(
+        int(getattr(receipt, "round_number", 0) or 0) == 1
+        and str(getattr(receipt, "executor_run_kind", "") or "") == "ordinary"
+        and str(getattr(receipt, "execution_status", "") or "")
+        in {"succeeded", "partial"}
+        for receipt in (getattr(state, "code_history", None) or [])
+    ):
+        missing.append("successful Round 1 execution receipts")
+    if _state_is_pure_bulk(state):
+        known_profiles = {
+            str(getattr(profile, "id", "") or "")
+            for profile in (getattr(state, "bulk_input_profiles", None) or [])
+        }
+        has_bulk_evidence = False
+        for receipt in getattr(state, "code_history", None) or []:
+            if int(getattr(receipt, "round_number", 0) or 0) != 1:
+                continue
+            modalities = set(
+                getattr(receipt, "analysis_modalities", None) or []
+            )
+            profile_ids = {
+                str(value)
+                for value in (getattr(receipt, "input_profile_ids", None) or [])
+                if str(value)
+            }
+            if "bulk_rna_seq" in modalities or (
+                not modalities and profile_ids & known_profiles
+            ):
+                has_bulk_evidence = True
+                break
+        if not has_bulk_evidence:
+            missing.append("bulk RNA-seq execution evidence")
+    elif not any(
+        str(getattr(checkpoint, "status", "") or "") == "available"
+        and int(getattr(checkpoint, "round_number", 0) or 0) == 1
+        for checkpoint in (getattr(state, "adata_checkpoints", None) or [])
+    ):
+        missing.append("available Round 1 AnnData checkpoint")
+    return missing
+
+
+def foundation_evidence_report(state: Any) -> dict[str, Any]:
+    """Typed statement of whether durable Round 1 evidence exists.
+
+    Recovery is attempted once via the same inventory resolver used by scope
+    validation. The report never reads model text and never invents a
+    checkpoint for a bulk-only session.
+    """
+    inventory = resolve_foundation_inventory(state, reconstruct=True)
+    if inventory is not None:
+        return {
+            "status": "available",
+            "available": True,
+            "inventory_id": inventory.inventory_id,
+            "provenance": inventory.provenance,
+            "adata_checkpoint_id": inventory.adata_checkpoint_id,
+            "missing": [],
+            "available_sources": _available_foundation_sources(state),
+            "next_action": "execute",
+        }
+    missing = _foundation_missing_items(state)
+    return {
+        "status": "pending",
+        "available": False,
+        "inventory_id": None,
+        "provenance": None,
+        "adata_checkpoint_id": None,
+        "missing": missing,
+        "available_sources": _available_foundation_sources(state),
+        "next_action": "wait_for_input",
+        "detail": (
+            "Missing: " + ", ".join(missing or ["accepted Round 1 foundation"])
+            + ". Available Host sources: "
+            + (", ".join(_available_foundation_sources(state)) or "none")
+        ),
+    }
+
+
+def _evaluate_innovation_plan_scope(
+    state: Any,
+    plan: Any,
+    *,
+    allow_legacy_approved: bool,
+    recover: bool,
+    inventory: Optional[AcceptedFoundationInventory] = None,
+) -> PlanScopeValidationResult:
+    if not is_innovation_scope(state, plan):
+        return PlanScopeValidationResult(status=PlanScopeStatus.VALID)
+    if allow_legacy_approved and getattr(plan, "scope_contract_version", None) is None:
+        return PlanScopeValidationResult(status=PlanScopeStatus.VALID)
+    if inventory is None:
+        inventory = resolve_foundation_inventory(state, reconstruct=recover)
+    if inventory is None:
+        missing = _foundation_missing_items(state)
+        return PlanScopeValidationResult(
+            status=PlanScopeStatus.EVIDENCE_MISSING,
+            errors=[
+                "Accepted Round 1 foundation identity is unavailable; no Host "
+                "record currently supplies the required evidence"
+            ],
+            error_codes=["foundation_evidence_missing"],
+            missing=missing,
+            available_sources=_available_foundation_sources(state),
+            detail=(
+                "Missing: " + ", ".join(missing or ["accepted Round 1 foundation"])
+                + ". Available Host sources: "
+                + (", ".join(_available_foundation_sources(state)) or "none")
+            ),
+        )
+    errors, codes = _collect_scope_errors(state, plan, inventory)
+    if not errors:
+        return PlanScopeValidationResult(
+            status=PlanScopeStatus.VALID,
+            inventory=inventory,
+        )
+    correctable_codes = {
+        "scope_contract_version", "foundation_inventory_id",
+    }
+    status = (
+        PlanScopeStatus.SCOPE_CORRECTABLE
+        if codes and set(codes) <= correctable_codes
+        else PlanScopeStatus.INVALID
+    )
+    return PlanScopeValidationResult(
+        status=status,
+        errors=errors,
+        error_codes=codes,
+        inventory=inventory,
+        detail="\n".join(errors),
+    )
+
+
+def plan_scope_correction_key(
+    state: Any,
+    plan: Any = None,
+    *,
+    task_key: Optional[str] = None,
+) -> str:
+    """Stable scope-correction context; deliberately excludes the plan UUID."""
+    lineage_id = current_lineage_id(state)
+    round_number = int(
+        getattr(plan, "round_number", 0)
+        or getattr(state, "current_round", 0)
+        or 0
+    )
+    stage = str(
+        getattr(plan, "stage", None)
+        or getattr(getattr(state, "analysis_phase", None), "value", "")
+        or "full"
+    )
+    task = str(task_key or "").strip()
+    if not task:
+        task = str(
+            getattr(state, "execution_revision_task_key", "") or ""
+        ).strip()
+    if not task:
+        direction = str(
+            getattr(state, "current_round_direction", "") or ""
+        ).strip()
+        if direction:
+            task = hashlib.sha256(direction.encode("utf-8")).hexdigest()[:16]
+    return f"{lineage_id}:{round_number}:{stage}:scope:{task or 'task'}"
+
+
+def scope_correction_budget(
+    state: Any,
+    plan: Any = None,
+    *,
+    task_key: Optional[str] = None,
+) -> dict[str, Any]:
+    key = plan_scope_correction_key(state, plan, task_key=task_key)
+    attempts = int(
+        (getattr(state, "plan_scope_correction_attempts", None) or {}).get(key, 0)
+    )
+    return {
+        "key": key,
+        "attempts": attempts,
+        "limit": MAX_PLAN_SCOPE_CORRECTION_ATTEMPTS,
+        "remaining": max(0, MAX_PLAN_SCOPE_CORRECTION_ATTEMPTS - attempts),
+        "available": attempts < MAX_PLAN_SCOPE_CORRECTION_ATTEMPTS,
+    }
+
+
+def consume_plan_scope_correction(
+    state: Any,
+    plan: Any = None,
+    *,
+    task_key: Optional[str] = None,
+) -> bool:
+    """Spend the independent, one-shot scope correction budget."""
+    budget = scope_correction_budget(state, plan, task_key=task_key)
+    if not budget["available"]:
+        return False
+    attempts = dict(getattr(state, "plan_scope_correction_attempts", None) or {})
+    attempts[budget["key"]] = int(budget["attempts"]) + 1
+    state.plan_scope_correction_attempts = attempts
+    return True
+
+
+def correct_innovation_plan_scope(
+    state: Any,
+    plan: Any,
+    result: PlanScopeValidationResult,
+) -> list[str]:
+    """Repair only Host-checkable identity fields, never scientific scope."""
+    changed: list[str] = []
+    inventory = result.inventory or resolve_foundation_inventory(
+        state, reconstruct=False
+    )
+
+    def get_field(name: str) -> Any:
+        if isinstance(plan, dict):
+            return plan.get(name)
+        return getattr(plan, name, None)
+
+    def set_field(name: str, value: Any) -> None:
+        if isinstance(plan, dict):
+            plan[name] = value
+        else:
+            setattr(plan, name, value)
+
+    if get_field("scope_contract_version") != SCOPE_CONTRACT_VERSION:
+        set_field("scope_contract_version", SCOPE_CONTRACT_VERSION)
+        changed.append("scope_contract_version")
+    if inventory is not None:
+        expected = inventory.inventory_id
+        if str(get_field("foundation_inventory_id") or "") != expected:
+            set_field("foundation_inventory_id", expected)
+            changed.append("foundation_inventory_id")
+    return changed
+
+
+def validate_plan_scope_for_approval(
+    state: Any,
+    plan: Any,
+    *,
+    allow_legacy_approved: bool = False,
+    recover: bool = True,
+    consume_correction: bool = True,
+    task_key: Optional[str] = None,
+) -> PlanScopeValidationResult:
+    """Return one typed decision; recover and auto-correct at most once each.
+
+    Ordering is intentional: missing first-round evidence is checked before
+    structural repair, because a repairable plan cannot be approved against an
+    inventory that does not exist. Recovery runs once, then the same check is
+    repeated. A correctable scope is corrected once and the same check is rerun.
+    """
+    result = _evaluate_innovation_plan_scope(
+        state,
+        plan,
+        allow_legacy_approved=allow_legacy_approved,
+        recover=False,
+    )
+    if result.evidence_missing and recover:
+        inventory = resolve_foundation_inventory(state, reconstruct=True)
+        result = _evaluate_innovation_plan_scope(
+            state,
+            plan,
+            allow_legacy_approved=allow_legacy_approved,
+            recover=False,
+            inventory=inventory,
+        )
+        result.recovered = True
+    if result.scope_correctable and consume_correction:
+        if consume_plan_scope_correction(state, plan, task_key=task_key):
+            recovered = bool(result.recovered)
+            inventory = result.inventory
+            correct_innovation_plan_scope(state, plan, result)
+            result = _evaluate_innovation_plan_scope(
+                state,
+                plan,
+                allow_legacy_approved=allow_legacy_approved,
+                recover=False,
+                inventory=inventory,
+            )
+            result.corrected = True
+            result.recovered = recovered
+        else:
+            result = PlanScopeValidationResult(
+                status=PlanScopeStatus.INVALID,
+                errors=list(result.errors) + [
+                    "The one-shot Innovation scope correction budget for this "
+                    "lineage/round/stage/task is already spent."
+                ],
+                error_codes=list(result.error_codes) + [
+                    "scope_correction_exhausted"
+                ],
+                inventory=result.inventory,
+                detail=(
+                    result.detail
+                    + "\nThe one-shot Innovation scope correction budget for this "
+                    "lineage/round/stage/task is already spent."
+                ),
+            )
+    return result
+
+
+def validate_innovation_plan_scope(
+    state: Any,
+    plan: Any,
+    *,
+    allow_legacy_approved: bool = False,
+) -> None:
+    """Validate structured declarations and exact references, never semantics."""
+    result = _evaluate_innovation_plan_scope(
+        state,
+        plan,
+        allow_legacy_approved=allow_legacy_approved,
+        recover=True,
+    )
+    if result.valid:
+        return result
+    if result.evidence_missing:
+        # Missing Host evidence is a different cause from a malformed scope
+        # declaration. Keep the types separate so callers can wait for a real
+        # source instead of asking the planner to repair prose.
+        raise FoundationInventoryError(
+            "Accepted Round 1 foundation identity is unavailable; reconstruct it from "
+            "an approved retained plan and successful receipts before approving this plan"
+        )
+    raise PlanScopeValidationError(result.detail or "\n".join(result.errors))
 
 
 def innovation_inventory_id(state: Any, plan: Any = None) -> Optional[str]:

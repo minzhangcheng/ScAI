@@ -5,7 +5,7 @@ import {
 import { useCallback, useEffect, useState } from 'react'
 
 import { resultIdentityKey } from '../../utils/roundKey'
-import { reportBranchQuery, withReportBranch } from '../../utils/reportBranch'
+import { reportPreviewRoute, reportPreviewRouteFromUrl } from '../../utils/reportPreview'
 import { DownloadButtons, FigureGallery, GraphicAbstract, IntegratedReport } from '../analysis'
 import type { ResultsController } from './useResultsController'
 
@@ -19,6 +19,14 @@ interface ResultsRoundProps {
   t: Translate
   toggleRound: (key: string) => void
 }
+const literatureSources: Record<string, [string, string]> = {
+  pubmed_record: ['PubMed 记录', 'PubMed record'],
+  provider_structured_citation: ['供应商结构化引用', 'Provider citation'],
+  body_text_url: ['仅正文链接', 'Link in response text'],
+  model_knowledge: ['仅模型知识', 'Model knowledge only'],
+  retrieval_unconfirmed: ['检索未经确认', 'Retrieval unconfirmed'],
+}
+
 function ResultsRound({ expandedRounds, language, round, t, toggleRound }: ResultsRoundProps) {
             const key = resultIdentityKey(round)
             const isExpanded = expandedRounds.has(key)
@@ -210,6 +218,12 @@ function ResultsRound({ expandedRounds, language, round, t, toggleRound }: Resul
                             <BookOpen className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                             <span className="text-sm font-medium text-blue-900 dark:text-blue-200">{t('literatureFindings')}</span>
                           </div>
+                          <p className="mb-2 text-xs text-slate-600 dark:text-slate-300">
+                            {language === 'zh' ? '本轮文献来源：' : 'Sources for this round: '}
+                            {round.literatureSourceTypes?.length
+                              ? round.literatureSourceTypes.map(source => literatureSources[source]?.[language === 'zh' ? 0 : 1] ?? source).join(', ')
+                              : (language === 'zh' ? '未记录' : 'Not recorded')}
+                          </p>
                           <ul className="text-sm text-blue-800 dark:text-blue-200 space-y-1">
                             {round.literatureFindings.map((f, i) => (
                               <li key={i} className="flex items-start gap-2">
@@ -304,6 +318,20 @@ export function ResultsView({ controller }: ResultsViewProps) {
     )
   }
 
+  const fullReportRoute = reportPreviewRoute({
+    sessionId: currentSession.id,
+    kind: 'detailed',
+    branchId: currentSession.restoreBranchId,
+  })
+  const explorationReportRoute = reportPreviewRouteFromUrl(
+    currentSession.explorationReportUrl,
+    currentSession.restoreBranchId,
+  )
+  const integrationReportRoute = reportPreviewRouteFromUrl(
+    currentSession.integrationReportUrl,
+    currentSession.restoreBranchId,
+  )
+
   return (
     <div className="space-y-6">
       {error && (
@@ -338,12 +366,9 @@ export function ResultsView({ controller }: ResultsViewProps) {
         </div>
 
         <div className="flex items-center gap-3">
-          {currentSession.explorationReportUrl && (
+          {explorationReportRoute && (
             <a
-              href={withReportBranch(
-                currentSession.explorationReportUrl,
-                currentSession.restoreBranchId,
-              )}
+              href={explorationReportRoute}
               target="_blank"
               rel="noopener noreferrer"
               className="flex items-center gap-2 px-4 py-2 bg-accent-50 dark:bg-accent-900/40 text-accent-700 dark:text-accent-300 rounded-xl font-medium hover:bg-accent-100 dark:hover:bg-accent-900/60 transition-colors"
@@ -352,12 +377,9 @@ export function ResultsView({ controller }: ResultsViewProps) {
               {language === 'zh' ? '查看探索报告' : 'View Exploration Report'}
             </a>
           )}
-          {currentSession.integrationReportUrl && (
+          {integrationReportRoute && (
             <a
-              href={withReportBranch(
-                currentSession.integrationReportUrl,
-                currentSession.restoreBranchId,
-              )}
+              href={integrationReportRoute}
               target="_blank"
               rel="noopener noreferrer"
               className="flex items-center gap-2 px-4 py-2 bg-accent-50 dark:bg-accent-900/40 text-accent-700 dark:text-accent-300 rounded-xl font-medium hover:bg-accent-100 dark:hover:bg-accent-900/60 transition-colors"
@@ -369,7 +391,7 @@ export function ResultsView({ controller }: ResultsViewProps) {
 
           {currentSession.status === 'completed' && (
             <a
-              href={`/api/session/${currentSession.id}/report/html${reportBranchQuery(currentSession.restoreBranchId)}`}
+              href={fullReportRoute}
               target="_blank"
               rel="noopener noreferrer"
               className="flex items-center gap-2 px-4 py-2 bg-accent-50 dark:bg-accent-900/40 text-accent-700 dark:text-accent-300 rounded-xl font-medium hover:bg-accent-100 dark:hover:bg-accent-900/60 transition-colors"
@@ -403,6 +425,7 @@ export function ResultsView({ controller }: ResultsViewProps) {
         <div className="space-y-4">
           {graphicAbstract && (
             <GraphicAbstract
+              key={`${currentSession.id}|${currentSession.restoreBranchId ?? ''}`}
               graphicAbstract={graphicAbstract}
               sessionId={currentSession?.id}
               branchId={currentSession?.restoreBranchId}

@@ -1,5 +1,5 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { fetchAndDownload } from '../../utils/download'
 import { GraphicAbstract } from './GraphicAbstract'
@@ -10,13 +10,34 @@ vi.mock('../../utils/download', async () => {
   )
   return { ...actual, fetchAndDownload: vi.fn() }
 })
+vi.mock('../../utils/authStorage', () => ({
+  getToken: vi.fn(() => 'test-token'),
+  clearToken: vi.fn(),
+}))
 
 describe('GraphicAbstract contract', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
   beforeEach(() => {
     vi.mocked(fetchAndDownload).mockReset().mockResolvedValue(undefined)
+    fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      blob: async () => new Blob(['image'], { type: 'image/jpeg' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const NativeURL = URL
+    vi.stubGlobal('URL', class extends NativeURL {
+      static createObjectURL = vi.fn(() => 'blob:graphic-abstract')
+      static revokeObjectURL = vi.fn()
+    })
   })
 
-  it('uses the report artifact when persisted base64 was stripped', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('fetches the report artifact with auth when persisted base64 was stripped', async () => {
     render(
       <GraphicAbstract
         sessionId="session-ga"
@@ -27,9 +48,14 @@ describe('GraphicAbstract contract', () => {
       />,
     )
 
-    expect(screen.getByAltText('Graphic Abstract')).toHaveAttribute(
-      'src',
+    expect(await screen.findByAltText('Graphic Abstract')).toHaveAttribute(
+      'src', 'blob:graphic-abstract',
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
       '/api/session/session-ga/report/figure/graphic_abstract.jpg',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+      }),
     )
     fireEvent.click(screen.getByRole('button', { name: 'Download HD' }))
     expect(fetchAndDownload).toHaveBeenCalledWith(
@@ -38,7 +64,7 @@ describe('GraphicAbstract contract', () => {
     )
   })
 
-  it('scopes the fallback asset and download to a restored branch', () => {
+  it('scopes the fallback asset and download to a restored branch', async () => {
     render(
       <GraphicAbstract
         sessionId="session-ga"
@@ -50,9 +76,12 @@ describe('GraphicAbstract contract', () => {
       />,
     )
 
-    expect(screen.getByAltText('Graphic Abstract')).toHaveAttribute(
-      'src',
+    expect(await screen.findByAltText('Graphic Abstract')).toHaveAttribute(
+      'src', 'blob:graphic-abstract',
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
       '/api/session/session-ga/report/figure/graphic_abstract.jpg?branch_id=restore%2Fa%20b',
+      expect.anything(),
     )
     fireEvent.click(screen.getByRole('button', { name: 'Download HD' }))
     expect(fetchAndDownload).toHaveBeenCalledWith(

@@ -24,11 +24,192 @@ from .shared import (  # noqa: F401
     _sanitize_synonyms,
     status_from_judge,
     build_focused_query,
+    SOURCE_PUBMED_RECORD,
+    SOURCE_PROVIDER_CITATION,
+    SOURCE_BODY_TEXT_URL,
+    SOURCE_MODEL_KNOWLEDGE,
+    SOURCE_RETRIEVAL_UNCONFIRMED,
 )
+
+
+def _response_dump(value: Any) -> Optional[Dict[str, Any]]:
+    """Dump one native response object without requiring a particular SDK type."""
+    if isinstance(value, dict):
+        return value
+    dump = getattr(value, "model_dump", None)
+    if not callable(dump):
+        return None
+    try:
+        dumped = dump()
+    except Exception:
+        return None
+    return dumped if isinstance(dumped, dict) else None
+
+
+def response_protocol(response: Any) -> str:
+    """Best-effort wire protocol of a completed response, without guessing tools.
+
+    The SDK returns protocol objects (Responses/chat/Anthropic), not only dicts;
+    inspect their dumped shape before falling back to the normalized citations.
+    """
+    raw = getattr(response, "raw_response", response)
+    dump = _response_dump(raw)
+    if dump:
+        if dump.get("object") == "response" or "output" in dump:
+            return "responses"
+        if "choices" in dump:
+            return "chat"
+        if "content" in dump and (
+            "role" in dump or dump.get("type") == "message"
+        ):
+            return "anthropic"
+    if isinstance(raw, list):
+        return "anthropic"
+    return "unknown"
+
+
+def retrieval_activity(response: Any, *, requested: bool = False, protocol: str = "") -> Dict[str, Any]:
+    """Describe what is actually known about retrieval for one response.
+
+    Requesting a search tool is not evidence that it ran.  Only provider
+    citations or an explicit search/retrieval item in the completed response
+    count as an observed retrieval event.
+    """
+    raw_citations = getattr(response, "citations", None) or []
+    citations = (
+        [item for item in raw_citations if isinstance(item, dict)]
+        if isinstance(raw_citations, (list, tuple))
+        else []
+    )
+    raw = getattr(response, "raw_response", response)
+    dump = _response_dump(raw)
+    observed_event = False
+    completed_event = False
+    if dump:
+        for item in dump.get("output", []) or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("type") or "") not in {
+                "web_search_call", "web_search_call_output", "retrieval",
+            }:
+                continue
+            observed_event = True
+            if str(item.get("status") or "").lower() in {"completed", "succeeded"}:
+                completed_event = True
+    observed_protocol = response_protocol(response)
+    observed = bool(citations) or observed_event
+    confirmed = bool(citations) or completed_event
+    activity = {
+        "protocol": observed_protocol if observed_protocol != "unknown" else (protocol or "unknown"),
+        "requested": bool(requested),
+        "executed": observed,
+        "confirmed": confirmed,
+        "source_record_count": len(citations),
+    }
+    if requested and not observed:
+        activity["note"] = "A retrieval tool was requested; execution was not confirmed."
+    return activity
 
 
 class ClientsMixin:
     """Deep-research client lifecycle, fallback chat, and model-label resolution."""
+
+    response_protocol = staticmethod(response_protocol)
+    retrieval_activity = staticmethod(retrieval_activity)
+
+    def effective_mode(
+        self,
+        mode_override: Optional[str] = None,
+        *,
+        state: Optional[AnalysisState] = None,
+    ) -> str:
+        """Current literature mode without touching clients, caches or retrieval.
+
+        This deliberately does not call ``refresh_runtime_config_if_needed``:
+        the disabled decision must be available before any runtime client is
+        constructed, a cache is read, or a search is dispatched.
+        """
+        if state is None and mode_override is not None and not isinstance(
+            mode_override, str
+        ):
+            state = mode_override
+            mode_override = None
+        if mode_override is not None:
+            return str(mode_override or "").strip().lower()
+
+        def clean(value: Any) -> str:
+            return str(value or "").strip().lower()
+
+        provider = getattr(self, "_provider", None)
+        getter = getattr(provider, "get_literature_config", None)
+        if callable(getter):
+            try:
+                config = getter() or {}
+            except Exception:
+                config = {}
+            if isinstance(config, dict) and clean(config.get("mode")):
+                # The live provider configuration is authoritative while it is
+                # present; a stale persisted session must not re-enable search.
+                return clean(config.get("mode"))
+
+        state_mode = ""
+        if state is not None:
+            config = getattr(state, "literature_config", None)
+            if isinstance(config, dict):
+                state_mode = clean(config.get("mode"))
+        agent_mode = clean(getattr(self, "literature_mode", ""))
+        # Without a live provider mode, a disabled marker from either the
+        # persisted session or the agent itself wins.  Falling through to the
+        # other enabled-looking default is how a disabled round used to reach a
+        # client or a cache entry.
+        if "disabled" in {state_mode, agent_mode}:
+            return "disabled"
+        return state_mode or agent_mode
+
+    def is_literature_disabled(
+        self,
+        mode_override: Optional[str] = None,
+        *,
+        state: Optional[AnalysisState] = None,
+    ) -> bool:
+        return self.effective_mode(mode_override, state=state) == "disabled"
+
+    def disabled_literature_result(self, topic: str = "") -> Dict[str, Any]:
+        """The existing skip state, enriched only with optional provenance fields."""
+        reason = (
+            "Literature verification is disabled for this round; no source was "
+            "retrieved or verified. 本轮文献验证已禁用。"
+        )
+        return {
+            "status": "disabled",
+            "research_status": "disabled",
+            "skipped": True,
+            "reason": "literature_disabled",
+            "report": reason,
+            "references": [],
+            "findings": [],
+            "search_rounds": 0,
+            "search_mode": "disabled",
+            "source_provenance": "literature_disabled",
+            "source_types": [],
+            "retrieval_activity": {
+                "protocol": "disabled",
+                "requested": False,
+                "executed": False,
+                "confirmed": False,
+                "source_record_count": 0,
+            },
+            "search_meta": {
+                "stop_reason": "literature_disabled",
+                "cache_hit": False,
+                "rounds": 0,
+                "article_count": 0,
+                "evidence_sufficient": False,
+                "evaluation_failed": False,
+                "search_exhausted": False,
+            },
+            "topic": topic,
+        }
 
     async def _chat_with_fallback(self, prompt: str, temperature: float = 0.3) -> Tuple[str, bool]:
         """Returns (response, used_fallback)."""
@@ -161,6 +342,25 @@ class ClientsMixin:
             self.deep_research_api_key or "",
         )
 
+    def _retrieval_tools_for_client(self, client, model: str):
+        """Send a search tool only to a protocol known to accept it.
+
+        The Responses API has a native search tool; other protocols use their
+        own native retrieval behaviour.  Unknown protocols receive no tool.
+        """
+        base_url = getattr(client, "base_url", "")
+        if not isinstance(base_url, str):
+            base_url = ""
+        protocol = ""
+        try:
+            from ...utils.llm_client import _route_protocol
+            protocol = _route_protocol(base_url, str(model or ""))
+        except Exception:
+            protocol = "unknown"
+        if protocol == "responses":
+            return [{"type": "web_search_preview"}], protocol
+        return None, protocol
+
     async def _deep_research_via_chat(
         self,
         topic: str,
@@ -172,6 +372,9 @@ class ClientsMixin:
         Makes a single long-running chat call with high max_tokens and timeout.
         The deep research model handles web search and synthesis internally.
         """
+        if self.is_literature_disabled(state=state):
+            logger.info("[Literature] Deep research skipped: literature is disabled")
+            return self.disabled_literature_result(topic)
         self.refresh_runtime_config_if_needed()
         # Freeze one coherent request configuration before the first await.
         # A retry must not combine an old endpoint/key client with a model or
@@ -200,6 +403,12 @@ class ClientsMixin:
 
         # Use separate deep research LLM client if configured
         dr_client = self._deep_research_llm_client or self.llm_client
+        request_tools, request_protocol = self._retrieval_tools_for_client(
+            dr_client, request_model
+        )
+        request_kwargs: Dict[str, Any] = {}
+        if request_tools:
+            request_kwargs["tools"] = request_tools
         self._lease_runtime_client(dr_client)
 
         # The LLM client disables retries for timeout>300s (to avoid re-running
@@ -219,7 +428,7 @@ class ClientsMixin:
                         temperature=0.3,
                         max_tokens=None,
                         timeout=1800.0,
-                        tools=[{"type": "web_search_preview"}],
+                        **request_kwargs,
                     )
                     break
                 except (OpenAIConnectionError, httpx.ConnectError, httpx.ConnectTimeout, OSError) as e:
@@ -248,7 +457,13 @@ class ClientsMixin:
             f"{len(report_text)} chars"
         )
 
-        references = self._select_references(response, report_text)
+        references, source_type, origin = self._select_references_with_source(
+            response, report_text
+        )
+        activity = retrieval_activity(
+            response, requested=bool(request_tools), protocol=request_protocol
+        )
+        activity["origin"] = origin
         return await self._finalize_result(
             topic,
             report_text,
@@ -256,6 +471,10 @@ class ClientsMixin:
             state,
             1,
             partial_source_provenance="deep_research_retrieved_partial",
+            source_type=source_type,
+            protocol=activity["protocol"],
+            retrieval_activity=activity,
+            source_types=[source_type] if source_type else [SOURCE_RETRIEVAL_UNCONFIRMED],
         )
 
     def _make_deep_research_client(self) -> OpenAICompatibleClient:
@@ -289,6 +508,9 @@ class ClientsMixin:
         servers, so we only need one call per topic. Gap coverage (if any) is
         handled at the workflow level by falling back to PubMed+LLM.
         """
+        if self.is_literature_disabled(state=state):
+            logger.info("[Literature] Gemini deep research skipped: literature is disabled")
+            return self.disabled_literature_result(topic)
         if not self._deep_research:
             raise ValueError("Google API Key not configured for Gemini Deep Research")
 
@@ -304,10 +526,24 @@ class ClientsMixin:
         report_text = result.get("report", "")
         sources = result.get("sources", [])
 
-        references = [
-            {"title": s.get("title", ""), "url": s.get("uri", "")}
-            for s in sources
-        ]
+        references = self._annotate_reference_records(
+            [
+                {"title": s.get("title", ""), "url": s.get("uri", "")}
+                for s in sources
+            ],
+            source_type=SOURCE_PROVIDER_CITATION,
+            protocol="gemini_interactions",
+            retrieval_confirmed="true",
+            verification_scope="provider_returned_source",
+        )
+        activity = {
+            "protocol": "gemini_interactions",
+            "requested": True,
+            "executed": True,
+            "confirmed": bool(references),
+            "source_record_count": len(references),
+            "origin": "provider_citations" if references else "vendor_retrieval_no_sources",
+        }
 
         return await self._finalize_result(
             topic,
@@ -316,6 +552,12 @@ class ClientsMixin:
             state,
             1,
             partial_source_provenance="gemini_deep_research_retrieved_partial",
+            source_type=SOURCE_PROVIDER_CITATION if references else "",
+            protocol="gemini_interactions",
+            retrieval_activity=activity,
+            source_types=(
+                [SOURCE_PROVIDER_CITATION] if references else [SOURCE_RETRIEVAL_UNCONFIRMED]
+            ),
         )
 
     def _sync_literature_config_from_provider(self) -> None:
@@ -332,6 +574,7 @@ class ClientsMixin:
         new_max_rounds = lit_config.get("max_search_rounds", self.max_search_rounds)
 
         old_client_signature = self._deep_research_client_signature()
+        old_mode = str(self.literature_mode or "").strip().lower()
 
         self.literature_mode = new_mode
         self.deep_research_model = new_model
@@ -341,19 +584,26 @@ class ClientsMixin:
         self.max_search_rounds = max(1, min(50, int(new_max_rounds or 20)))
 
         new_client_signature = self._deep_research_client_signature()
-        if new_client_signature != old_client_signature:
+        new_mode = str(self.literature_mode or "").strip().lower()
+        create_runtime_clients = new_mode != "disabled"
+        mode_reenabled = old_mode == "disabled" and create_runtime_clients
+        if new_client_signature != old_client_signature or mode_reenabled:
             old_client = self._deep_research_llm_client
             self._deep_research_llm_client = None
             self._close_stale_client(old_client)
-            if self.deep_research_llm_base_url and self.deep_research_api_key:
+            if (
+                create_runtime_clients
+                and self.deep_research_llm_base_url
+                and self.deep_research_api_key
+            ):
                 self._deep_research_llm_client = self._make_deep_research_client()
 
-        if new_google_api_key != self._google_api_key:
+        if new_google_api_key != self._google_api_key or mode_reenabled:
             old_client = self._deep_research
             self._deep_research = None
             self._close_stale_client(old_client)
             self._google_api_key = new_google_api_key
-            if new_google_api_key:
+            if create_runtime_clients and new_google_api_key:
                 self._deep_research = self._make_google_client()
 
     async def close_runtime_clients(self) -> None:
@@ -432,7 +682,7 @@ class ClientsMixin:
     @property
     def is_deep_research_available(self) -> bool:
         """Check if deep research mode is available and properly configured."""
-        if self.literature_mode not in ("gemini_deep_research", "deep_research"):
+        if self.effective_mode() not in ("gemini_deep_research", "deep_research"):
             return False
         return self._deep_research is not None or bool(self.deep_research_model)
 
@@ -454,6 +704,8 @@ class ClientsMixin:
           the literature synthesis model (matches the legacy report value)
         """
         mode = (search_mode or "").strip()
+        if mode == "disabled":
+            return ""
         if mode == "gemini_deep_research":
             return "Google Deep Research"
         if mode == "deep_research":

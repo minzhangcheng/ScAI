@@ -1,12 +1,65 @@
 import { AlertCircle, FileText, Loader2, RefreshCw } from 'lucide-react'
 
+import { LegacyReportFrame } from './LegacyReportFrame'
+import { legacyReportResources } from '../../utils/reportPreview'
+import { StructuredReport } from './StructuredReport'
 import type { ReportController } from './useReportController'
 
 interface ReportStatusProps {
   controller: ReportController
 }
 export function ReportStatus({ controller }: ReportStatusProps) {
-  const { error, generateReport, generating, language, loading, preview, report } = controller
+  const {
+    currentSession, error, generateReport, generating, language, loading, preview, report,
+  } = controller
+  const currentBranch = currentSession?.restoreBranchId || 'main'
+  const branchMatches = (value: string | null | undefined) => (
+    value === undefined ? true : (value || 'main') === currentBranch
+  )
+  const previewMatchesOwner = !currentSession
+    || !preview
+    || !preview.session_id
+    || (preview.session_id === currentSession.id
+      && branchMatches(preview.branch_id ?? preview.report?.branch_id))
+  const activePreview = previewMatchesOwner ? preview : null
+  const reportMatchesOwner = !currentSession
+    || !report
+    || !report.session_id
+    || (report.session_id === currentSession.id && branchMatches(report.branch_id))
+  const activeReport = reportMatchesOwner ? report : null
+  const previewHtml = activePreview?.has_html ? activePreview.html_content : null
+  const previewReport = activePreview?.report ?? null
+  const reportedStructured = previewReport
+    && (
+      (previewReport.sections?.length ?? 0) > 0
+      || previewReport.title
+      || previewReport.abstract
+      || previewReport.conclusions
+    )
+    ? previewReport
+    : null
+  const structuredFallback = activeReport
+    && (
+      (activeReport.sections?.length ?? 0) > 0
+      || activeReport.abstract
+      || activeReport.conclusions
+    )
+    ? activeReport
+    : null
+  const structuredReport = reportedStructured
+    ?? (!activePreview?.has_html ? structuredFallback : null)
+  const appendix = previewReport?.appendix
+  const related = appendix?.related_reports
+  const allowedResources = [
+    ...legacyReportResources(activePreview?.session_id, currentSession?.restoreBranchId, activePreview?.figures ?? [], activePreview?.tables ?? []),
+    ...(related?.annotation_record ? [related.annotation_record] : []),
+    ...(related?.direction_records ?? []).map(entry => entry.filename),
+    ...(related?.stage_reports ?? []).map(entry => entry.filename),
+    ...(related?.round_reports ?? []).map(entry => entry.filename),
+    ...(related?.integration_report ? [related.integration_report] : []),
+    ...(appendix?.notebook_filename ? [appendix.notebook_filename] : []),
+    ...(appendix?.literature_report ? [appendix.literature_report] : []),
+  ].filter((value): value is string => Boolean(value))
   return (
       <div className="flex-1 flex flex-col min-h-0">
         {loading ? (
@@ -22,7 +75,10 @@ export function ReportStatus({ controller }: ReportStatusProps) {
               </div>
             </div>
           </div>
-        ) : !report || report.status === 'pending' ? (
+        ) : (
+          (!activeReport && !structuredReport && !previewHtml)
+          || activeReport?.status === 'pending'
+        ) ? (
           <div className="flex-1 flex flex-col items-center justify-center text-slate-500">
             <FileText className="w-16 h-16 mb-4 opacity-50" />
             <p className="text-lg mb-2">
@@ -48,34 +104,48 @@ export function ReportStatus({ controller }: ReportStatusProps) {
                 : (language === 'zh' ? '生成报告' : 'Generate Report')}
             </button>
           </div>
-        ) : report.status === 'generating' ? (
+        ) : activeReport && activeReport.status === 'generating' ? (
           <div className="flex-1 flex flex-col items-center justify-center text-slate-500">
             <Loader2 className="w-16 h-16 mb-4 animate-spin text-accent-500" />
             <p className="text-lg mb-2">
               {language === 'zh' ? '正在生成详细报告...' : 'Generating detailed report...'}
             </p>
             <p className="text-sm text-accent-600">
-              {report.current_step || (language === 'zh' ? '准备中...' : 'Preparing...')}
+              {activeReport.current_step || (language === 'zh' ? '准备中...' : 'Preparing...')}
             </p>
-            {report.progress > 0 && (
+            {activeReport.progress > 0 && (
               <div className="w-64 mt-4">
                 <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-accent-600 transition-all duration-300"
-                    style={{ width: `${report.progress}%` }}
+                    style={{ width: `${activeReport.progress}%` }}
                   />
                 </div>
-                <p className="text-xs text-center mt-1">{Math.round(report.progress)}%</p>
+                <p className="text-xs text-center mt-1">{Math.round(activeReport.progress)}%</p>
               </div>
             )}
           </div>
-        ) : preview?.has_html ? (
-          // HTML Report - use src instead of srcDoc so relative paths work
-          <iframe
-            src={preview.html_url}
-            className="publication-canvas w-full flex-1 border-0 min-h-0"
-            title="Report"
-          />
+        ) : structuredReport ? (
+          // Prefer the persisted structured report.  Its text goes through the
+          // controlled Markdown/math renderer and its resources are resolved
+          // through this session/branch's preview manifest.
+          <div className="flex-1 overflow-auto">
+            <StructuredReport
+              report={structuredReport}
+              figures={activePreview?.figures ?? []}
+              tables={activePreview?.tables ?? []}
+              sessionId={activePreview?.session_id}
+              branchId={currentSession?.restoreBranchId}
+              language={language}
+            />
+          </div>
+        ) : previewHtml ? (
+          // Legacy generated HTML is untrusted markup: never point an iframe at
+          // the API URL (it would omit Authorization and could execute
+          // scripts).  Rebuild it from parsed allowed tags/attributes inside a
+          // fully sandboxed static frame with a restrictive CSP.
+          <LegacyReportFrame html={previewHtml} title="Report" sessionId={activePreview?.session_id}
+            branchId={currentSession?.restoreBranchId} resources={allowedResources} />
         ) : (
           // Report record exists but the rendered HTML is not available
           <div className="flex-1 flex flex-col items-center justify-center text-slate-500 p-4 text-center">

@@ -55,6 +55,7 @@ export function useConfig() {
       return await apiFetch<{
         configured: boolean
         has_api_key: boolean
+        llm_base_url?: string
       }>('/config/status')
     } catch (e) {
       console.warn('[ScAI] checkStatus failed:', e)

@@ -27,9 +27,18 @@ log_dir   <- file.path(work_dir, "log/7.deseq2.R")
 dir.create(deg_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(log_dir, recursive = TRUE, showWarnings = FALSE)
 
+# Shared high-confidence builder. The script's existing contract is that it is
+# run from this directory (expr/ and deg/ are resolved against "./"), so the
+# helper loads from the same working directory.
+source(file.path(work_dir, "7.high_confidence.R"))
+
 # Significance thresholds
 FDR_CUTOFF   <- 0.05
 LOGFC_CUTOFF <- 1
+
+# Both inputs are DKO vs WT, and the builder checks the objects actually used
+# rather than a repeated label: the DESeq2 coefficient/contrast fitted below and
+# the significant-table contract written by 6.edgr.R (DKO - WT).
 
 # Redirect stdout to log file; ensure sink closes even on error
 sink(file.path(log_dir, "deseq2.log"), append = FALSE, split = TRUE)
@@ -85,18 +94,22 @@ cat("Genes after filtering:", nrow(dds), "\n")
 dds <- DESeq(dds)
 
 # Get differential results and perform LFC Shrinkage (apeglm method recommended)
+# The factor levels are c("WT", "DKO"), so the DKO-vs-WT coefficient is exactly
+# condition_DKO_vs_WT. Keep the object actually used: the high-confidence
+# builder checks this coefficient (or the fallback contrast) instead of
+# comparing two hard-coded direction strings.
 res_names <- resultsNames(dds)
-coef_name <- res_names[grep("condition_DKO_vs_WT", res_names)]
-if (length(coef_name) > 1) {
-  warning("Multiple coefficient names match 'condition_DKO_vs_WT'; using the first: ", coef_name[1])
-}
+coef_name <- res_names[res_names == "condition_DKO_vs_WT"]
+deseq_contrast <- c("condition", "DKO", "WT")
 
 if (length(coef_name) > 0) {
   cat("Performing LFC Shrinkage (apeglm)... \n")
   res <- lfcShrink(dds, coef = coef_name[1], type = "apeglm")
+  deseq_coefficient <- coef_name[1]
 } else {
-  cat("Warning: No matching coefficient name found, skipping LFC Shrinkage.\n")
-  res <- results(dds, contrast = c("condition", "DKO", "WT"))
+  cat("Warning: No matching coefficient name found; using the explicit DKO vs WT contrast.\n")
+  res <- results(dds, contrast = deseq_contrast)
+  deseq_coefficient <- NULL
 }
 
 res_df <- as.data.frame(res)
@@ -181,6 +194,34 @@ edger_file <- file.path(deg_dir, "DKO_vs_WT_significant_DEG.csv")
 if (file.exists(edger_file)) {
   sig_edger <- read_csv(edger_file, show_col_types = FALSE)
 
+  # The high-confidence table is stricter than the Venn: unique gene_id per
+  # method, finite non-zero effects, and the same direction in both methods.
+  # Build it first so a duplicate gene_id is reported before any Venn is
+  # published from a table produced by an invalid duplicate-key join. The
+  # DESeq2 columns are preserved and edgeR_log2FC/edgeR_FDR are appended.
+  #
+  # The direction labels are derived from what was actually fitted/loaded:
+  # the DESeq2 coefficient (or contrast) above, and the edgeR significant-table
+  # contract written by 6.edgr.R. Passing those objects lets the builder reject
+  # a reoriented input; repeating one constant could not.
+  deseq_direction <- if (!is.null(deseq_coefficient)) {
+    sub("^condition_", "", deseq_coefficient)
+  } else {
+    paste(deseq_contrast[2], "vs", deseq_contrast[3], sep = "_")
+  }
+  edger_direction <- sub(
+    "_significant_DEG\\.csv$", "", basename(edger_file)
+  )
+  sig_intersect <- dko_high_confidence_deg(
+    sig_deseq2 = sig_deseq2,
+    sig_edger = sig_edger,
+    deseq_direction = deseq_direction,
+    edger_direction = edger_direction,
+    deseq_coefficient = deseq_coefficient,
+    deseq_contrast = deseq_contrast,
+    edger_file = edger_file
+  )
+
   venn_list <- list(
     edgeR  = sig_edger$gene_id,
     DESeq2 = sig_deseq2$gene_id
@@ -194,11 +235,12 @@ if (file.exists(edger_file)) {
   ggsave(file.path(deg_dir, "edger_vs_deseq2_venn.pdf"), p_venn, width = 8, height = 6)
   ggsave(file.path(deg_dir, "edger_vs_deseq2_venn.jpg"), p_venn, width = 8, height = 6, dpi = 300)
 
-  # Save intersect genes as "high confidence" genes
-  intersect_genes <- intersect(sig_edger$gene_id, sig_deseq2$gene_id)
+  # Venn membership is still the original significant-set intersection, so a
+  # gene that is significant in both methods but whose effects disagree remains
+  # visible in the Venn.
+  intersect_genes <- dko_significant_intersection(sig_deseq2, sig_edger)
   cat(sprintf("Intersect gene count: %d\n", length(intersect_genes)))
-
-  sig_intersect <- sig_deseq2 %>% filter(gene_id %in% intersect_genes)
+  cat(sprintf("High-confidence gene count: %d\n", nrow(sig_intersect)))
   write_csv(sig_intersect, file.path(deg_dir, "DKO_vs_WT_high_confidence_DEG.csv"))
 } else {
   cat("edgeR result file not found; skipping Venn comparison.\n")

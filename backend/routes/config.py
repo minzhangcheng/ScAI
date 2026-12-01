@@ -120,11 +120,15 @@ async def config_status():
         return {
             "configured": False,
             "has_api_key": False,
+            "llm_base_url": "",
         }
 
     return {
         "configured": True,
         "has_api_key": bool(cfg.api.api_key),
+        # Non-secret routing information: the Agent form needs the effective
+        # gateway while the credential remains server-side.
+        "llm_base_url": cfg.api.llm_base_url,
     }
 
 

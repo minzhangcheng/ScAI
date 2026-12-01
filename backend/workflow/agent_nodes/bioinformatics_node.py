@@ -17,6 +17,18 @@ from .text_plan_batch import (
     persist_review_state,
     _run_text_plan_batch_review,
 )
+from ..helpers import (
+    MAX_EXECUTION_REVISION_ATTEMPTS,
+    WorkflowTerminatedError,
+    acknowledge_execution_request,
+    begin_execution_request,
+    consume_execution_revision_attempt,
+    ensure_execution_attempt_id,
+    execution_revision_budget,
+    last_execution_attempt_id,
+    mark_execution_attempt_outcome,
+    pending_execution_request,
+)
 
 
 def _execution_cache_key(analysis_state, planning_stage, dispatch_id=None):
@@ -101,12 +113,252 @@ async def prepare_bioinformatics_instruction(self, state, analysis_state):
         self, state, analysis_state, planning_stage,
     )
 
+def _execution_attempt_snapshot(analysis_state) -> dict:
+    """Snapshot every field the pre-request decision may mutate."""
+    defaults = {
+        "execution_revision_attempts": {},
+        "execution_attempt_active": {},
+        "execution_attempt_ledger": {},
+        "execution_attempt_last": {},
+        "execution_revision_notes": [],
+    }
+    snapshot = {
+        name: deepcopy(
+            getattr(analysis_state, name, default)
+            if getattr(analysis_state, name, None) is not None
+            else default
+        )
+        for name, default in defaults.items()
+    }
+    snapshot["state_version"] = int(
+        getattr(analysis_state, "state_version", 0) or 0
+    )
+    snapshot["last_sync_timestamp"] = getattr(
+        analysis_state, "last_sync_timestamp", None
+    )
+    snapshot["status"] = getattr(analysis_state, "status", None)
+    return snapshot
+
+
+def _restore_execution_attempt_snapshot(analysis_state, snapshot: dict) -> None:
+    for name in (
+        "execution_revision_attempts",
+        "execution_attempt_active",
+        "execution_attempt_ledger",
+        "execution_attempt_last",
+        "execution_revision_notes",
+    ):
+        if name in snapshot:
+            setattr(analysis_state, name, deepcopy(snapshot[name]))
+    if "state_version" in snapshot:
+        analysis_state.state_version = snapshot["state_version"]
+    if snapshot.get("last_sync_timestamp") is not None:
+        analysis_state.last_sync_timestamp = snapshot["last_sync_timestamp"]
+    if snapshot.get("status") is not None:
+        analysis_state.status = snapshot["status"]
+
+
+async def _persist_execution_decision(self, analysis_state, change_type: str) -> None:
+    """Persist the budget/failure/source/next-action decision durably."""
+    sync = getattr(self, "_send_state_sync", None)
+    if callable(sync):
+        await sync(analysis_state, change_type, raise_on_save_error=True)
+        return
+    callback = getattr(self, "state_callback", None)
+    if callable(callback):
+        outcome = callback(analysis_state, force=True)
+        if asyncio.iscoroutine(outcome) or hasattr(outcome, "__await__"):
+            outcome = await outcome
+        if outcome is not True:
+            raise RuntimeError("State callback did not acknowledge persistence")
+        return
+    from ...services.session_store import async_save_session
+
+    saved = await async_save_session(
+        str(analysis_state.id), analysis_state, force=True
+    )
+    if saved is False:
+        raise RuntimeError("Session save did not acknowledge persistence")
+
+
+def _stop_after_execution_persistence_failure(self, state, analysis_state, exc) -> None:
+    state["execution_revision_save_failed"] = True
+    state["plan_revision_needed"] = False
+    state["plan_approved"] = False
+    state["should_continue"] = False
+    state["failed_node"] = "bioinformatics_attempt_persistence"
+    logger.exception(
+        "[%s] Execution decision could not be persisted; no model request was "
+        "scheduled: %s",
+        getattr(self, "session_id", "?"),
+        exc,
+    )
+
+
+async def _prepare_execution_attempt(self, state, analysis_state, planning_stage: str) -> str:
+    """Allocate and durably persist the attempt identity before any request."""
+    snapshot = _execution_attempt_snapshot(analysis_state)
+    attempt_id, _allocated = ensure_execution_attempt_id(
+        analysis_state, planning_stage
+    )
+    begin_execution_request(analysis_state, attempt_id)
+    try:
+        await _persist_execution_decision(
+            self, analysis_state, "execution_attempt_in_flight"
+        )
+    except Exception as exc:
+        _restore_execution_attempt_snapshot(analysis_state, snapshot)
+        _stop_after_execution_persistence_failure(
+            self, state, analysis_state, exc
+        )
+        return ""
+    return attempt_id
+
+
+async def _resolve_pending_execution_request(
+    self, state, analysis_state, planning_stage: str
+) -> str:
+    """Never resend a request whose receipt is unknown without a person.
+
+    Returns ``proceed`` only after an explicit retry decision (or when there is
+    no ambiguous request). Missing the intervention surface is a stop, not an
+    implicit retry.
+    """
+    pending = pending_execution_request(analysis_state, planning_stage)
+    if not pending:
+        return "proceed"
+
+    from ...constants import LlmFailureAction
+    from ...utils.llm_client import UpstreamExhaustedError
+
+    error = UpstreamExhaustedError(
+        "A prior execution request may have been sent but no response receipt "
+        "was recorded. It will not be resent automatically. Choose Retry only "
+        "if you intend to start that request again, or Skip to stop.",
+        agent_name="bioinformatics",
+        failure_kind="execution_request_unacknowledged",
+    )
+    wait = getattr(self, "_wait_for_llm_intervention", None)
+    if not callable(wait):
+        _stop_after_execution_persistence_failure(
+            self,
+            state,
+            analysis_state,
+            RuntimeError(
+                "no explicit intervention surface for an unacknowledged "
+                "execution request"
+            ),
+        )
+        return "stop"
+    action = await wait(
+        error,
+        "bioinformatics_analysis",
+        analysis_state,
+        auto_retry=False,
+        require_explicit_resolution=True,
+    )
+    attempt_id = str(pending.get("attempt_id") or "").strip()
+
+    if action == LlmFailureAction.RETRY:
+        snapshot = _execution_attempt_snapshot(analysis_state)
+        acknowledge_execution_request(
+            analysis_state, attempt_id, next_action="explicit_retry"
+        )
+        try:
+            await _persist_execution_decision(
+                self, analysis_state, "execution_request_retry_approved"
+            )
+        except Exception as exc:
+            _restore_execution_attempt_snapshot(analysis_state, snapshot)
+            _stop_after_execution_persistence_failure(
+                self, state, analysis_state, exc
+            )
+            return "stop"
+        return "proceed"
+
+    if action == LlmFailureAction.TERMINATE:
+        raise WorkflowTerminatedError(
+            "User terminated after an unacknowledged execution request"
+        )
+
+    budget = execution_revision_budget(analysis_state, planning_stage)
+    snapshot = _execution_attempt_snapshot(analysis_state)
+    mark_execution_attempt_outcome(
+        analysis_state,
+        attempt_id or None,
+        status="abandoned",
+        failure_category="request_unacknowledged",
+        sources=list(pending.get("sources") or []),
+        next_action="manual_restart",
+        budget=budget,
+    )
+    active = dict(
+        getattr(analysis_state, "execution_attempt_active", None) or {}
+    )
+    active.pop(budget.key, None)
+    analysis_state.execution_attempt_active = active
+    try:
+        await _persist_execution_decision(
+            self, analysis_state, "execution_request_abandoned"
+        )
+    except Exception as exc:
+        _restore_execution_attempt_snapshot(analysis_state, snapshot)
+        _stop_after_execution_persistence_failure(
+            self, state, analysis_state, exc
+        )
+        return "stop"
+    state["execution_revision_save_failed"] = False
+    state["plan_revision_needed"] = False
+    state["plan_approved"] = False
+    state["should_continue"] = False
+    state["failed_node"] = "bioinformatics_request_unacknowledged"
+    return "stop"
+
+
+
 async def execute_bioinformatics_analysis(self, ctx):
     analysis_state = ctx["analysis_state"]
     planning_stage = ctx["planning_stage"]
     from ...services.plan_format import ensure_plan_writable
 
     ensure_plan_writable(analysis_state)
+    # A request recovered from a previous process must not be blindly resent.
+    # Attribution is durable in the attempt ledger, which the executor also
+    # reads before its first model call.
+    state = ctx.setdefault("state", {"analysis_state": analysis_state})
+    decision = await _resolve_pending_execution_request(
+        self, state, analysis_state, planning_stage
+    )
+    if decision != "proceed":
+        ctx["execution_request_blocked"] = True
+        return {
+            "status": "request_unacknowledged",
+            "findings": [],
+            "figures": [],
+            "mechanism_programs": [],
+            "code_history": [],
+            "analysis_log": [],
+            "steps_executed": 0,
+            "evidence_execution_ids": [],
+        }
+
+    attempt_id = await _prepare_execution_attempt(
+        self, state, analysis_state, planning_stage
+    )
+    if not attempt_id:
+        ctx["execution_attempt_persistence_failed"] = True
+        return {
+            "status": "attempt_persistence_failed",
+            "error": "The execution attempt identity could not be persisted",
+            "findings": [],
+            "figures": [],
+            "mechanism_programs": [],
+            "code_history": [],
+            "analysis_log": [],
+            "steps_executed": 0,
+            "evidence_execution_ids": [],
+        }
+    ctx["execution_attempt_id"] = attempt_id
     return await _execute_text_bioinformatics(self, ctx)
 
 async def collect_bioinformatics_results(self, ctx, result):
@@ -552,25 +804,35 @@ async def _execute_text_bioinformatics(self, ctx):
             "findings": [], "figures": [], "steps_executed": 0,
             "code_history": [], "analysis_log": [],
         }
-    from ...services.execution_cycles import update_dispatch
+    dispatch = None
+    if dispatch_id:
+        from ...services.execution_cycles import update_dispatch
 
-    dispatch = update_dispatch(
-        analysis_state, dispatch_id, state="executing",
-        started_at=__import__("datetime").datetime.now(
-            __import__("datetime").timezone.utc
-        ).isoformat(),
+        dispatch = update_dispatch(
+            analysis_state, dispatch_id, state="executing",
+            started_at=__import__("datetime").datetime.now(
+                __import__("datetime").timezone.utc
+            ).isoformat(),
+        )
+        if dispatch is None:
+            return {
+                "status": "error",
+                "error": "The dispatch record disappeared before execution.",
+                "findings": [], "figures": [], "steps_executed": 0,
+                "code_history": [], "analysis_log": [],
+                "dispatch_blocked": True,
+            }
+    # A dispatch-less call has no dispatch state to persist; anything that
+    # does own a dispatch must still prove the "executing" marker is durable
+    # before the executor request starts.
+    persist = (
+        await persist_review_state(self, analysis_state)
+        if dispatch is not None
+        else True
     )
-    if dispatch is None:
-        return {
-            "status": "error",
-            "error": "The dispatch record disappeared before execution.",
-            "findings": [], "figures": [], "steps_executed": 0,
-            "code_history": [], "analysis_log": [],
-            "dispatch_blocked": True,
-        }
-    persist = await persist_review_state(self, analysis_state)
     if not persist:
-        dispatch.state = "dispatched"
+        if dispatch is not None:
+            dispatch.state = "dispatched"
         return {
             "status": "error",
             "error": (
@@ -640,6 +902,25 @@ async def _collect_text_bioinformatics_results(self, ctx, result):
             pass
     result_status = str(result.get("status") or "unknown")
     if result_status == "adata_source_error":
+        # No model request reached the sandbox source step, so the attempt can
+        # be settled here instead of leaving an in-flight identity that a
+        # restart would ask the user to adjudicate.
+        attempt_id = str(
+            result.get("execution_attempt_id")
+            or ctx.get("execution_attempt_id")
+            or ""
+        ).strip()
+        if attempt_id:
+            mark_execution_attempt_outcome(
+                analysis_state,
+                attempt_id,
+                status="failed",
+                failure_category="adata_source_error",
+                next_action="manual_source_fix",
+                budget=execution_revision_budget(
+                    analysis_state, planning_stage
+                ),
+            )
         from ...services.execution_cycles import update_dispatch
 
         update_dispatch(
@@ -811,9 +1092,20 @@ async def _collect_text_bioinformatics_results(self, ctx, result):
         "status": result_status,
         "mechanism_programs": list(result.get("mechanism_programs") or []),
         "evidence_verified": result.get("evidence_verified"),
+        "evidence_linked_count": result.get("evidence_linked_count"),
+        "evidence_total_count": result.get("evidence_total_count"),
         "evidence_execution_ids": list(result.get("evidence_execution_ids") or []),
-        "evidence_gate_degraded": bool(result.get("evidence_gate_degraded")),
+        "evidence_gate_degraded": bool(
+            result.get("evidence_gate_degraded")
+            or any(
+                item.get("forced_release")
+                for item in result.get("evidence_gate_findings") or []
+                if isinstance(item, dict)
+            )
+        ),
         "evidence_gate_findings": list(result.get("evidence_gate_findings") or []),
+        "execution_attempt_id": result.get("execution_attempt_id")
+        or ctx.get("execution_attempt_id"),
         "agent_suggestions": self._collect_agent_suggestions(result),
         "executor_run_kind": result.get("executor_run_kind"),
         "executor_run_scope_id": result.get("executor_run_scope_id"),
@@ -1025,6 +1317,40 @@ async def _finalize_text_bioinformatics(self, ctx, result):
         batch_review,
         graph_state=graph_state,
     )
+    # Record the attempt outcome only after the continuation is durable: a
+    # replay of the same failure must not spend the revision budget twice.
+    attempt_id = str(
+        final_result.get("execution_attempt_id")
+        or ctx.get("execution_attempt_id")
+        or ""
+    ).strip()
+    if attempt_id:
+        planning_stage = str(ctx.get("planning_stage") or "full")
+        budget = execution_revision_budget(analysis_state, planning_stage)
+        if graph_state.get("plan_revision_needed"):
+            mark_execution_attempt_outcome(
+                analysis_state,
+                attempt_id,
+                status="incomplete",
+                failure_category=str(final_result.get("status") or ""),
+                next_action="plan_revision",
+                budget=budget,
+            )
+        else:
+            clean = str(final_result.get("status") or "").lower() in {
+                "completed", "partial", "success", "succeeded",
+                "completed_with_fallback", "paused_for_revision",
+            }
+            mark_execution_attempt_outcome(
+                analysis_state,
+                attempt_id,
+                status="completed" if clean else "failed",
+                failure_category=(
+                    None if clean else str(final_result.get("status") or "")
+                ),
+                next_action="settle",
+                budget=budget,
+            )
     # Finalize the one dispatch-owned handoff and cache invalidation only after
     # the continuation is durably stored.  Cache retention is useful for review
     # retry; the next plan version has its own dispatch key.

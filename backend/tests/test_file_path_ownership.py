@@ -103,10 +103,8 @@ async def test_legit_path_without_expected_session_id(patch_ownership):
 
 
 @pytest.mark.asyncio
-async def test_unauthenticated_legit_path_delegates_uuid_guard(patch_ownership):
-    """No auth token (HTML-embedded <img>/download): a legit session path is allowed
-    and ownership is delegated to require_session_ownership with user_id=None
-    (UUID-guard), mirroring the auth-optional figure/report endpoints."""
+async def test_unauthenticated_legit_path_is_rejected(patch_ownership):
+    """No auth token means 401 even for a legitimate-looking session path."""
     sid = "noauth-sid"
     workspace = get_session_workspace(sid)
     workspace.mkdir(parents=True, exist_ok=True)
@@ -114,17 +112,19 @@ async def test_unauthenticated_legit_path_delegates_uuid_guard(patch_ownership):
 
     req = MagicMock()
     req.state.user_id = None
-    await agent_llm.validate_file_path_ownership(legit_file, req)
-    assert patch_ownership == [(sid, None)]
+    with pytest.raises(HTTPException) as exc:
+        await agent_llm.validate_file_path_ownership(legit_file, req)
+    assert exc.value.status_code == 401
+    assert patch_ownership == []
 
 
 @pytest.mark.asyncio
-async def test_unauthenticated_invalid_path_still_rejected(patch_ownership):
-    """No auth token does not relax path-containment checks: a path with no
-    'sessions/<sid>/' segment is still rejected before any ownership delegation."""
+async def test_unauthenticated_invalid_path_is_rejected_before_path_checks(patch_ownership):
+    """Authentication is checked before path parsing, so anonymous callers get
+    the same 401 and cannot use path errors as a filesystem oracle."""
     req = MagicMock()
     req.state.user_id = None
     with pytest.raises(HTTPException) as exc:
         await agent_llm.validate_file_path_ownership("/etc/passwd", req)
-    assert exc.value.status_code == 403
+    assert exc.value.status_code == 401
     assert patch_ownership == []

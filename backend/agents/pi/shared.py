@@ -275,7 +275,10 @@ def _prior_label(hit) -> str:
     they still belong in the prompt as alternative readings of one signal.
     """
     name = str(hit.get("cell_type", "?"))
-    also = [str(a) for a in (hit.get("also_matched") or [])]
+    also_values = hit.get("also_matched")
+    also = [
+        str(a) for a in (also_values if also_values is not None else [])
+    ]
     if not also:
         return name
     shown = " / ".join([name] + also[:2])
@@ -299,23 +302,125 @@ def _tissue_note(hit) -> str:
     return f", tissue: other organs only ({n})" if n else ", tissue: other organs only"
 
 
+def _prior_statistic(hit) -> tuple[str, bool]:
+    """Render a hit's statistic without inventing one.
+
+    Old records may carry only p_adj; new descriptive records carry neither
+    p_adj nor p_value because their background could not be reconstructed.
+    The latter must never be rendered as ``padj=1``.
+    """
+    p_adj = hit.get("p_adj")
+    if p_adj is not None:
+        try:
+            return f"padj={float(p_adj):.2g}", False
+        except (TypeError, ValueError):
+            pass
+    p_value = hit.get("p_value")
+    if p_value is not None:
+        try:
+            return f"p={float(p_value):.2g}", False
+        except (TypeError, ValueError):
+            pass
+    return "descriptive overlap", True
+
+
 def _format_database_priors_block(database_priors) -> str:
-    if not database_priors:
+    if not database_priors or not isinstance(database_priors, dict):
         return ""
+    meta = database_priors.get("_meta")
+    if not isinstance(meta, dict):
+        meta = {}
+
     lines = []
+    has_descriptive = False
     for cid, hits in database_priors.items():
+        if not isinstance(hits, list):
+            continue
         parts = []
         for h in hits:
-            ov = ", ".join(h.get("overlap", []))
-            parts.append(f"{_prior_label(h)}: padj={h.get('p_adj', 1.0):.2g} "
-                         f"(overlap: {ov}{_tissue_note(h)})")
+            if not isinstance(h, dict):
+                continue
+            overlap_values = h.get("overlap")
+            if overlap_values is None:
+                overlap_values = []
+            ov = ", ".join(str(gene) for gene in overlap_values)
+            statistic, descriptive = _prior_statistic(h)
+            has_descriptive = has_descriptive or descriptive
+            parts.append(
+                f"{_prior_label(h)}: {statistic} "
+                f"(overlap: {ov}{_tissue_note(h)})"
+            )
         if parts:
             lines.append(f"Cluster {cid} \u2192 " + "; ".join(parts))
+
     if not lines:
-        return ""
+        # Everything fell below the display threshold.  Keep the fact that
+        # work happened instead of returning an empty string.
+        completed = meta.get("correction_terms")
+        if not completed:
+            completed = meta.get("evaluated_candidates")
+        if completed is None:
+            completed = sum(
+                len(hits) for cid, hits in database_priors.items()
+                if isinstance(hits, list)
+            )
+        displayed = meta.get("displayed_hits", 0)
+        if not completed and not displayed:
+            return ""
+        return (
+            "\n\n=== DATABASE PRIORS (offline ORA, supportive evidence) ===\n"
+            "No prior met the display threshold "
+            f"({int(completed)} completed, {int(displayed)} displayed).\n"
+        )
+
+    descriptive_note = (
+        "Entries marked 'descriptive overlap' had no reconstructable background, "
+        "so no p/q or strength is reported for them.\n"
+        if has_descriptive else ""
+    )
+    provenance_note = ""
+    for cid, hits in database_priors.items():
+        if not isinstance(hits, list):
+            continue
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            background = str(hit.get("background_source") or "").strip()
+            if not background or background == "unknown":
+                continue
+            parts = []
+            method = str(hit.get("method_version") or "").strip()
+            if method:
+                parts.append(method)
+            size = hit.get("background_size")
+            parts.append(
+                f"background {background}" + (
+                    f" (N={size})" if size is not None else ""
+                )
+            )
+            terms = hit.get("correction_terms")
+            if terms is not None:
+                parts.append(f"{terms} tests BH-corrected")
+            mask_source = str(hit.get("mask_source") or "").strip()
+            if mask_source and mask_source not in {"none", "unknown"}:
+                parts.append(f"mask {mask_source}")
+            marker_source = str(hit.get("marker_source") or "").strip()
+            if marker_source:
+                parts.append(f"markers from {marker_source}")
+            sources = sorted({
+                str(other.get("source") or "").strip()
+                for other in hits if isinstance(other, dict)
+            } - {""})
+            if sources:
+                parts.append("database " + ", ".join(sources[:3]))
+            provenance_note = "Evidence provenance: " + ", ".join(parts) + ".\n"
+            break
+        if provenance_note:
+            break
     return ("\n\n=== DATABASE PRIORS (offline ORA, supportive evidence) ===\n"
             "These are quantitative priors from offline marker databases; literature remains primary. "
             "If a prior contradicts the literature, favor biological plausibility and the literature.\n"
+            + descriptive_note + provenance_note +
             "The databases span all organs and mix granularities, so a cell type from an unrelated "
             "tissue, or a subtype far finer than the data supports, can still score well on a couple "
             "of shared genes. Weigh the overlap size and the tissue note, not the ranking alone; "

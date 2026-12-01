@@ -5,8 +5,9 @@ its instruction to depict "only what the results support" was enforced by the
 model's own discretion over an input that could not show a partial round, a
 contradicting citation, or a modality that was never measured.
 
-Bounded on purpose: this goes into an image-generation prompt with a small token
-budget, so every list is capped and the caller can drop it whole if needed.
+Every list is capped so the section stays proportionate.  A caller that treats
+this section as required passes ``max_chars=None`` and lets the prompt budget
+report an over-limit evidence boundary instead of silently cutting it.
 """
 from __future__ import annotations
 
@@ -22,7 +23,9 @@ def _items(values, limit: int, prefix: str = "") -> List[str]:
     return out
 
 
-def build_graphic_evidence_context(state: Any, max_chars: int = 4000) -> str:
+def build_graphic_evidence_context(
+    state: Any, max_chars: int | None = 4000
+) -> str:
     """Summarise what the run actually established, and how firmly."""
     lines: List[str] = []
 
@@ -83,6 +86,6 @@ def build_graphic_evidence_context(state: Any, max_chars: int = 4000) -> str:
     if not lines:
         return "No structured evidence context is available for this figure."
     text = "\n".join(lines)
-    if len(text) > max_chars:
+    if max_chars is not None and len(text) > max_chars:
         text = text[:max_chars] + "\n... [evidence context truncated]"
     return text

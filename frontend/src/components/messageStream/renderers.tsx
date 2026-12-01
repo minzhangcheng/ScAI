@@ -299,6 +299,16 @@ function renderAnalysisMessage(context: MessageRenderContext): ReactNode | undef
     }
 }
 
+function storedVerdict(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value
+  if (typeof value !== 'string') return undefined
+  switch (value.trim().toLowerCase()) {
+    case 'true': return true
+    case 'false': return false
+    default: return undefined
+  }
+}
+
 function renderReportMessage(context: MessageRenderContext): ReactNode | undefined {
   const { message, language, t } = context
   switch (message.type) {
@@ -308,15 +318,27 @@ function renderReportMessage(context: MessageRenderContext): ReactNode | undefin
         const figureContent: FigureContent = (message.content !== null && typeof message.content === 'object' && !Array.isArray(message.content))
           ? message.content as FigureContent
           : {}
-        const isApproved = message.type === 'figure_approved' || Boolean(figureContent.approved)
-        const isRevision = message.type === 'figure_revision' || Boolean(figureContent.revision_requested)
+        const status = figureContent.figure?.review_status
+        const unavailable = figureContent.figure?.review_unavailable === true || figureContent.review_unavailable === true
+        const withReservations = status === 'accepted_with_reservations'
+        const recordedApproval = storedVerdict(figureContent.approved)
+        const isRevision = !unavailable && (status
+          ? status === 'revision_requested'
+          : message.type === 'figure_revision' || storedVerdict(figureContent.revision_requested) === true)
+        const isApproved = !unavailable && !isRevision && (status
+          ? status === 'approved' || withReservations
+          : recordedApproval === true || (figureContent.approved === undefined && message.type === 'figure_approved'))
 
         return (
           <div className="space-y-2">
             <div className={`flex items-center gap-2 text-xs ${isApproved ? 'text-green-600 dark:text-green-400' : isRevision ? 'text-amber-600 dark:text-amber-400' : 'text-blue-600 dark:text-blue-400'}`}>
               {isApproved ? <CheckCircle2 className="w-3 h-3" /> : isRevision ? <AlertCircle className="w-3 h-3" /> : <Clock className="w-3 h-3" />}
               <span>
-                {isApproved
+                {unavailable
+                  ? (language === 'zh' ? '图片审核不可用' : 'Figure Review Unavailable')
+                  : withReservations
+                  ? (language === 'zh' ? '图片有保留地通过审核' : 'Figure Accepted with Reservations')
+                  : isApproved
                   ? (language === 'zh' ? '图片审核通过' : 'Figure Approved')
                   : isRevision
                   ? (language === 'zh' ? '图片需要修改' : 'Figure Revision Requested')

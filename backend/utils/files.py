@@ -4,13 +4,157 @@ import os
 import re
 import shutil
 import tempfile
+from urllib.parse import quote
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Set
 
 from fastapi import HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
 
 logger = logging.getLogger(__name__)
+
+
+# ── Safe delivery of files and generated HTML ───────────────────────────
+# Only actual raster image types may be rendered inline.  SVG, XML, HTML and
+# every other "active" document type are always delivered as an attachment,
+# with an explicit media type and nosniff, so a browser never executes bytes
+# that a report or upload happened to name .html/.svg.
+
+SAFE_INLINE_IMAGE_MEDIA_TYPES: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+
+KNOWN_MEDIA_TYPES: Dict[str, str] = {
+    **SAFE_INLINE_IMAGE_MEDIA_TYPES,
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".xhtml": "application/xhtml+xml",
+    ".svg": "image/svg+xml",
+    ".xml": "application/xml",
+    ".json": "application/json",
+    ".ipynb": "application/json",
+    ".csv": "text/csv",
+    ".txt": "text/plain",
+    ".pdf": "application/pdf",
+    ".zip": "application/zip",
+    ".tar": "application/x-tar",
+    ".gz": "application/gzip",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+}
+
+# Static documents that must be previewed only inside a sandboxed frame.
+STATIC_HTML_CSP = (
+    "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
+    "font-src data:"
+)
+
+# Types a browser may interpret as a document or script if it ignores the
+# attachment disposition.  They always receive the static sandbox CSP.
+ACTIVE_CONTENT_EXTENSIONS = frozenset({
+    ".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".xsl",
+    ".js", ".mjs", ".css",
+})
+
+
+def _safe_header_filename(filename: str | None, fallback: str = "download") -> str:
+    """Return a basename safe to place inside a Content-Disposition header."""
+    name = Path(str(filename or fallback)).name
+    name = name.replace("\r", "_").replace("\n", "_").replace('"', "_").replace("\\", "_")
+    return name or fallback
+
+
+def content_disposition_header(filename: str | None, *, inline: bool = False) -> str:
+    disposition = "inline" if inline else "attachment"
+    name = _safe_header_filename(filename)
+    if name.isascii() and name.isprintable():
+        return f'{disposition}; filename="{name}"'
+    return f"{disposition}; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def secure_file_response(
+    path: str | Path,
+    *,
+    filename: str | None = None,
+    media_type: str | None = None,
+    allow_inline: bool = False,
+    file_fd: int | None = None,
+    csp: str | None = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> FileResponse:
+    """Build a file response with an explicit type and attachment policy.
+
+    ``allow_inline=True`` permits only the raster formats in
+    ``SAFE_INLINE_IMAGE_MEDIA_TYPES``.  Every other extension (including SVG,
+    HTML and unknown types) is forced to an attachment regardless of the
+    caller-provided media type.
+    """
+    path = Path(path)
+    extension = path.suffix.lower()
+    inline_media_type = (
+        SAFE_INLINE_IMAGE_MEDIA_TYPES.get(extension) if allow_inline else None
+    )
+    headers: Dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+
+    if inline_media_type is not None:
+        resolved_media_type = inline_media_type
+        headers["Content-Disposition"] = content_disposition_header(
+            filename or path.name, inline=True
+        )
+    else:
+        resolved_media_type = (
+            media_type
+            or KNOWN_MEDIA_TYPES.get(extension)
+            or "application/octet-stream"
+        )
+        headers["Content-Disposition"] = content_disposition_header(
+            filename or path.name
+        )
+
+    if csp is None and extension in ACTIVE_CONTENT_EXTENSIONS:
+        csp = STATIC_HTML_CSP
+    if csp:
+        headers["Content-Security-Policy"] = csp
+    if extra_headers:
+        headers.update(extra_headers)
+
+    if file_fd is not None:
+        from backend.services.export_lifecycle_parts.responses import PinnedFileResponse
+        return PinnedFileResponse(path, file_fd=file_fd, media_type=resolved_media_type, headers=headers)
+    return FileResponse(
+        str(path),
+        media_type=resolved_media_type,
+        headers=headers,
+    )
+
+
+def secure_html_response(
+    content: str,
+    *,
+    filename: str,
+    csp: str = STATIC_HTML_CSP,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> HTMLResponse:
+    """Return generated HTML as an attachment that can never execute inline."""
+    headers: Dict[str, str] = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": content_disposition_header(filename),
+        "Content-Security-Policy": csp,
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    return HTMLResponse(content=content, headers=headers)
+
 
 
 # Flat state files written before the session-centric directory migration.
@@ -35,6 +179,15 @@ def legacy_session_state_paths(
         return ()
     root = Path(state_dir)
     return tuple(root / f"{session_id}{suffix}" for suffix in LEGACY_SESSION_STATE_SUFFIXES)
+
+
+def session_notebook_paths(states_dir: Path, legacy_root: Path, session_id: str) -> list[Path]:
+    """Select one notebook per archive name, preferring the session directory."""
+    by_name = {path.name: path for path in states_dir.glob("*") if path.suffix.lower() == ".ipynb"}
+    for path in legacy_session_state_paths(legacy_root, session_id):
+        if path.suffix == ".ipynb" and (path.is_file() or path.is_symlink()):
+            by_name.setdefault(path.name, path)
+    return [by_name[name] for name in sorted(by_name)]
 
 
 def safe_filename(filename: str) -> str:

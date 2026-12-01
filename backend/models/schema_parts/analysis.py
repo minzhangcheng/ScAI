@@ -134,6 +134,21 @@ class CodeExecution(BaseModel):
     # keeps a two-object batch from collapsing into one object.
     design_observations: List[DesignObservation] = Field(default_factory=list)
     technical_warnings: List[str] = Field(default_factory=list)
+    # An agent declaration is separate from the code result. A cell can succeed
+    # while its requested active AnnData name is not a live AnnData; keep both
+    # facts instead of turning either into the other.
+    active_adata_var: Optional[str] = None
+    active_adata_var_validation: Optional[Literal[
+        "valid", "invalid", "not_declared",
+    ]] = None
+    active_adata_var_validation_reason: Optional[str] = None
+    # Readable aliases for the same two facts, kept so audit readers do not
+    # have to know the internal field spelling.
+    declared_active_adata_var: Optional[str] = None
+    active_adata_declaration_status: Optional[Literal[
+        "valid", "invalid", "not_declared",
+    ]] = None
+    active_adata_declaration_error: Optional[str] = None
     timestamp: datetime = Field(default_factory=datetime.now)
 
 
@@ -609,6 +624,10 @@ class LiteratureReport(BaseModel):
     # the actual current state at the host storage boundary.
     lineage_id: Optional[str] = None
     round_number: int = 0
+    # Additive source provenance. Old reports load with empty values and are
+    # rendered as explicitly "not recorded".
+    source_types: List[str] = Field(default_factory=list)
+    retrieval_activity: Dict[str, Any] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=datetime.now)
 
 class CrossModalEvidenceItem(BaseModel):

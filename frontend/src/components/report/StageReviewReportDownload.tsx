@@ -3,6 +3,7 @@ import { FileDown } from 'lucide-react'
 
 import type { Language } from '../../i18n/translations'
 import { fetchAndDownload } from '../../utils/download'
+import { isTrustedApiUrl } from '../../utils/urlSafety'
 
 interface StageReviewReportDownloadProps {
   url?: string
@@ -17,12 +18,13 @@ export function StageReviewReportDownload({
     url: '', pending: false, error: '',
   })
   const kind = stage === 1 ? 'annotation' : 'exploration'
-  const isLegacyReport = new RegExp(`/${kind}-report/html(?:[?#]|$)`).test(url ?? '')
-  const isDownloading = download.url === url && download.pending
-  const downloadError = download.url === url ? download.error : ''
+  const trustedUrl = url && isTrustedApiUrl(url) ? url : undefined
+  const isLegacyReport = new RegExp(`/${kind}-report/html(?:[?#]|$)`).test(trustedUrl ?? '')
+  const isDownloading = download.url === trustedUrl && download.pending
+  const downloadError = download.url === trustedUrl ? download.error : ''
   const downloadReport = async () => {
-    if (!url || isDownloading) return
-    const reportUrl = url
+    if (!trustedUrl || isDownloading) return
+    const reportUrl = trustedUrl
     setDownload({ url: reportUrl, pending: true, error: '' })
     try {
       await fetchAndDownload(
@@ -48,7 +50,7 @@ export function StageReviewReportDownload({
 
   return (
     <div>
-      {url ? (
+      {trustedUrl ? (
         <button
           type="button"
           onClick={downloadReport}

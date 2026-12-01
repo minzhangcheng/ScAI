@@ -157,6 +157,13 @@ from .prompt_cache import (
     PromptCachePlan,
     strip_prompt_cache_metadata,
 )
+from .error_signals import (
+    REASON_PROTOCOL_NOT_SUPPORTED,
+    REASON_ROUTE_NOT_SUPPORTED,
+    SWITCH_PROTOCOL,
+    TERMINATE,
+    classify_upstream_error,
+)
 
 
 class ClientDispatchMixin:
@@ -386,6 +393,23 @@ class ClientDispatchMixin:
         return the protocol to redirect to next, or None. Never writes a success
         cache (only success writes _PROBE_CACHE); only records the site-level
         _NO_RESPONSES_ENDPOINT fact for a truly absent responses endpoint."""
+        classification = classify_upstream_error(
+            error,
+            protocol=protocol,
+            vision_request=modality == VISION_MODALITY,
+        )
+        explicit_route = classification.reason in {
+            REASON_ROUTE_NOT_SUPPORTED,
+            REASON_PROTOCOL_NOT_SUPPORTED,
+        }
+        if classification.action != SWITCH_PROTOCOL and not (
+            classification.action == TERMINATE and explicit_route
+        ):
+            # Authentication, missing models, deterministic request errors and
+            # transient failures must keep their real reason.  Guessing a
+            # protocol from a bare 400/404 is exactly what marked healthy
+            # endpoints as unsupported.
+            return None
         if protocol == "responses":
             if modality == VISION_MODALITY and is_responses_vision_shape_error(
                 error, vision_request=True
@@ -417,7 +441,15 @@ class ClientDispatchMixin:
                 logger.warning(f"[{self.agent_name}] model {model} is responses-only; "
                                f"switching to responses")
                 return "responses"
-        return None
+        # Body-field route signals (for example code=endpoint_not_found) are
+        # just as explicit as the SDK-string predicates above.
+        if (
+            protocol == "responses"
+            and classification.reason == REASON_ROUTE_NOT_SUPPORTED
+            and classification.protocol_hint == "chat"
+        ):
+            _NO_RESPONSES_ENDPOINT.add(self.base_url)
+        return classification.protocol_hint
 
     async def _call_decided_protocol(
         self,
@@ -442,7 +474,7 @@ class ClientDispatchMixin:
             if _PROBE_CACHE.get(key) == protocol:
                 _PROBE_CACHE.pop(key, None)
             rfactory = call_for(redirect, probe=False)
-            if rfactory is None:
+            if rfactory is None or redirect == protocol:
                 raise
             result = await rfactory()
             self._cache_protocol_decision_for_modality(model, redirect, modality)
@@ -459,11 +491,11 @@ class ClientDispatchMixin:
         on_context_overflow=None,
         prefer_anthropic_cache: bool = False,
     ):
-        """Try protocols in `order`. Per protocol: up to len(PROBE_RETRY_DELAYS)
-        single-shot attempts on TRANSIENT errors (sleeping PROBE_RETRY_DELAYS
-        between/after each), then move on. A DETERMINISTIC 'wrong protocol' error
-        switches immediately (and may inject a redirect protocol at the front).
-        Only a SUCCESS writes the protocol cache."""
+        """Retry transient failures on the current protocol within its attempt budget.
+
+        An explicit route rejection advances to the next protocol. A successful
+        request records that protocol in the cache for this model and modality.
+        """
         key = _probe_key(self.base_url, model, modality)
         lock = _PROBE_LOCKS.setdefault(key, asyncio.Lock())
         async with lock:
@@ -539,15 +571,29 @@ class ClientDispatchMixin:
                         # a different wire protocol.
                         if is_tool_choice_error(e):
                             raise
-                        if is_transient_probe_error(
-                            e, vision_request=modality == VISION_MODALITY
-                        ):
+                        classification = classify_upstream_error(
+                            e, protocol=protocol, vision_request=modality == VISION_MODALITY,
+                        )
+                        if is_transient_probe_error(e, vision_request=modality == VISION_MODALITY):
+                            if attempt + 1 == len(PROBE_RETRY_DELAYS):
+                                raise UpstreamExhaustedError(
+                                    f"[{self.agent_name}] Protocol probe exhausted for {model} "
+                                    f"on {protocol} after {attempt + 1} attempts.",
+                                    agent_name=self.agent_name, model=model, llm_server=self.base_url,
+                                ) from e
                             await asyncio.sleep(PROBE_RETRY_DELAYS[attempt])
                             continue
+                        if classification.reason not in {
+                            REASON_ROUTE_NOT_SUPPORTED, REASON_PROTOCOL_NOT_SUPPORTED,
+                        }:
+                            raise
+                        route_error = e.__cause__ if isinstance(e, UpstreamExhaustedError) and e.__cause__ else e
                         redirect = self._note_probe_protocol_failure(
-                            model, protocol, e, modality
+                            model, protocol, route_error, modality,
                         )
-                        if redirect and redirect not in tried and redirect not in pending:
+                        if redirect and redirect not in tried:
+                            if redirect in pending:
+                                pending.remove(redirect)
                             pending.insert(0, redirect)
                         break
             raise UpstreamExhaustedError(

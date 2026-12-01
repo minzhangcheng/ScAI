@@ -4,6 +4,7 @@ import { apiFetch, applyStoreUpdates } from '../hooks/useApi'
 import { useAppStore } from '../stores/appStore'
 import type { AgentSettingsResponse } from '../types'
 import {
+  applyCurrentPubmedEmail,
   loadLastAgentSettings,
   mergeAgentDefaultSecrets,
   type AgentDefaultSecretsResponse,
@@ -48,17 +49,11 @@ export function PromptsPanel() {
               : apiFetch<AgentSettingsResponse>('/user/agent-default-settings'),
             apiFetch<AgentDefaultSecretsResponse>('/user/agent-default-secrets'),
           ])
-          const pubmedEmail = useAppStore.getState().pubmedEmail
           settings = mergeAgentDefaultSecrets(
-            !stored && pubmedEmail
-              ? {
-                  ...baseSettings,
-                  literature_config: {
-                    ...baseSettings.literature_config,
-                    pubmed_email: pubmedEmail,
-                  },
-                }
-              : baseSettings,
+            applyCurrentPubmedEmail(
+              baseSettings,
+              useAppStore.getState().pubmedEmail,
+            ),
             secrets,
           )
         }

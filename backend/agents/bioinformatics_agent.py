@@ -18,7 +18,7 @@ import time
 import sys
 from pathlib import Path
 from datetime import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import aiofiles
 
@@ -148,21 +148,42 @@ class DatabasePriorResult:
     priors: Dict[str, List[Dict[str, Any]]]
     detail: str = ""
     marker_source: str = ""
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    def _meta_counts(self) -> str:
+        if not self.meta:
+            return ""
+        completed = self.meta.get("correction_terms")
+        if not completed:
+            completed = self.meta.get("evaluated_candidates")
+        displayed = self.meta.get("displayed_hits")
+        parts = []
+        if completed is not None:
+            parts.append(f"{int(completed)} items")
+        if displayed is not None:
+            parts.append(f"{int(displayed)} displayed")
+        return ("; " + ", ".join(parts)) if parts else ""
 
     def summary(self, total_clusters: int) -> str:
         if self.status == "used":
             matched = summarize_database_priors(self.priors, total_clusters)
             source = f"; marker source: {self.marker_source}" if self.marker_source else ""
-            return f"used: {matched or 'database priors available'}{source}"
-        return f"{self.status}: {self.detail or 'no additional detail'}"
+            return (
+                f"used: {matched or 'database priors available'}"
+                f"{source}{self._meta_counts()}"
+            )
+        return (
+            f"{self.status}: {self.detail or 'no additional detail'}"
+            f"{self._meta_counts()}"
+        )
 
     def realtime_message(self, total_clusters: int) -> str:
         if self.status == "used":
             return "Marker database priors used: " + self.summary(total_clusters)[len("used: "):]
         if self.status == "empty":
             return (
-                "Marker database priors computed but no eligible matches were found; "
-                "continuing with literature evidence."
+                "Marker database priors computed but no eligible matches were found"
+                f"{self._meta_counts()}; continuing with literature evidence."
             )
         if self.status == "failed":
             return (

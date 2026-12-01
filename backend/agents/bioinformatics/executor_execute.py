@@ -931,6 +931,10 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
         logger.warning(
             "[Bioinformatics] Could not record kernel lineage", exc_info=True,
         )
+    # Construct the result before appending declaration diagnostics. The code
+    # result (success/stdout/execution id) is authoritative even when the
+    # separate active-AnnData declaration is invalid.
+    tool_result = build_execution_tool_result(code_exec, result)
     swallowed_type, swallowed_doc_hint = (
         await self._detect_and_lookup_swallowed_error(result, code)
     )
@@ -949,11 +953,39 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
         self._force_skip_counter = 0
         self._force_skip_error_type = None
         declared_active = args.get("active_adata_var")
-        if declared_active is not None:
-            if not await record_active_adata_var(self, state, context, declared_active):
+        if declared_active is None:
+            code_exec.active_adata_var_validation = "not_declared"
+            code_exec.active_adata_declaration_status = "not_declared"
+        else:
+            declared_name = str(declared_active).strip()
+            code_exec.active_adata_var = declared_name
+            code_exec.declared_active_adata_var = declared_name
+            if await record_active_adata_var(
+                self, state, context, declared_name
+            ):
+                code_exec.active_adata_var_validation = "valid"
+                code_exec.active_adata_declaration_status = "valid"
+            else:
+                code_exec.active_adata_var_validation = "invalid"
+                code_exec.active_adata_declaration_status = "invalid"
+                reason = (
+                    f"the declared variable {declared_name!r} is not a live "
+                    "AnnData in the kernel"
+                )
+                code_exec.active_adata_var_validation_reason = reason
+                code_exec.active_adata_declaration_error = reason
+                # The cell itself succeeded. Report the declaration failure as
+                # a separate diagnostic, retaining stdout and execution identity
+                # already assembled above.
                 tool_result += (
-                    f"\nActive AnnData declaration {declared_active!r} was not "
-                    "recorded: the named live variable is not an AnnData."
+                    "\nActive AnnData declaration was not recorded: "
+                    f"{reason}. The code execution above remains successful "
+                    f"(execution ID {code_exec.id}); no receipt or stdout was "
+                    "discarded.\n"
+                    "Recovery suggestion: list the live AnnData objects with "
+                    "list_adata_checkpoints (or inspect the working namespace), "
+                    "then nominate an existing live AnnData variable on the next "
+                    "execute_code call."
                 )
         if (self._current_analysis_state
                 and self._current_analysis_state.species
@@ -979,7 +1011,6 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
             self.sandbox.sync_runtime_persistence_state(
                 self._current_analysis_state
             )
-    tool_result = build_execution_tool_result(code_exec, result)
     if swallowed_type:
         tool_result += _build_swallowed_error_feedback(
             swallowed_type, swallowed_doc_hint

@@ -304,7 +304,13 @@ Reply in JSON format (include ALL clusters):
         self.refresh_runtime_config_if_needed()
         import json as _j
         triage = triage or {}; focused_evidence = focused_evidence or {}
-        database_priors = database_priors or {}; metadata_context = metadata_context or {}
+        # ``_meta`` carries counts/provenance, never a cluster.
+        database_priors = {
+            key: value
+            for key, value in (database_priors or {}).items()
+            if isinstance(value, list)
+        }
+        metadata_context = metadata_context or {}
 
         ann_lines = []
         for cid, info in annotations.items():
@@ -719,6 +725,11 @@ Respond in JSON format:
 IMPORTANT:
 - Classify ALL clusters; do not omit any cluster from the four buckets.
 - refined_query MUST be valid PubMed (AND/OR), and MUST NOT duplicate any previous query.
+- To request another round, name the concrete evidence gap in missing_aspects or in
+  the evidence_need of a rare_unresolved / suspected_contamination entry. Reusing
+  the existing gap is allowed and a new target is not required each round; the
+  refined_query must still differ from every previous query. Without a concrete
+  gap the host may stop for lack of a target.
 - candidate_celltype MUST be a normalized Cell Ontology term; if you cannot, set it to null — do NOT invent.
 - covered_celltypes SHOULD name the supported cell type for every covered cluster (null when you
   cannot). It is used to retrieve literature specific to that cluster, so a name here is what
@@ -728,8 +739,17 @@ IMPORTANT:
 
         response = await self.chat_without_history(prompt, temperature=0.3)
         result = self._safe_parse_json(response, default={})
-        if not result or "sufficient" not in result:
-            result = {"sufficient": True}
+        if not isinstance(result, dict) or not isinstance(result.get("sufficient"), bool):
+            # An unreadable reply is an unavailable evaluation, not evidence
+            # that the retrieved literature is sufficient.
+            result = {
+                "sufficient": False,
+                "evaluation_failed": True,
+                "reasoning": (
+                    "The annotation search evaluation could not be read; retrieval "
+                    "stopped with the evidence left unassessed."
+                ),
+            }
         for key in ("covered", "rare_unresolved", "suspected_contamination", "context_dependent_state"):
             result.setdefault(key, [])
 

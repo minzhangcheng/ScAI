@@ -153,6 +153,10 @@ Rules:
   you can assess the search itself; it never proves that no relevant literature exists.
 - You may stop with sparse or unknown evidence. Request one different executable
   query only when it is useful and fits the remaining budget.
+- To continue, missing_aspects must name the concrete evidence gap the next query
+  addresses. It may restate the existing gap and need not be new each round, but a
+  refined_query that repeats a previous query is not a continuation. Without a
+  concrete gap the host may record no unresolved target and stop the search.
 - Use OR for synonyms and avoid turning all context into mandatory AND filters.
 - Judge scientific coverage yourself; the host validates only this response shape.
 

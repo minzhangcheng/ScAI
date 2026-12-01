@@ -1,13 +1,18 @@
 import { afterEach, it, expect, vi } from 'vitest'
-import { partialize } from '../appStore'
+import { migratePersistedState, partialize } from '../appStore'
 
 afterEach(() => {
   vi.restoreAllMocks()
 })
 
-it('does not persist api keys (nested or top-level)', () => {
+it('does not persist api keys or proxy credentials (nested or top-level)', () => {
   const state = {
-    apiConfig: { apiKey: 'sk-1', llmBaseUrl: 'http://x', proxyUrl: '' },
+    apiConfig: {
+      apiKey: 'sk-1',
+      llmBaseUrl: 'http://x',
+      proxyUrl: 'http://proxy-user:proxy-pass@proxy.example:8080',
+      persistedNote: 'keep-me',
+    },
     deepResearchApiKey: 'sk-2',
     googleApiKey: 'sk-3',
     language: 'en',
@@ -28,9 +33,40 @@ it('does not persist api keys (nested or top-level)', () => {
     messages: [{ id: '1', type: 'findings', content: { suggestions: 'x' } }],
   } as any
   const persisted = partialize(state)
-  expect(persisted.apiConfig?.apiKey ?? '').toBe('')
+  expect(persisted.apiConfig).toEqual({
+    llmBaseUrl: 'http://x',
+    persistedNote: 'keep-me',
+  })
+  expect((persisted.apiConfig as any).apiKey).toBeUndefined()
+  expect((persisted.apiConfig as any).proxyUrl).toBeUndefined()
+  expect(JSON.stringify(persisted)).not.toContain('proxy-pass')
   expect((persisted as any).deepResearchApiKey).toBeUndefined()
   expect((persisted as any).googleApiKey).toBeUndefined()
+})
+
+it('migration removes legacy API and proxy credentials but keeps the config shape', () => {
+  const migrated = migratePersistedState({
+    apiConfig: {
+      apiKey: 'disk-api-key',
+      llmBaseUrl: 'https://gateway.example/v1',
+      proxyUrl: 'http://proxy-user:proxy-pass@proxy.example:8080',
+      persistedNote: 'keep-me',
+    },
+    deepResearchApiKey: 'disk-research-key',
+    googleApiKey: 'disk-google-key',
+  }, 2) as Record<string, any>
+
+  expect(migrated.apiConfig).toEqual({
+    llmBaseUrl: 'https://gateway.example/v1',
+    persistedNote: 'keep-me',
+  })
+  expect(migrated.deepResearchApiKey).toBeUndefined()
+  expect(migrated.googleApiKey).toBeUndefined()
+  expect(JSON.stringify(migrated)).not.toContain('disk-api-key')
+  expect(JSON.stringify(migrated)).not.toContain('proxy-pass')
+
+  const malformed = migratePersistedState({ apiConfig: 'legacy-secret' }, 2)
+  expect((malformed as Record<string, unknown>).apiConfig).toBeUndefined()
 })
 
 it('does not persist realtime messages (server-authoritative, re-hydrated from /load)', () => {

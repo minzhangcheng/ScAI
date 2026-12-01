@@ -544,10 +544,23 @@ function StandardProvider({ controller }: ProviderProps) {
 }
 
 export function ProviderConfig({ controller }: ProviderProps) {
-  return controller.selectedAgent === 'literature' ? (
+  const fallback = controller.agentServerConfigs[controller.selectedAgent]?.fallbackBaseUrl
+  const chinese = controller.language === 'zh'
+  return (
     <>
-      <LiteratureResearchMode controller={controller} />
-      <PubMedSettings controller={controller} />
+      {fallback !== undefined && (
+        <p role="status" className="text-sm text-amber-700 dark:text-amber-300">
+          {chinese
+            ? `当前使用 ${fallback || '继承网关'}。请为自定义网关填写对应的 API 密钥后保存。`
+            : `Currently using ${fallback || 'the inherited gateway'}. Save a matching API key to use the custom gateway.`}
+        </p>
+      )}
+      {controller.selectedAgent === 'literature' ? (
+        <>
+          <LiteratureResearchMode controller={controller} />
+          <PubMedSettings controller={controller} />
+        </>
+      ) : <StandardProvider controller={controller} />}
     </>
-  ) : <StandardProvider controller={controller} />
+  )
 }

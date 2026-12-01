@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import type { AgentSettingsResponse } from '../types'
 import {
+  applyCurrentPubmedEmail,
   defaultAgentSettings,
   loadLastAgentSettings,
   mergeSavedAgentSetting,
@@ -33,6 +34,22 @@ describe('last Agent settings persistence', () => {
     expect(newSessionAgentSettingsPayload(settings)).not.toHaveProperty(
       'agent_server_configs.pi.api_key',
     )
+  })
+
+  it('prefers a trimmed current PubMed email but keeps a saved default when blank', () => {
+    const settings = defaultAgentSettings('en')
+    settings.literature_config.pubmed_email = 'saved@example.test'
+
+    expect(
+      applyCurrentPubmedEmail(settings, '  current@example.test  ')
+        .literature_config.pubmed_email,
+    ).toBe('current@example.test')
+    expect(
+      applyCurrentPubmedEmail(settings, '   ')
+        .literature_config.pubmed_email,
+    ).toBe('saved@example.test')
+    // The saved snapshot is never mutated.
+    expect(settings.literature_config.pubmed_email).toBe('saved@example.test')
   })
 
   it('updates only the Agent that was explicitly saved from an existing analysis', () => {

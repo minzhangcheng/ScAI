@@ -27,6 +27,11 @@ class _EmptyPubMedAgent(PubMedMixin):
         self.search_calls = 0
         self.reports = []
 
+    def is_literature_disabled(self, mode_override=None, *, state=None):
+        # The production LiteratureAgent inherits ClientsMixin, which owns this
+        # check. This stub exercises only the PubMed search budget.
+        return False
+
     async def _generate_pubmed_query(self, *_args):
         return "  exact empty query  "
 

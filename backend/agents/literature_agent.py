@@ -148,15 +148,21 @@ class LiteratureAgent(
         self.max_search_rounds = max(1, min(50, max_search_rounds))
         self.proxy_url = proxy_url
 
-        # Separate LLM client for deep research mode (optional)
+        # Separate LLM client for deep research mode (optional). Disabled mode
+        # must not establish a client before the first mode decision.
+        initial_mode = self.effective_mode() or self.literature_mode
         self._deep_research_llm_client: Optional[OpenAICompatibleClient] = None
-        if self.deep_research_llm_base_url and self.deep_research_api_key:
+        if (
+            str(initial_mode or "").strip().lower() != "disabled"
+            and self.deep_research_llm_base_url
+            and self.deep_research_api_key
+        ):
             self._deep_research_llm_client = self._make_deep_research_client()
 
         # Create GoogleDeepResearchClient only when needed (Gemini mode)
         self._google_api_key = google_api_key
         self._deep_research: Optional[GoogleDeepResearchClient] = None
-        if google_api_key:
+        if google_api_key and str(initial_mode or "").strip().lower() != "disabled":
             self._deep_research = self._make_google_client()
 
         # Cache for annotate_clusters results to avoid redundant Deep Research calls
@@ -189,11 +195,13 @@ class LiteratureAgent(
         **kwargs
     ) -> Dict[str, Any]:
         """Process literature research instruction"""
-        self.refresh_runtime_config_if_needed()
-        effective_mode = mode_override if mode_override is not None else self.literature_mode
+        effective_mode = self.effective_mode(mode_override, state=state)
         if effective_mode == "disabled":
+            # The disabled decision precedes config refresh, client leases and
+            # every cache/read/write side effect.
             logger.info("[Literature] Literature agent is disabled, skipping")
-            return {"report": "", "status": "disabled"}
+            return self.disabled_literature_result(instruction)
+        self.refresh_runtime_config_if_needed()
 
         topic = kwargs.get("topic", instruction)
         use_deep_research = kwargs.get("use_deep_research", True)

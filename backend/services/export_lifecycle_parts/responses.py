@@ -24,7 +24,9 @@ class LifecycleFileResponse(FileResponse):
     """FileResponse whose send and unlink remain visible to session deletion."""
 
     def __init__(self, *args, export_info: dict[str, Any], **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+        headers = dict(kwargs.pop("headers", {}) or {})
+        headers.setdefault("X-Content-Type-Options", "nosniff")
+        super().__init__(*args, headers=headers, **kwargs)
         self._export_info = export_info
 
     async def __call__(self, scope, receive, send) -> None:
@@ -43,23 +45,21 @@ class LifecycleFileResponse(FileResponse):
             await await_with_deferred_cancellation(finalizer)
 
 
-class OwnedArchiveFileResponse(FileResponse):
-    """Stream one already-open archive inode and retire only that inode."""
+class PinnedFileResponse(FileResponse):
+    """Stream the opened file descriptor and close it on every response path."""
 
     def __init__(
         self,
         path: str | Path,
         *,
         file_fd: int,
-        owned_identity: tuple[int, int],
-        marker_owned: bool = False,
         **kwargs,
     ) -> None:
         self._owned_fd = int(file_fd)
-        self._owned_identity = tuple(int(item) for item in owned_identity)
-        self._marker_owned = bool(marker_owned)
         stat_result = os.fstat(self._owned_fd)
-        super().__init__(path, stat_result=stat_result, **kwargs)
+        headers = dict(kwargs.pop("headers", {}) or {})
+        headers.setdefault("X-Content-Type-Options", "nosniff")
+        super().__init__(path, stat_result=stat_result, headers=headers, **kwargs)
 
     async def _send_owned_body(
         self,
@@ -246,17 +246,29 @@ class OwnedArchiveFileResponse(FileResponse):
         finally:
             file_fd = self._owned_fd
             self._owned_fd = -1
-            try:
-                if file_fd >= 0:
-                    os.close(file_fd)
-            finally:
-                cleanup = asyncio.create_task(
-                    run_in_owned_thread(
-                        _unlink_owned_export_paths,
-                        self.path,
-                        self._owned_identity,
-                        marker_owned=self._marker_owned,
-                    ),
-                    name=f"owned-archive-cleanup:{self.path}",
-                )
-                await await_with_deferred_cancellation(cleanup)
+            if file_fd >= 0:
+                os.close(file_fd)
+
+
+class OwnedArchiveFileResponse(PinnedFileResponse):
+    """Remove only the temporary archive owned by this response after delivery."""
+
+    def __init__(self, path, *, file_fd, owned_identity, marker_owned=False, **kwargs):
+        self._owned_identity = tuple(owned_identity)
+        self._marker_owned = marker_owned
+        super().__init__(path, file_fd=file_fd, **kwargs)
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            cleanup = asyncio.create_task(
+                run_in_owned_thread(
+                    _unlink_owned_export_paths,
+                    self.path,
+                    self._owned_identity,
+                    marker_owned=self._marker_owned,
+                ),
+                name=f"owned-archive-cleanup:{self.path}",
+            )
+            await await_with_deferred_cancellation(cleanup)

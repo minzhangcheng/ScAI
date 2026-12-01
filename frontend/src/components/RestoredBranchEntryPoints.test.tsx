@@ -37,7 +37,7 @@ describe('restored report entry points', () => {
 
     expect(screen.getByRole('link', { name: 'View Full Report' })).toHaveAttribute(
       'href',
-      '/api/session/session-results/report/html?branch_id=restore%2Fa%20b',
+      '/report-preview?session_id=session-results&kind=detailed&branch_id=restore%2Fa+b',
     )
   })
 
@@ -67,11 +67,11 @@ describe('restored report entry points', () => {
 
     expect(screen.getByRole('link', { name: 'View Exploration Report' })).toHaveAttribute(
       'href',
-      '/api/session/session-results-links/exploration-report/html?branch_id=restore%2Fa%20b',
+      '/report-preview?session_id=session-results-links&kind=exploration&branch_id=restore%2Fa+b',
     )
     expect(screen.getByRole('link', { name: 'View Integration Report' })).toHaveAttribute(
       'href',
-      '/api/session/session-results-links/integration-report/html?view=full&branch_id=restore%2Fa%20b',
+      '/report-preview?session_id=session-results-links&kind=integration&branch_id=restore%2Fa+b',
     )
   })
 })

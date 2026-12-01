@@ -84,17 +84,27 @@ def finding_evidence_summary(records: list[dict]) -> tuple[bool, list[str]]:
 
 
 def bind_result_finding_evidence(state: Any, result: dict) -> None:
-    records = [
-        record for record in result.get("finding_records") or []
-        if isinstance(record, dict)
-    ]
+    raw_records = result.get("finding_records")
+    if not isinstance(raw_records, list):
+        # Older results carry no linkage data at all; leaving the counts
+        # unset records "unknown", never a fabricated 0.
+        return
+    records = [record for record in raw_records if isinstance(record, dict)]
+    result["evidence_total_count"] = len(records)
+    result["evidence_linked_count"] = 0
     if not records:
+        result["evidence_verified"] = None
         return
     receipts = {execution.id: execution for execution in state.code_history}
     bound = [bind_finding_evidence(record, receipts) for record in records]
     result["finding_records"] = bound
     result["evidence_verified"], result["evidence_execution_ids"] = (
         finding_evidence_summary(bound)
+    )
+    # The report needs the denominator, not only the all-or-nothing verdict:
+    # one unbound finding must not hide how many others are linked.
+    result["evidence_linked_count"] = sum(
+        1 for record in bound if record.get("evidence_execution_ids")
     )
     by_id = {record["id"]: record for record in bound if record.get("id")}
     for step in state.analysis_log:

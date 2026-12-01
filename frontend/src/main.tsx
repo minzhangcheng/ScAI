@@ -14,6 +14,7 @@ const Register = lazy(() => import('./pages/Register').then(module => ({ default
 const Setup = lazy(() => import('./pages/Setup').then(module => ({ default: module.Setup })))
 const ApiKeys = lazy(() => import('./pages/ApiKeys').then(module => ({ default: module.ApiKeys })))
 const Admin = lazy(() => import('./pages/Admin').then(module => ({ default: module.Admin })))
+const ReportPreview = lazy(() => import('./pages/ReportPreview').then(module => ({ default: module.ReportPreview })))
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
@@ -28,6 +29,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
           <Route path="/setup" element={<Setup />} />
           <Route path="/api-keys" element={<ProtectedRoute><ApiKeys /></ProtectedRoute>} />
           <Route path="/admin" element={<ProtectedAdminRoute><Admin /></ProtectedAdminRoute>} />
+          <Route path="/report-preview" element={<ProtectedRoute><ReportPreview /></ProtectedRoute>} />
           <Route path="/*" element={<ProtectedRoute><App /></ProtectedRoute>} />
           </Routes>
           </Suspense>

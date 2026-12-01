@@ -7,6 +7,7 @@ import { countdownSecondsFor, escalationRequiresExplicitUser } from '../utils/es
 import type { EscalationRequest } from '../stores/domain'
 import type { GateActionReadiness } from './analysisPanel/types'
 import { useTranslation } from '../i18n/translations'
+import { reportPreviewRouteFromUrl } from '../utils/reportPreview'
 import { ErrorBanner } from './shared/ErrorBanner'
 import { HardWaitConfirm } from './escalation/HardWaitConfirm'
 
@@ -158,6 +159,7 @@ export function IntegrationGatePanel({
   }, [onClose])
 
   const titleId = `integration-gate-title-${cycle}`
+  const reportPreviewHref = reportPreviewRouteFromUrl(reportUrl)
 
   if (!open) return null
 
@@ -205,9 +207,9 @@ export function IntegrationGatePanel({
           </div>
         )}
         <div className="space-y-4 overflow-y-auto px-6 py-5">
-          {reportUrl && (
+          {reportPreviewHref && (
             <a
-              href={reportUrl}
+              href={reportPreviewHref}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex font-medium text-primary-600 hover:text-primary-700 hover:underline"

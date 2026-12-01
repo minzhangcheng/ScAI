@@ -227,13 +227,17 @@ async def require_admin(
 
 async def require_session_ownership(
     session_id: str,
-    user_id: Optional[str] = Depends(optional_require_auth),
+    user_id: str = Depends(require_auth),
 ) -> "AnalysisState":
     """
     Load session and verify ownership. Returns the session state.
-    Raises 404 if not found or not owned (leak-oracle safe).
-    Uses optional_require_auth - when user_id is None (no token), only verifies session exists.
-    This allows HTML-embedded resources to be accessed without auth headers.
+
+    Authentication is mandatory: an anonymous caller receives 401 even when
+    the caller-supplied id happens to exist.  A signed-in non-owner receives
+    the same non-enumerable 404 as a missing session.  There are only two
+    independently-authorized deliveries, each entering through its own exact
+    one-shot route instead of this dependency: export token redemption and
+    single-file native delivery.
     """
     from backend.services.session_store import ensure_session_loaded
     return await _require_session_ownership_with_loader(
@@ -243,7 +247,7 @@ async def require_session_ownership(
 
 async def require_session_read_ownership(
     session_id: str,
-    user_id: Optional[str] = Depends(optional_require_auth),
+    user_id: str = Depends(require_auth),
 ) -> "AnalysisState":
     """Verify ownership through the cache-first read-only session loader."""
     from backend.services.session_store import ensure_session_loaded_for_read
@@ -270,20 +274,27 @@ async def _require_session_ownership_with_loader(
     loader,
 ) -> "AnalysisState":
     """Apply the leak-oracle-safe ownership contract to one session loader."""
-    if user_id is not None:
-        # The mutating loader below sanitizes and may persist legacy state.
-        # Establish ownership from durable identity first so an unauthorized
-        # request can never modify another user's session before the 404.
-        from backend.services.session_store import load_session_owner_identity
+    # Missing credentials are rejected before any session lookup so an
+    # anonymous caller cannot use response timing/status as an existence oracle.
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    # The mutating loader below sanitizes and may persist legacy state.
+    # Establish ownership from durable identity first so an unauthorized
+    # request can never modify another user's session before the 404.
+    from backend.services.session_store import load_session_owner_identity
 
-        try:
-            owner_id = await load_session_owner_identity(session_id)
-        except Exception:
-            owner_id = None
-        if owner_id is not None and owner_id != user_id:
-            raise HTTPException(
-                status_code=404, detail=session_not_found_detail()
-            )
+    try:
+        owner_id = await load_session_owner_identity(session_id)
+    except Exception:
+        owner_id = None
+    if owner_id is not None and owner_id != user_id:
+        raise HTTPException(
+            status_code=404, detail=session_not_found_detail()
+        )
     try:
         state = await loader(session_id)
     except Exception as exc:

@@ -579,6 +579,11 @@ class DirectionArticleInventory(BaseModel):
     authors: List[str] = Field(default_factory=list, max_length=64)
     journal: str = ""
     year: Optional[str] = None
+    # Additive provenance. Empty defaults keep pre-B5 records loadable and let
+    # the report render them explicitly as "not recorded".
+    source_type: str = ""
+    retrieval_activity: str = ""
+    retrieval_confirmed: bool = False
 
 
 class DirectionLiteratureExtraction(BaseModel):
@@ -590,6 +595,9 @@ class DirectionLiteratureExtraction(BaseModel):
     finding: str = Field(default="", max_length=2000)
     source_passage: str = Field(default="", max_length=1200)
     source_passage_status: Literal["unknown", "verified", "unverified", "not_provided"] = "unknown"
+    # Which retained field the quotation was checked against, and the outcome.
+    source_passage_checked_against: str = ""
+    source_passage_match: Optional[bool] = None
     addressed_link: str = Field(default="", max_length=1000)
     applicability_limits: List[str] = Field(default_factory=list, max_length=12)
     provisional_classification: Literal[
@@ -697,6 +705,9 @@ class PubMedEvidenceItem(BaseModel):
     species_context: str = ""
     tissue_context: str = ""
     why_it_matters: str
+    source_type: str = ""
+    retrieval_activity: str = ""
+    retrieval_confirmed: bool = False
 
 class DirectionLiteratureEvidence(BaseModel):
     direction_id: str
@@ -749,6 +760,10 @@ class DirectionLiteratureEvidence(BaseModel):
     assessment_uncertainty: List[str] = Field(default_factory=list)
     assessment_limitations: List[str] = Field(default_factory=list)
     unexecuted_task_ids: List[str] = Field(default_factory=list)
+    source_types: List[str] = Field(default_factory=list)
+    retrieval_activity: Dict[str, Any] = Field(default_factory=dict)
+    search_decisions: List[Dict[str, Any]] = Field(default_factory=list)
+    evidence_sufficient: bool = False
 
 class ResearchDirectionCandidate(BaseModel):
     direction_id: str

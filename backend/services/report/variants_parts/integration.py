@@ -13,6 +13,7 @@ from backend.config import get_session_dir, get_session_reports
 from backend.utils.blob_store import inline_blobs
 from backend.services.report.score_section import build_score_definitions_section_html
 from backend.models.schemas import AnalysisState
+from backend.agents.literature.shared import source_type_label
 
 logger = __import__('logging').getLogger(__name__)
 
@@ -117,6 +118,27 @@ def _render_integration_evidence_section(candidates, literature_evidence):
         analogous = html_module.escape(str(evidence.get("analogous_evidence_count", "N/A")))
         contradictory = html_module.escape(str(evidence.get("contradictory_evidence_count", "N/A")))
         summary = html_module.escape(str(evidence.get("summary") or ""))
+        declared_sources = [
+            str(value) for value in (evidence.get("source_types") or []) if value
+        ]
+        item_sources = [
+            str(item.get("source_type") or "")
+            for collection in (
+                evidence.get("article_inventory") or [],
+                evidence.get("extractions") or [],
+                evidence.get("direct_evidence") or [],
+                evidence.get("analogous_evidence") or [],
+                evidence.get("contradictory_evidence") or [],
+                evidence.get("methodological_precedent") or [],
+            )
+            for item in collection
+            if isinstance(item, dict) and item.get("source_type")
+        ]
+        recorded_sources = list(dict.fromkeys(declared_sources + item_sources))
+        source_note = "Source records: " + (
+            "; ".join(source_type_label(value) for value in recorded_sources)
+            if recorded_sources else source_type_label("")
+        )
         detail = ""
         if evidence.get("policy_version"):
             assessment = str(evidence.get("assessment_status") or "unassessed")
@@ -147,10 +169,11 @@ def _render_integration_evidence_section(candidates, literature_evidence):
                 f"Limitations: {limitations}" if limitations else "",
             ) if item)
         summary_cell = (
-            f"{summary}<br>{html_module.escape(detail)}"
-            if evidence.get("policy_version")
-            else summary
+            f"{summary}<br>{html_module.escape(source_note)}"
+            if summary else html_module.escape(source_note)
         )
+        if evidence.get("policy_version") and detail:
+            summary_cell += f"<br>{html_module.escape(detail)}"
         strength = _render_evidence_strength(candidate.get("evidence_strength"))
         rows += f"""
             <tr>

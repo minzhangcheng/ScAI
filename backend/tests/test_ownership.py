@@ -106,65 +106,85 @@ class TestOwnership:
         resp = client.get("/api/auth/login")
         assert resp.status_code == 200
 
-    @pytest.mark.parametrize("path, user_id", [
-        ("/api/session/sess1/report/html", "unknown_user"),
-        ("/api/session/sess1/report/html", "user_a"),
-        ("/api/file/sess2/data/test.h5ad", "user_b"),
+    @pytest.mark.parametrize("path", [
+        "/api/session/sess1/report/html",
+        "/api/session/sess1/report/figure/f1.png",
+        "/api/file/sess2/data/test.h5ad",
     ])
-    def test_middleware_delegates_optional_path_ownership_to_routes(self, path, user_id):
-        """Optional paths reach route ownership checks even for an unknown DB user."""
+    def test_middleware_requires_auth_for_report_assets(self, path):
+        """Report and file assets are fetched with an Authorization header.
+
+        The browser preview and gallery wrap these URLs in authenticated
+        fetches, so an anonymous request must be rejected instead of being
+        delegated to a path-based ownership check.
+        """
         from backend.middleware.auth import AuthMiddleware
         from starlette.testclient import TestClient
         from starlette.applications import Starlette
         from starlette.responses import PlainTextResponse
         from starlette.routing import Route
 
-        async def route(request):
+        async def session_route(request):
             return PlainTextResponse("ok")
 
         app = Starlette(
-            routes=[Route(path, route)],
+            routes=[Route(path, session_route)],
             middleware=[(AuthMiddleware, [], {})],
         )
         client = TestClient(app)
-        token = create_access_token(user_id, user_id)
-        response = client.get(path, headers={"Authorization": f"Bearer {token}"})
-        assert response.status_code == 200
+        assert client.get(path).status_code == 401
 
-    def test_middleware_passes_through_session_with_empty_owner(self):
-        """Middleware passes through auth-optional path even when session has empty user_id.
-
-        Ownership check (empty user_id means no owner) is the route's job.
-        """
+    @pytest.mark.parametrize("path", [
+        "/api/session/sess1/report/html",
+        "/api/file/sess2/data/test.h5ad",
+        "/api/session/sess1/export/download",
+    ])
+    def test_middleware_rejects_a_token_for_an_unknown_user(self, path):
+        """A presented token must resolve to an account, even on old optional paths."""
         from backend.middleware.auth import AuthMiddleware
-        from backend.state import sessions
         from starlette.testclient import TestClient
         from starlette.applications import Starlette
         from starlette.responses import PlainTextResponse
         from starlette.routing import Route
 
-        mock_state = MagicMock()
-        mock_state.user_id = ""
-        sessions["sess3"] = mock_state
+        async def session_route(request):
+            return PlainTextResponse("ok")
 
-        try:
-            async def session_route(request):
-                return PlainTextResponse("ok")
+        app = Starlette(
+            routes=[Route(path, session_route)],
+            middleware=[(AuthMiddleware, [], {})],
+        )
+        client = TestClient(app)
+        token = create_access_token("unknown_user", "unknown_user")
+        response = client.get(
+            path, headers={"Authorization": f"Bearer {token}"}
+        )
+        assert response.status_code == 401
 
-            app = Starlette(
-                routes=[Route("/api/session/sess3/report/html", session_route)],
-                middleware=[(AuthMiddleware, [], {})],
-            )
-            client = TestClient(app)
+    def test_middleware_allows_one_shot_download_without_credentials(self):
+        """Only the token-redeeming download legs stay auth-optional."""
+        from backend.middleware.auth import AuthMiddleware
+        from starlette.testclient import TestClient
+        from starlette.applications import Starlette
+        from starlette.responses import PlainTextResponse
+        from starlette.routing import Route
 
-            token = create_access_token("user_a", "user_a")
-            resp = client.get(
-                "/api/session/sess3/report/html",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            assert resp.status_code == 200
-        finally:
-            sessions.pop("sess3", None)
+        async def download_route(request):
+            return PlainTextResponse("ok")
+
+        app = Starlette(
+            routes=[
+                Route("/api/session/sess3/export/download", download_route),
+                Route("/api/session/sess3/file-delivery/download", download_route),
+            ],
+            middleware=[(AuthMiddleware, [], {})],
+        )
+        client = TestClient(app)
+        for path in (
+            "/api/session/sess3/export/download?token=one-shot",
+            "/api/session/sess3/file-delivery/download?token=one-shot",
+        ):
+            assert client.get(path).status_code == 200
 
 
 class TestSafeFilename:

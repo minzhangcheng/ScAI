@@ -368,6 +368,18 @@
     ]
   ],
   [
+    "/api/session/{session_id}/file-delivery/download",
+    [
+      "GET"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/file-delivery/ticket",
+    [
+      "GET"
+    ]
+  ],
+  [
     "/api/session/{session_id}/finalize-from-integration",
     [
       "POST"

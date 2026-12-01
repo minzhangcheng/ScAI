@@ -9,6 +9,8 @@ import pytest
 from fastapi import HTTPException
 
 from backend.models.schemas import (
+    AcceptedFoundationInventory,
+    AcceptedFoundationStep,
     AnalysisPhase,
     BatchReview,
     AnalysisPlan,
@@ -68,6 +70,22 @@ def _graph_state() -> AnalysisState:
         data_files=[DataFile(
             id="file-1", filename="data.h5ad", file_path="/tmp/data.h5ad",
             section="sequencing", data_type="scRNA-seq", group_id="g1",
+        )],
+        # A Round 2 (and Stage 2) plan is an Innovation plan: it needs a
+        # resolved Round 1 foundation identity to be planned and approved.
+        accepted_foundation_inventories=[AcceptedFoundationInventory(
+            inventory_id="foundation-graph-r1",
+            round_number=1,
+            plan_id="round1-plan",
+            planning_stage="stage1",
+            lineage_id="main",
+            adata_checkpoint_id="checkpoint-graph-r1",
+            steps=[AcceptedFoundationStep(
+                plan_step_id=1,
+                title="Baseline",
+                method="scanpy.pp.filter_cells",
+                evidence_execution_ids=["receipt-graph-r1"],
+            )],
         )],
     )
     state.current_plan = _text_plan()

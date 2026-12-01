@@ -170,6 +170,7 @@ export interface AgentSettingsResponse {
   temperatures: Record<AgentType, number>
   agent_server_configs: Partial<Record<AgentType, {
     llm_base_url?: string
+    fallback_base_url?: string
     api_key?: string
     context_window?: number | null
     effective_context_window?: number
@@ -253,6 +254,7 @@ export interface RawRoundResult {
   bioinformatics_findings?: string[]
   biochemistry_findings?: string[]
   literature_findings?: string[]
+  literature_source_types?: string[]
   cross_modal_candidates?: CrossModalCandidate[]
   integration_candidates?: { direction: string; score?: number; notes?: string; [key: string]: unknown }[]
   integration_report_summary?: string
@@ -598,6 +600,7 @@ export interface RoundSummary {
   bioinformaticsFindings?: string[]
   biochemistryFindings?: string[]
   literatureFindings?: string[]
+  literatureSourceTypes?: string[]
   crossModalCandidates?: CrossModalCandidate[]
   phase: 'exploration' | 'innovation' | 'integration' | ''
   integrationCandidates: { direction: string; score?: number; notes?: string; [key: string]: unknown }[]

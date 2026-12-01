@@ -68,26 +68,164 @@ class TestConfigRoundtrip:
         assert restored.custom_models["pi"] == ""
         assert restored.agent_server_configs["pi"]["model"] == ""
 
-    def test_agent_server_config_key_matches_what_the_runtime_reads(self):
-        """Pin the contract instead of a spelling: read it back the way agents do."""
-        import inspect
+    def test_eight_runtime_clients_receive_the_resolved_configuration(self, monkeypatch):
+        """Exercise the real consumers for all eight Agents, not source text."""
+        from backend.config import SystemConfig
+        from backend.utils import agent_llm, settings_provider
 
-        from backend.utils import agent_llm
-        from backend.utils import settings_provider
+        created = []
 
-        config = ConfigV1.model_validate(_config_dict())
-        state = apply_config_to_session(config, user_id="u1")
+        class FakeClient:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.base_url = kwargs["base_url"]
+                self.api_key = kwargs["api_key"]
+                self.proxy_url = kwargs.get("proxy_url")
+                created.append(self)
 
-        for module in (agent_llm, settings_provider):
-            source = inspect.getsource(module)
-            assert 'agent_cfg.get("llm_base_url"' in source, (
-                f"{module.__name__} no longer reads llm_base_url; "
-                "build_agent_server_configs must be updated to match"
-            )
+        monkeypatch.setattr(settings_provider, "OpenAICompatibleClient", FakeClient)
+        monkeypatch.setattr(agent_llm, "OpenAICompatibleClient", FakeClient)
 
-        assert all(
-            "llm_base_url" in cfg for cfg in state.agent_server_configs.values()
+        data = _config_dict()
+        data["api_config"]["default_llm"] = {
+            "llm_base_url": "https://template.example/v1",
+            "api_key": "sk-fixed-template",
+            "model": "template-model",
+            "proxy_url": "http://proxy.example:8080",
+        }
+        data["agents"] = {
+            "painter": {
+                "llm_base_url": "https://painter.example/v1",
+                "api_key": "sk-fixed-painter",
+                "model": "painter-model",
+            },
+        }
+        state = apply_config_to_session(
+            ConfigV1.model_validate(data), user_id="u1"
         )
+        config = SystemConfig()
+        config.api.llm_base_url = "https://installation.example/v1"
+        config.api.api_key = "sk-fixed-installation"
+        config.api.proxy_url = "http://installation-proxy:8080"
+        for agent in (
+            "pi", "pathology", "bioinformatics", "biochemistry",
+            "literature", "painter", "supervisor", "technique",
+        ):
+            setattr(config.models, f"{agent}_model", f"install-{agent}")
+
+        provider = settings_provider.AgentSettingsProvider(
+            state, config, global_client=None, session_id="session-1",
+        )
+        for agent in (
+            "pi", "pathology", "bioinformatics", "biochemistry",
+            "literature", "painter", "supervisor", "technique",
+        ):
+            provider.get_llm_client(agent)
+            agent_llm.get_agent_llm_client(state, config, agent, "session-1")
+
+        assert len(created) == 16
+        by_agent = {}
+        for client in created:
+            by_agent.setdefault(client.kwargs["agent_name"], []).append(client)
+        assert set(by_agent) == {
+            "pi", "pathology", "bioinformatics", "biochemistry",
+            "literature", "painter", "supervisor", "technique",
+        }
+        for agent, clients in by_agent.items():
+            expected_model = (
+                "painter-model" if agent == "painter" else "template-model"
+            )
+            expected_url = (
+                "https://painter.example/v1"
+                if agent == "painter"
+                else "https://template.example/v1"
+            )
+            expected_key = (
+                "sk-fixed-painter"
+                if agent == "painter"
+                else "sk-fixed-template"
+            )
+            assert provider.get_model(agent) == expected_model
+            assert len(clients) == 2
+            for client in clients:
+                assert client.base_url == expected_url
+                assert client.api_key == expected_key
+                assert client.proxy_url == "http://proxy.example:8080"
+
+class TestExportedSecrets:
+    def test_required_key_is_empty_and_optional_secrets_never_export(self):
+        data = _config_dict()
+        data["api_config"]["default_llm"]["api_key"] = "sk-fixed-default"
+        data["api_config"]["literature"] = {
+            "mode": "deep_research",
+            "deep_research_api_key": "sk-fixed-deep",
+            "google_api_key": "sk-fixed-google",
+        }
+        data["agents"]["pi"]["api_key"] = "sk-fixed-agent"
+        state = apply_config_to_session(
+            ConfigV1.model_validate(data), user_id="u1"
+        )
+
+        exported = export_session_to_config(state)
+
+        assert exported["api_config"]["default_llm"]["api_key"] == ""
+        assert "api_key" not in exported["agents"].get("pi", {})
+        literature = exported["api_config"]["literature"]
+        assert "deep_research_api_key" not in literature
+        assert "google_api_key" not in literature
+        assert "sk-fixed" not in str(exported)
+
+    def test_authentication_bearing_endpoint_is_cleared(self):
+        data = _config_dict()
+        data["api_config"]["default_llm"]["llm_base_url"] = (
+            "https://fake-user:%s@gateway.example/v1" % "gateway-token-99"
+        )
+        data["agents"]["pi"]["llm_base_url"] = (
+            "https://fake-user:%s@agent.example/v1" % "agent-token-42"
+        )
+        state = apply_config_to_session(
+            ConfigV1.model_validate(data), user_id="u1"
+        )
+
+        exported = export_session_to_config(state)
+
+        assert exported["api_config"]["default_llm"]["llm_base_url"] == ""
+        assert "llm_base_url" not in exported["agents"].get("pi", {})
+        assert "gateway.example" not in str(exported)
+        assert "agent.example" not in str(exported)
+
+
+class TestLegacyNoSnapshot:
+    def test_matching_saved_values_do_not_set_an_unknown_global_default(self):
+        state = AnalysisState(id="legacy-no-snapshot", user_id="u1")
+        state.custom_models = {"pi": "per-agent", "painter": "per-agent"}
+        state.agent_server_configs = {
+            name: {"llm_base_url": "https://agents.example/v1"}
+            for name in ("pi", "painter")
+        }
+        exported = export_session_to_config(state)
+        assert exported["api_config"]["default_llm"]["model"] == ""
+        assert exported["api_config"]["default_llm"]["llm_base_url"] == ""
+        for name in ("pi", "painter"):
+            assert exported["agents"][name]["model"] == "per-agent"
+            assert exported["agents"][name]["llm_base_url"] == "https://agents.example/v1"
+
+    def test_empty_server_model_inherits_installation_instead_of_disabling(self):
+        from backend.config import SystemConfig
+        from backend.utils.agent_config_resolution import resolve_agent_model
+
+        state = AnalysisState(id="legacy-no-snapshot", user_id="u1")
+        state.agent_server_configs = {
+            "pi": {"llm_base_url": "", "api_key": "", "model": ""},
+        }
+        config = SystemConfig()
+        config.models.pi_model = "installation-pi"
+
+        assert resolve_agent_model(state, config, "pi") == "installation-pi"
+
+        exported = export_session_to_config(state)
+        assert exported.get("agents", {}).get("pi", {}).get("model") is None
+
 
 class TestExportedLocalPath:
     def test_bound_files_export_real_distinct_relative_paths(self, tmp_path, monkeypatch):

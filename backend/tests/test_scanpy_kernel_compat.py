@@ -159,3 +159,243 @@ def test_installer_distinguishes_missing_top_level_from_internal_module_error(mo
     monkeypatch.setitem(sys.modules, "scanpy", SimpleNamespace(pp=SimpleNamespace()))
     with pytest.raises(AttributeError):
         scai_scanpy_compat.install()
+
+
+# --- Real Scanpy selection: X, raw, and explicit layer -----------------------
+
+
+def _guarded_exec(code, namespace):
+    from backend.utils.expression_contract import (
+        build_expression_runtime_code,
+        instrument_expression_contract_calls,
+    )
+
+    instrumented, count = instrument_expression_contract_calls(code)
+    assert count > 0
+    exec(build_expression_runtime_code(), namespace)
+    exec(instrumented, namespace)
+    return instrumented
+
+
+def _scanpy_selection_fixture():
+    ad = pytest.importorskip("anndata")
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+    sc = pytest.importorskip("scanpy")
+
+    # Enough genes for score_genes_cell_cycle: Scanpy derives ctrl_size
+    # internally from the two gene-list lengths, so a tiny fixture can leave it
+    # with no control genes.  These counts still contain genuine raw integers.
+    n_genes = 120
+    base = np.arange(n_genes, dtype=int)
+    counts = np.vstack([
+        (base + 1) % 7 + 1,
+        (base * 2 + 3) % 9 + 1,
+        (base * 3 + 5) % 11 + 1,
+        (base * 5 + 7) % 13 + 1,
+    ])
+    totals = counts.sum(axis=1, keepdims=True)
+    normalized = np.log1p(counts / totals * 1e4)
+    genes = [f"G{index}" for index in range(counts.shape[1])]
+    obs = pd.DataFrame({"group": pd.Categorical(["a", "a", "b", "b"])})
+    var = pd.DataFrame(index=genes)
+    return ad, pd, np, sc, counts, normalized, genes, obs, var
+
+
+def test_live_scanpy_score_genes_selects_the_real_matrix():
+    ad, pd, np, sc, counts, normalized, genes, obs, var = (
+        _scanpy_selection_fixture()
+    )
+
+    # X normalized, raw counts: only use_raw=False is contract-valid.
+    adata = ad.AnnData(X=normalized.copy(), obs=obs.copy(), var=var.copy())
+    adata.raw = ad.AnnData(X=counts.copy(), obs=obs.copy(), var=var.copy())
+    namespace = {
+        "adata": adata, "genes": genes[:3], "pd": pd, "np": np, "sc": sc,
+    }
+    with pytest.raises(ValueError, match="raw integer counts"):
+        _guarded_exec(
+            "sc.tl.score_genes(adata, genes, use_raw=True, "
+            "ctrl_size=2, n_bins=2)",
+            namespace,
+        )
+    _guarded_exec(
+        "sc.tl.score_genes(adata, genes, use_raw=False, "
+        "ctrl_size=2, n_bins=2)",
+        namespace,
+    )
+
+    # An explicit layer is valid even though raw exists; score_genes gives the
+    # layer precedence when use_raw is unspecified.
+    adata.layers["log"] = normalized.copy()
+    _guarded_exec(
+        "sc.tl.score_genes(adata, genes, layer='log', "
+        "ctrl_size=2, n_bins=2)",
+        namespace,
+    )
+    adata.layers["counts_layer"] = counts.copy()
+    with pytest.raises(ValueError, match="raw integer counts"):
+        _guarded_exec(
+            "sc.tl.score_genes(adata, genes, layer='counts_layer', "
+            "ctrl_size=2, n_bins=2)",
+            namespace,
+        )
+    with pytest.raises(ValueError, match="use_raw=True"):
+        _guarded_exec(
+            "sc.tl.score_genes(adata, genes, layer='log', use_raw=True, "
+            "ctrl_size=2, n_bins=2)",
+            namespace,
+        )
+
+    # Reverse: X counts, raw normalized.  Only use_raw=True is valid.
+    adata_reverse = ad.AnnData(X=counts.copy(), obs=obs.copy(), var=var.copy())
+    adata_reverse.raw = ad.AnnData(
+        X=normalized.copy(), obs=obs.copy(), var=var.copy()
+    )
+    reverse_namespace = {
+        "adata": adata_reverse, "genes": genes[:3],
+        "pd": pd, "np": np, "sc": sc,
+    }
+    _guarded_exec(
+        "sc.tl.score_genes(adata, genes, use_raw=True, "
+        "ctrl_size=2, n_bins=2)",
+        reverse_namespace,
+    )
+    with pytest.raises(ValueError, match="raw integer counts"):
+        _guarded_exec(
+            "sc.tl.score_genes(adata, genes, use_raw=False, "
+            "ctrl_size=2, n_bins=2)",
+            reverse_namespace,
+        )
+
+    # score_genes_cell_cycle forwards use_raw/layer through **kwargs and must
+    # follow the same score_genes selection.  Scanpy chooses ctrl_size itself,
+    # so passing it (as this fixture used to) is an invalid real-library call.
+    cycle_namespace = dict(reverse_namespace)
+    cycle_namespace.update({
+        "s_genes": genes[:60],
+        "g2m_genes": genes[60:120],
+    })
+    _guarded_exec(
+        "sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, "
+        "g2m_genes=g2m_genes, use_raw=True, n_bins=2)",
+        cycle_namespace,
+    )
+    # The real library call completed against raw, not just the guard.
+    assert {"S_score", "G2M_score"} <= set(adata_reverse.obs.columns)
+    with pytest.raises(ValueError, match="raw integer counts"):
+        _guarded_exec(
+            "sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, "
+            "g2m_genes=g2m_genes, use_raw=False, n_bins=2)",
+            cycle_namespace,
+        )
+
+    # layer is the actual matrix for cell-cycle scoring too: a normalized layer
+    # is accepted while raw exists, an integer layer is rejected, and combining
+    # a layer with an explicit use_raw=True follows Scanpy's rejection.
+    adata_reverse.obs.drop(
+        columns=["S_score", "G2M_score", "phase"],
+        inplace=True, errors="ignore",
+    )
+    adata_reverse.layers["log"] = normalized.copy()
+    _guarded_exec(
+        "sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, "
+        "g2m_genes=g2m_genes, layer='log', n_bins=2)",
+        cycle_namespace,
+    )
+    adata_reverse.layers["counts_layer"] = counts.copy()
+    with pytest.raises(ValueError, match="raw integer counts"):
+        _guarded_exec(
+            "sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, "
+            "g2m_genes=g2m_genes, layer='counts_layer', n_bins=2)",
+            cycle_namespace,
+        )
+    with pytest.raises(ValueError, match="use_raw=True"):
+        _guarded_exec(
+            "sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, "
+            "g2m_genes=g2m_genes, layer='log', use_raw=True, n_bins=2)",
+            cycle_namespace,
+        )
+
+
+def test_live_scanpy_rank_genes_groups_defaults_layer_and_freezes_background(tmp_path):
+    ad, pd, np, sc, counts, normalized, genes, obs, var = (
+        _scanpy_selection_fixture()
+    )
+    ora = pytest.importorskip("backend.services.ora_kernel")
+
+    # X normalized, raw counts; rank_genes_groups defaults to raw, so the
+    # default call must be rejected.
+    adata = ad.AnnData(X=normalized.copy(), obs=obs.copy(), var=var.copy())
+    adata.raw = ad.AnnData(X=counts.copy(), obs=obs.copy(), var=var.copy())
+    adata.layers["log"] = normalized.copy()
+    namespace = {
+        "adata": adata, "genes": genes, "pd": pd, "np": np, "sc": sc,
+    }
+    with pytest.raises(ValueError, match="raw integer counts"):
+        _guarded_exec("sc.tl.rank_genes_groups(adata, 'group')", namespace)
+
+    # layer + unresolved use_raw: Scanpy resolves use_raw to True because raw
+    # exists and rejects the combination.
+    with pytest.raises(ValueError, match="use_raw=True"):
+        _guarded_exec(
+            "sc.tl.rank_genes_groups(adata, 'group', layer='log')",
+            namespace,
+        )
+
+    # X counts, raw normalized: the default raw axis is the only valid one.
+    adata_reverse = ad.AnnData(X=counts.copy(), obs=obs.copy(), var=var.copy())
+    adata_reverse.raw = ad.AnnData(
+        X=normalized.copy(), obs=obs.copy(), var=var.copy()
+    )
+    reverse_namespace = {
+        "adata": adata_reverse, "genes": genes,
+        "pd": pd, "np": np, "sc": sc,
+    }
+    _guarded_exec(
+        "sc.tl.rank_genes_groups(adata, 'group')",
+        reverse_namespace,
+    )
+    frozen = adata_reverse.uns[
+        "rank_genes_groups"
+    ][ora.FROZEN_BACKGROUND_KEY]
+    assert frozen["axis"] == "raw"
+    assert frozen["axis_source"] == "adata.raw.var_names"
+    assert frozen["universe_size"] == len(genes)
+
+    # Explicit layer with no raw: the layer is the actual matrix.
+    adata_layer = ad.AnnData(X=counts.copy(), obs=obs.copy(), var=var.copy())
+    adata_layer.layers["log"] = normalized.copy()
+    layer_namespace = {
+        "adata": adata_layer, "genes": genes,
+        "pd": pd, "np": np, "sc": sc,
+    }
+    _guarded_exec(
+        "sc.tl.rank_genes_groups(adata, 'group', layer='log')",
+        layer_namespace,
+    )
+    layer_frozen = adata_layer.uns[
+        "rank_genes_groups"
+    ][ora.FROZEN_BACKGROUND_KEY]
+    assert layer_frozen["axis"] == "var"
+    assert layer_frozen["matrix_source"] == "adata.layers['log']"
+
+    # Scanpy indexes the chosen raw matrix by mask position even when its
+    # gene names have been reordered. Also exercise a partial with bound adata.
+    from functools import partial
+    adata_reverse.raw = ad.AnnData(
+        X=normalized[:, ::-1].copy(), obs=obs.copy(), var=var.iloc[::-1].copy(),
+    )
+    mask = np.arange(len(genes)) % 3 == 0
+    adata_reverse.var["selected"] = mask
+    reverse_namespace["rank_selected"] = partial(
+        sc.tl.rank_genes_groups, adata_reverse, "group",
+        use_raw=True, mask_var="selected", key_added="subset",
+    )
+    _guarded_exec("rank_selected()", reverse_namespace)
+    expected = set(adata_reverse.raw.var_names[mask])
+    assert set(adata_reverse.uns["subset"]["names"]["a"]) == expected
+    path = tmp_path / "ranked.h5ad"
+    adata_reverse.write_h5ad(path)
+    restored = ad.read_h5ad(path)
+    assert ora._rank_background(restored, "subset")["universe"] == expected
