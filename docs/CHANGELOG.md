@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.68.x — (2026-12-01 onward)
 
+- `0.68.2` — Move execution-request markers immediately ahead of the executor so run-budget gates, cached or recovered batches and cold restarts no longer leave a false "request may have been sent" state. The request marker and the dispatch's executing marker share one save, attempts are bound to their dispatch and reconciled from dispatch state (including mid-batch parks), Skip and persistence failures end the run as STOPPED/FAILED instead of reviewing an empty batch, attempt outcomes are persisted with the continuation, and a stored request_changes whose continuation was not applied is re-applied on cold recovery.
+
 - `0.68.1` — Merge the 0.66.x mainline into the rebuilt agent workflow. The merged release keeps the typed Innovation plan-scope decision before approval (one-shot Host correction, foundation-evidence wait, typed rejection), bounds execution-driven plan revisions to a shared credit, and carries linked/total execution-receipt counts through synthesis and reports. It also keeps the mainline fixes for unauthenticated access, deferred expression-contract selection, literature source provenance, report previews, and bulk downloads. The changelog groups 0.66.x mainline entries with the rebuilt 0.67.x line; documentation describes the merged plan-scope and revision-budget behavior.
 
 ## 0.67.x — (2026-11-30 onward)

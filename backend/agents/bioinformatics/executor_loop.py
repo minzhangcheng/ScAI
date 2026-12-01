@@ -1491,7 +1491,9 @@ async def prepare_loop_context(
         # Persist the possibly-sent request bit before the first model call.
         # A recovered `in_flight` attempt is resolved by an explicit user
         # decision, not by silently replaying the request.
-        if begin_execution_request(state, _execution_attempt_id):
+        if begin_execution_request(
+            state, _execution_attempt_id, dispatch_id=dispatch_id or None
+        ):
             _owner_state_changed = True
     if _owner_state_changed:
         await state.increment_version()

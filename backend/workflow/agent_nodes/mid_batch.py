@@ -24,6 +24,12 @@ from backend.services.unattended_policy import due_choice, reopen_unverified_rec
 from backend.services.research_mandate import classify_escalation
 from backend.services.state_transaction import StateTransaction
 from backend.workflow.gate_protocol import pause_in_progress, wait_until_resumed
+from backend.workflow.helpers import (
+    acknowledge_execution_request,
+    attempt_for_dispatch,
+    execution_revision_budget,
+    mark_execution_attempt_outcome,
+)
 
 MID_BATCH_CONTINUE = "continue"
 MID_BATCH_STOP = "stop"
@@ -160,6 +166,28 @@ def republish_mid_batch_readiness(state: Any) -> bool:
     summary["phase"] = "ready"
     row.result_summary = summary
     return True
+
+
+def _settle_cancelled_park(analysis_state: Any, park: Any, next_action: str) -> None:
+    """Settle the parked dispatch's attempt without spending its credit.
+
+    The three ways a park ends other than "continue" all abandon this exact
+    dispatch; leaving its attempt live would let a replacement plan reuse the
+    identity or make recovery ask about a request that is already settled.
+    """
+    dispatch_id = str(getattr(park, "dispatch_id", "") or "")
+    attempt_id = attempt_for_dispatch(analysis_state, dispatch_id)
+    if not attempt_id:
+        return
+    mark_execution_attempt_outcome(
+        analysis_state,
+        attempt_id,
+        status="cancelled",
+        next_action=next_action,
+        budget=execution_revision_budget(
+            analysis_state, getattr(park, "stage", None) or None
+        ),
+    )
 
 
 async def persist_mid_batch_park(
@@ -377,6 +405,17 @@ async def persist_mid_batch_park(
     park_clock(analysis_state, "mid_batch", park.id)
     if dispatch_id:
         update_dispatch(analysis_state, dispatch_id, state="parked")
+        # The park is the request's receipt. Acknowledge it in the same save so
+        # recovery resumes this attempt instead of asking whether it was sent.
+        attempt_id = str(
+            result.get("execution_attempt_id")
+            or ctx.get("execution_attempt_id")
+            or attempt_for_dispatch(analysis_state, dispatch_id)
+            or ""
+        ).strip()
+        acknowledge_execution_request(
+            analysis_state, attempt_id, next_action="mid_batch_resume"
+        )
     analysis_state.status = TaskStatus.WAITING_INPUT
     try:
         with row.publishing():
@@ -995,6 +1034,7 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
             row.status = "withdrawn"
         park.status = "cancelled"
         analysis_state.round_loop.pending_mid_batch_park_id = None
+        _settle_cancelled_park(analysis_state, park, "cancelled")
         self._set_status(analysis_state, TaskStatus.RUNNING)
         await self._send_state_sync(
             analysis_state, "mid_batch_park_cancelled",
@@ -1035,6 +1075,7 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
         )
         settle_host_answer(analysis_state, row)
         self._set_status(analysis_state, TaskStatus.RUNNING)
+        _settle_cancelled_park(analysis_state, park, "stop")
         await self._send_state_sync(
             analysis_state, "mid_batch_park_stopped", raise_on_save_error=True,
         )
@@ -1076,6 +1117,7 @@ async def mid_batch_park_node(self: Any, state: Dict[str, Any]) -> Dict[str, Any
 
             resume_budget_clock(analysis_state, "mid_batch", str(park.id))
             self._set_status(analysis_state, TaskStatus.RUNNING)
+            _settle_cancelled_park(analysis_state, park, "plan_revision")
             await self._send_state_sync(
                 analysis_state, "mid_batch_plan_revision_requested",
                 raise_on_save_error=True,

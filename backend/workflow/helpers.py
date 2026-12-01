@@ -445,6 +445,7 @@ def ensure_execution_attempt_id(
             return requested, False
         ledger[requested] = {
             "attempt_id": requested,
+            "ledger_version": 2,
             "budget_key": budget.key,
             "lineage_id": str(
                 getattr(analysis_state, "restore_branch_id", None) or "main"
@@ -477,6 +478,7 @@ def ensure_execution_attempt_id(
     new_id = f"exec_attempt_{uuid.uuid4().hex}"
     ledger[new_id] = {
         "attempt_id": new_id,
+        "ledger_version": 2,
         "budget_key": budget.key,
         "lineage_id": str(
             getattr(analysis_state, "restore_branch_id", None) or "main"
@@ -513,12 +515,17 @@ def begin_execution_request(
     attempt_id: Optional[str],
     *,
     step_count: Optional[int] = None,
+    dispatch_id: Optional[str] = None,
 ) -> bool:
     """Mark the attempt as having a request that may be in flight.
 
     This is written durably before the model/executor request. A process that
     recovers an ``in_flight`` attempt cannot tell whether the request reached
     the provider, so it must ask the user instead of silently resending it.
+    The dispatch identity is the durable attribution: a recovered attempt is
+    only bound when its dispatch can be proven the same one. A record that is
+    already in flight under the same attribution is left untouched, so the
+    executor's pre-request call is idempotent with the node's.
     Returns True when the durable record changed.
     """
     attempt = str(attempt_id or "").strip()
@@ -528,21 +535,173 @@ def begin_execution_request(
     record = dict(ledger.get(attempt) or {})
     if record.get("revision_consumed"):
         return False
-    if record.get("status") in {"failed", "completed", "abandoned", "failed_replay"}:
+    if record.get("status") in {
+        "failed", "completed", "abandoned", "failed_replay", "reconciled",
+        "cancelled",
+    }:
         return False
+    target_dispatch = str(dispatch_id or "").strip()
+    bound_dispatch = str(record.get("dispatch_id") or "").strip()
+    same_in_flight = (
+        record.get("status") == "in_flight"
+        and record.get("request_status") == "in_flight"
+    )
+    if same_in_flight:
+        if not target_dispatch or bound_dispatch == target_dispatch:
+            # Never rewrite the start time of an already-recorded request.
+            return False
+        if bound_dispatch:
+            # The existing attribution is authoritative; it is never
+            # overwritten by a different caller.
+            return False
+    binds_new_dispatch = bool(target_dispatch and not bound_dispatch)
     changed = (
-        record.get("request_status") != "in_flight"
-        or record.get("status") != "in_flight"
+        not same_in_flight
+        or binds_new_dispatch
+        or record.get("request_step") != step_count
     )
     record.update({
         "attempt_id": attempt,
+        "ledger_version": 2,
         "status": "in_flight",
         "request_status": "in_flight",
-        "request_started_at": datetime.now().isoformat(),
         "request_step": step_count,
     })
+    if binds_new_dispatch:
+        # A request prepared without a dispatch gains its attribution when the
+        # executor supplies it; an existing attribution is never overwritten.
+        record["dispatch_id"] = target_dispatch
+    if not same_in_flight or not record.get("request_started_at"):
+        record["request_started_at"] = datetime.now().isoformat()
     ledger[attempt] = record
     return changed
+
+
+def attempt_for_dispatch(
+    analysis_state: Any,
+    dispatch_id: Optional[str],
+    *,
+    statuses: tuple = ("allocated", "in_flight"),
+) -> Optional[str]:
+    """Return the single live attempt bound to ``dispatch_id``.
+
+    The whole ledger is searched, not just the current active pointer, because
+    a snapshot restore can inherit an attempt whose budget key no longer
+    matches. Ambiguous matches are rejected instead of guessed.
+    """
+    target = str(dispatch_id or "").strip()
+    if not target:
+        return None
+    matches = []
+    for attempt, record in (
+        getattr(analysis_state, "execution_attempt_ledger", None) or {}
+    ).items():
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("dispatch_id") or "").strip() != target:
+            continue
+        if str(record.get("status") or "") not in statuses:
+            continue
+        matches.append(str(attempt or "").strip())
+    matches = [item for item in matches if item]
+    if len(matches) > 1:
+        logger.warning(
+            "Execution attempt ledger has %d live attempts for dispatch %s; "
+            "attribution is ambiguous",
+            len(matches),
+            target,
+        )
+        return None
+    return matches[0] if matches else None
+
+
+def reconcile_pending_execution_request(
+    analysis_state: Any,
+    planning_stage: Optional[str] = None,
+    *,
+    task_key: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Settle an in-flight request whose dispatch proves it was delivered.
+
+    Only records that cannot be attributed to a dispatch keep the ambiguity
+    prompt. This mutates the in-memory ledger only; the caller owns the durable
+    save and its rollback.
+    """
+    pending = pending_execution_request(
+        analysis_state, planning_stage, task_key=task_key
+    )
+    if not pending:
+        return None
+    attempt_id = str(pending.get("attempt_id") or "").strip()
+    budget = execution_revision_budget(
+        analysis_state, planning_stage, task_key=task_key
+    )
+    dispatch_id = str(pending.get("dispatch_id") or "").strip()
+    if dispatch_id:
+        from ..services.execution_cycles import find_dispatch
+
+        dispatch = find_dispatch(analysis_state, dispatch_id)
+        if dispatch is None:
+            return pending
+        dispatch_state = str(getattr(dispatch, "state", "") or "")
+        if dispatch_state in {"completed", "failed", "cancelled"}:
+            mark_execution_attempt_outcome(
+                analysis_state,
+                attempt_id,
+                status="reconciled",
+                failure_category=f"dispatch_{dispatch_state}",
+                sources=list(pending.get("sources") or []),
+                next_action="settle",
+                budget=budget,
+            )
+            return None
+        if dispatch_state == "parked":
+            # The request produced a durable park, so it reached execution.
+            acknowledge_execution_request(
+                analysis_state, attempt_id, next_action="mid_batch_resume"
+            )
+            return None
+        if dispatch_state == "dispatched":
+            # The request marker and this state share one forced save, so a
+            # still-dispatched record proves no executor request was sent.
+            acknowledge_execution_request(
+                analysis_state, attempt_id, next_action="redispatch"
+            )
+            return None
+        return pending
+    if int(pending.get("ledger_version") or 0) >= 2:
+        # Post-0.68.2 direct entry without a dispatch: the request may still
+        # have reached the provider, so a person must decide.
+        return pending
+    from ..services.execution_cycles import dispatch_records
+    from ..services.lineage_visibility import record_visible_for_state
+
+    # 0.68.1 records had no dispatch binding. Same round and branch is the
+    # widest scope that is still attributable; any executing dispatch in it
+    # could be the one this record belongs to, so the prompt is retained.
+    candidates = [
+        record
+        for record in dispatch_records(
+            analysis_state,
+            round_number=int(pending.get("round_number") or 0),
+        )
+        if record_visible_for_state(record, analysis_state)
+    ]
+    if not candidates or any(
+        str(getattr(record, "state", "") or "") == "executing"
+        for record in candidates
+    ):
+        return pending
+    mark_execution_attempt_outcome(
+        analysis_state,
+        attempt_id,
+        status="reconciled",
+        failure_category="legacy_no_dispatch_binding",
+        sources=list(pending.get("sources") or []),
+        next_action="settle",
+        budget=budget,
+    )
+    return None
 
 
 def acknowledge_execution_request(

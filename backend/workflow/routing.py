@@ -107,6 +107,18 @@ class RoutingMixin:
                 "persisted; ending without scheduling another model request"
             )
             return "failed"
+        if state.get("bioinformatics_early_return") in {
+            "execution_request_blocked", "execution_attempt_persistence_failed",
+        }:
+            # The node returned normally, so with_retry has already cleared
+            # failed_node; the explicit early-return reason is the only fact
+            # that keeps the run from continuing into synthesis.
+            logger.error(
+                f"[{self.session_id}] Bioinformatics returned early at "
+                f"'{state.get('bioinformatics_early_return')}'; ending before "
+                "result collection or synthesis"
+            )
+            return "failed"
         if state.get("should_continue") is False and state.get("failed_node"):
             logger.error(
                 f"[{self.session_id}] Bioinformatics stopped at "

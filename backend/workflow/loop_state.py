@@ -111,17 +111,26 @@ def resolve_loop_entry(
     pending_request_changes = bool(
         pending_execution_review is not None
         and stored_action == "request_changes"
+        and bool(
+            getattr(pending_execution_review, "continuation_applied", False)
+        )
         and not pending_continuation_resume
         and not summary_requested
         and not pending_revision_matches
     )
-    # A stored review decision is reviewable without its original runtime; a
-    # results-only import keeps the dossier.  Runtime loss only blocks a
-    # never-started dispatch, never the application of an already-decided
-    # close/request.
+    # A request_changes review that was saved but never applied has no durable
+    # planning hand-off yet. The batch-review owner must re-apply the stored
+    # decision (idempotently charged per attempt), so it routes back to
+    # bioinformatics rather than skipping the revision.
+    review_retry_action = stored_action in {"", "review_failed", "close_review"} or (
+        stored_action == "request_changes"
+        and not bool(
+            getattr(pending_execution_review, "continuation_applied", False)
+        )
+    )
     pending_review_retry = bool(
         pending_execution_review is not None
-        and stored_action in {"", "review_failed", "close_review"}
+        and review_retry_action
         and not pending_continuation_resume
         and str(pending_execution_review.plan_id or "") == current_plan_id
         and not summary_requested
