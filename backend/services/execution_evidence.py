@@ -67,6 +67,70 @@ def finding_record_has_current_receipt(record: Any) -> bool:
     return bool(record.get("evidence_execution_ids"))
 
 
+def summarize_round_finding_linkage(
+    records: Any,
+    *,
+    round_number: int,
+    hidden_identity_conflicts: int = 0,
+) -> dict[str, Any]:
+    """Summarize one round's finding-to-receipt linkage consistently.
+
+    Foreign-round records are excluded entirely. Malformed or non-positive
+    round markers stay in the denominator as identity conflicts but can never
+    be linked. ``hidden_identity_conflicts`` counts retained-denominator
+    conflicts whose records are not exposed by the report projection.
+    """
+    current_round = int(round_number or 0)
+    total_count = max(int(hidden_identity_conflicts or 0), 0)
+    linked_count = 0
+    execution_ids: set[str] = set()
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        if record.get("identity_status") == "foreign_round":
+            continue
+        raw_round = record.get("round_number")
+        try:
+            record_round = (
+                None
+                if raw_round is None or isinstance(raw_round, bool)
+                else int(raw_round)
+            )
+        except (TypeError, ValueError, OverflowError):
+            record_round = None
+        if (
+            record_round is not None
+            and record_round > 0
+            and record_round != current_round
+        ):
+            continue
+        malformed_round = raw_round is not None and (
+            record_round is None
+            or (
+                record_round <= 0
+                and record_round != current_round
+            )
+        )
+        total_count += 1
+        if malformed_round:
+            continue
+        if not finding_record_has_current_receipt(record):
+            continue
+        linked_count += 1
+        for value in record.get("evidence_execution_ids") or []:
+            execution_id = str(value)
+            if execution_id:
+                execution_ids.add(execution_id)
+    return {
+        "linked_count": linked_count,
+        "total_count": total_count,
+        "verified": (
+            None if total_count == 0 else linked_count == total_count
+        ),
+        "execution_ids": sorted(execution_ids),
+    }
+
+
 def execution_is_current_receipt(
     execution: Any,
     *,

@@ -3655,6 +3655,7 @@ async def apply_text_continuation(
     pending = loop.pending_execution_review
     if pending is not None:
         await _check_review_owner(self, analysis_state, pending)
+    budget_exhausted = False
     if action == "request_changes":
         # Every accepted revision request spends one shared execution-revision
         # credit. The credit is keyed by lineage/round/stage/logical task and is
@@ -3729,8 +3730,7 @@ async def apply_text_continuation(
         except BaseException as exc:
             transaction.rollback(exc)
             raise
-        graph_state["plan_revision_needed"] = False
-        graph_state["execution_revision_budget_exhausted"] = True
+        budget_exhausted = True
         review = {
             **review,
             "continuation": "end_analysis",
@@ -3743,16 +3743,6 @@ async def apply_text_continuation(
             "review_available": False,
         }
         action = "close_review"
-        try:
-            await self._send_message(
-                "status",
-                "The bounded execution-revision budget for this round is "
-                "spent; the batch closes with its recorded limitations "
-                "instead of requesting another revision.",
-                AgentType.PI,
-            )
-        except Exception:
-            pass
     if action != "close_review":
         graph_state["plan_revision_needed"] = False
         if before_commit is not None:
@@ -3806,6 +3796,11 @@ async def apply_text_continuation(
     )
     transaction = StateTransaction({"analysis_state": analysis_state, "graph_state": graph_state})
     try:
+        if budget_exhausted:
+            # These flags belong to the close transaction: a failed close save
+            # must roll back the exhausted marker along with the review.
+            graph_state["plan_revision_needed"] = False
+            graph_state["execution_revision_budget_exhausted"] = True
         loop.execution_review_continuation = continuation
         # Final decision and pending-review clear are one persisted transition.
         loop.pending_execution_review = None
@@ -3833,10 +3828,23 @@ async def apply_text_continuation(
             raise RuntimeError(
                 "The final continuation could not be force-saved; routing was not applied."
             )
-        return graph_state
     except BaseException as exc:
         transaction.rollback(exc)
         raise
+    if graph_state.get("execution_revision_budget_exhausted"):
+        # The close is durable. The notice is outside the transaction and its
+        # cancellation must not roll the saved state back.
+        try:
+            await self._send_message(
+                "status",
+                "The bounded execution-revision budget for this round is "
+                "spent; the batch closes with its recorded limitations "
+                "instead of requesting another revision.",
+                AgentType.PI,
+            )
+        except Exception:
+            pass
+    return graph_state
 
 
 def _stage1_to_stage2(

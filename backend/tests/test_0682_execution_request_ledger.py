@@ -783,7 +783,15 @@ async def _run_decorated_bioinformatics(
         return {"_continue": graph_state["analysis_state"]}
 
     async def prepare(_owner, graph_state, analysis_state):
-        return _ctx(analysis_state, dispatch_id="")
+        dispatch_id = "d1"
+        if not any(
+            str(getattr(record, "dispatch_id", "") or "") == dispatch_id
+            for record in (
+                analysis_state.round_loop.additional_execution_dispatches or []
+            )
+        ):
+            _dispatch(analysis_state, dispatch_id, state_name="dispatched")
+        return _ctx(analysis_state, dispatch_id=dispatch_id)
 
     collect = AsyncMock()
     finalize = AsyncMock()

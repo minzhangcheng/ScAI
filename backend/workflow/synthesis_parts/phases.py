@@ -297,13 +297,29 @@ async def synthesize_agent_results(self, state):
                 {"status": "not_run", "findings": []}, ensure_ascii=False
             )
         elif error:
+            payload = {"error": error, "findings": findings}
+            for key in (
+                "evidence_verified",
+                "evidence_linked_count",
+                "evidence_total_count",
+            ):
+                if key in result:
+                    payload[key] = result.get(key)
             agent_results[agent_name] = json.dumps(
-                {"error": error, "findings": findings}, ensure_ascii=False
+                payload, ensure_ascii=False
             )
             logger.warning(f"[{self.session_id}] {agent_name} had error during this round: {error}")
         elif status in ("skipped", "no_data", "waiting_data"):
+            payload = {"status": status, "findings": findings}
+            for key in (
+                "evidence_verified",
+                "evidence_linked_count",
+                "evidence_total_count",
+            ):
+                if key in result:
+                    payload[key] = result.get(key)
             agent_results[agent_name] = json.dumps(
-                {"status": status, "findings": findings}, ensure_ascii=False
+                payload, ensure_ascii=False
             )
         elif agent_name == "bioinformatics":
             # The plan audit and the executor's own suggestions are included so
