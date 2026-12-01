@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from copy import deepcopy
 from datetime import datetime
-from ..helpers import WorkflowTerminatedError
+from ..helpers import WorkflowSupersededError, WorkflowTerminatedError
 from ...services.state_transaction import StateTransaction
 
 
@@ -214,6 +214,362 @@ async def _approve_text_revision_directly(
         raise
 
 
+def _foundation_decision_text(
+    candidate: dict,
+    *,
+    capture_reason: str = "",
+) -> str:
+    later = int(candidate.get("later_execution_count") or 0)
+    reason = str(
+        candidate.get("last_capture_disclosure")
+        or capture_reason
+        or "the kernel did not expose a canonical AnnData object"
+    )
+    return (
+        "Round 1 has no usable AnnData checkpoint.\n\n"
+        f"Last capture failure: {reason}\n"
+        f"Recorded executions after the last eligible Round 1 receipt: {later}.\n\n"
+        "Choose how to continue:\n"
+        "- Retry: recapture a checkpoint from the current live kernel object. "
+        "It may already include changes from those later executions, and the "
+        "inventory records that this is a recapture.\n"
+        "- Skip: continue without a checkpoint. Later steps use the live kernel "
+        "object; the Round 1 state cannot be restored from a checkpoint after "
+        "a kernel restart, and this limitation is written into the report.\n"
+        "- Terminate: stop now and generate the final report."
+    )
+
+
+def _is_commit_interruption(exc: BaseException) -> bool:
+    return isinstance(
+        exc,
+        (asyncio.CancelledError, WorkflowSupersededError, WorkflowTerminatedError),
+    )
+
+
+async def _mark_foundation_decision_failed(self, analysis_state, state, reason: str):
+    from ...models.schemas import TaskStatus
+
+    analysis_state.status = TaskStatus.FAILED
+    state["failed_node"] = "planning_dialogue"
+    state["plan_scope_save_failed"] = True
+    state["should_continue"] = False
+    sandbox = dict(getattr(analysis_state, "sandbox_state", None) or {})
+    sandbox["failed_node"] = "planning_dialogue"
+    analysis_state.sandbox_state = sandbox
+    try:
+        await self._send_state_sync(analysis_state, "planning_aborted")
+    except Exception:
+        pass
+    return "failed"
+
+
+async def _recapture_foundation(self, analysis_state, candidate, token):
+    """Recapture from the live kernel, then commit inventory + disclosure once."""
+    from ...models.schemas import TaskStatus
+    from ...services.plan_scope import (
+        FoundationInventoryError,
+        _accepted_round1_foundation_plan,
+        capture_accepted_foundation_inventory,
+        current_lineage_id,
+        foundation_decision_candidate,
+    )
+    from ...services.state_transaction import (
+        StateTransaction, durable_state_commit_confirmed,
+    )
+    from ..adata_checkpoint_hooks import (
+        capture_and_persist_boundary,
+        finalize_boundary_after_state_commit,
+    )
+
+    plan_id = str(candidate.get("plan_id") or "")
+    stage = str(candidate.get("stage") or "full")
+    lineage_id = str(candidate.get("lineage_id") or current_lineage_id(analysis_state))
+    plan = _accepted_round1_foundation_plan(analysis_state, lineage_id)
+    if plan is None or str(getattr(plan, "id", "") or "") != plan_id:
+        return ("capture_failed", "the accepted Round 1 plan is no longer available")
+    receipt_ids = list(candidate.get("receipt_ids") or [])
+    later = int(candidate.get("later_execution_count") or 0)
+    refreshed = foundation_decision_candidate(analysis_state)
+    if refreshed is not None and str(refreshed.get("plan_id") or "") == plan_id:
+        later = int(refreshed.get("later_execution_count") or 0)
+    transaction = StateTransaction(analysis_state)
+    try:
+        outcome = await capture_and_persist_boundary(
+            self,
+            analysis_state,
+            boundary=(
+                "stage1_complete" if stage == "stage1" else "round_complete"
+            ),
+            event_scope=f"foundation_recapture:{plan_id}",
+            recapture_nonce=str(token),
+            round_number=1,
+            planning_stage=stage,
+            source_plan_id=plan_id,
+            execution_ids_at_capture=receipt_ids,
+            attempt_execution_ids_at_capture=receipt_ids,
+            research_label=(
+                f"Recaptured at Round {analysis_state.current_round} "
+                f"({stage}) planning start"
+            ),
+            summary_at_capture=(
+                f"Recaptured at Round {analysis_state.current_round} ({stage}) "
+                f"planning start; {later} recorded execution(s) after the last "
+                "eligible Round 1 receipt"
+            ),
+            save_runtime=True,
+            persist_state=False,
+            preflight=False,
+        )
+    except (
+        asyncio.CancelledError, WorkflowTerminatedError, WorkflowSupersededError,
+    ) as exc:
+        # Pass the exception so a cancellation that already reached disk is
+        # never rolled back (StateTransaction honours the commit receipt).
+        transaction.rollback(exc)
+        raise
+    except Exception as exc:
+        transaction.rollback(exc)
+        logger.warning("Round 1 foundation recapture failed", exc_info=True)
+        return ("capture_failed", str(exc))
+    if outcome.record is None or not outcome.available:
+        transaction.rollback()
+        return (
+            "capture_failed",
+            str(
+                outcome.disclosure
+                or outcome.error_summary
+                or "capture failed"
+            ),
+        )
+    try:
+        inventory = capture_accepted_foundation_inventory(
+            analysis_state,
+            plan,
+            outcome.record,
+            provenance="recaptured",
+            plan_level_execution_ids=receipt_ids,
+        )
+    except (FoundationInventoryError, ValueError) as exc:
+        transaction.rollback(exc)
+        return ("capture_failed", str(exc))
+    try:
+        inventory.foundation_mode = "recaptured"
+        inventory.foundation_disclosure = {
+            "decision_id": f"foundation_decision:{token}",
+            "decided_by": "user",
+            "decided_at": datetime.now().isoformat(),
+            "decided_round": int(analysis_state.current_round or 0),
+            "decided_stage": stage,
+            "later_execution_count": later,
+            "capture_disclosure": str(
+                candidate.get("last_capture_disclosure") or ""
+            ),
+            "captured_at_round": int(analysis_state.current_round or 0),
+            "captured_at_stage": stage,
+            "checkpoint_id": str(outcome.record.checkpoint_id or ""),
+            "note": (
+                "Round 1 foundation checkpoint was recaptured from the live "
+                f"kernel at Round {analysis_state.current_round} ({stage}); it "
+                f"may include {later} recorded execution(s) after Round 1."
+            ),
+        }
+        analysis_state.foundation_evidence_pending = None
+        await self._send_state_sync(
+            analysis_state, "foundation_recaptured",
+            raise_on_save_error=True,
+        )
+    except BaseException as exc:
+        if durable_state_commit_confirmed(exc):
+            if _is_commit_interruption(exc):
+                # The commit is durable; cancellation must stop this branch
+                # without rolling back or running post-commit finalization.
+                raise
+        else:
+            transaction.rollback(exc)
+            logger.warning(
+                "Round 1 foundation recapture could not be saved",
+                exc_info=True,
+            )
+            # Capture registered an anchor and remembered host-managed names
+            # before Host state was committed. There is no reverse registration
+            # API; record the kernel's actual runtime snapshot so the rolled
+            # back Host state does not claim an older kernel revision. The
+            # extra anchor is harmless and stays tracked as host-managed.
+            sandbox = getattr(self, "sandbox", None)
+            sync = getattr(sandbox, "sync_runtime_persistence_state", None)
+            if callable(sync):
+                try:
+                    sync(analysis_state)
+                except Exception:
+                    logger.warning(
+                        "Could not resync runtime persistence after a failed "
+                        "foundation recapture",
+                        exc_info=True,
+                    )
+            return ("save_failed", str(exc))
+    try:
+        await finalize_boundary_after_state_commit(
+            self, analysis_state, save_runtime=True,
+        )
+    except Exception:
+        logger.warning(
+            "Post-commit foundation runtime finalization failed",
+            exc_info=True,
+        )
+    return ("captured", "")
+
+
+async def _resolve_foundation_decision(self, state, analysis_state, candidate):
+    """Ask the one explicit question; return proceed/report/failed/wait."""
+    import uuid as _uuid
+
+    from ...models.schemas import TaskStatus
+    from ...services.execution_cycles import record_user_summary_request
+    from ...services.plan_scope import (
+        accept_receipts_only_foundation,
+        foundation_decision_candidate,
+        foundation_evidence_report,
+    )
+    from ...services.state_transaction import (
+        StateTransaction, durable_state_commit_confirmed,
+    )
+
+    pending_candidate = dict(candidate)
+    capture_reason = ""
+    while True:
+        token = _uuid.uuid4().hex
+        prompt = _foundation_decision_text(
+            pending_candidate, capture_reason=capture_reason,
+        )
+        info_payload = {
+            "agent": "bioinformatics",
+            "model": "",
+            "llm_server": "",
+            "error": prompt,
+            "failure_kind": "foundation_checkpoint_unavailable",
+            "question_token": token,
+            "plan_id": str(pending_candidate.get("plan_id") or ""),
+            "stage": str(pending_candidate.get("stage") or "full"),
+            "lineage_id": str(pending_candidate.get("lineage_id") or "main"),
+            "later_execution_count": int(
+                pending_candidate.get("later_execution_count") or 0
+            ),
+        }
+        await self._send_message("status", prompt, AgentType.PI)
+        action = await self._drive_hitl_gate(
+            "planning_dialogue",
+            analysis_state,
+            reason=WaitInputReason.LLM_FAILURE.value,
+            info_attr="llm_failure_info",
+            info_payload=info_payload,
+            enter_change=StateSyncChangeType.LLM_FAILURE.value,
+            exit_change=StateSyncChangeType.LLM_RETRY.value,
+            clear_cache_on_retry=False,
+            auto_retry=False,
+            require_explicit_resolution=True,
+        )
+        if (
+            analysis_state.round_loop.user_summary_requested
+            or analysis_state.final_report_requested
+        ):
+            return "report"
+        refreshed = foundation_decision_candidate(analysis_state)
+        if (
+            refreshed is None
+            or str(refreshed.get("plan_id") or "")
+            != str(pending_candidate.get("plan_id") or "")
+            or str(refreshed.get("lineage_id") or "")
+            != str(pending_candidate.get("lineage_id") or "")
+            or str(refreshed.get("stage") or "")
+            != str(pending_candidate.get("stage") or "")
+        ):
+            report = foundation_evidence_report(analysis_state)
+            if report.get("available"):
+                return "proceed"
+            if report.get("decision") is None:
+                return "wait"
+            pending_candidate = dict(report["decision"])
+            capture_reason = ""
+            continue
+        pending_candidate = refreshed
+
+        action_value = str(getattr(action, "value", action))
+        if action_value == LlmFailureAction.RETRY.value:
+            status, reason = await _recapture_foundation(
+                self, analysis_state, pending_candidate, token,
+            )
+            if status == "captured":
+                return "proceed"
+            if status == "save_failed":
+                return await _mark_foundation_decision_failed(
+                    self, analysis_state, state, reason,
+                )
+            capture_reason = reason
+            pending_candidate = {
+                **pending_candidate,
+                "last_capture_disclosure": reason,
+            }
+            continue
+
+        if action_value == LlmFailureAction.SKIP.value:
+            transaction = StateTransaction(analysis_state)
+            try:
+                accept_receipts_only_foundation(
+                    analysis_state,
+                    pending_candidate,
+                    decision_id=f"foundation_decision:{token}",
+                    decided_round=int(analysis_state.current_round or 0),
+                    decided_stage=str(pending_candidate.get("stage") or "full"),
+                )
+                analysis_state.foundation_evidence_pending = None
+                await self._send_state_sync(
+                    analysis_state,
+                    "foundation_limitation_accepted",
+                    raise_on_save_error=True,
+                )
+            except BaseException as exc:
+                if durable_state_commit_confirmed(exc):
+                    if _is_commit_interruption(exc):
+                        raise
+                    return "proceed"
+                transaction.rollback(exc)
+                logger.warning(
+                    "Foundation receipts-only decision could not be saved",
+                    exc_info=True,
+                )
+                return await _mark_foundation_decision_failed(
+                    self, analysis_state, state, str(exc),
+                )
+            return "proceed"
+
+        if action_value == LlmFailureAction.TERMINATE.value:
+            transaction = StateTransaction(analysis_state)
+            try:
+                record_user_summary_request(
+                    analysis_state,
+                    reason="User stopped: Round 1 AnnData checkpoint unavailable",
+                )
+                await self._send_state_sync(
+                    analysis_state,
+                    "foundation_summary_requested",
+                    raise_on_save_error=True,
+                )
+            except BaseException as exc:
+                if durable_state_commit_confirmed(exc):
+                    if _is_commit_interruption(exc):
+                        raise
+                    return "report"
+                transaction.rollback(exc)
+                return await _mark_foundation_decision_failed(
+                    self, analysis_state, state, str(exc),
+                )
+            return "report"
+
+        # Unknown action: keep asking rather than treating it as consent.
+        continue
+
+
 async def prepare_planning_dialogue(self, state):
     analysis_state = state["analysis_state"]
 
@@ -246,59 +602,72 @@ async def prepare_planning_dialogue(self, state):
 
         evidence = foundation_evidence_report(analysis_state)
         if not evidence.get("available"):
-            analysis_state.foundation_evidence_pending = evidence
-            state["plan_scope_status"] = "evidence_missing"
-            state["plan_scope_missing"] = list(evidence.get("missing") or [])
-            state["plan_scope_available_sources"] = list(
-                evidence.get("available_sources") or []
-            )
-            state["plan_scope_next_action"] = "wait_for_input"
-            state["plan_scope_waiting_for_input"] = True
-            state["plan_approved"] = False
-            state["plan_scope_failure"] = evidence
-            state["plan_scope_correction_used"] = False
-            analysis_state.plan_scope_approval_records = (
-                list(analysis_state.plan_scope_approval_records or [])
-                + [{
-                    **evidence,
-                    "budget_context_key": plan_scope_correction_key(
-                        analysis_state,
-                    ),
-                    "recorded_at": datetime.now().isoformat(),
-                }]
-            )[-16:]
-            missing_text = "\n".join(
-                f"- {item}" for item in (
-                    evidence.get("missing") or ["Round 1 evidence"]
+            decision = evidence.get("decision")
+            if decision:
+                resolution = await _resolve_foundation_decision(
+                    self, state, analysis_state, decision,
                 )
-            )
-            sources_text = "\n".join(
-                f"- {item}" for item in (
+                if resolution == "proceed":
+                    evidence = foundation_evidence_report(analysis_state)
+                elif resolution in {"report", "failed"}:
+                    state["should_continue"] = False
+                    return state
+                else:
+                    evidence = foundation_evidence_report(analysis_state)
+            if not evidence.get("available"):
+                analysis_state.foundation_evidence_pending = evidence
+                state["plan_scope_status"] = "evidence_missing"
+                state["plan_scope_missing"] = list(evidence.get("missing") or [])
+                state["plan_scope_available_sources"] = list(
                     evidence.get("available_sources") or []
                 )
-            ) or "- (none recorded)"
-            try:
-                # Budget, cause, sources, and next action are on AnalysisState
-                # before the disclosure leaves this process.
-                await self._send_state_sync(
-                    analysis_state,
-                    "plan_scope_evidence_missing",
-                    raise_on_save_error=True,
+                state["plan_scope_next_action"] = "wait_for_input"
+                state["plan_scope_waiting_for_input"] = True
+                state["plan_approved"] = False
+                state["plan_scope_failure"] = evidence
+                state["plan_scope_correction_used"] = False
+                analysis_state.plan_scope_approval_records = (
+                    list(analysis_state.plan_scope_approval_records or [])
+                    + [{
+                        **evidence,
+                        "budget_context_key": plan_scope_correction_key(
+                            analysis_state,
+                        ),
+                        "recorded_at": datetime.now().isoformat(),
+                    }]
+                )[-16:]
+                missing_text = "\n".join(
+                    f"- {item}" for item in (
+                        evidence.get("missing") or ["Round 1 evidence"]
+                    )
                 )
-            except Exception:
-                state["plan_scope_save_failed"] = True
-                state["should_continue"] = False
-                state["failed_node"] = "plan_scope_persistence"
+                sources_text = "\n".join(
+                    f"- {item}" for item in (
+                        evidence.get("available_sources") or []
+                    )
+                ) or "- (none recorded)"
+                try:
+                    # Budget, cause, sources, and next action are on AnalysisState
+                    # before the disclosure leaves this process.
+                    await self._send_state_sync(
+                        analysis_state,
+                        "plan_scope_evidence_missing",
+                        raise_on_save_error=True,
+                    )
+                except Exception:
+                    state["plan_scope_save_failed"] = True
+                    state["should_continue"] = False
+                    state["failed_node"] = "plan_scope_persistence"
+                    return state
+                await self._send_message(
+                    "error",
+                    "Innovation planning is waiting for real Round 1 evidence.\n"
+                    f"Missing:\n{missing_text}\n"
+                    f"Available Host sources:\n{sources_text}\n"
+                    "No planner model request was sent.",
+                    AgentType.PI,
+                )
                 return state
-            await self._send_message(
-                "error",
-                "Innovation planning is waiting for real Round 1 evidence.\n"
-                f"Missing:\n{missing_text}\n"
-                f"Available Host sources:\n{sources_text}\n"
-                "No planner model request was sent.",
-                AgentType.PI,
-            )
-            return state
         # Evidence became available (for example after a real source upload or
         # a successful Host reconstruction). Clear the previous parking flag so
         # the conditional edge does not send this planning run back to the wait

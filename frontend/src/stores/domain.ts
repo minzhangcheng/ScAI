@@ -738,6 +738,7 @@ export interface LlmFailureInfo {
   llmServer: string
   error: string
   failureKind?: string
+  questionToken?: string
   nodeName: string
   generation: number
   waitSeconds?: number

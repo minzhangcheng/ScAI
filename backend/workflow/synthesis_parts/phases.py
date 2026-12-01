@@ -3168,7 +3168,8 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 raise
 
         while not analysis_state.final_report_requested and not state.get("human_stop_requested"):
-            if foundation_evidence_report(analysis_state)["available"]:
+            report = foundation_evidence_report(analysis_state)
+            if report["available"] or report.get("decision_available"):
                 await set_evidence_status(TaskStatus.RUNNING, "plan_scope_evidence_available")
                 return {**state, "plan_scope_waiting_for_input": True, "should_continue": True}
             # The public continue and human-input routes mark RUNNING when they wake us.

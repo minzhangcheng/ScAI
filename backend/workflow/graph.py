@@ -107,6 +107,7 @@ class GraphMixin:
                 # A missing Round 1 evidence item parks at the durable input
                 # boundary; it does not spend a planner/model call.
                 "wait_input": "wait_for_user_input",
+                "report": "generate_final_report",
                 "failed": END,
             },
         )

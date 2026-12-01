@@ -1572,6 +1572,41 @@ async def _resume_analysis_locked(session_id: str, user_id: str, body=None):
                     }, state),
                 )
 
+    pending_foundation = getattr(state, "foundation_evidence_pending", None)
+    if (
+        state.status == TaskStatus.WAITING_INPUT
+        and state.wait_input_reason is None
+        and isinstance(pending_foundation, dict)
+        and pending_foundation
+    ):
+        from backend.services.plan_scope import foundation_evidence_report
+
+        report = foundation_evidence_report(state)
+        gate, _context = _active_native_gate(state)
+        if gate is None and report.get("decision_available"):
+            transaction = StateTransaction(state)
+            try:
+                state.status = TaskStatus.RUNNING
+                workflow = await _resume_workflow(
+                    session_id, state,
+                    signal_fn=lambda owner: owner.signal_continue(),
+                )
+            except BaseException as exc:
+                if not durable_state_commit_confirmed(exc):
+                    transaction.rollback(exc)
+                raise
+            if workflow is None:
+                await notify_reconnect(session_id)
+            return APIResponse(
+                success=True,
+                message="Resuming the Round 1 foundation decision",
+                data=_versioned({
+                    "needs_reconnect": workflow is None,
+                    "status": state.status.value,
+                    "resume_required": False,
+                }, state),
+            )
+
     if (
         state.status == TaskStatus.WAITING_INPUT
         and state.wait_input_reason in {

@@ -42,6 +42,20 @@ class RoutingMixin:
                 "with FAILED status"
             )
             return "failed"
+        analysis_state = state.get("analysis_state")
+        if analysis_state is not None and (
+            getattr(
+                getattr(analysis_state, "round_loop", None),
+                "user_summary_requested",
+                False,
+            )
+            or getattr(analysis_state, "final_report_requested", False)
+        ):
+            logger.info(
+                f"[{self.session_id}] Planning stopped with a summary request; "
+                "routing to the final report"
+            )
+            return "report"
         if state.get("plan_approved") and state.get("plan_revision_resume"):
             logger.info(
                 f"[{self.session_id}] In-scope revised text plan approved; "

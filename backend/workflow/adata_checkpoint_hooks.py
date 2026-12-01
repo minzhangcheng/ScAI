@@ -74,6 +74,8 @@ async def capture_and_persist_boundary(
     executor_checkpoint_name: Optional[str] = None,
     executor_checkpoint_names: Any = (),
     persist_state: bool = True,
+    preflight: bool = True,
+    recapture_nonce: Optional[str] = None,
 ) -> CaptureOutcome:
     sandbox = getattr(workflow, "sandbox", None)
     lock = getattr(sandbox, "_exec_lock", None)
@@ -81,13 +83,16 @@ async def capture_and_persist_boundary(
         select_checkpoint_adata, bind_selected_checkpoint_adata,
     )
 
-    selected = await select_checkpoint_adata(
-        getattr(workflow, "bioinformatics_agent", None), sandbox, analysis_state,
-        boundary=boundary, summary=summary_at_capture,
-    )
+    selected = None
+    if preflight:
+        selected = await select_checkpoint_adata(
+            getattr(workflow, "bioinformatics_agent", None), sandbox,
+            analysis_state, boundary=boundary, summary=summary_at_capture,
+        )
 
     if lock is None:
-        await bind_selected_checkpoint_adata(sandbox, selected)
+        if preflight:
+            await bind_selected_checkpoint_adata(sandbox, selected)
         outcome = await capture_boundary_locked(
             sandbox,
             analysis_state,
@@ -112,10 +117,12 @@ async def capture_and_persist_boundary(
             supplementary_request_id=supplementary_request_id,
             execution_ids_at_capture=execution_ids_at_capture,
             attempt_execution_ids_at_capture=attempt_execution_ids_at_capture,
+            recapture_nonce=recapture_nonce,
         )
     else:
         async with lock:
-            await bind_selected_checkpoint_adata(sandbox, selected)
+            if preflight:
+                await bind_selected_checkpoint_adata(sandbox, selected)
             outcome = await capture_boundary_locked(
                 sandbox,
                 analysis_state,
@@ -140,6 +147,7 @@ async def capture_and_persist_boundary(
                 supplementary_request_id=supplementary_request_id,
                 execution_ids_at_capture=execution_ids_at_capture,
                 attempt_execution_ids_at_capture=attempt_execution_ids_at_capture,
+                recapture_nonce=recapture_nonce,
             )
 
     # Binding and capture finish before Host-state settlement.

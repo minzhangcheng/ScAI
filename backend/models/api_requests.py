@@ -295,6 +295,10 @@ class LlmFailureActionRequest(BaseModel):
     action: Literal["retry", "skip", "terminate"]
     node_name: str
     generation: int  # monotonic counter from frontend for idempotency
+    # The exact published question this click answered. Required for the
+    # foundation decision so a global Stop & Summarize wake or a stale dialog
+    # cannot be mistaken for consent.
+    question_token: Optional[str] = Field(default=None, max_length=64)
 
 
 class PlanReviewRequest(BaseModel):

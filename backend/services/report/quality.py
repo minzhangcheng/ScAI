@@ -731,14 +731,79 @@ def _supplementary_interruption_cautions(state: Any) -> List[str]:
     return cautions
 
 
+def foundation_disclosure_inventory(state: Any):
+    """Resolve the visible inventory for the report's target lineage."""
+    try:
+        from backend.services.plan_scope import resolve_foundation_inventory
+
+        sandbox = getattr(state, "sandbox_state", None) or {}
+        lineage_id = str(
+            sandbox.get("_report_target_lineage_id")
+            or getattr(state, "restore_branch_id", None)
+            or "main"
+        )
+        inventory = next(
+            (
+                candidate
+                for candidate in reversed(
+                    list(getattr(state, "accepted_foundation_inventories", None) or [])
+                )
+                if str(getattr(candidate, "lineage_id", "") or "main")
+                == lineage_id
+            ),
+            None,
+        )
+        if inventory is None:
+            inventory = resolve_foundation_inventory(state, reconstruct=False)
+        return inventory
+    except Exception:
+        return None
+
+
+def foundation_disclosure_caution(state: Any) -> str:
+    """Deterministic caution for a user-approved non-checkpoint foundation."""
+    inventory = foundation_disclosure_inventory(state)
+    if inventory is None or inventory.foundation_mode not in {
+        "receipts_only", "recaptured",
+    }:
+        return ""
+    disclosure = dict(inventory.foundation_disclosure or {})
+    round_number = _integer(disclosure.get("decided_round", 0))
+    stage = str(disclosure.get("decided_stage") or "").strip() or "full"
+    if inventory.foundation_mode == "receipts_only":
+        text = (
+            "Round 1 foundation: no AnnData checkpoint was available; the user "
+            f"chose to continue from execution receipts at Round {round_number} "
+            f"({stage}). Later steps reuse the live kernel object and cannot "
+            "restore the Round 1 state from a checkpoint."
+        )
+    else:
+        text = (
+            "Round 1 foundation: the AnnData checkpoint was recaptured from the "
+            f"live kernel at Round {round_number} ({stage}) and may include "
+            f"{_integer(disclosure.get('later_execution_count', 0))} recorded "
+            "execution(s) after Round 1."
+        )
+    inherited = str(
+        inventory.inherited_from_lineage_id
+        or (inventory.lineage_id if inventory.provenance == "inherited" else "")
+        or ""
+    ).strip()
+    if inherited:
+        text += f" (decision inherited from branch {inherited})"
+    return text
+
+
 def build_quality_disclosures(state: Any) -> Dict[str, Any]:
     """Build a stable, non-LLM quality record from retained workflow evidence."""
     rounds, round_blocking, round_cautions = _round_disclosures(state)
     reviews, review_blocking, review_cautions = _review_disclosures(state)
     annotation, annotation_blocking, annotation_cautions = _annotation_disclosure(state)
     blocking = _texts(round_blocking + review_blocking + annotation_blocking, limit=100)
+    foundation_caution = foundation_disclosure_caution(state)
     cautions = _texts(
-        round_cautions + review_cautions + annotation_cautions
+        ([foundation_caution] if foundation_caution else [])
+        + round_cautions + review_cautions + annotation_cautions
         + _supplementary_interruption_cautions(state),
         limit=100,
     )
