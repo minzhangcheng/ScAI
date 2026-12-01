@@ -5,7 +5,7 @@ action enums, and LLM failure intervention constants.
 """
 from enum import Enum
 
-VERSION = "0.67.17"
+VERSION = "0.67.18"
 
 
 # ── Pause result reasons (R2-04) ───────────────────────────────────

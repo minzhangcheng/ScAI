@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.67.x — (2026-11-30 onward)
 
+- `0.67.18` — A normal host-answer takeover reports running while the previous workflow closes. The SDK and CLI report a cleanup block only after a failed close enters automatic retry. Deferred answer wake tasks remain owned until completion.
+
 - `0.67.17` — Surface workflow cleanup as a distinct wait state, including after a host answer is received. WebSocket and API takeover share the same cleanup and reservation. The client explains how to recover an unattended session in the web interface and watch displays readable countdown names.
 
 - `0.67.16` — Close an idle workflow before starting its replacement. V1 identifies eligible timers awaiting workflow recovery, and watch displays changes to their deadlines. Reports describe ordinary countdowns in plain language while preserving timer attribution in the audit record.
