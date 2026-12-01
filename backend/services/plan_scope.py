@@ -432,6 +432,175 @@ def _figure_keys_by_step(plan: Any) -> dict[int, list[str]]:
     }
 
 
+def _has_single_cell_foundation_evidence(state: Any, lineage_id: str) -> bool:
+    for item in getattr(state, "data_files", None) or []:
+        if str(getattr(item, "section", "") or "") != "sequencing":
+            continue
+        if str(getattr(item, "data_type", "") or "") in {"scRNA-seq", "loom"}:
+            return True
+    for receipt in getattr(state, "code_history", None) or []:
+        modalities = {
+            str(value)
+            for value in (getattr(receipt, "analysis_modalities", None) or [])
+            if str(value)
+        }
+        if "single_cell" not in modalities:
+            continue
+        if execution_is_current_receipt(receipt, lineage_id=lineage_id):
+            return True
+    return False
+
+
+def _foundation_checkpoint_exists(
+    state: Any,
+    *,
+    lineage_id: str,
+    plan_id: str,
+) -> bool:
+    for checkpoint in getattr(state, "adata_checkpoints", None) or []:
+        if str(getattr(checkpoint, "status", "") or "") != "available":
+            continue
+        if int(getattr(checkpoint, "round_number", 0) or 0) != 1:
+            continue
+        if str(getattr(checkpoint, "boundary", "") or "") not in {
+            "stage1_complete", "round_complete",
+        }:
+            continue
+        if (
+            str(getattr(checkpoint, "session_lineage_id", None) or "main")
+            != lineage_id
+        ):
+            continue
+        if str(getattr(checkpoint, "source_plan_id", "") or "") != plan_id:
+            continue
+        return True
+    return False
+
+
+def foundation_decision_candidate(state: Any) -> Optional[dict[str, Any]]:
+    """Read-only candidate for the human no-checkpoint foundation decision."""
+    lineage_id = current_lineage_id(state)
+    if not _has_single_cell_foundation_evidence(state, lineage_id):
+        return None
+    plan = _accepted_round1_foundation_plan(state, lineage_id)
+    if plan is None:
+        return None
+    plan_id = str(getattr(plan, "id", "") or "")
+    if not plan_id:
+        return None
+    receipt_ids = _eligible_foundation_receipts(
+        state,
+        plan_id=plan_id,
+        round_number=1,
+        lineage_id=lineage_id,
+    )
+    if not receipt_ids:
+        return None
+    if _foundation_checkpoint_exists(
+        state, lineage_id=lineage_id, plan_id=plan_id,
+    ):
+        return None
+    if resolve_foundation_inventory(state, reconstruct=True) is not None:
+        return None
+
+    history = list(getattr(state, "code_history", None) or [])
+    last_index = -1
+    receipt_set = set(receipt_ids)
+    for index, receipt in enumerate(history):
+        if str(getattr(receipt, "id", "") or "") in receipt_set:
+            last_index = index
+    later_execution_count = (
+        max(len(history) - last_index - 1, 0) if last_index >= 0 else 0
+    )
+    last_capture_disclosure = ""
+    failed = [
+        record
+        for record in (getattr(state, "adata_checkpoints", None) or [])
+        if str(getattr(record, "status", "") or "") != "available"
+        and str(getattr(record, "source_plan_id", "") or "") == plan_id
+        and (
+            str(getattr(record, "session_lineage_id", None) or "main")
+            == lineage_id
+        )
+    ]
+    if failed:
+        failed.sort(
+            key=lambda item: getattr(item, "created_at", datetime.min),
+            reverse=True,
+        )
+        last_capture_disclosure = str(
+            getattr(failed[0], "error_summary", None)
+            or getattr(failed[0], "unavailable_reason", None)
+            or ""
+        )
+    return {
+        "plan_id": plan_id,
+        "stage": str(getattr(plan, "stage", "") or "full"),
+        "lineage_id": lineage_id,
+        "receipt_ids": list(receipt_ids),
+        "later_execution_count": later_execution_count,
+        "last_capture_disclosure": last_capture_disclosure,
+    }
+
+
+def accept_receipts_only_foundation(
+    state: Any,
+    candidate: dict[str, Any],
+    *,
+    decision_id: str,
+    decided_round: int,
+    decided_stage: str,
+) -> AcceptedFoundationInventory:
+    """Persist the user's decision to continue without a checkpoint."""
+    lineage_id = str(candidate.get("lineage_id") or "main")
+    plan_id = str(candidate.get("plan_id") or "")
+    decided_at = datetime.now().isoformat()
+    disclosure = {
+        "decision_id": str(decision_id),
+        "decided_by": "user",
+        "decided_at": decided_at,
+        "decided_round": int(decided_round or 0),
+        "decided_stage": str(decided_stage or "full"),
+        "later_execution_count": int(
+            candidate.get("later_execution_count") or 0
+        ),
+        "capture_disclosure": str(
+            candidate.get("last_capture_disclosure") or ""
+        ),
+        "note": (
+            "Round 1 had no AnnData checkpoint; the user chose to continue "
+            "from execution receipts. Later steps reuse the live kernel object "
+            "and cannot restore the Round 1 state from a checkpoint."
+        ),
+    }
+    inventory = AcceptedFoundationInventory(
+        inventory_id=_inventory_identity(lineage_id, plan_id, "receipts-only"),
+        round_number=1,
+        plan_id=plan_id,
+        planning_stage=str(candidate.get("stage") or "full"),
+        lineage_id=lineage_id,
+        provenance="receipts_only",
+        foundation_mode="receipts_only",
+        foundation_disclosure=disclosure,
+        adata_checkpoint_id=None,
+        steps=[],
+        evidence_execution_ids=_bounded_plan_level_execution_ids(
+            state, candidate.get("receipt_ids") or [],
+        ),
+        observed_adata_structure={},
+        accepted_at=datetime.now(),
+    )
+    inventories = list(getattr(state, "accepted_foundation_inventories", None) or [])
+    inventories = [
+        existing for existing in inventories
+        if str(getattr(existing, "inventory_id", "")) != inventory.inventory_id
+    ]
+    state.accepted_foundation_inventories = (
+        inventories + [inventory]
+    )[-_MAX_INVENTORIES:]
+    return inventory
+
+
 def capture_accepted_foundation_inventory(
     state: Any,
     plan: Any,
@@ -1458,6 +1627,7 @@ def foundation_evidence_report(state: Any) -> dict[str, Any]:
             "next_action": "execute",
         }
     missing = _foundation_missing_items(state)
+    decision = foundation_decision_candidate(state)
     return {
         "status": "pending",
         "available": False,
@@ -1466,7 +1636,9 @@ def foundation_evidence_report(state: Any) -> dict[str, Any]:
         "adata_checkpoint_id": None,
         "missing": missing,
         "available_sources": _available_foundation_sources(state),
-        "next_action": "wait_for_input",
+        "decision_available": decision is not None,
+        "decision": decision,
+        "next_action": "user_decision" if decision else "wait_for_input",
         "detail": (
             "Missing: " + ", ".join(missing or ["accepted Round 1 foundation"])
             + ". Available Host sources: "

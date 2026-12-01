@@ -11,6 +11,8 @@ some early versions are summarized together.
 
 ## 0.68.x — (2026-12-01 onward)
 
+- `0.68.6` — When a single-cell session has accepted Round 1 receipts but no usable Round 1 AnnData checkpoint, Stage 2 / Round 2 planning now asks the user in the intervention dialog (token-bound and human-only) to recapture the checkpoint from the live kernel (recorded as a recapture with the count of later executions), continue without a checkpoint (a receipts-only foundation with a disclosure carried on the inventory and rendered in the detailed report), or stop and write the report. Decisions commit atomically, restart/Resume returns to the dialog, and V1/SDK report it as a web-only `needs_decision`.
+
 - `0.68.5` — Resume revision planning after a cold restart for a 0.68.1 session that had already applied a request_changes decision: an archive with a revision mandate snapshot or an installed revision draft but no `continuation_applied` marker is recognized as applied instead of losing its loop target. This closes the holistic review of 0.68.2–0.68.4.
 
 - `0.68.4` — Use one round-level finding-linkage rule and one receipt-eligibility predicate across live binding, PI synthesis, `RoundResult`, report projection and serialized round results, so live and report linked/total/verified/execution ids agree; foreign-round and identity-conflict records are handled the same way, and failed-stdout receipts no longer link. Historical rounds without recorded linkage stay "unknown" without losing round-level execution ids or persisted counts, the execution-revision exhaustion notice is sent only after the close is durable, and a batch without a dispatch record is refused before execution and skips result collection and PI review.

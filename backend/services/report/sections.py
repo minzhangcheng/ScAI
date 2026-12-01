@@ -135,9 +135,20 @@ Objective: {state.initial_instruction}
         analysis_summary = analysis_summary or {}
         quality = build_quality_disclosures(state)
         limitation_items = []
+        foundation_cautions = [
+            item
+            for item in (quality.get("cautions") or [])
+            if str(item or "").strip().startswith("Round 1 foundation:")
+        ]
+        other_cautions = [
+            item
+            for item in (quality.get("cautions") or [])
+            if item not in foundation_cautions
+        ]
         for item in [
+            *foundation_cautions,
             *(quality.get("blocking_issues") or []),
-            *(quality.get("cautions") or []),
+            *other_cautions,
         ]:
             text = str(item or "").strip()
             if text and text not in limitation_items:

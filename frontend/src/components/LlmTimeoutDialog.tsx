@@ -84,8 +84,12 @@ export default function LlmTimeoutDialog({
   const isAgentDisabled = llmFailureInfo.reason === 'agent_disabled'
   const isAnnotationFailure = llmFailureInfo.failureKind === 'annotation_tool_failure'
   const isParseFailure = llmFailureInfo.failureKind === 'parse_error'
+  const isFoundationDecision =
+    llmFailureInfo.failureKind === 'foundation_checkpoint_unavailable'
 
-  const title = isMarkerDb
+  const title = isFoundationDecision
+    ? t('foundationDecisionTitle')
+    : isMarkerDb
     ? t('markerDbMissingTitle')
     : isAgentDisabled
       ? t('agentDisabledTitle')
@@ -95,7 +99,9 @@ export default function LlmTimeoutDialog({
           ? t('llmOutputInvalid')
           : t('llmCallFailed')
 
-  const description = isMarkerDb ? t('markerDbMissingDesc') : null
+  const description = isFoundationDecision
+    ? t('foundationDecisionDesc')
+    : isMarkerDb ? t('markerDbMissingDesc') : null
 
   return (
     <div
@@ -139,24 +145,30 @@ export default function LlmTimeoutDialog({
                 -- stays in a server log the user cannot open. That reason is
                 what the choice turns on: a dropped TLS handshake is worth
                 retrying, a 404 is not. */}
-            <div>
-              <button
-                onClick={() => setShowErrorDetail(!showErrorDetail)}
-                className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 transition-colors"
-                aria-expanded={showErrorDetail}
-              >
-                {showErrorDetail
-                  ? <ChevronUp className="w-3 h-3" aria-hidden="true" />
-                  : <ChevronDown className="w-3 h-3" aria-hidden="true" />
-                }
-                {t('llmErrorDetails')}
-              </button>
-              {showErrorDetail && (
-                <div className="mt-2 p-3 bg-gray-50 rounded-lg text-xs text-gray-600 font-mono break-words whitespace-pre-wrap max-h-32 overflow-y-auto" role="log">
-                  {llmFailureInfo.error}
-                </div>
-              )}
-            </div>
+            {isFoundationDecision ? (
+              <div className="p-3 bg-amber-50 rounded-lg text-xs text-amber-900 whitespace-pre-wrap break-words" role="note">
+                {llmFailureInfo.error}
+              </div>
+            ) : (
+              <div>
+                <button
+                  onClick={() => setShowErrorDetail(!showErrorDetail)}
+                  className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 transition-colors"
+                  aria-expanded={showErrorDetail}
+                >
+                  {showErrorDetail
+                    ? <ChevronUp className="w-3 h-3" aria-hidden="true" />
+                    : <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                  }
+                  {t('llmErrorDetails')}
+                </button>
+                {showErrorDetail && (
+                  <div className="mt-2 p-3 bg-gray-50 rounded-lg text-xs text-gray-600 font-mono break-words whitespace-pre-wrap max-h-32 overflow-y-auto" role="log">
+                    {llmFailureInfo.error}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -196,8 +208,8 @@ export default function LlmTimeoutDialog({
             </>
           )}
 
-          {/* Expandable Error Detail */}
-          <div>
+          {/* Expandable Error Detail (the foundation decision shows it inline above). */}
+          {!isFoundationDecision && <div>
             <button
               onClick={() => setShowErrorDetail(!showErrorDetail)}
               className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 transition-colors"
@@ -214,13 +226,35 @@ export default function LlmTimeoutDialog({
                 {llmFailureInfo.error}
               </div>
             )}
-          </div>
+          </div>}
         </div>
         )}
 
         {/* Action Buttons */}
         <div className="px-6 pb-4 space-y-2">
-          {isMarkerDb ? (
+          {isFoundationDecision ? (
+            <>
+              <button
+                onClick={onRetry}
+                data-autofocus
+                className="w-full px-4 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium transition-colors"
+              >
+                {t('foundationRecapture')}
+              </button>
+              <button
+                onClick={onSkip}
+                className="w-full px-4 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl font-medium transition-colors"
+              >
+                {t('foundationContinue')}
+              </button>
+              <button
+                onClick={onTerminate}
+                className="w-full px-4 py-3 bg-red-50 hover:bg-red-100 text-red-700 rounded-xl font-medium transition-colors border border-red-200 text-left"
+              >
+                {t('foundationStopReport')}
+              </button>
+            </>
+          ) : isMarkerDb ? (
             <>
               <button
                 onClick={onRetry}
@@ -313,7 +347,7 @@ export default function LlmTimeoutDialog({
         </div>
 
         <div className="px-6 pb-4 text-center text-xs text-gray-400">
-          {t(isAnnotationFailure ? 'annotationReopenHint'
+          {t(isFoundationDecision ? 'foundationDecisionReopenHint' : isAnnotationFailure ? 'annotationReopenHint'
             : isParseFailure ? 'llmOutputInvalidReopenHint' : 'llmReopenHint')}
         </div>
       </div>

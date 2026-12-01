@@ -225,6 +225,25 @@ def analysis_run_projection(state, *, consumer="live"):
         return {"run_state": "stopped" if stopped else "paused", "blocking": None}
     if not raw.startswith("waiting_") or is_structured_read_only(state):
         return {"run_state": takeover_state or raw, "blocking": None}
+    if state.wait_input_reason == WaitInputReason.LLM_FAILURE.value:
+        info = state.llm_failure_info or {}
+        if info.get("failure_kind") == "foundation_checkpoint_unavailable":
+            return {
+                "run_state": "needs_decision",
+                "blocking": {
+                    "kind": "web_intervention",
+                    "reason": "foundation_checkpoint_unavailable",
+                    "answerable_via": "web",
+                    "detail": str(info.get("error") or "")[:4000],
+                    "options": [
+                        "recapture",
+                        "continue_without_checkpoint",
+                        "stop_and_report",
+                    ],
+                    "requires_human": True,
+                    "hard_wait": True,
+                },
+            }
     # One projection reuses the exact open question's reasons; nothing here
     # survives this call.
     reason_cache: dict = {}

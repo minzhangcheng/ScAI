@@ -268,8 +268,16 @@ class AcceptedFoundationInventory(BaseModel):
     lineage_id: str = Field(default="main", min_length=1, max_length=240)
     inherited_from_lineage_id: Optional[str] = Field(default=None, max_length=240)
     provenance: Literal[
-        "captured", "reconstructed", "inherited", "pi_continuation"
+        "captured", "reconstructed", "inherited", "pi_continuation",
+        "recaptured", "receipts_only",
     ] = "captured"
+    # How the Round 1 foundation was established. ``checkpoint`` is the ordinary
+    # captured/reconstructed path; the other two record an explicit user
+    # decision and carry their disclosure with the inventory.
+    foundation_mode: Literal["checkpoint", "recaptured", "receipts_only"] = (
+        "checkpoint"
+    )
+    foundation_disclosure: Dict[str, Any] = Field(default_factory=dict)
     adata_checkpoint_id: Optional[str] = Field(default=None, max_length=240)
     adata_source_preparation_ids: List[str] = Field(default_factory=list, max_length=32)
     cohort_digest: Optional[str] = Field(default=None, max_length=128)

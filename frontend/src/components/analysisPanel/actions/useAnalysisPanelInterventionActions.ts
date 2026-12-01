@@ -88,7 +88,7 @@ export function useAnalysisPanelInterventionActions(options: InterventionActionO
     try {
       await apiFetch(`/session/${session.id}/llm-failure-action`, {
         method: 'POST',
-        body: JSON.stringify({ action: 'skip', node_name: info.nodeName, generation: info.generation }),
+        body: JSON.stringify({ action: 'skip', node_name: info.nodeName, generation: info.generation, question_token: info.questionToken }),
       })
     } catch (error) {
       console.error('Failed to signal LLM skip:', error)
@@ -108,7 +108,7 @@ export function useAnalysisPanelInterventionActions(options: InterventionActionO
     try {
       await apiFetch(`/session/${session.id}/llm-failure-action`, {
         method: 'POST',
-        body: JSON.stringify({ action: 'retry', node_name: info.nodeName, generation: info.generation }),
+        body: JSON.stringify({ action: 'retry', node_name: info.nodeName, generation: info.generation, question_token: info.questionToken }),
       })
     } catch (error) {
       console.error('Failed to signal LLM retry:', error)
@@ -201,7 +201,7 @@ export function useAnalysisPanelInterventionActions(options: InterventionActionO
     try {
       await apiFetch(`/session/${session.id}/llm-failure-action`, {
         method: 'POST',
-        body: JSON.stringify({ action: 'terminate', node_name: info.nodeName, generation: info.generation }),
+        body: JSON.stringify({ action: 'terminate', node_name: info.nodeName, generation: info.generation, question_token: info.questionToken }),
       })
     } catch (error) {
       console.error('Failed to signal LLM terminate:', error)

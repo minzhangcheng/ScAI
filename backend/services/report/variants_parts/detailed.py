@@ -216,6 +216,29 @@ def _technical_evidence_observations_html(
         if str(value).strip()
     ]
 
+    foundation_note = ""
+    if state is not None:
+        try:
+            from backend.services.report.quality import (
+                foundation_disclosure_caution,
+                foundation_disclosure_inventory,
+            )
+
+            inventory = foundation_disclosure_inventory(state)
+            decided_round = int(
+                (
+                    getattr(inventory, "foundation_disclosure", None)
+                    or {}
+                ).get("decided_round", 0)
+                or 0
+            )
+            if round_number >= 2 or (
+                round_number == 1 and decided_round == 1
+            ):
+                foundation_note = foundation_disclosure_caution(state)
+        except Exception:
+            foundation_note = ""
+
     parts = [
         '<div class="segment-section evidence-observations">',
         '<h3>Technical Evidence Observations</h3>',
@@ -238,6 +261,11 @@ def _technical_evidence_observations_html(
             f'{len(execution_ids)}</li>'
         ),
     ]
+    if foundation_note:
+        parts.append(
+            '<li><strong>Foundation disclosure:</strong> '
+            f'{html_module.escape(foundation_note)}</li>'
+        )
     for note in notes[:20]:
         parts.append(
             '<li><strong>Evidence note:</strong> '

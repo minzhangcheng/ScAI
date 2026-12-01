@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.5 · **Last updated**: 2026-12-01
+**Version**: 0.68.6 · **Last updated**: 2026-12-01
 
 ## Architecture and source map
 
@@ -141,10 +141,15 @@ returns one typed decision: executable (`valid`), repairable
 (`invalid`). The Host repairs technical identity fields (scope contract version
 and inventory id) at most once per lineage/round/stage/logical task; this
 one-shot correction is separate from the executor revision budget. Missing
-foundation evidence parks the run at `wait_for_user_input` with the missing
-items and available Host sources instead of asking a planner to invent
-provenance. The decision and its audit record are persisted before any
-notification or further model request.
+foundation evidence normally parks the run at `wait_for_user_input` with the
+missing items and available Host sources instead of asking a planner to invent
+provenance. When single-cell evidence is otherwise complete but no usable
+Round 1 AnnData checkpoint exists, the Host publishes one explicit decision
+instead: recapture from the live kernel, continue from execution receipts with
+a durable report disclosure, or stop and write the report. The answer is
+accepted only with that presentation's question token and is persisted with
+the inventory before planning or reporting continues. The decision and its
+audit record are persisted before any notification or further model request.
 
 ## Native gate presentation and supplementary work (2026-11-24)
 
