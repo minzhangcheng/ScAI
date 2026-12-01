@@ -2263,16 +2263,17 @@ async def _apply_structured_answer(
         mark_gate_protocol_ready(state, gate, ready=False)
         return row.result_summary
 
+    allow_legacy_plan_approval = (
+        str(getattr(state.current_plan, "status", "")) == "approved"
+        and getattr(
+            state.current_plan, "scope_contract_version", None,
+        ) is None
+    )
     if gate in {"plan_review", "plan_revision"} and workflow is None:
         try:
             prepare_plan_approval(
                 state, state.current_plan,
-                allow_legacy_approved=(
-                    str(getattr(state.current_plan, "status", "")) == "approved"
-                    and getattr(
-                        state.current_plan, "scope_contract_version", None,
-                    ) is None
-                ),
+                allow_legacy_approved=allow_legacy_plan_approval,
             )
         except PlanPreparationError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -2294,6 +2295,7 @@ async def _apply_structured_answer(
         from backend.services.gate_decisions import effective_gate_mandate
         from backend.services.plan_approval import (
             PlanCohortTriggerError,
+            PlanScopeApprovalError,
             complete_text_plan_approval,
         )
 
@@ -2311,11 +2313,23 @@ async def _apply_structured_answer(
                     or "full"
                 ),
                 escalation_id=row.id,
+                allow_legacy_approved=allow_legacy_plan_approval,
             )
         except PlanCohortTriggerError as exc:
             raise HTTPException(
                 422,
                 {"message": str(exc), "trigger": exc.trigger},
+            ) from exc
+        except PlanScopeApprovalError as exc:
+            raise HTTPException(
+                409,
+                {
+                    "code": exc.code,
+                    "message": str(exc),
+                    "missing": list(exc.decision.missing),
+                    "available_sources": list(exc.decision.available_sources),
+                    "return_to_gate": True,
+                },
             ) from exc
         except PlanPreparationError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -5319,14 +5333,29 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         )
                         from backend.services.plan_approval import (
                             PlanCohortTriggerError,
+                            PlanScopeApprovalError,
                             complete_text_plan_approval,
                         )
 
                         context = gate_context(state, plan_gate)
                         mandate = effective_gate_mandate(state, plan_gate)
+                        allow_legacy_plan_approval = (
+                            str(
+                                getattr(
+                                    state.current_plan, "status", "",
+                                )
+                            ) == "approved"
+                            and getattr(
+                                state.current_plan,
+                                "scope_contract_version", None,
+                            ) is None
+                        )
                         try:
                             prepare_plan_approval(
                                 state, state.current_plan,
+                                allow_legacy_approved=(
+                                    allow_legacy_plan_approval
+                                ),
                             )
                             complete_text_plan_approval(
                                 state,
@@ -5349,6 +5378,9 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                                         "id", None,
                                     )
                                 ),
+                                allow_legacy_approved=(
+                                    allow_legacy_plan_approval
+                                ),
                             )
                         except PlanCohortTriggerError as exc:
                             raise HTTPException(
@@ -5356,6 +5388,19 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                                 {
                                     "message": str(exc),
                                     "trigger": exc.trigger,
+                                },
+                            ) from exc
+                        except PlanScopeApprovalError as exc:
+                            raise HTTPException(
+                                409,
+                                {
+                                    "code": exc.code,
+                                    "message": str(exc),
+                                    "missing": list(exc.decision.missing),
+                                    "available_sources": list(
+                                        exc.decision.available_sources
+                                    ),
+                                    "return_to_gate": True,
                                 },
                             ) from exc
                         except PlanPreparationError as exc:

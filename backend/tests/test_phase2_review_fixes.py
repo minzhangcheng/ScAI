@@ -12,6 +12,7 @@ from backend.agents.bioinformatics import planning as bio_planning
 from backend.agents.pi import execution_review_batch
 from backend.agents.pi import research_planning
 from backend.models.schemas import (
+    AcceptedFoundationInventory,
     AnalysisPhase,
     AnalysisPlan,
     AnalysisState,
@@ -85,6 +86,18 @@ def _state(*, stage="stage1", mandate=None, plan=None, **kwargs):
     )
     state.current_plan = plan or _plan(stage=stage)
     return state
+
+
+def _foundation_inventory() -> AcceptedFoundationInventory:
+    return AcceptedFoundationInventory(
+        inventory_id="foundation-v1-r1",
+        round_number=1,
+        plan_id="round1-plan",
+        planning_stage="stage1",
+        lineage_id="main",
+        adata_checkpoint_id="checkpoint-r1",
+        steps=[],
+    )
 
 
 def _dispatch(state, dispatch_id="dispatch-1", *, state_value="completed"):
@@ -396,6 +409,7 @@ async def test_cold_plan_approval_consumes_stage2_and_records_version():
 
     plan = _stage2_plan()
     state, row = _plan_gate_state(plan)
+    state.accepted_foundation_inventories = [_foundation_inventory()]
     state.round_loop.execution_review_continuation = ReviewContinuation(
         action="stage2_planning", reason="Stage 1 closed.",
     )
@@ -425,6 +439,7 @@ async def test_cold_plan_approval_routes_revision_and_rejects_invalid_draft():
         status="user_reviewing",
     )
     state, row = _plan_gate_state(revision)
+    state.accepted_foundation_inventories = [_foundation_inventory()]
     state.plan_versions = [previous]
     state.current_plan = revision
     state.round_loop.pending_execution_review = PendingBatchReview(

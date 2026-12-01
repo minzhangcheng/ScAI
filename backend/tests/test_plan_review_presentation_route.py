@@ -334,9 +334,20 @@ async def test_cold_revision_gate_answers_the_revision_context(monkeypatch):
         gate_context, prepare_gate_presentation,
     )
 
+    from backend.models.schemas import AcceptedFoundationInventory
+
     state = _state()
     state.status = TaskStatus.WAITING_PLAN_REVIEW
     state.plan_format = "text"
+    state.accepted_foundation_inventories = [AcceptedFoundationInventory(
+        inventory_id="foundation-v1-r1",
+        round_number=1,
+        plan_id="round1-plan",
+        planning_stage="stage1",
+        lineage_id="main",
+        adata_checkpoint_id="checkpoint-r1",
+        steps=[],
+    )]
     state.current_plan = AnalysisPlan(
         id="plan-2", phase="innovation", stage="stage2",
         body="# Revised", status="user_reviewing", revision_of="plan-1",

@@ -22,6 +22,7 @@ async def _approve_text_revision_directly(
     from ...services.plan_approval import (
         PlanCohortTriggerError,
         PlanPreparationError,
+        PlanScopeApprovalError,
         complete_text_plan_approval,
         prepare_plan_approval,
     )
@@ -191,6 +192,15 @@ async def _approve_text_revision_directly(
                 or {"code": "cohort_declaration"}
             ),
         )
+    except PlanScopeApprovalError as exc:
+        transaction.rollback()
+        return await _return_to_user_gate(
+            str(exc),
+            hard_trigger={
+                "code": exc.code,
+                "detail": exc.decision.detail,
+            },
+        )
     except PlanPreparationError as exc:
         transaction.rollback()
         plan.status = "user_reviewing"
@@ -222,13 +232,12 @@ async def prepare_planning_dialogue(self, state):
     # Innovation planning starts from Host evidence, not from a model guess.
     # Check the durable Round 1 record before assembling prompts or sending a
     # request. Recovery runs once inside foundation_evidence_report.
-    _phase_value = str(
-        getattr(getattr(analysis_state, "analysis_phase", None), "value", "")
-        or ""
-    ).lower()
-    _innovation_planning = _phase_value == "innovation" or int(
-        getattr(analysis_state, "current_round", 0) or 0
-    ) > 1
+    stage = state.get("planning_stage") or "full"
+    from ...services.plan_scope import is_innovation_scope
+
+    _innovation_planning = is_innovation_scope(
+        analysis_state, planning_stage=stage
+    )
     if _innovation_planning:
         from ...services.plan_scope import (
             foundation_evidence_report,
@@ -297,11 +306,16 @@ async def prepare_planning_dialogue(self, state):
         state["plan_scope_waiting_for_input"] = False
         state["plan_scope_failure"] = None
         analysis_state.foundation_evidence_pending = None
+    else:
+        # A non-Innovation planning run must not inherit a stale evidence wait
+        # left by an earlier phase or planning stage.
+        state["plan_scope_waiting_for_input"] = False
+        state["plan_scope_failure"] = None
+        analysis_state.foundation_evidence_pending = None
 
     pi_instructions = state.get("pi_instructions", {})
     bioinf_tasks = pi_instructions.get("bioinformatics_tasks", [])
     overview = pi_instructions.get("overview", "")
-    stage = state.get("planning_stage", "full")  # "full", "stage1", "stage2"
     existing_plan = analysis_state.current_plan  # may have a partial plan from revision
     if existing_plan and existing_plan.stage and existing_plan.stage != stage and stage != "full":
         existing_plan = None
@@ -447,15 +461,11 @@ async def run_planning_dialogue_rounds(self, ctx, state):
                 # model/parse problem. Missing evidence waits for a real source;
                 # no intervention/model retry is offered for invented input.
                 if isinstance(e, PlanGenerationFailure):
-                    _phase = str(
-                        getattr(
-                            getattr(analysis_state, "analysis_phase", None),
-                            "value", "",
-                        ) or ""
-                    ).lower()
-                    _innovation = _phase == "innovation" or int(
-                        getattr(analysis_state, "current_round", 0) or 0
-                    ) > 1
+                    from ...services.plan_scope import is_innovation_scope
+
+                    _innovation = is_innovation_scope(
+                        analysis_state, planning_stage=stage or "full"
+                    )
                     if _innovation:
                         from ...services.plan_scope import (
                             foundation_evidence_report,
