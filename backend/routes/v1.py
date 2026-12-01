@@ -321,7 +321,7 @@ async def get_analysis(session_id: str, request: Request):
     return {
         "job_id": session_id,
         "status": state.status.value,
-        **analysis_run_projection(state, live=consumer == "live", cleanup_pending=consumer == "cleanup_pending"),
+        **analysis_run_projection(state, consumer=consumer),
         "current_round": state.current_round,
         "max_rounds": state.max_rounds,
         "name": state.name,

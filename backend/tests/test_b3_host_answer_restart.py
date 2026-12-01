@@ -190,7 +190,7 @@ async def test_websocket_joins_one_host_answer_takeover(monkeypatch, session_dis
     from starlette.websockets import WebSocketDisconnect
     from backend.routes import websockets
     from backend.services import workflow_runner
-    from backend.state import _run_tasks, workflows, session_has_live_gate_consumer
+    from backend.state import _run_tasks, workflows, session_gate_consumer_state, session_has_live_gate_consumer
 
     state, row = _fixture("mid_batch")
     real_start = workflow_runner.start_workflow_if_needed
@@ -207,6 +207,7 @@ async def test_websocket_joins_one_host_answer_takeover(monkeypatch, session_dis
     if already_closing:
         prior._close_complete = False
         prior._close_task = asyncio.create_task(close())
+        assert session_gate_consumer_state(state.id) == "takeover_closing"
     else:
         async def discard(*, save_runtime):
             assert save_runtime is False
@@ -229,7 +230,9 @@ async def test_websocket_joins_one_host_answer_takeover(monkeypatch, session_dis
         await websockets.websocket_endpoint(socket, state.id)
         assert _run_tasks[state.id] is reserved and workflows[state.id] is prior
         assert not session_has_live_gate_consumer(state.id)
-        assert any("still closing" in str(call.args[1].get("content")) for call in sends.await_args_list)
+        messages = [str(call.args[1].get("content")) for call in sends.await_args_list]
+        assert any("Analysis in progress" in message for message in messages)
+        assert not any("retry cleanup" in message for message in messages)
         assert not await real_start(state.id, expected_state=state, host_answer_id=row.id)
         driver.assert_not_awaited()
     finally:

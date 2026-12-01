@@ -254,19 +254,25 @@ def session_gate_consumer_state(session_id: str) -> str:
     """Distinguish an owner releasing its resources from one driving the graph."""
     workflow = workflows.get(session_id)
     closing = workflow_closing_task(workflow)
-    if closing is not None:
-        if closing is getattr(workflow, "_host_answer_retirement", None):
-            return "cleanup_pending"
+    if closing is None:
+        if (workflow_consumer_is_active(workflow) or _has_live_analysis_task(session_id)
+                or session_id in initializing_sessions):
+            return "live"
+        return "no_consumer"
+    takeover = closing is getattr(workflow, "_host_answer_retirement", None)
+    if not takeover:
         from backend.services.restart_intent import active_restart_intent, matching_host_answer
         state = sessions.get(session_id)
         intent = active_restart_intent(state) if state is not None else None
-        if intent and intent.host_answer and matching_host_answer(state, intent):
-            return "cleanup_pending"
+        takeover = bool(intent and intent.host_answer and matching_host_answer(state, intent))
+    if not takeover:
         return "no_consumer"
-    if (workflow_consumer_is_active(workflow) or _has_live_analysis_task(session_id)
-            or session_id in initializing_sessions):
-        return "live"
-    return "no_consumer"
+    # The retirement task spans both the first close and any later retries.
+    # Shutdown registers a retry only after it fails to release a resource.
+    retry = getattr(workflow, "_close_retry_task", None)
+    if isinstance(retry, asyncio.Future) and not retry.done():
+        return "cleanup_pending"
+    return "takeover_closing"
 
 
 def session_has_live_gate_consumer(session_id: str) -> bool:

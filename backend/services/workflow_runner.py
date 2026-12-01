@@ -39,6 +39,11 @@ logger = logging.getLogger(__name__)
 # In-flight report generation tasks: session_id -> asyncio.Task
 _report_tasks: dict[str, asyncio.Task] = {}
 
+# Deferred host-answer wakes started from a closing driver's done callback.
+# The event loop keeps only weak references to tasks, so retain each one until
+# it finishes, errors or is cancelled.
+_deferred_host_answer_tasks: set[asyncio.Task] = set()
+
 
 class SessionWorkflowConflictError(RuntimeError):
     """A second workflow owner was requested for one session generation."""
@@ -401,10 +406,13 @@ def _wake_after_closing_driver(driver, session_id, state, escalation_id):
     driver._deferred_host_answer = binding
 
     def wake(_done):
-        if driver._deferred_host_answer == binding:
-            asyncio.create_task(start_host_answer_consumer_if_needed(
-                session_id, expected_state=state, escalation_id=escalation_id,
-            ))
+        if driver._deferred_host_answer != binding:
+            return
+        task = asyncio.create_task(start_host_answer_consumer_if_needed(
+            session_id, expected_state=state, escalation_id=escalation_id,
+        ))
+        _deferred_host_answer_tasks.add(task)
+        task.add_done_callback(_deferred_host_answer_tasks.discard)
 
     driver.add_done_callback(wake)
 

@@ -391,9 +391,13 @@ async def test_idle_close_retry_precedes_takeover(monkeypatch, session_disk, int
 
 
 @pytest.mark.asyncio
-async def test_repeated_close_failure_is_visible_after_answer_receipt(monkeypatch, session_disk, tmp_path):
+@pytest.mark.parametrize("first_attempt_fails", [False, True])
+async def test_takeover_reports_retry_only_after_failed_close(
+    monkeypatch, session_disk, tmp_path, first_attempt_fails,
+):
     from backend.tests.test_b5a_decision_clients import _job
     from scai_client import JobCleanupPending
+    from scai_client.cli.commands import _watch
     from backend.state import session_has_live_gate_consumer
     from backend.tests.test_workflow_close import _workflow_for_close
 
@@ -408,31 +412,51 @@ async def test_repeated_close_failure_is_visible_after_answer_receipt(monkeypatc
     monkeypatch.setitem(workflows, state.id, prior)
     driver = AsyncMock()
     monkeypatch.setattr(workflow_runner, "_headless_workflow_runner", driver)
-    failed_twice, recover = asyncio.Event(), asyncio.Event()
+    first_attempt, finish_first = asyncio.Event(), asyncio.Event()
+    retry, recover = asyncio.Event(), asyncio.Event()
 
     async def stop(*, save):
         assert not save
-        if prior.sandbox.stop.await_count <= 2:
-            if prior.sandbox.stop.await_count == 2:
-                failed_twice.set()
-            raise OSError("sandbox cleanup unavailable")
-        await recover.wait()
+        if prior.sandbox.stop.await_count == 1:
+            first_attempt.set()
+            await finish_first.wait()
+            if first_attempt_fails:
+                raise OSError("sandbox cleanup unavailable")
+        elif prior.sandbox.stop.await_count == 2:
+            retry.set()
+            raise OSError("sandbox cleanup still unavailable")
+        else:
+            await recover.wait()
 
     prior.sandbox.stop.side_effect = stop
     assert await start(state.id, expected_state=state, host_answer_id=row.id)
     reserved = _run_tasks[state.id]
     try:
-        await asyncio.wait_for(failed_twice.wait(), 4)
-        assert not session_has_live_gate_consumer(state.id)
-        with pytest.raises(JobCleanupPending) as caught:
-            job.wait(timeout=0)
-        status = caught.value.status
-        assert status["run_state"] == "cleanup_pending"
-        assert status["blocking"] is None and not status.get("prepare_presentation")
+        client = SimpleNamespace(get_job=lambda _: job)
+        # Check both the reservation gap and an initial close that is still in flight.
+        for entered in (False, True):
+            if entered:
+                await asyncio.wait_for(first_attempt.wait(), 3)
+            assert not session_has_live_gate_consumer(state.id)
+            status = job.status()
+            assert status["run_state"] == "running" and status["blocking"] is None
+            assert not status.get("prepare_presentation")
+            with pytest.raises(TimeoutError):
+                job.wait(timeout=0)
+            assert _watch(client, state.id, poll=1, timeout=0) == 2
+        if first_attempt_fails:
+            finish_first.set()
+            await asyncio.wait_for(retry.wait(), 4)
+            with pytest.raises(JobCleanupPending) as caught:
+                job.wait(timeout=0)
+            assert caught.value.status["run_state"] == "cleanup_pending"
+            assert caught.value.status["blocking"] is None
+            assert _watch(client, state.id, poll=1, timeout=0) == 5
         assert restart_intent.matching_host_answer(state, restart_intent.active_restart_intent(state))
         assert not await start(state.id, expected_state=state, host_answer_id=row.id)
         driver.assert_not_awaited()
     finally:
+        finish_first.set()
         recover.set()
         await asyncio.wait_for(reserved, 4)
     assert prior._close_complete and state.id not in workflows
@@ -454,7 +478,11 @@ async def test_answer_arriving_in_headless_finally_wakes_after_driver_exit(
     monkeypatch.setattr(workflow_runner, "_headless_workflow_runner", driver)
     real_wake = workflow_runner.start_host_answer_consumer_if_needed
 
+    wake_tasks = []
+
     async def wake(*args, **kwargs):
+        wake_tasks.append(asyncio.current_task())
+        assert wake_tasks[-1] in workflow_runner._deferred_host_answer_tasks
         claimed = await real_wake(*args, **kwargs)
         if claimed:
             await _run_tasks[state.id]
@@ -479,6 +507,8 @@ async def test_answer_arriving_in_headless_finally_wakes_after_driver_exit(
             restart_intent.settle_host_answer(state, row)
         release.set()
         await asyncio.wait_for(settled.wait(), 3)
+        await asyncio.sleep(0)  # let the wake task's completion callbacks run
+        assert wake_tasks[0] not in workflow_runner._deferred_host_answer_tasks
         wake_spy.assert_awaited_once()
         if supersede_receipt:
             driver.assert_not_awaited()

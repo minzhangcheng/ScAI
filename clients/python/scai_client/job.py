@@ -155,7 +155,7 @@ class Job:
         whose armed timer was revoked on a later poll — raises
         :class:`JobNeedsDecision`. An explicit pause raises
         :class:`JobPaused`. A ``cleanup_pending`` projection — the server is
-        still closing the prior workflow, possibly with no ``blocking``
+        retrying a failed attempt to close the prior workflow, with no ``blocking``
         question or one marked ``timer_unavailable=cleanup_pending`` — raises
         :class:`JobCleanupPending`; the server retries that cleanup itself and
         the client neither resumes nor resubmits. These errors carry
@@ -194,7 +194,7 @@ class Job:
             JobNeedsDecision: If the job waits for a manual decision or workflow recovery and
                 ``return_on_block`` is False
             JobPaused: If the job is paused and ``return_on_block`` is False
-            JobCleanupPending: If the server is still closing the prior
+            JobCleanupPending: If the server is retrying cleanup of the prior
                 workflow and ``return_on_block`` is False
             AuthError: If authentication fails
             TimeoutError: If timeout is exceeded, including while an armed

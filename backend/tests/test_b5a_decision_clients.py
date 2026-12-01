@@ -376,21 +376,26 @@ def test_republished_budget_question_does_not_inherit_an_old_timer(monkeypatch, 
     assert job.current_question().get("timer_unavailable") is None
 
 
-def test_cleanup_projection_disables_only_eligible_timer_and_preserves_manual_holds():
+@pytest.mark.parametrize("consumer", ["takeover_closing", "cleanup_pending"])
+def test_cleanup_projection_disables_only_eligible_timer_and_preserves_manual_holds(consumer):
     from backend.services.decision_projection import analysis_run_projection
 
     state, _ = _state(gate="round_acceptance", mandate=ResearchMandate(autonomy="legacy"))
     state.escalations.clear()
     publish_gate_presentation(state, "round_acceptance", wait_seconds=120)
-    status = analysis_run_projection(state, cleanup_pending=True)
-    assert status["run_state"] == "cleanup_pending"
-    assert status["blocking"]["timer_unavailable"] == "cleanup_pending"
+    status = analysis_run_projection(state, consumer=consumer)
+    if consumer == "cleanup_pending":
+        assert status["run_state"] == "cleanup_pending"
+        assert status["blocking"]["timer_unavailable"] == "cleanup_pending"
+    else:
+        assert status["run_state"] == "running"
+        assert not status["blocking"].get("timer_unavailable")
     assert status["blocking"]["deadline_at"] is None and status["blocking"]["timeout_source"] is None
 
     publish_gate_presentation(state, "round_acceptance", wait_seconds=-1, hard_wait=True)
-    manual = analysis_run_projection(state, cleanup_pending=True)
+    manual = analysis_run_projection(state, consumer=consumer)
     assert manual["run_state"] == "needs_decision"
     assert not manual["blocking"].get("timer_unavailable")
     for terminal in (TaskStatus.PAUSED, TaskStatus.COMPLETED, TaskStatus.FAILED):
         state.status = terminal
-        assert analysis_run_projection(state, cleanup_pending=True)["run_state"] == terminal.value
+        assert analysis_run_projection(state, consumer=consumer)["run_state"] == terminal.value
