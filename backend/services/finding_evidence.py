@@ -3,6 +3,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from .execution_evidence import (
+    execution_supports_evidence,
+    summarize_round_finding_linkage,
+)
+
 
 def is_successful_finding_receipt(execution: Any) -> bool:
     return bool(
@@ -13,6 +18,7 @@ def is_successful_finding_receipt(execution: Any) -> bool:
         and str(getattr(execution, "code", "") or "").strip()
         and not getattr(execution, "error", None)
         and getattr(execution, "evidence_eligible", True)
+        and execution_supports_evidence(execution)
     )
 
 
@@ -94,18 +100,35 @@ def bind_result_finding_evidence(state: Any, result: dict) -> None:
     result["evidence_linked_count"] = 0
     if not records:
         result["evidence_verified"] = None
+        result["evidence_execution_ids"] = []
         return
     receipts = {execution.id: execution for execution in state.code_history}
     bound = [bind_finding_evidence(record, receipts) for record in records]
+    current_round = int(getattr(state, "current_round", 0) or 0)
+    for record in bound:
+        raw_round = record.get("round_number")
+        try:
+            record_round = (
+                None
+                if raw_round is None or isinstance(raw_round, bool)
+                else int(raw_round)
+            )
+        except (TypeError, ValueError, OverflowError):
+            record_round = None
+        if (
+            record_round is not None
+            and record_round > 0
+            and record_round != current_round
+        ):
+            record["identity_status"] = "foreign_round"
     result["finding_records"] = bound
-    result["evidence_verified"], result["evidence_execution_ids"] = (
-        finding_evidence_summary(bound)
+    summary = summarize_round_finding_linkage(
+        bound, round_number=current_round,
     )
-    # The report needs the denominator, not only the all-or-nothing verdict:
-    # one unbound finding must not hide how many others are linked.
-    result["evidence_linked_count"] = sum(
-        1 for record in bound if record.get("evidence_execution_ids")
-    )
+    result["evidence_linked_count"] = summary["linked_count"]
+    result["evidence_total_count"] = summary["total_count"]
+    result["evidence_verified"] = summary["verified"]
+    result["evidence_execution_ids"] = summary["execution_ids"]
     by_id = {record["id"]: record for record in bound if record.get("id")}
     for step in state.analysis_log:
         if step.step_type != "report_findings":

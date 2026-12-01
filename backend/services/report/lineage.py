@@ -19,6 +19,7 @@ from backend.models.schemas import AnalysisState
 from backend.services.execution_evidence import (
     execution_is_current_receipt,
     finding_record_has_current_receipt,
+    summarize_round_finding_linkage,
 )
 from backend.services.report.artifacts import (
     artifact_stems,
@@ -529,6 +530,46 @@ def _restrict_unowned_branch_figures(
     )
 
 
+def _round_finding_linkage_recorded(round_result: Any) -> bool:
+    """Whether the persisted round carries any linkage measurement.
+
+    This reads the original persisted counters/records before report
+    projection rewrites records, so repeated projections keep the same
+    historical-unknown verdict.
+    """
+    if (
+        getattr(
+            round_result, "bioinformatics_evidence_linked_count", None,
+        ) is not None
+        or getattr(
+            round_result, "bioinformatics_evidence_total_count", None,
+        ) is not None
+    ):
+        return True
+    result_round = int(getattr(round_result, "round_number", 0) or 0)
+    for record in (
+        getattr(round_result, "bioinformatics_finding_records", None) or []
+    ):
+        if not isinstance(record, dict):
+            continue
+        if record.get("identity_status") == "foreign_round":
+            continue
+        raw_round = record.get("round_number")
+        try:
+            record_round = (
+                None
+                if raw_round is None or isinstance(raw_round, bool)
+                else int(raw_round)
+            )
+        except (TypeError, ValueError, OverflowError):
+            record_round = None
+        if record_round is not None and record_round != result_round:
+            continue
+        if "evidence_status" in record:
+            return True
+    return False
+
+
 def build_lineage_report_state(
     state: AnalysisState,
     target_lineage_id: str,
@@ -573,6 +614,11 @@ def build_lineage_report_state(
                 result for result in normalized if result.lineage_id == target
             ]
     report_state.round_results = target_rounds
+    linkage_recorded = {
+        id(result): _round_finding_linkage_recorded(result)
+        for result in report_state.round_results
+    }
+    linkage_recomputed = {id(result): False for result in report_state.round_results}
 
     # Exact ledger filtering: target-owned records plus records whose exact
     # source round was explicitly inherited. No sibling/grandparent blanket.
@@ -1083,30 +1129,23 @@ def build_lineage_report_state(
                     for record in retained_records
                     if str(record.get("text") or "").strip()
                 ]
-                round_result.evidence_execution_ids = sorted({
-                    str(value)
-                    for record in retained_records
-                    if finding_record_has_current_receipt(record)
-                    for value in (record.get("evidence_execution_ids") or [])
-                    if str(value)
-                })
-                # The retained records are the denominator. A round that
-                # carried structured findings but predates the stored counters
-                # is recomputed here instead of staying "unknown": both
-                # branches write the counters with the records, and the report
-                # must not drop a measured linkage because a session was
-                # written before the fields existed.
-                linked_count = sum(
-                    1
-                    for record in retained_records
-                    if finding_record_has_current_receipt(record)
-                )
-                total_count = len(retained_records) + hidden_identity_conflicts
-                round_result.bioinformatics_evidence_linked_count = linked_count
-                round_result.bioinformatics_evidence_total_count = total_count
-                round_result.bioinformatics_evidence_verified = (
-                    None if total_count == 0 else linked_count == total_count
-                )
+                if linkage_recorded.get(id(round_result), False):
+                    summary = summarize_round_finding_linkage(
+                        retained_records,
+                        round_number=result_round,
+                        hidden_identity_conflicts=hidden_identity_conflicts,
+                    )
+                    round_result.evidence_execution_ids = summary["execution_ids"]
+                    round_result.bioinformatics_evidence_linked_count = (
+                        summary["linked_count"]
+                    )
+                    round_result.bioinformatics_evidence_total_count = (
+                        summary["total_count"]
+                    )
+                    round_result.bioinformatics_evidence_verified = (
+                        summary["verified"]
+                    )
+                    linkage_recomputed[id(round_result)] = True
                 lineage_excluded_count = excluded_count - foreign_round_count
                 if lineage_excluded_count:
                     round_result.evidence_notes = list(
@@ -1160,6 +1199,42 @@ def build_lineage_report_state(
             active_analysis_generation
         )
         report_state.sandbox_state = sandbox_state
+    generation_active = bool(
+        active_cohort_generation or active_analysis_generation
+    )
+    for round_result in report_state.round_results:
+        recorded = linkage_recorded.get(id(round_result), False)
+        if not recorded:
+            # D5 only withholds the linkage verdict. Round-level execution ids
+            # can exist without structured finding records and are still used
+            # by the report elsewhere.
+            round_result.bioinformatics_evidence_verified = None
+            round_result.bioinformatics_evidence_linked_count = None
+            round_result.bioinformatics_evidence_total_count = None
+            continue
+        if linkage_recomputed.get(id(round_result), False):
+            continue
+        records = [
+            item for item in (
+                round_result.bioinformatics_finding_records or []
+            )
+            if isinstance(item, dict)
+        ]
+        if not records:
+            # A round without finding records always kept its persisted
+            # counters before 0.68.4. Only recompute measured raw records.
+            continue
+        if generation_active:
+            # The gated projection already recomputed rounds with records.
+            continue
+        summary = summarize_round_finding_linkage(
+            records,
+            round_number=int(round_result.round_number or 0),
+        )
+        round_result.evidence_execution_ids = summary["execution_ids"]
+        round_result.bioinformatics_evidence_linked_count = summary["linked_count"]
+        round_result.bioinformatics_evidence_total_count = summary["total_count"]
+        round_result.bioinformatics_evidence_verified = summary["verified"]
     if target != "main":
         _restrict_unowned_branch_figures(report_state, workspace_path)
     from backend.services.figure_followup import revalidate_publication_figures

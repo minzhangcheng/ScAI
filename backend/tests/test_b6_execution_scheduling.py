@@ -59,6 +59,22 @@ def _workflow(*, sync=None, intervention=None, run=None):
     )
 
 
+def _dispatch(state, dispatch_id="d1", *, state_name="dispatched"):
+    from backend.models.schema_parts.round_loop import DispatchRecord
+
+    record = DispatchRecord(
+        dispatch_id=dispatch_id,
+        round_number=int(state.current_round or 0),
+        budget_scope=f"r{int(state.current_round or 0)}:full",
+        stage="full",
+        plan_id=str(getattr(state.current_plan, "id", "") or ""),
+        plan_version=str(getattr(state.current_plan, "id", "") or ""),
+        state=state_name,
+    )
+    state.round_loop.additional_execution_dispatches.append(record)
+    return record
+
+
 def _ctx(state, **updates):
     payload = {
         "state": {"analysis_state": state},
@@ -121,8 +137,11 @@ async def test_attempt_identity_and_in_flight_marker_are_saved_before_request():
         order.append(("request", state.execution_attempt_active.get(key)))
         return {"status": "completed"}
 
+    _dispatch(state)
     workflow = _workflow(sync=sync, run=run)
-    result = await node.execute_bioinformatics_analysis(workflow, _ctx(state))
+    result = await node.execute_bioinformatics_analysis(
+        workflow, _ctx(state, dispatch_id="d1"),
+    )
 
     assert result["status"] == "completed"
     assert [item[0] for item in order] == ["save", "request"]
@@ -137,8 +156,9 @@ async def test_save_failure_rolls_back_and_never_starts_the_request():
     async def failing_sync(*_args, **_kwargs):
         raise OSError("synthetic storage failure")
 
+    _dispatch(state)
     workflow = _workflow(sync=failing_sync, run=run)
-    ctx = _ctx(state)
+    ctx = _ctx(state, dispatch_id="d1")
     await node.execute_bioinformatics_analysis(workflow, ctx)
 
     assert run.await_count == 0
@@ -165,11 +185,12 @@ async def test_ambiguous_request_requires_an_explicit_decision():
             "sources": ["stdout:partial"],
         }
     }
+    _dispatch(state)
     run = AsyncMock(return_value={"status": "completed"})
     workflow = _workflow(
         intervention=AsyncMock(return_value=LlmFailureAction.SKIP), run=run
     )
-    ctx = _ctx(state)
+    ctx = _ctx(state, dispatch_id="d1")
 
     result = await node.execute_bioinformatics_analysis(workflow, ctx)
 
@@ -204,10 +225,13 @@ async def test_explicit_retry_reuses_the_same_identity():
         seen["attempt"] = state.execution_attempt_active.get(key)
         return {"status": "completed"}
 
+    _dispatch(state)
     workflow = _workflow(
         intervention=AsyncMock(return_value=LlmFailureAction.RETRY), run=run
     )
-    await node.execute_bioinformatics_analysis(workflow, _ctx(state))
+    await node.execute_bioinformatics_analysis(
+        workflow, _ctx(state, dispatch_id="d1"),
+    )
 
     assert seen["attempt"] == attempt
     assert state.execution_attempt_active.get(key) == attempt

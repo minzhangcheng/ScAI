@@ -495,6 +495,8 @@ async def run_bioinformatics_analysis(self, state):
         }
     tail_lock = getattr(self, "_pause_bioinformatics_tail_lock", None)
     if tail_lock is None:
+        if ctx.get("dispatch_blocked"):
+            return await finalize_bioinformatics_analysis(self, ctx, result)
         if result.get("status") == "mid_batch_park":
             from .mid_batch import persist_mid_batch_park
 
@@ -522,6 +524,8 @@ async def run_bioinformatics_analysis(self, state):
         await acquire_tail_respecting_pause(self, analysis_state, owner=owner)
         if self.bioinformatics_agent is not None:
             self.bioinformatics_agent._pause_gate_deferred = True
+        if ctx.get("dispatch_blocked"):
+            return await finalize_bioinformatics_analysis(self, ctx, result)
         if result.get("status") == "mid_batch_park":
             from .mid_batch import persist_mid_batch_park
 
@@ -907,17 +911,39 @@ async def _execute_text_bioinformatics(self, ctx):
             "findings": [], "figures": [], "steps_executed": 0,
             "code_history": [], "analysis_log": [],
         }
+    if not dispatch_id:
+        reason = (
+            "No dispatch record owns this batch; no executor work was started."
+        )
+        refusal_state = ctx.get("state")
+        if isinstance(refusal_state, dict):
+            refusal_state["dispatch_refusal_reason"] = reason
+        ctx["dispatch_blocked"] = True
+        return {
+            "status": "error",
+            "error": reason,
+            "findings": [], "figures": [], "steps_executed": 0,
+            "code_history": [], "analysis_log": [],
+            "plan_revision_needed": False,
+            "dispatch_blocked": True,
+        }
     dispatch = None
     if dispatch_id:
         from ...services.execution_cycles import find_dispatch
 
         dispatch = find_dispatch(analysis_state, dispatch_id)
         if dispatch is None:
+            reason = "The dispatch record disappeared before execution."
+            refusal_state = ctx.get("state")
+            if isinstance(refusal_state, dict):
+                refusal_state["dispatch_refusal_reason"] = reason
+            ctx["dispatch_blocked"] = True
             return {
                 "status": "error",
-                "error": "The dispatch record disappeared before execution.",
+                "error": reason,
                 "findings": [], "figures": [], "steps_executed": 0,
                 "code_history": [], "analysis_log": [],
+                "plan_revision_needed": False,
                 "dispatch_blocked": True,
             }
     # An open park must be resolved before any request marker is written; the
@@ -1118,21 +1144,26 @@ async def _collect_text_bioinformatics_results(self, ctx, result):
     for finding in prior.get("findings") or []:
         if finding not in all_findings:
             all_findings.append(finding)
-    records = [
-        item for item in (result.get("finding_records") or [])
-        if isinstance(item, dict)
-    ]
-    seen = {str(item.get("id") or "") for item in records if item.get("id")}
-    for item in prior.get("finding_records") or []:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get("id") or "")
-        if item_id and item_id in seen:
-            continue
-        records.append(item)
-        if item_id:
-            seen.add(item_id)
-    result["finding_records"] = records
+    new_records = result.get("finding_records")
+    prior_records = prior.get("finding_records")
+    if new_records is not None or prior_records is not None:
+        records = [
+            item for item in (new_records or [])
+            if isinstance(item, dict)
+        ]
+        seen = {
+            str(item.get("id") or "") for item in records if item.get("id")
+        }
+        for item in prior_records or []:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "")
+            if item_id and item_id in seen:
+                continue
+            records.append(item)
+            if item_id:
+                seen.add(item_id)
+        result["finding_records"] = records
     all_figures = _merge_unique_figure_records(
         all_figures, prior.get("figures") or [],
     )
@@ -1261,6 +1292,10 @@ async def _collect_text_bioinformatics_results(self, ctx, result):
             result.get("plan_revision_context") or {}
         ),
     }
+    if "finding_records" not in result:
+        # An old/restored result without the key means linkage was never
+        # measured; do not persist an explicit empty list as a measured zero.
+        final_result.pop("finding_records", None)
     ctx["final_result"] = final_result
     ctx["all_findings"] = all_findings
     ctx["all_figures"] = all_figures

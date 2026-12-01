@@ -31,6 +31,12 @@ def serialize_round_results(round_results: List[RoundResult]) -> List[Dict[str, 
             "evidence_status": r.evidence_status,
             "direction_coverage_eligible": r.direction_coverage_eligible,
             "bioinformatics_evidence_verified": r.bioinformatics_evidence_verified,
+            "bioinformatics_evidence_linked_count": (
+                r.bioinformatics_evidence_linked_count
+            ),
+            "bioinformatics_evidence_total_count": (
+                r.bioinformatics_evidence_total_count
+            ),
             "evidence_gate_degraded": r.evidence_gate_degraded,
             "evidence_execution_ids": list(r.evidence_execution_ids or []),
             "evidence_notes": list(r.evidence_notes or []),
