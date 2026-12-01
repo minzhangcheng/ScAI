@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.67.18 · **Last updated**: 2026-12-01
+**Version**: 0.68.1 · **Last updated**: 2026-12-01
 
 ## Architecture and source map
 
@@ -127,6 +127,25 @@ The review policy digest includes the enabled flag, so a boundary captured while
 review was off is never reviewed retroactively. A recovered pending attempt
 becomes `uncertain` instead of being replayed.
 
+## Innovation plan scope and foundation evidence
+
+Round 1 exploration establishes the accepted foundation: an approved plan, its
+successful execution receipts, and, when available, the Stage 1 AnnData
+checkpoint. `backend/services/plan_scope.py` captures that identity once as an
+`AcceptedFoundationInventory` and renders it as neutral context for later
+Innovation rounds and Stage 2 planning.
+
+Before an Innovation plan is approved, `validate_plan_scope_for_approval`
+returns one typed decision: executable (`valid`), repairable
+(`scope_correctable`), missing Host evidence (`evidence_missing`), or invalid
+(`invalid`). The Host repairs technical identity fields (scope contract version
+and inventory id) at most once per lineage/round/stage/logical task; this
+one-shot correction is separate from the executor revision budget. Missing
+foundation evidence parks the run at `wait_for_user_input` with the missing
+items and available Host sources instead of asking a planner to invent
+provenance. The decision and its audit record are persisted before any
+notification or further model request.
+
 ## Native gate presentation and supplementary work (2026-11-24)
 
 Native decision gates (plan review/revision, annotation, direction, integration,
@@ -221,6 +240,16 @@ extension, or `request_changes` without a stated change. A mid-batch park
 (`backend/workflow/agent_nodes/mid_batch.py`) accepts only `continue` with
 guidance, `stop`, or `request_plan_revision`.
 
+Execution-driven plan revisions are bounded separately from scientific review.
+`consume_execution_revision_attempt` in `backend/workflow/helpers.py` charges
+one shared credit per lineage/round/stage/logical task only when the batch did
+not finish cleanly; a `request_changes` after a clean batch is ordinary review
+and stays unbounded. The ceiling is
+`MAX_EXECUTION_REVISION_ATTEMPTS = 2`. Attempt identity is persisted before the
+executor request and the ledger is idempotent per attempt, so a replay cannot
+spend a credit twice. When the credit is exhausted the batch closes with its
+recorded limitations instead of re-planning the same failure.
+
 `backend/services/run_budget.py` enforces direction-round and active wall-clock
 limits. The clock stores active intervals only: Pause, gate waits, and batch
 reviews park it by key, and `reconcile_usage_on_load` never charges offline time
@@ -263,6 +292,14 @@ co-PI, a reviewer, or the user. The host validates identity, source resolution,
 lineage visibility, and execution freshness (`source_valid`) but never derives
 scientific status from that check. `backend/services/ledger_triggers.py` feeds
 core-claim contradictions to the hard-trigger evaluation.
+
+Current-round findings are bound to successful execution receipts by
+`backend/services/finding_evidence.py`. `evidence_verified` is the
+all-or-nothing technical verdict; `evidence_linked_count` and
+`evidence_total_count` keep the denominator so one unbound finding does not hide
+the linked remainder, and `RoundResult` carries the same counts into reports.
+Presenting a finding catalog to a model is capped independently of that
+denominator.
 
 Bioinformatics working memory (`backend/services/working_memory/`) is
 host-assembled and token-bounded: prior findings, lineage, design maps, kernel
@@ -344,6 +381,13 @@ use threaded workers; PyTorch `DataLoader` requires `num_workers=0`.
 `DASK_DATAFRAME__QUERY_PLANNING=false` retains the dataframe behavior required by
 arboreto. The shared `/dev/shm` is not kernel-writable.
 
+The expression-scale contract (`backend/utils/expression_contract_parts/`)
+follows the matrix a call actually uses: an explicit `layer` or `use_raw` is
+resolved at runtime, and a dynamic selection is deferred instead of guessed
+during preflight. `rank_genes_groups` keeps its "`raw` when present" default,
+while `score_genes` gives a declared layer precedence and rejects only an
+explicit `use_raw=True`.
+
 This boundary does not restrict reads or network access. Non-Linux enforcement
 is best effort, native FFI can bypass Python audit events, and the runtime state
 directory remains kernel-writable. It is not a complete host or confidential-data
@@ -386,6 +430,11 @@ reproducibility bundles through the explicit download routes. Downloads still
 enforce session ownership and account status, stage archives in temporary
 storage, and do not grant session-write access. Reproducibility bundles support
 both the POST API form and GET links embedded in report HTML.
+
+Session reads reject a missing credential with `401` before any ownership or
+existence lookup, so an anonymous caller cannot use status or timing as a
+session-existence oracle. Ownership is then checked against the durable session
+record before a mutating loader runs.
 
 The login page displays the demo account hint (`demo` / `scaidemo`) in both
 Chinese and English.

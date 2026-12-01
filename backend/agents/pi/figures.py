@@ -19,7 +19,11 @@ from ...utils.llm_client_parts.prompt_cache import responses_prefix_cache_plan
 from ..vision_replay import replay_safe_vision_call
 from .figure_adoption_prompt import build_figure_adoption_prompt
 
-from .figure_text import build_ga_revision_history_text, describe_candidate
+from .figure_text import (
+    build_ga_revision_history_text,
+    describe_candidate,
+    parse_figure_review_response,
+)
 from .shared import (  # noqa: F401
     _CONTROL_SIGNAL_RESULTS,
     _BRIEF_PREFERRED_TYPES,
@@ -36,6 +40,15 @@ from .shared import (  # noqa: F401
 
 class FiguresMixin:
     """Publication-figure review, graphic abstracts, and text diagrams."""
+
+    @staticmethod
+    def _parse_figure_review_response(
+        data: Any, *, default_quality_score: int = 5,
+    ):
+        """Boundary-parse one review response through the shared strict parser."""
+        return parse_figure_review_response(
+            data, default_quality_score=default_quality_score
+        )
 
     @staticmethod
     def _unavailable_publication_figure_review(reason: str) -> Dict[str, Any]:
@@ -543,32 +556,26 @@ Group names: {', '.join(g.name for g in state.treatment_groups) if state.treatme
                 "Figure review unavailable: PI model has no vision capability"
             )
 
-        # Use base class safe JSON parser
+        # Use base class safe JSON parser, then the shared strict boundary
+        # parser. The original response never reaches the revision loop, so a
+        # string "false" cannot become a truthy approval downstream.
         data = self._safe_parse_json(response_text, default={})
-
-        if data and "approved" in data:
-            try:
-                quality_score = int(data.get("quality_score", 5))
-            except (TypeError, ValueError):
-                return self._unavailable_publication_figure_review(
-                    "Figure review response could not be parsed"
-                )
-            result = {
-                "approved": bool(data.get("approved", False)),
-                "quality_score": quality_score,
-                "feedback": data.get("feedback", ""),
-                "strengths": data.get("strengths", []),
-                "issues": data.get("issues", []),
-                "suggestions": data.get("suggestions", []),
-                "must_fix": normalize_text_list(data.get("must_fix"), limit=20),
-                "requires_reanalysis": bool(data.get("requires_reanalysis", False))
-            }
-            logger.info(f"[PI] Figure review result: approved={result['approved']}, score={result['quality_score']}, requires_reanalysis={result['requires_reanalysis']}")
-            return result
-
-        return self._unavailable_publication_figure_review(
-            "Figure review response could not be parsed"
+        result, parse_error = self._parse_figure_review_response(
+            data, default_quality_score=5
         )
+        if result is None:
+            return self._unavailable_publication_figure_review(
+                parse_error or "Figure review response could not be parsed"
+            )
+        result["must_fix"] = normalize_text_list(
+            result.get("must_fix"), limit=20
+        )
+        logger.info(
+            f"[PI] Figure review result: approved={result['approved']}, "
+            f"score={result['quality_score']}, "
+            f"requires_reanalysis={result['requires_reanalysis']}"
+        )
+        return result
 
     def _build_ga_revision_history_text(self, revision_history: List[Dict[str, Any]]) -> str:
         return build_ga_revision_history_text(revision_history)

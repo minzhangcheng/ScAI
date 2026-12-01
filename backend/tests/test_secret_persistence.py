@@ -104,6 +104,31 @@ def test_analysis_state_dump_seals_keys_and_round_trip_opens_them():
     )
 
 
+def test_proxy_authentication_is_sealed_in_the_portable_snapshot():
+    proxy = "http://proxy-user:" + "fake-proxy-token-42" + "@proxy.example.test:8080"
+    state = AnalysisState(id="proxy-secret", user_id="owner")
+    state.config_snapshot = {
+        "api_config": {
+            "default_llm": {"proxy_url": proxy},
+        },
+        "agents": {"pi": {"proxy_url": proxy}},
+    }
+
+    dumped = state.model_dump(mode="json")
+    serialized = json.dumps(dumped)
+    assert "fake-proxy-token-42" not in serialized
+    assert dumped["config_snapshot"]["api_config"]["default_llm"][
+        "proxy_url"
+    ].startswith(SEALED_SECRET_PREFIX)
+
+    restored = AnalysisState(**dumped)
+    assert (
+        restored.config_snapshot["api_config"]["default_llm"]["proxy_url"]
+        == proxy
+    )
+    assert restored.config_snapshot["agents"]["pi"]["proxy_url"] == proxy
+
+
 def test_langgraph_checkpoint_serializer_never_contains_raw_key():
     serializer = JsonPlusSerializer(allowed_json_modules=[
         ("backend.models.schemas", "AgentType"),
@@ -314,3 +339,29 @@ async def test_global_config_route_persists_encrypted_api_key(tmp_path, monkeypa
     assert payload["api"]["api_key"].startswith(SEALED_SECRET_PREFIX)
     assert open_system_config_payload(payload)["api"]["api_key"] == RAW_KEY
     assert payload["api"]["llm_base_url"] == "http://localhost:8000/v1"
+
+
+def test_import_rebuilds_history_only_blobs_and_drops_unreadable_log_lines(tmp_path):
+    from backend.utils.blob_store import externalize_blobs, inline_blobs
+    from backend.utils.secret_redaction import (
+        prepare_imported_state_payload, redact_log_file_bytes, replace_blob_store,
+    )
+
+    blobs, states = tmp_path / "blobs", tmp_path / "states"
+    states.mkdir()
+    history = externalize_blobs(
+        {"note": "scientific finding " * 100, "api_key": "fixed-history-key"}, blobs
+    )
+    (states / "history.json").write_text(json.dumps(history))
+    externalize_blobs({"orphan": "unused fixture " * 200}, blobs)
+    state, _ = prepare_imported_state_payload({"id": "fixture", "api_key": "fixed-key"}, blobs)
+    replace_blob_store(state, blobs)
+
+    saved = json.loads((states / "history.json").read_text())
+    assert saved["api_key"] == state["api_key"] == ""
+    assert saved["note"] == history["note"]
+    assert inline_blobs(saved, blobs)["note"] == "scientific finding " * 100
+    assert len(list(blobs.iterdir())) == 1
+    content, dropped = redact_log_file_bytes("llm.jsonl", b'{"n":1}\ninvalid opaque-fixture\n')
+    assert json.loads(content) == {"n": 1}
+    assert dropped == 1

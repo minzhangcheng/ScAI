@@ -17,6 +17,7 @@ from cryptography.fernet import InvalidToken
 
 from backend.config._config import SystemConfig
 from backend.state import system_config
+from backend.utils.agent_config_resolution import endpoint_bypasses_global_proxy
 from backend.utils.auth import get_db
 from backend.utils.crypto import ConfigEncryptionUnavailable, decrypt_value
 
@@ -181,11 +182,16 @@ async def resolve_config_for_user(user_id: str) -> Optional[SystemConfig]:
 
 
 def _overlay_user_api(base: SystemConfig, user_api: dict) -> SystemConfig:
-    """Return a copy of *base* with per-user API credentials overlaid."""
+    """Apply explicit user settings, preserving direct access for local overrides."""
+    effective_url = user_api.get("llm_base_url") or base.api.llm_base_url
+    proxy_url = user_api.get("proxy_url") or base.api.proxy_url
+    if (not user_api.get("proxy_url") and effective_url != base.api.llm_base_url
+            and endpoint_bypasses_global_proxy(effective_url)):
+        proxy_url = None
     result = base.model_copy(update={"api": base.api.model_copy(update={
         "api_key": user_api["api_key"],
-        "llm_base_url": user_api.get("llm_base_url") or base.api.llm_base_url,
-        "proxy_url": user_api.get("proxy_url") or base.api.proxy_url,
+        "llm_base_url": effective_url,
+        "proxy_url": proxy_url,
     })})
     result.api.require_key()
     return result

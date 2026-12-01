@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import json
 import os
 import shutil
 import stat
@@ -27,10 +29,60 @@ def v1_export_env(tmp_path, monkeypatch):
     session_dir = tmp_path / "session"
     workspace = session_dir / "workspace"
     states = session_dir / "states"
-    workspace.mkdir(parents=True)
-    states.mkdir(parents=True)
+    uploads = session_dir / "uploads"
+    reports = session_dir / "reports"
+    logs = session_dir / "logs"
+    blobs = session_dir / "blobs"
+    for directory in (workspace, states, uploads, reports, logs, blobs):
+        directory.mkdir(parents=True)
+
     (workspace / "results.zip").write_bytes(b"workspace-only-zip")
+    (uploads / "input.h5ad").write_bytes(b"uploaded-matrix")
+    (reports / "report.html").write_bytes(b"<html>report</html>")
+
+    suffix = "X" * 2000
+    blob_text = "api_key=sk-fixed-blob\n" + suffix
+    digest = hashlib.sha256(blob_text.encode("utf-8")).hexdigest()
+    (blobs / f"{digest}.b64").write_text(blob_text, encoding="utf-8")
+    orphan_digest = "b" * 64
+    (blobs / f"{orphan_digest}.b64").write_text("orphan", encoding="utf-8")
+
+    (session_dir / "session.json").write_text(
+        json.dumps({
+            "id": session_id,
+            "user_id": "owner",
+            "name": "portable",
+            "custom_prompts": {"pi": f"@scai-blob:{digest}"},
+            "agent_server_configs": {
+                "pi": {
+                    "llm_base_url": "https://session.example/v1",
+                    "api_key": "sk-fixed-session",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (states / "branch.json").write_text(
+        json.dumps({
+            "agent_server_configs": {
+                "pi": {
+                    "llm_base_url": "https://fake-user:%s@state.example/v1" % "not-a-real-token-42",
+                    "api_key": "sk-fixed-state",
+                },
+            },
+            "note": "kept",
+        }),
+        encoding="utf-8",
+    )
     (states / "checkpoint.bin").write_bytes(b"ordinary-session-state")
+    (logs / "usage.jsonl").write_text(
+        '{"api_key": "sk-fixed-log", "llm_base_url": "https://log.example/v1", '
+        '"message": "ok"}\n'
+        "not-json opaque-test-only-secret\n",
+        encoding="utf-8",
+    )
+    (logs / "binary.log").write_bytes(b"\xff\xfe\x00")
+
     staging = tmp_path / "staging"
     staging.mkdir()
     state = AnalysisState(id=session_id, user_id="owner")
@@ -46,6 +98,9 @@ def v1_export_env(tmp_path, monkeypatch):
         session_dir=session_dir,
         workspace=workspace,
         states=states,
+        uploads=uploads,
+        reports=reports,
+        logs=logs,
         staging=staging,
         state=state,
         request=SimpleNamespace(state=SimpleNamespace(user_id="owner")),
@@ -115,9 +170,48 @@ async def test_v1_export_builds_actual_session_not_workspace_zip(v1_export_env):
     assert archive_path.parent == v1_export_env.staging
     assert archive_path != v1_export_env.workspace / "results.zip"
     with zipfile.ZipFile(archive_path) as archive:
-        assert {"workspace/results.zip", "states/checkpoint.bin"}.issubset(archive.namelist())
+        names = set(archive.namelist())
+        assert {"workspace/results.zip", "uploads/input.h5ad", "reports/report.html"}.issubset(names)
         assert archive.read("workspace/results.zip") == b"workspace-only-zip"
-        assert archive.read("states/checkpoint.bin") == b"ordinary-session-state"
+        assert archive.read("uploads/input.h5ad") == b"uploaded-matrix"
+        assert archive.read("reports/report.html") == b"<html>report</html>"
+
+        # Unclassifiable system state and non-JSON logs are omitted, not
+        # copied just because the session root is being exported.
+        assert "states/checkpoint.bin" not in names
+        assert "logs/binary.log" not in names
+
+        session_payload = json.loads(archive.read("session.json"))
+        assert session_payload["agent_server_configs"]["pi"]["api_key"] == ""
+        assert session_payload["agent_server_configs"]["pi"]["llm_base_url"] == ""
+
+        branch = json.loads(archive.read("states/branch.json"))
+        assert branch["agent_server_configs"]["pi"]["api_key"] == ""
+        assert branch["agent_server_configs"]["pi"]["llm_base_url"] == ""
+        assert branch["note"] == "kept"
+
+        usage_log = archive.read("logs/usage.jsonl")
+        assert b"sk-fixed-log" not in usage_log
+        assert b"opaque-test-only-secret" not in usage_log
+
+        rendered = b"\n".join(
+            archive.read(name)
+            for name in names
+            if name.endswith((".json", ".jsonl")) or name.startswith("blobs/")
+        )
+        assert b"sk-fixed-session" not in rendered
+        assert b"sk-fixed-state" not in rendered
+        assert b"sk-fixed-blob" not in rendered
+        assert not any(name.endswith(f"{'b' * 64}.b64") for name in names)
+        assert any(name.startswith("blobs/") for name in names)
+
+        manifest = json.loads(archive.read("manifest.json"))
+        portable = manifest["portable_state"]
+        assert portable["redacted"] is True
+        assert portable["recoverable"] is True
+        assert portable["omitted_members"] >= 2
+        assert portable["unparseable_logs"] == 1
+        assert portable["omitted_blobs"] >= 1
     assert await _consume_response(response)
     assert _archive_paths(v1_export_env.staging) == set()
 
@@ -222,7 +316,9 @@ async def test_v1_response_cleanup_survives_repeated_cancellation(
 
 @pytest.mark.asyncio
 async def test_v1_export_rejects_midstream_mutation(v1_export_env, monkeypatch):
-    target = v1_export_env.states / "checkpoint.bin"
+    # User scientific content is streamed through the original secure ZIP
+    # path; a mutation while it is being read must still abort the archive.
+    target = v1_export_env.workspace / "stream.bin"
     target.write_bytes(b"x" * (2 * 1024 * 1024))
     _patch_midstream_mutation(monkeypatch, target)
 

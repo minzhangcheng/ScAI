@@ -2,7 +2,10 @@ import {
   AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronUp, Clock, Edit3, X,
 } from 'lucide-react'
 
+import { API_BASE } from '../../constants/api'
 import type { Language } from '../../i18n/translations'
+import { useAppStore } from '../../stores/appStore'
+import { authorizedNativeDownload } from '../../utils/download'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import type {
   AnnotationDialogController,
@@ -69,6 +72,7 @@ function renderProportions(annotation: ClusterAnnotation, labels: string[]) {
 }
 
 export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) {
+  const sessionId = useAppStore(state => state.currentSession?.id)
   const {
     allLowConfidenceConfirmed, annotations, countdown, editingCluster,
     editValue, expandedClusters, handleConfirmAll, handleConfirmCluster, handleEdit,
@@ -158,10 +162,23 @@ export function AnnotationDialogView({ controller }: AnnotationDialogViewProps) 
                       <ul className="list-disc pl-5 text-xs text-blue-700">
                         {validationResult.artifacts.map((art) => (
                           <li key={art.path}>
-                            <a href={`/api/file?path=${encodeURIComponent(art.path)}`}
-                               target="_blank" rel="noreferrer" className="underline">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!sessionId) return
+                                const ticketUrl = (
+                                  `${API_BASE}/session/${encodeURIComponent(sessionId)}`
+                                  + `/file-delivery/ticket?path=${encodeURIComponent(art.path)}`
+                                )
+                                void authorizedNativeDownload(ticketUrl, art.name)
+                                  .catch((error) => {
+                                    console.error('Failed to download validation artifact:', error)
+                                  })
+                              }}
+                              className="underline"
+                            >
                               {art.name} ({art.type})
-                            </a>
+                            </button>
                           </li>
                         ))}
                       </ul>

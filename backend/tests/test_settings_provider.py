@@ -46,6 +46,23 @@ def provider(state, config, mock_global_client):
 
 
 class TestGetLlmClient:
+    @pytest.mark.parametrize(("base", "override", "key", "reuse"), [
+        ("http://127.0.0.1:8000/v1", "", "", True),
+        ("https://global.test/v1", "", "", False),
+        ("http://127.0.0.1:8000/v1", "", "own-key", False),
+        ("http://127.0.0.1:8000/v1", "http://different:8000/v1", "own-key", False),
+    ])
+    def test_reuse_considers_the_proxy_used_by_transport(self, state, config, mock_global_client, base, override, key, reuse):
+        config.api.llm_base_url = base
+        config.api.proxy_url = "http://installation-proxy:8080"
+        state.agent_server_configs["pi"] = {
+            "llm_base_url": override, "api_key": key, "proxy_url": "http://agent-proxy:8080",
+        }
+        provider = AgentSettingsProvider(state, config, mock_global_client)
+        with patch("backend.utils.settings_provider.OpenAICompatibleClient") as create_client:
+            assert (provider.get_llm_client("pi") is mock_global_client) == reuse
+            assert create_client.call_count == int(not reuse)
+
     def test_propagates_before_retry_to_global_cached_lazy_and_external_clients(
         self, provider, state, mock_global_client
     ):

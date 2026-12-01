@@ -196,6 +196,9 @@ async def test_manual_text_approval_writes_version_declaration_and_intent():
     from backend.workflow import planning
 
     state = _state()
+    # Round 1 exploration plans do not require a Round 1 foundation inventory;
+    # this test exercises the approval writes, not the Innovation scope gate.
+    state.current_round = 1
     plan = _plan()
     state.current_plan = plan
     wf = SingleCellAnalysisWorkflow.__new__(SingleCellAnalysisWorkflow)
@@ -208,7 +211,7 @@ async def test_manual_text_approval_writes_version_declaration_and_intent():
     wf._send_message = AsyncMock()
     wf._send_state_sync = AsyncMock()
     ensure = begin_gate_context(
-        state, "plan_review", round_number=2, stage="full", plan_id=plan.id,
+        state, "plan_review", round_number=1, stage="full", plan_id=plan.id,
     )
     bind_gate_mandate(state, "plan_review")
     ensure["pending_actor"] = "user"
@@ -251,6 +254,7 @@ async def test_stage2_approval_consumes_stage2_planning_continuation():
     wf._send_state_sync = AsyncMock()
     assert await wf._approve_plan(
         {"plan_approved": False}, plan, state, "approved",
+        allow_legacy_approved=True,
     ) is True
     assert state.round_loop.execution_review_continuation.consumed is True
 

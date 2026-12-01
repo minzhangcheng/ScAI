@@ -32,6 +32,7 @@ import type {
 import { resultIdentityKey } from './roundKey'
 import { normalizePlanDeliverables } from '../stores/domain'
 import { normalizeImageBase64 } from './image'
+import { normalizeTrustedApiUrl } from './urlSafety'
 
 function opt<K extends string, V>(key: K, value: V | null | undefined): Partial<Record<K, V>> {
   return value != null ? { [key]: value } as Partial<Record<K, V>> : {}
@@ -75,6 +76,7 @@ export function transformRoundResults(raw: (RawRoundResult | null)[] | undefined
       bioinformaticsFindings: Array.isArray(r.bioinformatics_findings) ? r.bioinformatics_findings : [],
       biochemistryFindings: Array.isArray(r.biochemistry_findings) ? r.biochemistry_findings : [],
       literatureFindings: Array.isArray(r.literature_findings) ? r.literature_findings : [],
+      literatureSourceTypes: Array.isArray(r.literature_source_types) ? r.literature_source_types : [],
       crossModalCandidates: Array.isArray(r.cross_modal_candidates) ? r.cross_modal_candidates : [],
       integrationCandidates: Array.isArray(r.integration_candidates) ? r.integration_candidates : [],
       roundStatus: r.round_status || 'completed',
@@ -282,6 +284,7 @@ export function transformAgentSettings(data: AgentSettingsResponse): StoreUpdate
       {
         llmBaseUrl: config?.llm_base_url ?? '',
         apiKey: config?.api_key ?? '',
+        ...(config?.fallback_base_url !== undefined ? { fallbackBaseUrl: config.fallback_base_url } : {}),
         ...(typeof config?.context_window === 'number'
           ? { contextWindow: config.context_window }
           : {}),
@@ -717,8 +720,11 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
         ?? undefined,
     ),
     ...(data.exploration_report_url !== undefined
-      ? { explorationReportUrl: data.exploration_report_url ?? '' } : {}),
-    ...opt('integrationReportUrl', data.integration_report_url),
+      ? { explorationReportUrl: normalizeTrustedApiUrl(data.exploration_report_url) ?? '' } : {}),
+    ...opt(
+      'integrationReportUrl',
+      normalizeTrustedApiUrl(data.integration_report_url),
+    ),
     ...opt('restoreBranchId', data.restore_branch_id ?? undefined),
     ...(data.pause_warning !== undefined ? { pauseWarning: data.pause_warning } : {}),
     ...opt(

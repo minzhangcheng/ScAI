@@ -1,4 +1,6 @@
 """Integration tests for username-based auth flow: setup, register, login."""
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -88,3 +90,138 @@ class TestAuthFlow:
         # Invalid characters
         resp = client.post("/api/auth/register", json={"username": "user@name", "password": "userpass123"})
         assert resp.status_code == 422
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _setup(client, username, password, email=None):
+    body = {"username": username, "password": password}
+    if email is not None:
+        body["email"] = email
+    return client.post("/api/auth/setup/admin", json=body)
+
+
+class TestSetupAdminInitialization:
+    """Setup creates the admin and its flag in one authoritative transaction."""
+
+    def test_fresh_setup_creates_account_and_flag_together(self, client):
+        resp = _setup(client, "boss", "adminpass123", "boss@example.com")
+        assert resp.status_code == 201
+
+        db = auth_module._db
+        admin = _run(db.get_user_by_username("boss"))
+        assert admin is not None
+        assert admin.role == "admin"
+        assert admin.status == "active"
+        assert _run(db.get_meta("admin_initialized")) == "1"
+        assert _run(db.count_admins()) == 1
+        assert client.get("/api/auth/setup/status").json() == {"initialized": True}
+
+    def test_legacy_admin_without_flag_is_repaired_without_rotating_credentials(
+        self, client,
+    ):
+        db = auth_module._db
+        original_hash = auth_module.hash_password("userpass123")
+        admin_id = _run(
+            db.create_user(
+                username="legacy",
+                password_hash=original_hash,
+                email="legacy@example.com",
+                role="admin",
+                status="active",
+            )
+        )
+        before = _run(db.get_user_by_id(admin_id))
+
+        resp = _setup(client, "newboss", "adminpass123", "new@example.com")
+
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "Admin already initialized"
+        after = _run(db.get_user_by_id(admin_id))
+        # Every stored field survives the repair untouched.
+        assert after.username == before.username
+        assert after.email == before.email
+        assert after.password_hash == before.password_hash
+        assert after.created_at == before.created_at
+        assert after.role == before.role
+        assert after.status == before.status
+        assert _run(db.get_meta("admin_initialized")) == "1"
+        assert _run(db.get_user_by_username("newboss")) is None
+
+        # The original credential still authenticates; the one supplied by the
+        # repair attempt was never installed.
+        login = client.post(
+            "/api/auth/login",
+            json={"username": "legacy", "password": "userpass123"},
+        )
+        assert login.status_code == 200
+        rejected = client.post(
+            "/api/auth/login",
+            json={"username": "legacy", "password": "adminpass123"},
+        )
+        assert rejected.status_code == 401
+
+    def test_set_flag_refuses_creation_even_without_an_admin_row(self, client):
+        db = auth_module._db
+        _run(db.set_meta("admin_initialized", "1"))
+
+        resp = _setup(client, "boss", "adminpass123")
+
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "Admin already initialized"
+        assert _run(db.get_user_by_username("boss")) is None
+        assert _run(db.count_admins()) == 0
+
+    def test_unrelated_conflicts_roll_back_and_leave_the_flag_unset(self, client):
+        db = auth_module._db
+        _run(
+            db.create_user(
+                username="taken",
+                password_hash="h",
+                email="taken@example.com",
+                status="active",
+            )
+        )
+
+        username_conflict = _setup(
+            client, "taken", "adminpass123", "fresh@example.com",
+        )
+        assert username_conflict.status_code == 409
+        assert username_conflict.json()["detail"] == "Username already taken"
+        assert _run(db.get_meta("admin_initialized")) is None
+        assert _run(db.count_admins()) == 0
+
+        email_conflict = _setup(
+            client, "fresh", "userpass123", "taken@example.com",
+        )
+        assert email_conflict.status_code == 409
+        assert email_conflict.json()["detail"] == "Email already registered"
+        assert _run(db.get_meta("admin_initialized")) is None
+        assert _run(db.get_user_by_username("fresh")) is None
+        assert _run(db.count_admins()) == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_initialize_admin_creates_exactly_one_account(tmp_path):
+    """Two connections race from an empty state; exactly one insert wins."""
+    db = AppDB(tmp_path / "race.db")
+    await db.init()
+    other = AppDB(db.path)
+    first, second = "adminpass123", "userpass123"
+    hashes = {"first": auth_module.hash_password(first),
+              "second": auth_module.hash_password(second)}
+    outcomes = await asyncio.gather(
+        db.initialize_admin(username="first", password_hash=hashes["first"], email="first@example.com"),
+        other.initialize_admin(username="second", password_hash=hashes["second"], email="second@example.com"),
+    )
+    assert sorted(outcomes) == ["already_initialized", "created"]
+    assert await db.get_meta("admin_initialized") == "1"
+    assert await db.count_admins() == 1
+    users = await db.list_users()
+    assert len(users) == 1
+    winner = users[0]
+    assert winner.password_hash == hashes[winner.username]
+    loser = "second" if winner.username == "first" else "first"
+    assert await db.get_user_by_username(loser) is None

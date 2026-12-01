@@ -654,12 +654,27 @@ Current research direction: {current_direction or "N/A"}
             execution_linkage = {
                 True: "all structured findings linked to current successful receipts",
                 False: "one or more findings lack a current successful receipt",
-                None: "not recorded",
-            }[result.bioinformatics_evidence_verified]
+                None: "unknown (not recorded)",
+            }.get(result.bioinformatics_evidence_verified, "unknown")
+            linked_count = getattr(
+                result, "bioinformatics_evidence_linked_count", None
+            )
+            total_count = getattr(
+                result, "bioinformatics_evidence_total_count", None
+            )
+            linkage_counts = (
+                f"{linked_count}/{total_count}"
+                if isinstance(linked_count, int)
+                and not isinstance(linked_count, bool)
+                and isinstance(total_count, int)
+                and not isinstance(total_count, bool)
+                else "unknown (not recorded)"
+            )
             rounds_summary.append(f"""
 ### Round {result.round_number}
 **Round status**: {result.round_status}; evidence status: {result.evidence_status}
 **Bioinformatics execution linkage**: {execution_linkage}
+**Linked findings**: {linkage_counts}
 **Evidence notes**: {'; '.join(result.evidence_notes) if result.evidence_notes else 'None'}
 **Pathology findings**: {', '.join(str(f) for f in result.pathology_findings) if result.pathology_findings else 'None'}
 **Bioinformatics findings**: {', '.join(str(f) for f in result.bioinformatics_findings) if result.bioinformatics_findings else 'None'}

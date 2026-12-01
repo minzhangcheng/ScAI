@@ -23,10 +23,12 @@ def _has_structured_plan(plan: Any) -> bool:
         or getattr(plan, "foundation_inventory_id", None)
     )
     if body:
-        # A body-bearing plan is text only when it has no structured
-        # step/scope artifacts.  A forged body over structured steps is still
-        # a structured producer artifact.
-        return structured_markers
+        # A body-bearing plan is text only when it has no structured steps.
+        # Foundation scope fields are legitimate metadata on an executable text
+        # plan (the Host writes them during scope correction), so they do not
+        # turn the plan into a read-only structured artifact. A forged body over
+        # structured steps is still a structured producer artifact.
+        return bool(getattr(plan, "steps", None))
     return bool(
         structured_markers
         or str(getattr(plan, "status", "") or "") in {"approved", "pi_reviewing"}
@@ -82,7 +84,7 @@ def _raw_plan_is_structured(raw_plan: Any) -> bool:
         or raw_plan.get("foundation_inventory_id")
     )
     if body:
-        return structured_markers
+        return bool(raw_plan.get("steps"))
     return bool(
         structured_markers
         or str(raw_plan.get("status") or "") in {"approved", "pi_reviewing"}

@@ -83,7 +83,7 @@ export function ReportView({ controller }: ReportViewProps) {
           <div className="flex items-center gap-2">
             {report && (report.status === 'completed' || report.status === 'partial') && (
               <>
-                {preview?.has_html && (
+                {(preview?.has_html || preview?.report || report) && (
                   <button
                     onClick={openHtmlInNewTab}
                     className="flex items-center gap-1.5 px-3 py-1.5 text-sm bg-accent-50 text-accent-700 rounded-lg hover:bg-accent-100"

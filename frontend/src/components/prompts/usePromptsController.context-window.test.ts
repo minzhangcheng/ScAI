@@ -71,6 +71,66 @@ describe('per-agent context-window save semantics', () => {
     expect(requestBody(2).context_window).toBeNull()
   })
 
+  it('keeps an inherited gateway omitted when only the Agent key is edited', async () => {
+    useAppStore.setState({
+      currentSession: { id: 'admin-session' } as never,
+      apiConfig: {
+        apiKey: '',
+        llmBaseUrl: 'https://gateway.example.test/v1',
+        proxyUrl: '',
+      },
+      agentServerConfigs: {
+        pi: {
+          llmBaseUrl: 'https://gateway.example.test/v1',
+          apiKey: '',
+          contextWindow: 128000,
+          effectiveContextWindow: 128000,
+        },
+      },
+    })
+    const { result } = renderHook(() => usePromptsController())
+
+    act(() => {
+      result.current?.setEditedApiKey('sk-fixed-agent-key')
+    })
+    await act(async () => {
+      await result.current?.handleSave()
+    })
+
+    const body = requestBody(0)
+    expect(body.api_key).toBe('sk-fixed-agent-key')
+    expect(body).not.toHaveProperty('llm_base_url')
+  })
+
+  it('keeps model and key edits when the next save only changes context', async () => {
+    const { result } = renderHook(() => usePromptsController())
+
+    act(() => {
+      result.current?.setEditedModel('agent-model')
+      result.current?.setEditedApiKey('sk-fixed-second-key')
+    })
+    await act(async () => {
+      await result.current?.handleSave()
+    })
+    expect(requestBody(0)).toMatchObject({
+      model: 'agent-model',
+      api_key: 'sk-fixed-second-key',
+    })
+
+    act(() => {
+      result.current?.setEditedContextWindow(96000)
+      result.current?.setContextWindowTouched(true)
+    })
+    await act(async () => {
+      await result.current?.handleSave()
+    })
+
+    const second = requestBody(1)
+    expect(second.context_window).toBe(96000)
+    expect(second).not.toHaveProperty('api_key')
+    expect(second).not.toHaveProperty('llm_base_url')
+  })
+
   it('reports a default-save failure without caching the new defaults locally', async () => {
     const response = {
       ...defaultAgentSettings('en'),

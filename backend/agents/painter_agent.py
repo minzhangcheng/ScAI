@@ -39,6 +39,8 @@ from .painter_parts.protocols import (
     _is_response_format_compat_error,
 )
 
+PainterPromptBudgetError = painter_prompts.PainterPromptBudgetError
+
 logger = logging.getLogger(__name__)
 
 # Model limits for google/gemini-3-pro-image-preview
@@ -185,67 +187,31 @@ class PainterAgent(BaseAgent):
         """
         self.refresh_runtime_config_if_needed()
         runtime = self._capture_runtime()
-        logger.info(f"[{self.session_id}][Painter] Revising graphic abstract (revision {len(revision_history)})")
+        logger.info(f"[{self.session_id}][Painter] Revising graphic abstract (revision {len(revision_history or [])})")
 
-        # Build revision prompt with history to prevent regression
-        history_text = ""
-        if len(revision_history) > 1:
-            # Show all previous rounds (excluding current) so model avoids regression
-            for entry in revision_history[:-1]:
-                round_num = entry.get("round", "?")
-                hist_feedback = entry.get("feedback", "")
-                hist_suggestions = entry.get("suggestions", [])
-                history_text += f"\n--- Previous Round {round_num} feedback ---\n"
-                history_text += f"Feedback: {hist_feedback}\n"
-                if hist_suggestions:
-                    history_text += f"Suggestions: {'; '.join(hist_suggestions)}\n"
-            history_text += "\nIMPORTANT: Ensure that issues from previous rounds remain fixed.\n"
-
-        suggestions_text = "\n".join(f"- {s}" for s in suggestions) if suggestions else "None"
-        must_fix_text = "\n".join(f"- {m}" for m in must_fix) if must_fix else "None"
-
-        revision_prompt = f"""Revise this graphic abstract based on the following feedback.
-
-**Original Design Intent:**
-{original_prompt[:1000]}
-
-{history_text}
-
-**Current Round Feedback:**
-{feedback}
-
-**Suggestions to address:**
-{suggestions_text}
-
-**Critical issues that MUST be fixed:**
-{must_fix_text}
-
-**Instructions:**
-- Look at the attached current graphic abstract image carefully
-- Address ALL the feedback and critical issues listed above
-- Maintain the overall scientific narrative and research story
-- Keep the professional, publication-quality style
-- Improve the visual communication based on the feedback
-- Generate an improved version of the graphic abstract
-"""
-
-        # Validate text input token count (excludes image tokens which are counted separately)
-        text_input = (runtime.system_prompt or "") + revision_prompt
-        est_tokens = _estimate_tokens(text_input)
-        # Image tokens add overhead (~258 tokens for a 1024px image), leave extra margin
-        est_tokens += 300
-        logger.debug(
-            f"[{self.session_id}][Painter] Revision input token estimate: {est_tokens} "
-            f"(limit: {_SAFE_INPUT_TOKEN_LIMIT})"
+        # Required revision content (current feedback, must-fix items, evidence
+        # boundary, output constraints) is counted before any optional history
+        # or original-design prose.  Whole optional paragraphs are fitted into
+        # the remainder; nothing is cut off the tail.
+        revision_prompt = self._build_revision_prompt(
+            state=state,
+            original_prompt=original_prompt,
+            feedback=feedback,
+            suggestions=suggestions,
+            must_fix=must_fix,
+            revision_history=revision_history,
+            system_text=runtime.system_prompt,
         )
-        if est_tokens > _SAFE_INPUT_TOKEN_LIMIT:
-            excess_chars = (est_tokens - _SAFE_INPUT_TOKEN_LIMIT) * 3 + 300
-            logger.warning(
-                f"[{self.session_id}][Painter] Revision input exceeds safe limit, "
-                f"trimming {excess_chars} chars"
-            )
-            revision_prompt = revision_prompt[:len(revision_prompt) - excess_chars] + \
-                "\n... [trimmed to fit token limit]"
+
+        # Verify the exact text every protocol will send.  This includes the
+        # existing system constraint and reserves the attachment's image
+        # tokens.  Exceeding the budget here raises before any model call.
+        painter_prompts.ensure_painter_prompt_budget(
+            runtime.system_prompt or "",
+            revision_prompt,
+            max_tokens=_SAFE_INPUT_TOKEN_LIMIT,
+            reserve_tokens=painter_prompts.REVISION_IMAGE_TOKEN_ALLOWANCE,
+        )
 
         # Text-only variant for the DashScope native path, which cannot see the
         # current image and must regenerate from the revised instructions alone.
@@ -283,13 +249,60 @@ class PainterAgent(BaseAgent):
                 )
             logger.info(f"[{self.session_id}][Painter] Graphic abstract revision successful")
             return new_image
+        except PainterPromptBudgetError:
+            # Required text could not fit before any model call.  Keep the
+            # typed limit/section detail for the caller instead of wrapping it
+            # in a generic revision failure.
+            logger.warning(
+                f"[{self.session_id}][Painter] Revision prompt over budget; "
+                "no model call made"
+            )
+            raise
         except Exception as e:
             logger.exception(f"[{self.session_id}][Painter] Error revising graphic abstract")
             raise ValueError(f"Graphic abstract revision failed: {e}") from e
 
-    def _build_graphic_prompt(self, state: AnalysisState, summary: str) -> str:
+    def _build_graphic_prompt(
+        self,
+        state: AnalysisState,
+        summary: str,
+        *,
+        max_tokens: Optional[int] = None,
+        system_text: Optional[str] = None,
+    ) -> str:
         painter_prompts.bind_facade(sys.modules[__name__])
-        return painter_prompts._build_graphic_prompt(self, state, summary)
+        return painter_prompts._build_graphic_prompt(
+            self,
+            state,
+            summary,
+            max_tokens=max_tokens,
+            system_text=system_text,
+        )
+
+    def _build_revision_prompt(
+        self,
+        *,
+        state: Optional[AnalysisState] = None,
+        original_prompt: str = "",
+        feedback: str = "",
+        suggestions: Optional[List[str]] = None,
+        must_fix: Optional[List[str]] = None,
+        revision_history: Optional[List[Dict[str, Any]]] = None,
+        system_text: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        painter_prompts.bind_facade(sys.modules[__name__])
+        return painter_prompts._build_revision_prompt(
+            self,
+            state=state,
+            original_prompt=original_prompt,
+            feedback=feedback,
+            suggestions=suggestions,
+            must_fix=must_fix,
+            revision_history=revision_history,
+            system_text=system_text,
+            max_tokens=max_tokens,
+        )
 
     def _extract_image_from_response(self, response) -> str:
         painter_responses.bind_facade(sys.modules[__name__])

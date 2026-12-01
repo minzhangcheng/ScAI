@@ -17,8 +17,10 @@ export interface CompletedContent {
 }
 
 export interface FigureContent {
-  approved?: boolean
-  revision_requested?: boolean
+  approved?: boolean | string
+  revision_requested?: boolean | string
+  review_unavailable?: boolean
+  figure?: { review_status?: string; review_unavailable?: boolean }
   figure_name?: string
   feedback?: string
   png_base64?: string

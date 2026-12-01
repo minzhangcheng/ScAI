@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { API_BASE } from '../../constants/api'
 import { useAppStore, GraphicAbstract as GraphicAbstractType } from '../../stores/appStore'
 import { useTranslation } from '../../i18n/translations'
 import {
@@ -9,6 +10,7 @@ import {
 } from 'lucide-react'
 import { base64ToDataUri, detectBase64MimeType, normalizeImageBase64 } from '../../utils/image'
 import { downloadBlob, fetchAndDownload } from '../../utils/download'
+import { useAuthorizedObjectUrl } from '../../hooks/useAuthorizedObjectUrl'
 import { withReportBranch } from '../../utils/reportBranch'
 
 interface GraphicAbstractProps {
@@ -25,9 +27,13 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
   const isTextMode = !!graphicAbstract?.isTextMode || !!graphicAbstract?.textDiagram
   const imageB64 = normalizeImageBase64(graphicAbstract?.imageBase64)
   const imageUrl = sessionId
-    ? withReportBranch(`/api/session/${sessionId}/report/figure/graphic_abstract.jpg`, branchId)
+    ? withReportBranch(`${API_BASE}/session/${encodeURIComponent(sessionId)}/report/figure/graphic_abstract.jpg`, branchId)
     : ''
-  const imageSource = imageB64 ? base64ToDataUri(imageB64) : imageUrl
+  const objectUrl = useAuthorizedObjectUrl(
+    imageB64 ? null : imageUrl,
+    sessionId ? `${sessionId}|${branchId ?? ''}` : null,
+  )
+  const imageSource = imageB64 ? base64ToDataUri(imageB64) : (objectUrl || '')
   const textDiagram = graphicAbstract?.textDiagram || ''
 
   if (!imageSource && !textDiagram) {

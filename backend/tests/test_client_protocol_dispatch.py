@@ -688,7 +688,7 @@ async def test_responses_forced_tool_choice_retries_once_with_auto():
 
 
 @pytest.mark.asyncio
-async def test_protocol_probe_exhausts_all_protocols_on_persistent_transient():
+async def test_protocol_probe_exhausts_only_the_current_protocol_on_persistent_transient():
     c = _client("https://api.n1n.ai/v1")
     boom = InternalServerError(
         message="Error code: 500 - unavailable",
@@ -708,8 +708,9 @@ async def test_protocol_probe_exhausts_all_protocols_on_persistent_transient():
 
     assert "Protocol probe exhausted" in str(exc_info.value)
     assert fake.complete.await_count == 3
-    assert c.client.chat.completions.create.await_count == 3
-    assert anth.complete.await_count == 3
+    c.client.chat.completions.create.assert_not_awaited()
+    anth.complete.assert_not_awaited()
+    assert llm_mod.asyncio.sleep.await_count == 2
     assert ("https://api.n1n.ai/v1", "gemini-3.1-pro-preview") not in llm_mod._PROBE_CACHE
 
 
@@ -830,3 +831,22 @@ async def test_probe_anthropic_third_in_order_succeeds_caches_anthropic():
 
     assert r.content == "ANTH"
     assert llm_mod._PROBE_CACHE[("https://gateway.example.com/v1", "m")] == "anthropic"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 404])
+async def test_probe_keeps_auth_and_model_errors_on_the_original_protocol(status):
+    from openai import AuthenticationError, PermissionDeniedError
+
+    client = _client("https://gateway.example.com/v1")
+    kind = {401: AuthenticationError, 403: PermissionDeniedError, 404: NotFoundError}[status]
+    code = "model_not_found" if status == 404 else "access_denied"
+    error = kind(code, response=MagicMock(status_code=status), body={"error": {"code": code}})
+    responses = MagicMock()
+    responses.complete = AsyncMock(side_effect=error)
+    client._responses_adapter = responses
+    client.client.chat.completions.create = AsyncMock(side_effect=AssertionError("unexpected chat"))
+    with pytest.raises((kind, llm_mod.UpstreamExhaustedError)):
+        await client.chat(model="m", messages=[{"role": "user", "content": "test"}])
+    assert responses.complete.await_count == 1
+    client.client.chat.completions.create.assert_not_awaited()
+    assert not llm_mod._PROBE_CACHE

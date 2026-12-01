@@ -142,9 +142,44 @@ async def run_autonomous_analysis(
             "active_executor_checkpoint_name",
             None,
         )
+        error_context = {}
+        try:
+            to_context = getattr(exc, "to_context", None)
+            if callable(to_context):
+                candidate = to_context()
+                if isinstance(candidate, dict):
+                    error_context = dict(candidate)
+                    nested = error_context.get("context")
+                    if isinstance(nested, dict):
+                        error_context = {**error_context, **nested}
+        except Exception:
+            error_context = {}
+        failed_source = (
+            error_context.get("failed_source")
+            or error_context.get("selection_error")
+            or error_context.get("active_adata_var")
+            or error_context.get("binding_name")
+            or error_context.get("requested_checkpoint_id")
+            or error_context.get("preparation_id")
+            or str(exc)
+        )
+        available_sources = (
+            error_context.get("available_sources")
+            or error_context.get("candidate_names")
+            or error_context.get("available_variables")
+            or []
+        )
+        if isinstance(available_sources, str):
+            available_sources = [available_sources]
         return {
             "status": "adata_source_error",
             "error": str(exc),
+            "failed_source": str(failed_source),
+            "available_sources": [
+                str(item) for item in available_sources if str(item)
+            ],
+            "failure_category": "adata_source_preparation",
+            "next_action": "plan_revision",
             "findings": [],
             "figures": [],
             "mechanism_programs": [],
@@ -170,7 +205,7 @@ async def run_autonomous_analysis(
             "plan_revision_needed": True,
             "plan_revision_context": {
                 "technical_invariant": "adata_source_preparation",
-                "adata_source_error": exc.to_context(),
+                "adata_source_error": error_context,
             },
         }
     finally:

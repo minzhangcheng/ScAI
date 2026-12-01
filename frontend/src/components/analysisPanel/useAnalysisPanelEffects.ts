@@ -5,6 +5,7 @@ import type { AnnotationData } from '../../utils/annotationGate'
 import { resultIdentityKey } from '../../utils/roundKey'
 import type { Message, Session } from '../../stores/appStore'
 import { chatOwnerKey } from '../../utils/chatOwnership'
+import { normalizeTrustedApiUrl } from '../../utils/urlSafety'
 import type { ExplorationReportData, PlanReviewData } from './types'
 import { escalationForGate, isNonLegacy, isPlanGate, planGateName } from '../../utils/escalations'
 import {
@@ -130,7 +131,16 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
     }
     if (annotationMessage && annotationMessage.id !== options.lastAnnotationMsgRef.current) {
       options.lastAnnotationMsgRef.current = annotationMessage.id
-      options.setAnnotationData(annotationMessage.content as AnnotationData)
+      const content = annotationMessage.content as AnnotationData
+      options.setAnnotationData({
+        ...content,
+        ...(normalizeTrustedApiUrl(content.report_html_url)
+          ? { report_html_url: normalizeTrustedApiUrl(content.report_html_url) }
+          : { report_html_url: undefined }),
+        ...(normalizeTrustedApiUrl(content.detailed_report_url)
+          ? { detailed_report_url: normalizeTrustedApiUrl(content.detailed_report_url) }
+          : { detailed_report_url: undefined }),
+      })
       options.setIsSupplementaryRunning(false)
       if (!options.showAnnotationDialog) options.setShowAnnotationDialog(true)
     } else if (!annotationMessage && !options.annotationData && options.annotationGateData) {
@@ -190,10 +200,12 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
       }
       options.lastExplorationMsgRef.current = explorationMessage.id
       lastExplorationUrlRef.current = options.currentSession.explorationReportUrl
+      const explorationContent = explorationMessage.content as ExplorationReportData
       options.setExplorationReportData({
-        ...(explorationMessage.content as ExplorationReportData),
-        ...(options.currentSession.explorationReportUrl !== undefined
-          ? { html_url: options.currentSession.explorationReportUrl } : {}),
+        ...explorationContent,
+        html_url: options.currentSession.explorationReportUrl !== undefined
+          ? options.currentSession.explorationReportUrl
+          : (normalizeTrustedApiUrl(explorationContent.html_url) ?? ''),
       })
       options.setIsSupplementaryRunning(false)
       if (!options.showExplorationDialog) {

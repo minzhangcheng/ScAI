@@ -594,11 +594,33 @@ class AnalysisState(BaseModel):
     # Durable lineage, bounded Supervisor handoffs and idempotency records.
     # Kernel state is never stored here.
     analysis_journal: AnalysisJournal = Field(default_factory=AnalysisJournal)
-    # How many execution-driven plan revisions each round+stage has already
-    # spent, keyed "<round>:<stage>". The revision cycle bypasses
-    # check_convergence, so this counter is the only thing bounding it; see
-    # MAX_EXECUTION_REVISION_ATTEMPTS.
+    # How many execution-driven plan revisions each lineage/round/stage/logical
+    # task has already spent. The revision cycle bypasses check_convergence, so
+    # this counter is the only thing bounding it; see
+    # MAX_EXECUTION_REVISION_ATTEMPTS. Legacy "<round>:<stage>" keys are
+    # migrated by backend.workflow.helpers.
     execution_revision_attempts: Dict[str, int] = Field(default_factory=dict)
+    # Explicit logical task identity. Empty derives from the active direction;
+    # a replacement plan UUID deliberately does not reset the budget.
+    execution_revision_task_key: Optional[str] = None
+    # Stable identities for bounded execution attempts. The active map is keyed
+    # by the revision-budget context; the ledger records the pre-request identity
+    # and the save-boundary outcome so a replay cannot spend the budget twice.
+    execution_attempt_active: Dict[str, str] = Field(default_factory=dict)
+    execution_attempt_last: Dict[str, str] = Field(default_factory=dict)
+    execution_attempt_ledger: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict
+    )
+    # Why a legacy revision count could not be attributed to the current
+    # lineage/round/stage/task, and which conservative value was used.
+    execution_revision_notes: List[Dict[str, Any]] = Field(default_factory=list)
+    # One independent, Host-owned repair of technical Innovation scope identity
+    # fields. It is never part of the executor revision budget.
+    plan_scope_correction_attempts: Dict[str, int] = Field(default_factory=dict)
+    # Durable evidence-gap disclosure. Set when approval must wait for a real
+    # source instead of asking a model to invent the missing Round 1 identity.
+    foundation_evidence_pending: Optional[Dict[str, Any]] = None
+    plan_scope_approval_records: List[Dict[str, Any]] = Field(default_factory=list)
 
     # Scoring plans frozen before their results were known. register_score cites
     # one of these; the handler re-hashes the panel to detect post-hoc revision.
@@ -1837,6 +1859,7 @@ class AnalysisState(BaseModel):
              "bioinformatics_findings": r["bioinformatics_findings"],
              "biochemistry_findings": r["biochemistry_findings"],
              "literature_findings": r["literature_findings"],
+             "literature_source_types": r.get("literature_source_types", []),
              "next_steps": r["next_steps"], "conflicts": r["conflicts"],
              "cross_modal_candidates": _simplify_candidates(r.get("cross_modal_synthesis")),
              "integration_report_summary": r.get("integration_report_summary", ""),
@@ -1845,6 +1868,12 @@ class AnalysisState(BaseModel):
              "evidence_status": r.get("evidence_status", "empty"),
              "direction_coverage_eligible": r.get("direction_coverage_eligible"),
              "bioinformatics_evidence_verified": r.get("bioinformatics_evidence_verified"),
+             "bioinformatics_evidence_linked_count": r.get(
+                 "bioinformatics_evidence_linked_count"
+             ),
+             "bioinformatics_evidence_total_count": r.get(
+                 "bioinformatics_evidence_total_count"
+             ),
              "evidence_gate_degraded": r.get("evidence_gate_degraded", False),
              "evidence_execution_ids": r.get("evidence_execution_ids", []),
              "evidence_notes": r.get("evidence_notes", []),

@@ -64,7 +64,7 @@ from backend.utils.asyncio_tasks import (
     await_with_deferred_cancellation,
     run_in_owned_thread,
 )
-from backend.utils.secret_redaction import strip_analysis_state_secrets
+from backend.utils.secret_redaction import prepare_portable_state_payload
 from starlette.responses import Response
 
 from .core import (
@@ -77,9 +77,7 @@ from .core import (
 from .tar_builders import (
     _add_adata_checkpoint_blobs_to_tar,
     _add_json_bytes,
-    _add_portable_state_json,
     _add_reproducibility_to_tar,
-    _add_session_blobs_to_tar,
     _add_session_logs_to_tar,
     _add_reports_to_tar,
     _add_states_to_tar,
@@ -191,30 +189,63 @@ def _build_session_tar(tar_path: str, session_id: str, include_runtime: bool = F
                 state_payload = scrub_runtime_dependent_state(state_payload)
             except Exception:
                 logger.exception(
-                    "Results-only export state scrub failed; omitting the "
-                    "portable state rather than leaking continuation state"
+                    "Results-only export state scrub failed; aborting the export "
+                    "rather than shipping continuation state"
                 )
-                state_payload = None
+                raise
+
+        generation_facts = _generation_facts(
+            session_id, state_payload, include_runtime
+        )
+        portable_payload = None
+        portable_report: dict[str, int] = {}
+        import tempfile
+
+        # History notebooks can carry blob references even without session.json.
+        UPLOAD_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        rebuilt_blob_dir = tempfile.TemporaryDirectory(prefix=".portable-state-", dir=str(UPLOAD_TEMP_DIR))
+        if state_payload is not None:
+            portable_payload, portable_report = prepare_portable_state_payload(
+                state_payload,
+                get_session_dir(session_id) / "blobs",
+                rebuilt_blob_dir.name,
+            )
 
         # Manifest first: the importer latches the session id from the first
         # member it sees and reconciles it against this file.
         # An archive is read long after the HTTP response that produced it
         # is gone, so it says for itself whether it can continue the analysis
         # or only restore the results, and on what generation. Spec 5.4.
-        manifest = json.dumps({
+        manifest = {
             "session_id": session_id,
             "version": ARCHIVE_FORMAT_VERSION,
             "data_base_dir": str(DATA_BASE_DIR),
             "resumable": bool(include_runtime),
-            **_generation_facts(session_id, state_payload, include_runtime),
-        }, indent=2).encode("utf-8")
-        _add_bytes(f"{session_id}/manifest.json", manifest)
+            **generation_facts,
+        }
+        if portable_report:
+            unrecoverable = (
+                portable_report.get("missing_blobs", 0)
+                + portable_report.get("invalid_blobs", 0)
+            )
+            manifest["portable_state"] = {
+                "redacted": True,
+                # Orphan sidecars are omitted too; only a missing/invalid
+                # reference means the state itself lost content.
+                "omitted_blobs": unrecoverable
+                + int(portable_report.get("orphan_blobs") or 0),
+                "recoverable": unrecoverable == 0,
+            }
+        _add_bytes(
+            f"{session_id}/manifest.json",
+            json.dumps(manifest, indent=2).encode("utf-8"),
+        )
 
-        if state_payload is not None:
+        if portable_payload is not None:
             _add_json_bytes(
                 tf,
                 f"{session_id}/sessions/{session_id}.json",
-                strip_analysis_state_secrets(state_payload),
+                portable_payload,
             )
 
         # 2. states (checkpoints, notebook, pkl)
@@ -223,6 +254,7 @@ def _build_session_tar(tar_path: str, session_id: str, include_runtime: bool = F
             session_id,
             include_runtime=include_runtime,
             descriptor=descriptor,
+            rebuilt_blob_dir=Path(rebuilt_blob_dir.name),
         )
 
         # 2b. immutable AnnData checkpoint blobs are runtime lineage data:
@@ -255,7 +287,19 @@ def _build_session_tar(tar_path: str, session_id: str, include_runtime: bool = F
         _add_reproducibility_to_tar(tf, session_id)
 
         # 7. session-level externalized blob store (must accompany session.json)
-        _add_session_blobs_to_tar(tf, session_id)
+        # Only the blobs rebuilt from the sanitized payload travel; an orphan
+        # sidecar is neither reachable nor describable by this archive.
+        if rebuilt_blob_dir is not None:
+            try:
+                for blob_file in sorted(Path(rebuilt_blob_dir.name).iterdir()):
+                    if blob_file.is_file():
+                        _add_bytes(
+                            f"{session_id}/blobs/{blob_file.name}",
+                            blob_file.read_bytes(),
+                        )
+            finally:
+                rebuilt_blob_dir.cleanup()
+                rebuilt_blob_dir = None
 
         # 8. snapshots (JSON state files + session pkl backups)
 

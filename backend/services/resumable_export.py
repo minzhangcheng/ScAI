@@ -179,7 +179,7 @@ def _capture_descriptor(session_id: str, state) -> dict:
         executor_checkpoint_prefix,
         find_executor_checkpoint_paths,
     )
-    from backend.config import get_session_states
+    from backend.config import STATE_DIR, get_session_dir, get_session_states
     from backend.services.adata_checkpoints.layout import (
         resolve_session_relative,
         verify_blob,
@@ -190,11 +190,29 @@ def _capture_descriptor(session_id: str, state) -> dict:
     pairing = _pairing(session_id, state)
     if manifest.get("pairing") != pairing or state_runtime_coherence(state) != "current":
         raise _refuse("generation_mismatch", "The committed runtime does not match the current state and checkpoint.")
+    from backend.utils.files import session_notebook_paths
+    from backend.utils.secret_redaction import scrub_portable_json_payload
+
     states_dir = get_session_states(session_id)
+
     notebooks = {}
-    for path in states_dir.glob("*.ipynb"):
-        with path.open("rb") as stream:
-            notebooks[path.name] = _digest(stream)
+    portable_notebooks = {}
+    # Freeze both identities. The archive stores scrubbed JSON and may have
+    # different bytes even when the only change is notebook indentation.
+    with tempfile.TemporaryDirectory() as scratch_blobs:
+        for path in session_notebook_paths(states_dir, STATE_DIR, session_id):
+            if path.is_symlink() or not path.is_file():
+                raise _refuse("capture_unverified", "A runtime notebook is not a regular file.")
+            try:
+                raw = path.read_bytes()
+                clean = scrub_portable_json_payload(
+                    json.loads(raw), get_session_dir(session_id) / "blobs", scratch_blobs
+                )
+            except (OSError, ValueError, UnicodeError) as exc:
+                raise _refuse("capture_unverified", "A runtime notebook could not be captured.") from exc
+            notebooks[path.name] = hashlib.sha256(raw).hexdigest()
+            clean_bytes = json.dumps(clean, ensure_ascii=False).encode("utf-8")
+            portable_notebooks[path.name] = hashlib.sha256(clean_bytes).hexdigest()
     executor_checkpoints = {}
     identity_fields = (
         "identity_version", "run_kind", "round_number", "planning_stage",
@@ -275,6 +293,7 @@ def _capture_descriptor(session_id: str, state) -> dict:
         "pairing": pairing,
         "manifest": manifest,
         "notebooks": notebooks,
+        "portable_notebooks": portable_notebooks,
         "executor_checkpoints": executor_checkpoints,
         "checkpoint_blobs": checkpoint_blobs,
     }
@@ -325,7 +344,19 @@ def verify_captured_archive(tar_path: str, session_id: str, descriptor: dict) ->
                 with member(f"{session_id}/{relative}") as stream:
                     if _digest(stream) != digest:
                         raise ValueError("captured checkpoint blob digest changed")
-            for name, digest in descriptor["notebooks"].items():
+            notebook_digests = descriptor.get("portable_notebooks", descriptor["notebooks"])
+            notebook_members = [
+                entry for entry in archive.getmembers()
+                if entry.name.startswith(prefix) and "/" not in entry.name[len(prefix):]
+                and entry.name.lower().endswith(".ipynb")
+            ]
+            # Comparing a list also detects a second member with the same name.
+            if (sorted(entry.name for entry in notebook_members)
+                    != sorted(prefix + name for name in descriptor["notebooks"])
+                    or notebook_digests.keys() != descriptor["notebooks"].keys()
+                    or any(not entry.isfile() for entry in notebook_members)):
+                raise ValueError("captured notebook set changed")
+            for name, digest in notebook_digests.items():
                 with member(prefix + name) as stream:
                     if _digest(stream) != digest:
                         raise ValueError("captured notebook changed")

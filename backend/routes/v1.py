@@ -1,10 +1,11 @@
 """V1 API routes: batch analysis API with chunked upload, TTL, and lifecycle management."""
 import asyncio
+import json
 import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 from fastapi import APIRouter, Request, HTTPException, UploadFile, File, status, Depends
 from pydantic import ValidationError
@@ -12,7 +13,7 @@ from pydantic import ValidationError
 from backend.models.config_schema import ConfigV1
 from backend.utils.auth import require_session_ownership, require_session_deletion_ownership
 from backend.utils.config_resolver import resolve_config_for_user
-from backend.utils.files import validate_path_within
+from backend.utils.files import secure_file_response, validate_path_within
 from backend.services.config_io import (
     CohortGrantExportError,
     apply_config_to_session,
@@ -41,13 +42,51 @@ from backend.services.export_lifecycle import (
     create_export_ownership_marker,
     unlink_export_archive_and_marker,
 )
+from backend.services.export_lifecycle_parts.archive import secure_archive_inputs
 from backend.utils.asyncio_tasks import run_in_owned_bulk_thread
+from backend.utils.secret_redaction import (
+    _verified_blob_text,
+    prepare_portable_state_payload,
+    redact_log_file_bytes,
+    scrub_portable_json_payload,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["v1"])
 
 _V1_EXPORT_RESERVE_BYTES = 64 * 1024 * 1024
+
+#: Top-level members a session export may carry.  Anything else at the session
+#: root is an installation/system artifact (an account database, a signing key,
+#: an admin log) and is not part of the session's user-visible contents.
+_V1_ZIP_USER_ROOTS = frozenset({
+    "uploads",
+    "reports",
+    "workspace",
+    "adata-checkpoints",
+    "reproducibility",
+})
+
+def _v1_state_member_is_runtime(name: str) -> bool:
+    folded = name.casefold()
+    if name.startswith("."):
+        return True
+    if folded.startswith("checkpoints.sqlite"):
+        return True
+    return bool(
+        folded.endswith("_session.pkl")
+        or ".pkl." in folded
+        or folded.endswith("_session.runtime.json")
+        or folded.endswith(".runtime.json.sig")
+        or folded.startswith("runtime_h5ad_manifest.json")
+        or folded.endswith(".h5ad")
+        or ".h5ad." in folded
+    )
+
+
+def _v1_zip_member_allowed(relative: Path) -> bool:
+    return len(relative.parts) > 1 and relative.parts[0] in _V1_ZIP_USER_ROOTS
 
 
 def _v1_report_artifact_is_public(relative_path: Path) -> bool:
@@ -334,8 +373,6 @@ async def get_analysis(session_id: str, request: Request):
 @router.get("/analyses/{session_id}/artifacts/{name:path}")
 async def download_artifact(session_id: str, name: str, request: Request):
     """Download a single artifact file."""
-    from fastapi.responses import FileResponse
-
     user_id = getattr(request.state, "user_id", "")
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
 
@@ -351,7 +388,92 @@ async def download_artifact(session_id: str, name: str, request: Request):
     if file_path.is_symlink() or not file_path.exists() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Artifact not found")
 
-    return FileResponse(file_path, filename=file_path.name)
+    return secure_file_response(
+        file_path,
+        filename=file_path.name,
+        allow_inline=False,
+    )
+
+
+def _portable_zip_members(session_id, paths, read, rebuilt_dir):
+    """Yield transformed state, sanitized logs and the reachable blob set."""
+    report = {"missing_blobs": 0, "invalid_blobs": 0, "omitted_members": 0,
+              "unparseable_members": 0, "unparseable_logs": 0}
+    referenced = set()
+
+    def read_blob(digest):
+        path = Path("blobs", f"{digest}.b64")
+        referenced.add(path)
+        return _verified_blob_text(read(path), digest)
+
+    session_path = Path("session.json")
+    try:
+        payload = json.loads(read(session_path))
+        if not isinstance(payload, dict):
+            raise ValueError("session document is not an object")
+        # The reader pins original blobs; only rebuilt files are read by path.
+        portable, counts = prepare_portable_state_payload(
+            payload, rebuilt_dir, rebuilt_dir, read_blob=read_blob,
+        )
+    except (FileNotFoundError, ValueError, UnicodeError) as exc:
+        raise SecureArchiveError(409, "Session state could not be sanitized") from exc
+    for field in ("missing_blobs", "invalid_blobs"):
+        report[field] += counts.get(field, 0)
+    yield session_path, json.dumps(portable, ensure_ascii=False).encode()
+
+    for relative in paths:
+        top = relative.parts[0]
+        if top == "states":
+            if _v1_state_member_is_runtime(relative.name) or relative.suffix.lower() not in {".json", ".ipynb"}:
+                report["omitted_members"] += 1
+                continue
+            try:
+                historical = json.loads(read(relative))
+                if not isinstance(historical, (dict, list)):
+                    raise ValueError("unsupported state shape")
+            except (ValueError, UnicodeError):
+                report["omitted_members"] += 1
+                report["unparseable_members"] += 1
+                continue
+            historical = scrub_portable_json_payload(
+                historical, rebuilt_dir, rebuilt_dir, report, read_blob=read_blob,
+            )
+            yield relative, json.dumps(historical, ensure_ascii=False).encode()
+        elif top == "logs":
+            if relative.suffix.lower() != ".jsonl":
+                report["omitted_members"] += 1
+                continue
+            data, omitted = redact_log_file_bytes(relative.name, read(relative))
+            report["unparseable_logs"] += omitted
+            if data is None:
+                report["omitted_members"] += 1
+            else:
+                yield relative, data
+        elif top not in {"session.json", "blobs"}:
+            report["omitted_members"] += 1
+
+    for path in sorted(rebuilt_dir.iterdir()):
+        yield Path("blobs", path.name), path.read_bytes()
+    invalid = report["missing_blobs"] + report["invalid_blobs"]
+    orphan_count = sum(path not in referenced for path in paths if path.parts[0] == "blobs")
+    manifest = {"session_id": session_id, "version": "1.0", "portable_state": {
+        **report, "redacted": True, "omitted_blobs": invalid + orphan_count,
+        "runtime_included": False,
+        "recoverable": not invalid and not report["unparseable_members"],
+    }}
+    yield Path("manifest.json"), json.dumps(manifest, ensure_ascii=False).encode()
+
+
+def _v1_build_export_archive(session_dir, session_id, destination, destination_fd, reserve_bytes):
+    UPLOAD_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".v1-portable-state-", dir=UPLOAD_TEMP_DIR) as temporary:
+        with secure_archive_inputs(session_dir, lambda path: not _v1_zip_member_allowed(path)) as (paths, read):
+            build_secure_zip(
+                session_dir, destination, destination_fd=destination_fd, recursive=True,
+                include=_v1_zip_member_allowed, max_files=None, max_source_bytes=None,
+                reserve_bytes=reserve_bytes,
+                extra_members=_portable_zip_members(session_id, paths, read, Path(temporary)),
+            )
 
 
 @router.get("/analyses/{session_id}/export")
@@ -389,15 +511,12 @@ async def export_analysis(session_id: str, request: Request):
 
     try:
         await run_in_owned_bulk_thread(
-            build_secure_zip,
+            _v1_build_export_archive,
             session_dir,
+            session_id,
             tmp,
-            destination_fd=fd,
-            recursive=True,
-            include=lambda _relative: True,
-            max_files=None,
-            max_source_bytes=None,
-            reserve_bytes=_V1_EXPORT_RESERVE_BYTES,
+            fd,
+            _V1_EXPORT_RESERVE_BYTES,
         )
         current_metadata = os.fstat(fd)
         current_identity = (

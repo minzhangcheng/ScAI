@@ -3646,41 +3646,95 @@ async def apply_text_continuation(
     if pending is not None:
         await _check_review_owner(self, analysis_state, pending)
     if action == "request_changes":
+        # Every accepted revision request spends one shared execution-revision
+        # credit. The credit is keyed by lineage/round/stage/logical task and is
+        # idempotent per attempt identity, so a replayed review cannot spend it
+        # twice. Once the credit is gone the same failure must not be re-planned
+        # forever: the batch closes with its recorded limitations instead.
+        from ...workflow.helpers import consume_execution_revision_attempt
+
+        # Only an unclean execution spends the bounded credit. A review that
+        # asks for plan changes after a clean batch is ordinary scientific
+        # review, not the same failure being re-planned, and stays unbounded.
+        execution_status = str(result.get("status") or "").strip().lower()
+        execution_clean = execution_status in {
+            "completed", "partial", "success", "succeeded",
+            "completed_with_fallback",
+        }
         transaction = StateTransaction({"analysis_state": analysis_state, "graph_state": graph_state})
         try:
+            spent = None if execution_clean else consume_execution_revision_attempt(
+                analysis_state,
+                stage or "full",
+                attempt_id=str(result.get("execution_attempt_id") or "") or None,
+                failure_category="execution_incomplete",
+                next_action="request_changes",
+            )
             if (
-                pending is not None
-                and pending.revision_mandate_snapshot is None
+                execution_clean
+                or spent.consumed
+                or spent.source == "already_consumed"
             ):
-                # The plan-revision judgement is a new gate.  Freeze the policy
-                # that is effective when that gate opens; a later edit or a
-                # restart while revision planning is parked must not replace it.
-                pending.revision_mandate_snapshot = (
-                    analysis_state.research_mandate.model_copy(deep=True)
-                )
-            graph_state["plan_revision_needed"] = True
-            graph_state["plan_revision_context"] = {
-                "origin": "pi_execution_review",
-                "review_id": str(pending.review_id if pending else ""),
-                "dispatch_id": str(pending.dispatch_id if pending else ""),
-                "issues": str(review.get("issues") or ""),
-                "requested_change": str(review.get("requested_change") or ""),
-                "reasoning": str(review.get("reasoning") or ""),
-                "reviewed_plan_version": str(review.get("reviewed_plan_version") or ""),
-                "batch_status": str((pending.batch if pending else {}).get("status") or ""),
-            }
-            loop.execution_review_continuation = None
-            # The revision policy snapshot/context must be durable before the
-            # next planning node can observe or recapture it.
-            if not await persist_review_state(self, analysis_state):
-                raise RuntimeError(
-                    "The plan-revision continuation could not be force-saved; "
-                    "routing was not applied."
-                )
-            return graph_state
+                if (
+                    pending is not None
+                    and pending.revision_mandate_snapshot is None
+                ):
+                    # The plan-revision judgement is a new gate.  Freeze the
+                    # policy that is effective when that gate opens; a later
+                    # edit or a restart while revision planning is parked must
+                    # not replace it.
+                    pending.revision_mandate_snapshot = (
+                        analysis_state.research_mandate.model_copy(deep=True)
+                    )
+                graph_state["plan_revision_needed"] = True
+                graph_state["plan_revision_context"] = {
+                    "origin": "pi_execution_review",
+                    "review_id": str(pending.review_id if pending else ""),
+                    "dispatch_id": str(pending.dispatch_id if pending else ""),
+                    "issues": str(review.get("issues") or ""),
+                    "requested_change": str(review.get("requested_change") or ""),
+                    "reasoning": str(review.get("reasoning") or ""),
+                    "reviewed_plan_version": str(review.get("reviewed_plan_version") or ""),
+                    "batch_status": str((pending.batch if pending else {}).get("status") or ""),
+                }
+                loop.execution_review_continuation = None
+                # The revision policy snapshot/context must be durable before
+                # the next planning node can observe or recapture it.
+                if not await persist_review_state(self, analysis_state):
+                    raise RuntimeError(
+                        "The plan-revision continuation could not be force-saved; "
+                        "routing was not applied."
+                    )
+                return graph_state
+            # The ceiling is spent: restore the counter this attempt would have
+            # charged and settle the review below.
+            transaction.rollback()
         except BaseException as exc:
             transaction.rollback(exc)
             raise
+        graph_state["plan_revision_needed"] = False
+        review = {
+            **review,
+            "continuation": "end_analysis",
+            "origin": "technical",
+            "reasoning": (
+                "The bounded execution-revision budget for this "
+                "lineage/round/stage/task is spent; the batch closes with its "
+                "recorded limitations instead of re-planning the same failure."
+            ),
+            "review_available": False,
+        }
+        action = "close_review"
+        try:
+            await self._send_message(
+                "status",
+                "The bounded execution-revision budget for this round is "
+                "spent; the batch closes with its recorded limitations "
+                "instead of requesting another revision.",
+                AgentType.PI,
+            )
+        except Exception:
+            pass
     if action != "close_review":
         graph_state["plan_revision_needed"] = False
         return graph_state

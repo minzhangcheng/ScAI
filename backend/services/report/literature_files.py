@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from backend.utils.report_html import markdown_to_html
 from backend.utils.report_math import embed_report_math
+from backend.agents.literature.shared import source_type_label
 
 LITERATURE_REPORT_FILENAME = "literature_report.html"
 LITERATURE_REPORT_LABEL = "Literature Research Report"
@@ -35,9 +36,19 @@ def _render_reference(ref: Dict[str, str]) -> str:
     if not title and not url:
         # Fall back to joining whatever string values exist
         title = ", ".join(str(v) for v in ref.values() if v)
+    source_label = esc(source_type_label(ref.get("source_type")))
+    verification = str(ref.get("citation_status") or "").strip()
+    if verification:
+        source_label += f" · citation: {esc(verification)}"
+    scope = str(ref.get("verification_scope") or "").strip()
+    if scope:
+        # This is the provenance scope of the record, not a claim that its
+        # citation text was checked against a retracted/abstract source.
+        source_label += f" · scope: {esc(scope)}"
+    badge = f' <span class="source-provenance">[{source_label}]</span>'
     if url:
-        return f'<li><a href="{esc(url)}" target="_blank" rel="noopener">{esc(title or url)}</a></li>'
-    return f"<li>{esc(title)}</li>"
+        return f'<li><a href="{esc(url)}" target="_blank" rel="noopener">{esc(title or url)}</a>{badge}</li>'
+    return f"<li>{esc(title)}{badge}</li>"
 
 
 def build_literature_report_html(literature_reports: List[Union[Dict[str, Any], Any]]) -> str:
@@ -55,8 +66,23 @@ def build_literature_report_html(literature_reports: List[Union[Dict[str, Any], 
         if refs:
             items = "".join(_render_reference(r if isinstance(r, dict) else {"title": str(r)}) for r in refs)
             refs_html = f"<h3>References</h3><ol>{items}</ol>"
+        source_types = _get(lr, "source_types", []) or []
+        if not source_types and refs:
+            source_types = list(dict.fromkeys(
+                ref.get("source_type")
+                for ref in refs
+                if isinstance(ref, dict) and ref.get("source_type")
+            ))
+        source_html = (
+            '<p class="source-types"><strong>Source records:</strong> '
+            + "; ".join(esc(source_type_label(value)) for value in source_types)
+            + "</p>"
+            if source_types else
+            '<p class="source-types"><strong>Source records:</strong> '
+            + esc(source_type_label("")) + "</p>"
+        )
         blocks.append(
-            f'<section class="lit-report"><h2>{topic}</h2>{body_html}{refs_html}</section>'
+            f'<section class="lit-report"><h2>{topic}</h2>{source_html}{body_html}{refs_html}</section>'
         )
 
     body = "\n".join(blocks)

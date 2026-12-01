@@ -2,10 +2,10 @@ import {
   AlertCircle, AlertTriangle, CheckCircle2, Clock, Download, FileImage, ZoomIn,
 } from 'lucide-react'
 
+import { API_BASE } from '../../constants/api'
+import { useAuthorizedObjectUrl } from '../../hooks/useAuthorizedObjectUrl'
 import type { FigureReviewStatus, PublicationFigure } from '../../stores/appStore'
 import { normalizeImageBase64 } from '../../utils/image'
-
-const API_BASE = '/api'
 
 export function getStatusIcon(status: FigureReviewStatus, diagnostic?: boolean, reviewUnavailable?: boolean) {
     if (reviewUnavailable && status === 'pending') {
@@ -79,6 +79,15 @@ export function FigureCard({
   branchQuery = '', currentSessionId, downloadJPG, downloadPDF, figure, language, onSelect, t,
 }: FigureCardProps) {
   const pngBase64 = normalizeImageBase64(figure.pngBase64)
+  const apiImageUrl = currentSessionId
+    ? figure.reportNumber && figure.reportGenerationId
+      ? `${API_BASE}/session/${encodeURIComponent(currentSessionId)}/integrated-report/${encodeURIComponent(figure.reportGenerationId)}/figure/${encodeURIComponent(String(figure.reportNumber))}${branchQuery}`
+      : `${API_BASE}/session/${encodeURIComponent(currentSessionId)}/figure/${encodeURIComponent(figure.id)}/png${branchQuery}`
+    : null
+  const objectUrl = useAuthorizedObjectUrl(
+    pngBase64 ? null : apiImageUrl,
+    currentSessionId ? `${currentSessionId}|${branchQuery}` : null,
+  )
   return (
           <div
             key={figure.id}
@@ -96,12 +105,10 @@ export function FigureCard({
                   alt={figure.name}
                   className="w-full h-full object-contain"
                 />
-              ) : currentSessionId ? (
+              ) : objectUrl ? (
                 <img
                   key={`api-${figure.id}-${figure.reviewStatus}-${figure.revisionCount}`}
-                  src={figure.reportNumber && figure.reportGenerationId
-                    ? `${API_BASE}/session/${currentSessionId}/integrated-report/${figure.reportGenerationId}/figure/${figure.reportNumber}${branchQuery}`
-                    : `${API_BASE}/session/${currentSessionId}/figure/${figure.id}/png${branchQuery}`}
+                  src={objectUrl}
                   alt={figure.name}
                   className="w-full h-full object-contain"
                   onError={(e) => {

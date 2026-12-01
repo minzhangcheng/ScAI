@@ -61,6 +61,15 @@ router = APIRouter(prefix="", tags=["export_import"])
 # S3: 100 MB cap for inline zip/json imports to prevent OOM
 MAX_INLINE_IMPORT_BYTES = 100 * 1024 * 1024
 
+# Legacy ZIP expansion limits. The HTTP body is still capped at
+# MAX_INLINE_IMPORT_BYTES *compressed*; these bound what it may expand to.
+# tar.gz deliberately keeps its separate free-space policy and is not governed
+# by these constants.
+MAX_ZIP_MEMBER_EXPANDED_BYTES = 1024 * 1024 * 1024         # 1 GiB per member
+MAX_ZIP_AGGREGATE_EXPANDED_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB per archive
+MAX_ZIP_SESSION_JSON_BYTES = 100 * 1024 * 1024             # state.json held in memory
+ZIP_STREAM_CHUNK_BYTES = 1024 * 1024
+
 # tar.gz imports are deliberately uncapped -- real sessions run to tens of GB --
 # so the protection against an oversized or highly compressible archive is a
 # free-space floor rather than a size limit. Without it, extraction fills the

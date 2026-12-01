@@ -18,6 +18,38 @@ from typing import Any, List, Optional
 
 logger = logging.getLogger(__name__)
 
+# Source provenance vocabulary shared by retrieval, synthesis, reports and UI.
+# These describe where a source record came from, not whether an independent
+# external service confirmed it.  In particular, a provider-returned citation
+# proves only that the provider returned that source.
+SOURCE_PUBMED_RECORD = "pubmed_record"
+SOURCE_PROVIDER_CITATION = "provider_structured_citation"
+SOURCE_BODY_TEXT_URL = "body_text_url"
+SOURCE_MODEL_KNOWLEDGE = "model_knowledge"
+SOURCE_RETRIEVAL_UNCONFIRMED = "retrieval_unconfirmed"
+
+SOURCE_TYPE_LABELS = {
+    SOURCE_PUBMED_RECORD: "PubMed record / PubMed 记录",
+    SOURCE_PROVIDER_CITATION: "Provider structured citation / 供应商结构化引用",
+    SOURCE_BODY_TEXT_URL: "Body-text URL only / 仅正文 URL",
+    SOURCE_MODEL_KNOWLEDGE: "Model knowledge only / 仅模型知识",
+    SOURCE_RETRIEVAL_UNCONFIRMED: "Retrieval unconfirmed / 检索未经确认",
+}
+MISSING_SOURCE_LABEL = "未记录 (not recorded)"
+
+
+def normalize_source_text(value: Any) -> str:
+    """One normalization for citation text and the abstract it is checked against."""
+    return " ".join(str(value or "").split()).casefold()
+
+
+def source_type_label(value: Any) -> str:
+    """Display label for a recorded source type; old records are explicit."""
+    text = str(value or "").strip()
+    if not text:
+        return MISSING_SOURCE_LABEL
+    return SOURCE_TYPE_LABELS.get(text, text)
+
 
 # Candidate term hygiene.
 #

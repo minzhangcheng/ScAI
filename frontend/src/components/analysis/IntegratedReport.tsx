@@ -2,8 +2,10 @@ import { useState } from 'react'
 import { useAppStore } from '../../stores/appStore'
 import { useTranslation } from '../../i18n/translations'
 import { downloadBlob } from '../../utils/download'
-import { authHeaders } from '../../hooks/useApi'
+import { authHeadersForUrl } from '../../hooks/useApi'
 import { reportBranchQuery } from '../../utils/reportBranch'
+import { safeReportMarkdownHref } from '../../utils/reportPreview'
+import { API_BASE } from '../../constants/api'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
@@ -16,8 +18,6 @@ import {
   Check,
   Download
 } from 'lucide-react'
-
-const API_BASE = '/api'
 
 interface IntegratedReportProps {
   report: string
@@ -51,9 +51,10 @@ export function IntegratedReport({ report, onFigureReference }: IntegratedReport
 
   const downloadAsHTML = async () => {
     if (!currentSession) return
+    const url = `${API_BASE}/session/${currentSession.id}/report/html${reportBranchQuery(currentSession.restoreBranchId)}`
     try {
-      const response = await fetch(`${API_BASE}/session/${currentSession.id}/report/html${reportBranchQuery(currentSession.restoreBranchId)}`, {
-        headers: authHeaders(),
+      const response = await fetch(url, {
+        headers: authHeadersForUrl(url),
       })
       if (response.ok) {
         const html = await response.text()
@@ -150,9 +151,13 @@ export function IntegratedReport({ report, onFigureReference }: IntegratedReport
                     </a>
                   )
                 }
+                const safeHref = safeReportMarkdownHref(href)
+                if (!safeHref) {
+                  return <span className="text-slate-600 dark:text-slate-300">{children}</span>
+                }
                 return (
                   <a
-                    href={href}
+                    href={safeHref}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-200"

@@ -342,6 +342,11 @@ def derive_round_completion_status(state: Dict[str, Any], result: RoundResult) -
     # Older persisted RoundResult objects contain the same field defaults but no
     # evidence that those defaults were ever derived from node execution.
     result.evidence_schema_version = 1
+    literature = state.get("literature_result")
+    if isinstance(literature, dict) and isinstance(literature.get("source_types"), list):
+        result.literature_source_types = list(dict.fromkeys(
+            value for value in literature["source_types"] if isinstance(value, str) and value
+        ))
 
     # Integration is a first-class evidence-producing phase, but it deliberately
     # does not execute the ordinary bioinformatics/literature nodes.  Judge it by
@@ -606,10 +611,23 @@ def _direction_result_evidence_gaps(
     if not _direction_result_is_coverage_eligible(result):
         add("The attempt did not satisfy direction-coverage eligibility.")
     if result.bioinformatics_evidence_verified is False:
-        add(
-            "One or more bioinformatics findings lack a current successful "
-            "execution receipt."
-        )
+        linked = getattr(result, "bioinformatics_evidence_linked_count", None)
+        total = getattr(result, "bioinformatics_evidence_total_count", None)
+        if (
+            isinstance(linked, int)
+            and not isinstance(linked, bool)
+            and isinstance(total, int)
+            and not isinstance(total, bool)
+        ):
+            add(
+                f"{linked}/{total} bioinformatics findings are linked to a "
+                "current successful execution receipt."
+            )
+        else:
+            add(
+                "One or more bioinformatics findings lack a current successful "
+                "execution receipt."
+            )
 
     for program in result.data_driven_mechanism_programs or []:
         missing = (
@@ -749,6 +767,7 @@ def build_round_summary_payload(
         "bioinformatics_findings": round_result.bioinformatics_findings,
         "biochemistry_findings": round_result.biochemistry_findings,
         "literature_findings": round_result.literature_findings,
+        "literature_source_types": round_result.literature_source_types,
         "findings": [
             *round_result.pathology_findings,
             *round_result.bioinformatics_findings,
@@ -766,6 +785,12 @@ def build_round_summary_payload(
         "evidence_status": round_result.evidence_status,
         "direction_coverage_eligible": round_result.direction_coverage_eligible,
         "bioinformatics_evidence_verified": round_result.bioinformatics_evidence_verified,
+        "bioinformatics_evidence_linked_count": (
+            round_result.bioinformatics_evidence_linked_count
+        ),
+        "bioinformatics_evidence_total_count": (
+            round_result.bioinformatics_evidence_total_count
+        ),
         "evidence_gate_degraded": round_result.evidence_gate_degraded,
         "evidence_execution_ids": list(round_result.evidence_execution_ids or []),
         "evidence_notes": list(round_result.evidence_notes or []),

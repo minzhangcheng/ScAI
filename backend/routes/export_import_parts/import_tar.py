@@ -42,9 +42,13 @@ from backend.state import (
     prepared_exports_lock as _prepared_exports_lock,
 )
 from backend.utils.auth import require_session_ownership
-from backend.utils.blob_store import externalize_blobs, inline_blobs
+from backend.utils.blob_store import externalize_blobs
 from backend.utils.files import slugify_session_name, validate_path_within, validate_session_id, temp_file_on_error
-from backend.utils.secret_redaction import strip_analysis_state_secrets
+from backend.utils.secret_redaction import (
+    prepare_imported_state_payload,
+    replace_blob_store,
+    sanitize_session_logs,
+)
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse
 
@@ -127,9 +131,36 @@ class ImportTarContext:
         "untrusted_runtime_h5ad": 0,
         "untrusted_runtime_manifest": 0,
         "checkpoint_dropped": 0,
+        "missing_blob": 0,
+        "invalid_blob": 0,
+        "orphan_blob": 0,
+        "unremoved_blob": 0,
+        "unparseable_log": 0,
+        "binary_log": 0,
     })
     skipped_examples: list[str] = field(default_factory=list)
     last_progress_ts: float = 0.0
+
+    def note_redaction(self, report: dict[str, int]) -> None:
+        """Fold a state-sanitization report into the import outcome."""
+        for key in (
+            "missing_blobs", "invalid_blobs", "orphan_blobs", "unremoved_blobs",
+            "unparseable_logs", "binary_logs",
+        ):
+            count = int(report.get(key) or 0)
+            if not count:
+                continue
+            target = {
+                "missing_blobs": "missing_blob",
+                "invalid_blobs": "invalid_blob",
+                "orphan_blobs": "orphan_blob",
+                "unremoved_blobs": "unremoved_blob",
+                "unparseable_logs": "unparseable_log",
+                "binary_logs": "binary_log",
+            }[key]
+            self.skipped[target] += count
+            if len(self.skipped_examples) < 20:
+                self.skipped_examples.append(f"{target}: {count}")
 
     def __post_init__(self) -> None:
         if self.outcome is not None:
@@ -463,6 +494,11 @@ def import_tar_gz(
         raise HTTPException(status_code=400, detail="Session state JSON not found in archive")
 
     state_data = json.loads(state_json_data.decode('utf-8'))
+    if not isinstance(state_data, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Session state is not a JSON object and cannot be sanitized",
+        )
     state_data = _rebind_session_id_values(state_data, archive_session_id, session_id)
     state_data["id"] = session_id
     state_data["user_id"] = user_id
@@ -479,7 +515,22 @@ def import_tar_gz(
     # strings >= 1 KB (long code history, report segments) are copied
     # byte-for-byte into blobs/*.b64 and would keep the source machine's
     # absolute paths.
-    inlined = inline_blobs(state_data, get_session_dir(session_id) / "blobs")
+    # External input is sanitized BEFORE the first AnalysisState is
+    # constructed: credentials are dropped, URLs carrying authentication are
+    # cleared, and only blobs reachable from the sanitized payload are rebuilt
+    # in the destination's blob store.
+    try:
+        inlined, redaction_report = prepare_imported_state_payload(
+            state_data, get_session_dir(session_id) / "blobs"
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Session state could not be sanitized: {exc}",
+        ) from exc
+    context.note_redaction(redaction_report)
+    log_report = sanitize_session_logs(get_session_logs(session_id))
+    context.note_redaction(log_report)
     inlined = json.loads(
         _remap_paths_in_text(
             json.dumps(inlined, ensure_ascii=False),
@@ -489,7 +540,18 @@ def import_tar_gz(
             session_id,
         )
     )
-    state = AnalysisState(**inlined)
+    # The remap can change a long string, so the final blob set is rebuilt
+    # from the remapped payload rather than the pre-remap expansion.
+    context.note_redaction(
+        replace_blob_store(inlined, get_session_dir(session_id) / "blobs")
+    )
+    try:
+        state = AnalysisState(**inlined)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Session state could not be validated after sanitization: {exc}",
+        ) from exc
     _finalize_imported_state(state, imported_runtime=imported_live_runtime)
     if imported_live_runtime:
         from .import_state import validate_imported_pairing

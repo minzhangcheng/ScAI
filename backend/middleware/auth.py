@@ -50,28 +50,17 @@ PUBLIC_EXACT = {"/", "/api", "/api/health"}
 # Additional protected exact paths
 PROTECTED_EXACT = {"/api/sessions"}
 
-# Paths where auth is optional - authentication is delegated to route layer
-# These are image/file endpoints embedded in HTML that browsers request without auth headers
-AUTH_OPTIONAL_PATHS = (
-    "/api/file",     # file serving with path-based ownership check (<img src> / link, no auth header)
-    "/api/download",  # file download with path-based ownership check
-)
-
-# Suffixes under /api/session/<uuid>/ that are auth-optional
-# (content served to browsers/responses that can't send auth headers,
-#  e.g. report HTML pages, figures, tables, exports)
+# Exact session tails that may delegate authentication to the route layer.
+# Two narrow native-download exchanges remain:
+#   * one-shot session export redemption: the unguessable token minted by
+#     /export/prepare stands in for the header exactly once;
+#   * one-shot single-file delivery: the token minted by the authenticated,
+#     ownership-checked /file-delivery/ticket route names exactly one file for
+#     one short-lived native browser download.
+# Both are exact terminal suffixes -- sub-paths and lookalikes are not exempt.
 SESSION_AUTH_OPTIONAL_SUFFIXES = (
-    "/report/",    # /report/html, /report/figure/*, /report/table/*
-    "-report/",    # /exploration-report/*, /annotation-report/*, /detailed-report/*
-    # Only the token-redeeming download leg is auth-optional: the browser fetches
-    # it through <a download>, which carries no Authorization header, and the
-    # one-shot unguessable token minted by /export/prepare stands in for one.
-    # /export and /export/prepare are NOT listed -- they hand out a full archive
-    # of every upload, figure, report and message in the session, and their only
-    # ownership check degrades to "does this session exist" when no token is
-    # presented (see require_session_ownership).
     "/export/download",
-    "/figure/",    # /figure/{fid}/png, /figure/{fid}/pdf (FigureGallery <img src> without auth headers)
+    "/file-delivery/download",
 )
 
 # These POST routes only package existing results in temporary storage. They
@@ -118,46 +107,15 @@ def _is_auth_optional(path: str) -> bool:
     /api/session/{session_id} — so /export only matches at that position,
     not as a substring elsewhere in the URL.
     """
-    # Defense in depth: reject relative-traversal segments before suffix matching.
-    if "/../" in path or "/./" in path or path.endswith("/..") or path.endswith("/."):
+    path = path.partition("?")[0].partition("#")[0]
+    prefix = "/api/session/"
+    if not path.startswith(prefix):
         return False
-    if any(path.startswith(p) for p in AUTH_OPTIONAL_PATHS):
-        return True
-    if path.startswith("/api/session/"):
-        # Extract the remainder after /api/session/{session_id}
-        rest = path[len("/api/session/"):]
-        slash_idx = rest.find("/")
-        if slash_idx == -1:
-            return False
-        # tail starts with "/" — e.g. "/export", "/report/html", "/exploration-report/x"
-        tail = rest[slash_idx:]
-        for suffix in SESSION_AUTH_OPTIONAL_SUFFIXES:
-            if suffix.endswith("/"):
-                # Prefix-of-subpath suffix (e.g. "/report/", "-report/", "/figure/")
-                if tail.startswith(suffix) or _tail_has_dash_prefix(tail, suffix):
-                    return True
-            else:
-                # Terminal suffix (e.g. "/export") — must be exact or followed by "/"
-                if tail == suffix or tail.startswith(suffix + "/"):
-                    return True
-    return False
-
-
-def _tail_has_dash_prefix(tail: str, suffix: str) -> bool:
-    """Match suffixes like '-report/' that attach to the end of the first segment.
-
-    e.g. tail '/exploration-report/html' matches suffix '-report/'.
-    Only valid when suffix starts with '-' (not '/').
-    """
-    if not suffix.startswith("-"):
-        return False
-    # First segment of tail is everything between leading "/" and next "/"
-    next_slash = tail.find("/", 1)
-    if next_slash == -1:
-        return False
-    first_seg = tail[1:next_slash]
-    rest_with_slash = tail[next_slash:]  # starts with "/"
-    return first_seg.endswith(suffix.rstrip("/")) and rest_with_slash.startswith("/")
+    session_id, slash, tail = path[len(prefix):].partition("/")
+    return bool(
+        slash and session_id not in {"", ".", ".."}
+        and "/" + tail in SESSION_AUTH_OPTIONAL_SUFFIXES
+    )
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -200,7 +158,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         if not user_id:
             # Check if path is auth-optional - delegate auth to route layer via require_session_ownership
-            if _is_auth_optional(path):
+            if not auth_header and _is_auth_optional(path):
                 # No auth token provided, but path is auth-optional - let route handle auth
                 request.state.user_id = None
                 return await call_next(request)
@@ -215,11 +173,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
         user = await db.get_user_by_id(user_id)
 
         if user is None:
-            # Auth-optional paths: pass through with token user_id,
-            # let route layer handle ownership checking
-            if _is_auth_optional(path):
-                request.state.user_id = user_id
-                return await call_next(request)
             return JSONResponse(
                 status_code=401,
                 content={"detail": "User not found"},

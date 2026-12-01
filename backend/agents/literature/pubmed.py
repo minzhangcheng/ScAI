@@ -128,36 +128,70 @@ from .shared import (  # noqa: F401
     _sanitize_synonyms,
     status_from_judge,
     build_focused_query,
+    SOURCE_PUBMED_RECORD,
+    SOURCE_MODEL_KNOWLEDGE,
+    SOURCE_RETRIEVAL_UNCONFIRMED,
+    normalize_source_text,
 )
 
 
-def _search_continuation(evaluation, query, label, round_num):
-    """Decide whether to keep searching, and why we stopped if not.
+def next_action(
+    evaluation: Dict[str, Any],
+    *,
+    target: str = "",
+    query: str = "",
+    previous_queries: Optional[List[str]] = None,
+    budget_remaining: Optional[float] = None,
+    rounds_remaining: Optional[int] = None,
+    budget_used: Optional[float] = None,
+    article_budget_exhausted: bool = False,
+) -> Dict[str, Any]:
+    """Choose whether the current search needs and can execute another query."""
+    candidate = evaluation.get("refined_query")
+    candidate = candidate.strip() if isinstance(candidate, str) else ""
+    normalized = _normalized_search_text(candidate)
+    target = target.strip()
+    history = {_normalized_search_text(past) for past in previous_queries or []}
+    history.add(_normalized_search_text(query))
+    sufficient = evaluation.get("sufficient")
+    exhausted = evaluation.get("search_exhausted")
+    invalid = any(
+        flag in evaluation and not isinstance(evaluation[flag], bool)
+        for flag in ("sufficient", "search_exhausted", "evaluation_failed")
+    )
+    if budget_remaining is not None and budget_remaining <= 0:
+        reason = "wall_clock_budget"
+    elif article_budget_exhausted:
+        reason = "article_budget"
+    elif invalid or evaluation.get("evaluation_failed") or (sufficient is None and exhausted is None):
+        reason = "evaluation_failed"
+    elif exhausted:
+        reason = "search_exhausted"
+    elif sufficient:
+        reason = "sufficient"
+    elif rounds_remaining is not None and rounds_remaining <= 0:
+        reason = "max_search_rounds"
+    elif not target:
+        reason = "no_unresolved_target"
+    elif not normalized:
+        reason = "empty_query"
+    elif normalized in history:
+        reason = "query_stagnation"
+    else:
+        reason = None
+    return {
+        "action": "stop" if reason else "continue",
+        "stop_reason": reason,
+        "next_query": "" if reason else candidate,
+        "normalized_query": normalized,
+        "target": target,
+        "budget_used": budget_used,
+        "budget_remaining": budget_remaining,
+        "evidence_sufficient": reason == "sufficient",
+    }
 
-    Returns ``(stop_reason, next_query)``; ``stop_reason`` is None to continue.
-    "Stop searching" and "the evidence supports a conclusion" are two judgements
-    that used to share one boolean, so a broken evaluator and an
-    exhausted-but-thin search both came out as "sufficient".
-    """
-    if evaluation.get("evaluation_failed"):
-        logger.warning(
-            f"[Literature] {label} stopped after {round_num} rounds: "
-            "search evaluation unavailable; evidence left unassessed"
-        )
-        return "evaluation_failed", query
-    if evaluation.get("search_exhausted"):
-        logger.info(
-            f"[Literature] {label} search exhausted after {round_num} rounds "
-            f"(evidence: {evaluation.get('evidence_strength', 'unassessed')})"
-        )
-        return "search_exhausted", query
-    refined_query = str(evaluation.get("refined_query") or query).strip()
-    if _normalized_search_text(refined_query) == _normalized_search_text(query):
-        return "query_stagnation", query
-    return None, refined_query
 
-
-def _evaluation_meta(evaluation) -> dict:
+def _evaluation_meta(evaluation, stop_reason: Optional[str] = None) -> dict:
     """Project the search evaluation onto the metadata the report reads.
 
     Without these, "we stopped because the evaluator broke" and "we stopped
@@ -169,13 +203,20 @@ def _evaluation_meta(evaluation) -> dict:
             "search_exhausted": False,
             "evidence_strength": "unassessed",
             "evaluation_failed": False,
+            "evidence_sufficient": False,
             "evaluation_reasoning": "",
             "missing_aspects": [],
         }
+    sufficient = evaluation.get("sufficient") is True
+    if stop_reason is not None and stop_reason != "sufficient":
+        sufficient = False
     return {
-        "search_exhausted": bool(evaluation.get("search_exhausted")),
+        "search_exhausted": evaluation.get("search_exhausted") is True,
         "evidence_strength": str(evaluation.get("evidence_strength") or "unassessed"),
-        "evaluation_failed": bool(evaluation.get("evaluation_failed")),
+        "evaluation_failed": evaluation.get("evaluation_failed") is True,
+        # Only an explicit true is sufficient. Failure and exhaustion never
+        # become an evidence claim by implication.
+        "evidence_sufficient": sufficient,
         "evaluation_reasoning": str(evaluation.get("reasoning") or "")[:600],
         "missing_aspects": list(evaluation.get("missing_aspects") or [])[:10],
     }
@@ -183,6 +224,8 @@ def _evaluation_meta(evaluation) -> dict:
 
 class PubMedMixin:
     """PubMed search execution, XML parsing, and batched query rounds."""
+
+    next_action = staticmethod(next_action)
 
     async def _await_literature_llm(self, awaitable, *, timeout_seconds=None, on_elapsed=None):
         """Keep model latency outside retrieval deadlines and route timeouts upstream."""
@@ -213,6 +256,10 @@ class PubMedMixin:
         limitations: List[str] = []
         timed_out = False
         meta: Dict[str, Any] = {}
+        if self.is_literature_disabled():
+            return evidence, meta, timed_out, [
+                "Literature verification is disabled for this round; query was not dispatched."
+            ]
 
         def exclude_llm_time(elapsed):
             nonlocal deadline
@@ -395,6 +442,7 @@ Respond in JSON format. Note that the two judgements below are separate: a searc
 exhausted while the evidence remains thin, and that combination is a useful, honest result.
 {{
     "search_exhausted": true or false,
+    "sufficient": true or false,
     "evidence_strength": "strong | moderate | sparse | contradictory | insufficient",
     "reasoning": "why the search is or is not exhausted, and how strong the evidence is",
     "refined_query": "a NEW PubMed search query targeting missing aspects (MUST differ from all previous queries)",
@@ -404,6 +452,10 @@ exhausted while the evidence remains thin, and that combination is a useful, hon
 IMPORTANT:
 - The refined_query MUST be a valid PubMed search query using AND/OR operators
 - The refined_query MUST NOT duplicate any previous query listed above
+- To request another round, name the concrete evidence gap in missing_aspects;
+  it may restate the existing unresolved gap and need not be new each round.
+  A continuation also needs a refined_query that differs from every previous
+  query; without a concrete gap the host may stop for lack of a target.
 - If the articles are mostly irrelevant, the query may be wrong — try different
   terminology or a different angle before broadening. If broadening is genuinely the
   right move, keep the query on-topic; do not relax it until unrelated work matches.
@@ -452,6 +504,17 @@ IMPORTANT:
         空 query 直接记为 exhausted,不发请求。
         """
         results: dict = {}
+        if self.is_literature_disabled():
+            return {
+                str(item.get("cluster_id")): {
+                    "articles": [], "retained_articles": [],
+                    "status": "exhausted", "tier": 1,
+                    "exhaustion_reason": "literature_disabled",
+                    "error": None,
+                }
+                for item in (items or [])
+                if item.get("cluster_id") is not None
+            }
 
         async def _run(item, tier):
             def exhausted(reason, error=None, articles=None):
@@ -601,6 +664,9 @@ IMPORTANT:
         first round; ``cluster_markers`` lets the per-cluster evidence pass build
         a query for clusters whose triage entry carries no markers of its own.
         """
+        if self.is_literature_disabled(state=state):
+            logger.info("[Literature] PubMed search skipped because literature is disabled")
+            return self.disabled_literature_result(topic)
         pi_guided = initial_query is not None and evaluate_fn is not None
         label = "PI-guided PubMed" if pi_guided else "PubMed"
         active_query_policy_version = PUBMED_QUERY_POLICY_VERSION
@@ -614,6 +680,13 @@ IMPORTANT:
         # only the PI-guided branch ever wrote that, so the plain PubMed branch
         # produced metadata contradicting its own stop_reason.
         latest_evaluation: Dict[str, Any] = {}
+        search_decisions: List[Dict[str, Any]] = []
+        # No target exists before the first evaluation. An evaluation that names
+        # no concrete gap (missing_aspects, an explicit target, or a triage
+        # evidence_need) does not add one, so next_action stops with
+        # no_unresolved_target only while no earlier target persists. Once named,
+        # the target carries across rounds and need not be repeated or replaced.
+        unresolved_target = ""
         plateau_streak = 0
         evaluation_count = 0
         post_triage_rounds = 0
@@ -683,6 +756,12 @@ IMPORTANT:
                     "year": str(article.get("year") or ""),
                     "authors": str(article.get("authors") or ""),
                     "journal": str(article.get("journal") or article.get("source") or ""),
+                    "source_type": SOURCE_PUBMED_RECORD,
+                    "protocol": "pubmed",
+                    "retrieval_confirmed": "true",
+                    "external_verified": "false",
+                    "verification_scope": "pubmed_record",
+                    "citation_status": "not_provided",
                 }
                 for article in all_articles
             ]
@@ -923,7 +1002,9 @@ IMPORTANT:
                 break
 
             # Evaluate if more searching needed
-            if stop_reason == "article_budget" and not pi_guided:
+            # An article budget is a stop, not a reason to spend one more model
+            # call deciding whether to stop.
+            if stop_reason == "article_budget":
                 logger.info(f"[Literature] {label} stop: article budget")
                 break
             if plateau_streak >= plateau_rounds and (all_articles or not pi_guided):
@@ -955,22 +1036,15 @@ IMPORTANT:
                             "evaluation_failed": True,
                             "reasoning": f"Search evaluation raised: {e}",
                         }
+                    if not isinstance(evaluation, dict):
+                        evaluation = {
+                            "search_exhausted": False,
+                            "evidence_strength": "unassessed",
+                            "evaluation_failed": True,
+                            "reasoning": "Search evaluation was not an object; evidence is unassessed.",
+                        }
                     latest_triage = evaluation
                     latest_evaluation = evaluation
-                    # 确定性语义终止: 全部簇已归桶 且 triage 非低置信 且 评估认为文献充分。
-                    # 评估明确说 insufficient 并给出 refined_query 时,再允许有限几轮定向检索;
-                    # 否则针对未解决簇的 refined_query 永远不会执行。
-                    if evaluation.get("triage_complete") and not evaluation.get("triage_low_confidence"):
-                        if evaluation.get("sufficient", True) or post_triage_rounds >= post_triage_limit:
-                            logger.info(f"[Literature] {label} semantic termination: all clusters triaged")
-                            stop_reason = "triage_complete"
-                            break
-                        post_triage_rounds += 1
-                        logger.info(
-                            f"[Literature] {label} triage complete but evaluator reports "
-                            f"insufficient coverage; refinement round "
-                            f"{post_triage_rounds}/{post_triage_limit}"
-                        )
                 else:
                     evaluation_count += 1
                     try:
@@ -984,25 +1058,96 @@ IMPORTANT:
                         )
                     except UpstreamExhaustedError:
                         raise
+                    if not isinstance(evaluation, dict):
+                        evaluation = {
+                            "search_exhausted": False,
+                            "evidence_strength": "unassessed",
+                            "evaluation_failed": True,
+                            "reasoning": "Search evaluation was not an object; evidence is unassessed.",
+                        }
 
                 latest_evaluation = evaluation
-                decision, next_query = _search_continuation(
-                    evaluation, query, label, round_num
+                missing = evaluation.get("missing_aspects")
+                targets = [
+                    item.strip() for item in (missing if isinstance(missing, list) else [])
+                    if isinstance(item, str) and item.strip()
+                ]
+                explicit_target = evaluation.get("target")
+                if isinstance(explicit_target, str) and explicit_target.strip():
+                    targets.append(explicit_target.strip())
+                for bucket in ("rare_unresolved", "suspected_contamination", "context_dependent_state"):
+                    for item in evaluation.get(bucket) or []:
+                        if isinstance(item, dict) and item.get("evidence_need"):
+                            targets.append(str(item["evidence_need"]).strip())
+                if targets:
+                    unresolved_target = targets[0]
+                action = next_action(
+                    evaluation,
+                    target=unresolved_target,
+                    query=query,
+                    previous_queries=[
+                        str(item.get("query") or "")
+                        for item in search_history
+                        if item.get("query")
+                    ] + [
+                        str(item.get("query") or "")
+                        for item in query_attempts
+                        if item.get("query")
+                    ],
+                    budget_remaining=max(0.0, deadline - time.monotonic()),
+                    rounds_remaining=self.max_search_rounds - round_num,
+                    budget_used=round(time.monotonic() - search_started, 3),
                 )
-                if decision is not None:
+                if (
+                    not action["stop_reason"] and pi_guided
+                    and evaluation.get("triage_complete") and not evaluation.get("triage_low_confidence")
+                ):
+                    if post_triage_rounds >= post_triage_limit:
+                        action.update(action="stop", stop_reason="sufficiency_evaluation_budget", next_query="")
+                    else:
+                        post_triage_rounds += 1
+                if not all_articles and action["stop_reason"] == "sufficient":
+                    action.update(stop_reason="no_pubmed_results", evidence_sufficient=False)
+                action["round"] = round_num
+                search_decisions.append(action)
+                if action["stop_reason"]:
+                    decision = action["stop_reason"]
+                    # With no retained article, neither exhaustion nor an
+                    # affirmative evaluator reply can establish evidential
+                    # sufficiency.  Keep the zero-result technical stop.
                     stop_reason = (
                         "no_pubmed_results"
-                        if not all_articles and decision == "search_exhausted"
+                        if not all_articles and decision in {
+                            "search_exhausted", "sufficient",
+                        }
                         else decision
                     )
+                    logger.info(
+                        f"[Literature] {label} stop after round {round_num}: "
+                        f"{decision}; evidence_sufficient={action['evidence_sufficient']}"
+                    )
                     break
-                if stop_reason == "article_budget":
-                    break
-                query = next_query
+                query = action["next_query"]
 
             # Request pacing now lives in _entrez_get, which gates every
             # E-utilities call process-wide rather than only the ones this
             # sequential loop happens to make.
+
+        if stop_reason and (
+            not search_decisions
+            or search_decisions[-1].get("stop_reason") != stop_reason
+        ):
+            search_decisions.append({
+                "action": "stop",
+                "stop_reason": stop_reason,
+                "next_query": "",
+                "target": unresolved_target,
+                "normalized_query": _normalized_search_text(query),
+                "budget_used": round(time.monotonic() - search_started, 3),
+                "budget_remaining": max(0.0, deadline - time.monotonic()),
+                "evidence_sufficient": False,
+                "round": len(search_history),
+            })
 
         if not all_articles:
             technical_partial = stop_reason in {"wall_clock_budget", "pubmed_error"}
@@ -1027,7 +1172,19 @@ IMPORTANT:
                 report_text += (
                     " PI review: " + str(latest_evaluation["reasoning"])[:1000]
                 )
-            report = LiteratureReport(topic=topic, report=report_text, references=[])
+            report = LiteratureReport(
+                topic=topic,
+                report=report_text,
+                references=[],
+                source_types=[],
+                retrieval_activity={
+                    "protocol": "pubmed",
+                    "requested": True,
+                    "executed": bool(search_history),
+                    "confirmed": False,
+                    "source_record_count": 0,
+                },
+            )
             self.reports.append(report)
             if state is not None:
                 state.literature_reports.append(report)
@@ -1039,6 +1196,15 @@ IMPORTANT:
                 "references": [],
                 "findings": [report_text],
                 "search_rounds": len(search_history),
+                "source_types": [],
+                "protocol": "pubmed",
+                "retrieval_activity": {
+                    "protocol": "pubmed",
+                    "requested": True,
+                    "executed": bool(search_history),
+                    "confirmed": False,
+                    "source_record_count": 0,
+                },
             }
             result["search_meta"] = {
                 "stop_reason": stop_reason,
@@ -1054,6 +1220,8 @@ IMPORTANT:
                 "fallback": "none",
                 "query_policy_version": active_query_policy_version,
                 "query_attempts": copy.deepcopy(query_attempts),
+                "search_decisions": copy.deepcopy(search_decisions),
+                "budget_used_seconds": round(time.monotonic() - search_started, 3),
                 **_evaluation_meta(latest_evaluation or {
                     "search_exhausted": stop_reason == "no_pubmed_results",
                     "evidence_strength": "unassessed",
@@ -1061,8 +1229,10 @@ IMPORTANT:
                         report_text if stop_reason == "no_pubmed_results"
                         else f"Search stopped technically: {stop_reason}."
                     ),
-                }),
+                }, stop_reason),
             }
+            # No retained source can support an evidence-sufficiency claim.
+            result["search_meta"]["evidence_sufficient"] = False
             if result["search_meta"].get("evaluation_failed"):
                 result.update({
                     "status": "partial",
@@ -1209,6 +1379,18 @@ IMPORTANT:
                 final = await finalize(
                     topic, report_text, references, state, len(search_history)
                 )
+        final["source_types"] = [SOURCE_PUBMED_RECORD] if references else []
+        final["protocol"] = "pubmed"
+        final["retrieval_activity"] = {
+            "protocol": "pubmed",
+            "requested": True,
+            "executed": bool(search_history),
+            "confirmed": bool(references),
+            "source_record_count": len(references),
+        }
+        if source_report is not None:
+            source_report.source_types = list(final["source_types"])
+            source_report.retrieval_activity = dict(final["retrieval_activity"])
         final["focused_evidence"] = focused_evidence
         final["triage"] = latest_triage
         final["search_meta"] = {
@@ -1224,7 +1406,9 @@ IMPORTANT:
             "elapsed_seconds": round(time.monotonic() - search_started, 3),
             "query_policy_version": active_query_policy_version,
             "query_attempts": copy.deepcopy(query_attempts),
-            **_evaluation_meta(latest_evaluation),
+            "search_decisions": copy.deepcopy(search_decisions),
+            "budget_used_seconds": round(time.monotonic() - search_started, 3),
+            **_evaluation_meta(latest_evaluation, stop_reason),
         }
         if final["search_meta"].get("evaluation_failed"):
             final.update({
@@ -1375,6 +1559,17 @@ IMPORTANT:
         """
         results: Dict[str, Any] = {}
         max_articles = int(getattr(self, "cluster_reference_articles", 5) or 5)
+
+        if self.is_literature_disabled():
+            return {
+                str(item.get("cluster_id")): {
+                    "articles": [], "status": "exhausted", "tier": 1,
+                    "exhaustion_reason": "literature_disabled", "error": None,
+                    "bucket": item.get("bucket"),
+                }
+                for item in (items or [])
+                if str(item.get("cluster_id") or "")
+            }
 
         def exhausted(reason, error=None, bucket=None):
             return {
@@ -1754,6 +1949,15 @@ Note: If you are not certain about specific citation information, please clearly
 
         findings = await self._extract_findings(response)
 
+        report.source_types = [SOURCE_MODEL_KNOWLEDGE]
+        report.retrieval_activity = {
+            "protocol": "llm_chat",
+            "requested": False,
+            "executed": False,
+            "confirmed": False,
+            "source_record_count": 0,
+            "knowledge_only": True,
+        }
         return {
             "status": "completed",
             "report": response,
@@ -1761,6 +1965,9 @@ Note: If you are not certain about specific citation information, please clearly
             "findings": findings,
             "note": "Review based on LLM knowledge, not real-time literature search",
             "source_provenance": "knowledge_only",
+            "source_types": [SOURCE_MODEL_KNOWLEDGE],
+            "protocol": "llm_chat",
+            "retrieval_activity": dict(report.retrieval_activity),
             "report_id": report.id
         }
 
@@ -1836,7 +2043,7 @@ Note: If you are not certain about specific citation information, please clearly
         evaluation_context = ""
         if isinstance(evaluation, dict):
             assessment = {
-                "search_exhausted": bool(evaluation.get("search_exhausted")),
+                "search_exhausted": evaluation.get("search_exhausted") is True,
                 "evidence_strength": str(
                     evaluation.get("evidence_strength") or "unassessed"
                 ),

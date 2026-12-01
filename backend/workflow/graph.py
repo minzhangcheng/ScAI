@@ -104,6 +104,9 @@ class GraphMixin:
             {
                 "review": "user_review_gate",
                 "dispatch": "bioinformatics_analysis",
+                # A missing Round 1 evidence item parks at the durable input
+                # boundary; it does not spend a planner/model call.
+                "wait_input": "wait_for_user_input",
                 "failed": END,
             },
         )
@@ -111,7 +114,14 @@ class GraphMixin:
         self.graph.add_conditional_edges(
             "user_review_gate",
             self._after_review,
-            {**PLAN_REVIEW_TARGETS, "failed": END}
+            {
+                **PLAN_REVIEW_TARGETS,
+                # A missing Round 1 evidence item is a real-input gate, not a
+                # model retry. The wait node is the existing durable parking
+                # boundary; no planner request is scheduled from here.
+                "wait_input": "wait_for_user_input",
+                "failed": END,
+            }
         )
 
         # Sequential analysis: biochemistry -> pathology, then planning or direct to bioinformatics
@@ -135,6 +145,9 @@ class GraphMixin:
                 "plan_revision": "planning_dialogue",
                 "mid_batch_park": "mid_batch_park",
                 "run_budget_gate": "run_budget_gate",
+                # Early returns that exhausted the shared revision budget are
+                # terminal, never a success summary.
+                "failed": END,
             }
         )
 
@@ -157,10 +170,11 @@ class GraphMixin:
         # After user input wait, check if we should continue
         self.graph.add_conditional_edges(
             "wait_for_user_input",
-            self._should_continue,
+            self._after_input_wait,
             {
                 "continue": "check_convergence",
                 "resume_stage2": "planning_dialogue",
+                "resume_planning": "planning_dialogue",
                 "stop": "generate_final_report"
             }
         )

@@ -4,6 +4,7 @@ import pytest
 import httpx
 from pathlib import Path
 from unittest.mock import patch, MagicMock
+from urllib.parse import quote
 
 from scai_client import Client, Job
 from scai_client.errors import (
@@ -109,6 +110,28 @@ def test_job_wait_failed():
         with patch.object(c._http, "get", return_value=mock_resp):
             with pytest.raises(JobFailed):
                 job.wait(interval=1)
+
+
+def test_import_quotes_unicode_basename_once_including_literal_percent(tmp_path):
+    """X-Filename is the original basename encoded exactly once with safe=''."""
+    name = "报告 100% done.tar.gz"
+    archive = tmp_path / name
+    archive.write_bytes(b"synthetic-archive")
+    expected = quote(name, safe="")
+
+    with Client(base_url="http://localhost:8000", api_key="scai_test") as c:
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"session_id": "session-1"}
+        with patch.object(c._http, "post", return_value=response) as post:
+            assert c.import_session(archive) == "session-1"
+
+    sent = post.call_args.kwargs["headers"]["X-Filename"]
+    assert sent == expected
+    assert "%25" in sent
+    assert "%2525" not in sent
+    # Body transport is unchanged: the raw file handle stays the request body.
+    assert post.call_args.kwargs["content"] is not None
 
 
 def test_job_wait_stopped_raises_job_failed():

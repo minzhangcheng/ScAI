@@ -318,6 +318,8 @@ async def synthesize_agent_results(self, state):
             # as verified is what told the PI its findings were bound to
             # successful executions on every round, whatever actually happened.
             evidence_verified = result.get("evidence_verified")
+            evidence_linked_count = result.get("evidence_linked_count")
+            evidence_total_count = result.get("evidence_total_count")
             if evidence_verified is True:
                 evidence_note = "Findings are linked to successful execution records."
             elif evidence_verified is False:
@@ -328,13 +330,25 @@ async def synthesize_agent_results(self, state):
                 )
             else:
                 evidence_note = (
-                    "Execution linkage was not recorded for these findings; do not "
-                    "upgrade them to validated, confirmed, or dominant wording."
+                    "Execution linkage is unknown for these findings (not recorded); "
+                    "do not upgrade them to validated, confirmed, or dominant wording."
+                )
+            if (
+                isinstance(evidence_linked_count, int)
+                and not isinstance(evidence_linked_count, bool)
+                and isinstance(evidence_total_count, int)
+                and not isinstance(evidence_total_count, bool)
+            ):
+                evidence_note += (
+                    f" Linked findings: {evidence_linked_count}/"
+                    f"{evidence_total_count}."
                 )
             bio_payload = {
                     "status": status or "completed",
                     "findings": findings,
                     "evidence_verified": evidence_verified,
+                    "evidence_linked_count": evidence_linked_count,
+                    "evidence_total_count": evidence_total_count,
                     "evidence_execution_ids": result.get("evidence_execution_ids", []),
                     "cohort_identity": result.get("cohort_identity") or (
                         (analysis_state.sandbox_state or {}).get(
@@ -397,7 +411,14 @@ async def synthesize_agent_results(self, state):
             if status:
                 payload["status"] = status
             if agent_name == "literature":
-                for key in ("source_provenance", "technical_failures"):
+                # Source category and retrieval activity must reach the PI, not
+                # only the report HTML.  The categories say whether a record is
+                # a PubMed record, a provider-returned citation, a body-text URL
+                # or model knowledge; the activity says whether retrieval ran.
+                for key in (
+                    "source_provenance", "technical_failures",
+                    "source_types", "retrieval_activity",
+                ):
                     if result.get(key):
                         payload[key] = result[key]
             for key in (
@@ -650,6 +671,34 @@ async def build_exploration_result(self, ctx):
 
     bioinformatics_result = state.get("bioinformatics_result") or {}
 
+
+def _apply_bioinformatics_evidence_fields(round_result, bioinformatics_result):
+    """Copy receipt statistics from the node result onto the persisted round.
+
+    ``evidence_linked_count``/``evidence_total_count`` are the node's canonical
+    transient names; the RoundResult keeps its existing persisted field names.
+    Missing intermediate keys stay ``None`` (unknown), never zero.
+    """
+    bioinformatics_result = bioinformatics_result or {}
+    verified = bioinformatics_result.get("evidence_verified")
+    linked = bioinformatics_result.get("evidence_linked_count")
+    total = bioinformatics_result.get("evidence_total_count")
+    round_result.bioinformatics_evidence_verified = (
+        verified if isinstance(verified, bool) else None
+    )
+    round_result.bioinformatics_evidence_linked_count = (
+        linked
+        if isinstance(linked, int) and not isinstance(linked, bool)
+        else None
+    )
+    round_result.bioinformatics_evidence_total_count = (
+        total
+        if isinstance(total, int) and not isinstance(total, bool)
+        else None
+    )
+    return round_result
+
+
 async def persist_round_result(
     self,
     ctx,
@@ -674,7 +723,7 @@ async def persist_round_result(
         else "manual" if wait_seconds < 0
         else "countdown"
     )
-    round_result.bioinformatics_evidence_verified = bioinformatics_result.get("evidence_verified")
+    _apply_bioinformatics_evidence_fields(round_result, bioinformatics_result)
     round_result.evidence_gate_degraded = bool(
         bioinformatics_result.get("evidence_gate_degraded")
         or any(
@@ -3084,6 +3133,34 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     restored_gate = restored_state.get("semantic_gate") if restored_state is not state else None
     state = restored_state
     analysis_state = state["analysis_state"]
+
+    pending_foundation = getattr(analysis_state, "foundation_evidence_pending", None)
+    if (isinstance(pending_foundation, dict) and pending_foundation) or state.get("plan_scope_waiting_for_input"):
+        from ...services.plan_scope import foundation_evidence_report
+
+        # This is an unfinished planning round. Its normal end-of-round timer,
+        # runtime snapshot and convergence decision do not apply.
+        async def set_evidence_status(status, change):
+            previous = (analysis_state.status, analysis_state.waiting_input_started_at,
+                        analysis_state.state_version, analysis_state.last_sync_timestamp)
+            self._set_status(analysis_state, status)
+            try:
+                await self._send_state_sync(analysis_state, change, raise_on_save_error=True)
+            except Exception:
+                (analysis_state.status, analysis_state.waiting_input_started_at,
+                 analysis_state.state_version, analysis_state.last_sync_timestamp) = previous
+                raise
+
+        while not analysis_state.final_report_requested and not state.get("human_stop_requested"):
+            if foundation_evidence_report(analysis_state)["available"]:
+                await set_evidence_status(TaskStatus.RUNNING, "plan_scope_evidence_available")
+                return {**state, "plan_scope_waiting_for_input": True, "should_continue": True}
+            # The public continue and human-input routes mark RUNNING when they wake us.
+            if analysis_state.status != TaskStatus.WAITING_INPUT:
+                await set_evidence_status(TaskStatus.WAITING_INPUT, "plan_scope_evidence_missing")
+            await self._continue_event.wait()
+            self._continue_event.clear()
+        return {**state, "should_continue": False}
 
     # Spec 6.4's round boundary. The graph runs pi_synthesis -> this gate ->
     # check_convergence, so this is the last point at which a round's work is

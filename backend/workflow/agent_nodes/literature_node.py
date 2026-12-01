@@ -170,6 +170,95 @@ class LiteratureNodeMixin:
         """
         analysis_state = state["analysis_state"]
 
+        # The ordinary scheduling entry must reach the same disabled decision
+        # before it reads the round cache, asks PI to plan topics, refreshes
+        # runtime clients or executes any retrieval work.  The other scientific
+        # results already in `state` are left untouched.
+        disabled_check = getattr(self.literature_agent, "is_literature_disabled", None)
+        checked_disabled = (
+            disabled_check(state=analysis_state) if callable(disabled_check) else None
+        )
+        if isinstance(checked_disabled, bool):
+            literature_is_disabled = checked_disabled
+        elif isinstance(disabled_check, bool):
+            literature_is_disabled = disabled_check
+        else:
+            effective = getattr(self.literature_agent, "effective_mode", None)
+            effective_value = (
+                effective(state=analysis_state) if callable(effective) else None
+            )
+            literature_is_disabled = (
+                effective_value == "disabled"
+                if isinstance(effective_value, str)
+                else str(
+                    getattr(self.literature_agent, "literature_mode", "")
+                ).strip().lower() == "disabled"
+            )
+        if literature_is_disabled:
+            logger.info(
+                f"[{self.session_id}] Literature research skipped: literature is disabled"
+            )
+            disabled_result = {}
+            builder = getattr(
+                self.literature_agent, "disabled_literature_result", None
+            )
+            if callable(builder):
+                try:
+                    disabled_result = builder("") or {}
+                except Exception:
+                    disabled_result = {}
+            if not isinstance(disabled_result, dict):
+                disabled_result = {}
+            reason = str(
+                disabled_result.get("report")
+                or (
+                    "Literature verification is disabled for this round; no source was "
+                    "retrieved or verified. 本轮文献验证已禁用。"
+                )
+            )
+            activity = disabled_result.get("retrieval_activity")
+            if not isinstance(activity, dict):
+                activity = {
+                    "protocol": "disabled",
+                    "requested": False,
+                    "executed": False,
+                    "confirmed": False,
+                    "source_record_count": 0,
+                }
+            combined_result = {
+                "topics": [],
+                "findings": [],
+                "reports": [],
+                "search_modes": ["disabled"],
+                "source_provenance": ["literature_disabled"],
+                "source_types": [],
+                "references": [],
+                "retrieval_activity": [dict(activity)],
+                "reference_count": 0,
+                "retained_source_report_ids": [],
+                "technical_failures": [],
+                "status": "disabled",
+                "reason": reason,
+                "report": reason,
+                "search_rounds": 0,
+                "search_mode": "disabled",
+            }
+            send_message = getattr(self, "_send_message", None)
+            if callable(send_message):
+                await send_message(
+                    "status",
+                    "本轮文献验证已禁用 (literature verification is disabled this round); "
+                    "analysis continues with the non-literature findings already available.",
+                    AgentType.PI,
+                )
+                await send_message("result", combined_result, AgentType.LITERATURE)
+            return {
+                **state,
+                "analysis_state": analysis_state,
+                "literature_result": combined_result,
+                "failed_node": None,
+            }
+
         skip = await self._require_core_agent(state, "literature", "literature_research")
         if skip is not None:
             return skip
@@ -424,6 +513,9 @@ class LiteratureNodeMixin:
             "reports": [],
             "search_modes": [],
             "source_provenance": [],
+            "source_types": [],
+            "references": [],
+            "retrieval_activity": [],
             "reference_count": 0,
             "retained_source_report_ids": [],
             "technical_failures": [],
@@ -438,6 +530,14 @@ class LiteratureNodeMixin:
             provenance = r.get("source_provenance") or r.get("note")
             if provenance:
                 combined_result["source_provenance"].append(str(provenance))
+            combined_result["references"].extend(
+                ref for ref in (r.get("references") or []) if isinstance(ref, dict)
+            )
+            for source_type in r.get("source_types") or []:
+                if source_type and source_type not in combined_result["source_types"]:
+                    combined_result["source_types"].append(str(source_type))
+            if r.get("retrieval_activity"):
+                combined_result["retrieval_activity"].append(r["retrieval_activity"])
             combined_result["reference_count"] += len(r.get("references") or [])
             combined_result["retained_source_report_ids"].extend(
                 str(value) for value in (r.get("retained_source_report_ids") or [])
@@ -446,7 +546,18 @@ class LiteratureNodeMixin:
             if technical_failure:
                 combined_result["technical_failures"].append(technical_failure)
 
-        if no_topic_reason:
+        disabled_results = [
+            r for r in results if r.get("status") == "disabled"
+        ]
+        if disabled_results:
+            combined_result.update({
+                "status": "disabled",
+                "reason": (
+                    "本轮文献验证已禁用 (literature verification is disabled for this round); "
+                    "no literature model or PubMed search was used."
+                ),
+            })
+        elif no_topic_reason:
             combined_result.update({
                 "status": "no_focused_topic",
                 "reason": no_topic_reason,

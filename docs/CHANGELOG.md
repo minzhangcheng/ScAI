@@ -9,6 +9,10 @@ for the current architecture, maintenance guidance, and supported workflows.
 Version groups, release entries, and dates follow the original release record;
 some early versions are summarized together.
 
+## 0.68.x — (2026-12-01 onward)
+
+- `0.68.1` — Merge the 0.66.x mainline into the rebuilt agent workflow. The merged release keeps the typed Innovation plan-scope decision before approval (one-shot Host correction, foundation-evidence wait, typed rejection), bounds execution-driven plan revisions to a shared credit, and carries linked/total execution-receipt counts through synthesis and reports. It also keeps the mainline fixes for unauthenticated access, deferred expression-contract selection, literature source provenance, report previews, and bulk downloads. The changelog groups 0.66.x mainline entries with the rebuilt 0.67.x line; documentation describes the merged plan-scope and revision-budget behavior.
+
 ## 0.67.x — (2026-11-30 onward)
 
 - `0.67.18` — A normal host-answer takeover reports running while the previous workflow closes. The SDK and CLI report a cleanup block only after a failed close enters automatic retry. Deferred answer wake tasks remain owned until completion.
@@ -46,6 +50,50 @@ some early versions are summarized together.
 - `0.67.2` — Validate batch answers at publication, receipt and consumption, reopen invalid historical decisions, and preserve exact native click receipts and hard-wait confirmation.
 
 - `0.67.1` — Binds batch-review claims to the accepted proposal revision and retains overridden proposals for audit. Batch reviewers can read and inspect claims, score definitions, and literature references.
+
+## 0.66.x — (2026-11-28 onward)
+
+- `0.66.19` — Record cross-phase verification of specimen counts, report links, Agent configuration, portable state and bounded logs.
+
+- `0.66.18` — Clarify the evidence gap required for PubMed refinement and the abort message on failed results-only exports. Remove the unused endpoint-preserving portable-state path and report how many list items were omitted from bounded session logs.
+
+- `0.66.17` — Reuse the global Agent client when the configured transports use the same proxy behavior. Preserve context-window settings on unrelated edits when an incomplete gateway configuration falls back, and invalidate learned settings when the effective gateway changes.
+
+- `0.66.16` — Recognize individual SD specimen labels in image-derived biochemistry counts and retain summary-statistic exclusions. Handle unreadable stage and round report identifiers in preview links.
+
+- `0.66.15` — Apply link styling only to navigable links in static report previews and emit a single document title. Attachment downloads remain available below the preview.
+
+- `0.66.14` — Resolve percent-encoded relative image and attachment names against the selected report inventory, including names with spaces. Record the follow-up audit, regression results and test-code budget.
+
+- `0.66.13` — Serialize first-admin setup and its completion flag in a single SQLite transaction, retaining existing accounts during legacy repair. Bound legacy ZIP members, aggregate expansion and in-memory state reads before allocation and during extraction.
+
+- `0.66.12` — Migrate browser settings to remove stored proxy credentials, preserve the current PubMed email for new sessions, and percent-encode SDK archive upload filenames. Align user SOCKS5 settings and model probes with the configured transport. Preserve ordered Anthropic system content and validate mid-conversation placement.
+
+- `0.66.11` — Restore application-owned typography, tables and badges in static report previews. Bind relative figures and CSV/PDF downloads to the lineage of the selected HTML report, including reports with no Detailed artifact. Synchronize the four missing route registrations and use English zero-value plot captions.
+
+- `0.66.10` — Verify both frozen notebook bytes and the sanitized archive contents during resumable export. Support notebooks in current and legacy session directories, preserve one member per notebook and sanitize result-only downloads even without session metadata. Reject changed notebook data, missing members and duplicate members.
+
+- `0.66.9` — Bind pilot generation and blind scores to the run, frozen requests and recorded responses. Verify the entire selected set before model calls or publication, lock writers and recover interrupted publication without overwriting conflicting evidence. Read the configuration database in read-only mode.
+
+- `0.66.8` — Limit protocol switching to explicit route failures and bound transient retries on the original protocol. Preserve ordered native Anthropic tool blocks, omit opaque fields from logs and return credential-safe probe results. Include evidence and required revisions in the prompt actually sent to each Painter endpoint.
+
+- `0.66.7` — Render recorded zero p-values and disclose omissions and ties in baseline figures. Count image-derived replicates by specimen identity, and require concordant nonzero DESeq2 and edgeR effects in the DKO high-confidence table while retaining the full significant-set Venn intersection.
+
+- `0.66.6` — Keep innovation planning in its current round while foundation evidence is missing. Recover approved bulk foundations from recorded execution receipts. Persist execution identities and a shared revision allowance across retries, retain AnnData diagnostics, and validate generated annotation code through the regular executor.
+
+- `0.66.5` — Honor the disabled literature mode before retrieval, distinguish search stop reasons from scientific sufficiency, and retain observed protocol, retrieval activity, reference provenance, and abstract quotation checks through synthesis, reports, and round results.
+
+- `0.66.4` — Parse PI and fallback figure verdicts consistently and preserve explicit rejection, blocking observations, and unavailable reviews through publication and display. Count execution receipts across all current-round structured findings and carry linked and total counts through synthesis, cold report reads, and detailed reports.
+
+- `0.66.3` — Marker-prior enrichment uses the ranking-time measured gene universe and corrects over the full cluster–cell-type family before display. Legacy or explicit markers without a recorded universe remain descriptive. Expression checks follow the actual raw, layer or X input and preserve callable and Scanpy copy behavior.
+
+- `0.66.2` — Portable templates and session archives strip managed credentials, preserve user files and rebuild referenced state blobs. Agent settings resolve model, endpoint, key and proxy together, preserve per-agent edits, expose fallback routing, and keep native Painter requests on the configured regional origin.
+
+- `0.66.1` — Requires an active account and session ownership for report and file
+  reads. The browser fetches report assets with authentication, renders
+  structured reports in the app, and isolates legacy HTML previews. Uploaded
+  files and existing archives retain native streaming downloads through
+  single-use, time-limited tickets.
 
 ## 0.65.x — (2026-11-12 onward)
 

@@ -238,6 +238,28 @@ async def test_stage2_plan_review_does_not_reuse_stage1_stop(monkeypatch):
     )
     stop_record = state.gate_decision_records[0]
 
+    # A Stage 2 plan is an Innovation plan: approval needs a resolved Stage 1
+    # foundation inventory. This test exercises gate identity, so supply the
+    # technical identity the Host would normally have captured.
+    from backend.models.schemas import (
+        AcceptedFoundationInventory,
+        AcceptedFoundationStep,
+    )
+
+    state.accepted_foundation_inventories = [AcceptedFoundationInventory(
+        inventory_id="foundation-v1-r1",
+        round_number=1,
+        plan_id=first_plan.id,
+        planning_stage="stage1",
+        lineage_id="main",
+        adata_checkpoint_id="checkpoint-r1",
+        steps=[AcceptedFoundationStep(
+            plan_step_id=1,
+            title="Baseline",
+            method="scanpy.pp.filter_cells",
+            evidence_execution_ids=["receipt-r1"],
+        )],
+    )]
     state.current_plan = _plan()
     state.current_plan.stage = "stage2"
     wf = _workflow()

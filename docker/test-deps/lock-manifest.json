@@ -1137,6 +1137,10 @@
       "version": "1.3.1"
     },
     {
+      "name": "socksio",
+      "version": "1.0.0"
+    },
+    {
       "name": "sortedcontainers",
       "version": "2.4.0"
     },
@@ -2515,6 +2519,10 @@
       "version": "1.3.1"
     },
     {
+      "name": "socksio",
+      "version": "1.0.0"
+    },
+    {
       "name": "sortedcontainers",
       "version": "2.4.0"
     },
@@ -2765,7 +2773,7 @@
       "version": "24.0"
     }
   ],
-  "generated_at_utc": "2026-09-22T00:31:27Z",
+  "generated_at_utc": "2026-11-29T11:04:05Z",
   "generation_command": "scripts/lock-test-deps.sh --update-preserving-existing",
   "initial_actual_bootstrap_installers": [
     {
@@ -2781,7 +2789,7 @@
     "build-constraints.txt": "0bfd877831a5ab382f952de2ddf96c45bac4ee49054d45d2802d40fdc2965351",
     "docker/test-deps/requirements-test.in": "24001314dbc2c58a596b9b4bef2899492e10b190cbd03f93c667eb87726028b4",
     "requirements-nodeps.txt": "57b229b994ab7ef2797edf08e4fdb8b25eb71407aa05838efc13a9f60545ae02",
-    "requirements.txt": "9a5c5b6c91a73780a3da83e48bfc936ba75ba54122fc7d29df2c0838abf0ce9c",
+    "requirements.txt": "6065110c1168b909422f4c33828874318599bccfe5854421cd3f1d47258ef271",
     "scripts/lock-test-deps.sh": "d6e6dd026ca5fbdfce408fa8e6d5017744f8dce964565ce4cdfc63138d8beb7d"
   },
   "installer": {
@@ -2811,7 +2819,7 @@
   },
   "preserved_lock_sha256": {
     "docker/test-deps/requirements-test-nodeps.lock": "4778e6bfdacc0a92d07bc3db68e935d2930b54b48cb1dce60bb0b1f1a6ddc5c3",
-    "docker/test-deps/requirements-test.lock": "d4df0f49351c6854bbcb53130959f53aca557e8420bc64470a2698da4900aaf4"
+    "docker/test-deps/requirements-test.lock": "5031184a36e591b1f9aa70c9b0be73291e7112aea4f005e19ea17811a4d45bf9"
   },
   "replaced_bootstrap_installers": [
     {
@@ -4227,6 +4235,11 @@
       "version": "1.3.1"
     },
     {
+      "name": "socksio",
+      "sha256": "95dc1f15f9b34e8d7b16f06d74b8ccf48f609af32ab33c608d08761c5dcbb1f3",
+      "version": "1.0.0"
+    },
+    {
       "name": "sortedcontainers",
       "sha256": "a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0",
       "version": "2.4.0"
@@ -4533,7 +4546,7 @@
     }
   ],
   "resolver": {
-    "pip": "26.2.1",
+    "pip": "26.3",
     "setuptools": "81.0.0",
     "wheel": "0.48.0"
   },
