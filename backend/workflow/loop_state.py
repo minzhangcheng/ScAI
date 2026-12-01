@@ -108,12 +108,45 @@ def resolve_loop_entry(
         and pending_revision.runtime_resume_available is not False
         and not summary_requested
     )
+    # A 0.68.1 archive predates ``continuation_applied``. Treat a stored
+    # request_changes as applied if any durable artifact from applying it is
+    # present:
+    #   1. the explicit 0.68.2 marker;
+    #   2. the revision mandate snapshot written in the same save as the
+    #      applied continuation (and only then by the revision gate);
+    #   3. a revision draft already installed as current_plan for this review.
+    pending_plan_id = str(
+        getattr(pending_execution_review, "plan_id", "") or ""
+    )
+    request_changes_applied = bool(
+        pending_execution_review is not None
+        and (
+            bool(
+                getattr(
+                    pending_execution_review,
+                    "continuation_applied",
+                    False,
+                )
+            )
+            or getattr(
+                pending_execution_review,
+                "revision_mandate_snapshot",
+                None,
+            ) is not None
+            or (
+                bool(pending_plan_id)
+                and current_plan is not None
+                and current_plan_id != pending_plan_id
+                and str(
+                    getattr(current_plan, "revision_of", "") or ""
+                ) == pending_plan_id
+            )
+        )
+    )
     pending_request_changes = bool(
         pending_execution_review is not None
         and stored_action == "request_changes"
-        and bool(
-            getattr(pending_execution_review, "continuation_applied", False)
-        )
+        and request_changes_applied
         and not pending_continuation_resume
         and not summary_requested
         and not pending_revision_matches
@@ -124,9 +157,7 @@ def resolve_loop_entry(
     # bioinformatics rather than skipping the revision.
     review_retry_action = stored_action in {"", "review_failed", "close_review"} or (
         stored_action == "request_changes"
-        and not bool(
-            getattr(pending_execution_review, "continuation_applied", False)
-        )
+        and not request_changes_applied
     )
     pending_review_retry = bool(
         pending_execution_review is not None
