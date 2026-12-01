@@ -6,7 +6,7 @@ import inspect
 import json
 import logging
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from backend.models.schema_parts.cohort import CohortDeclaration
 from backend.models.schema_parts.gate_decisions import (
@@ -3635,8 +3635,18 @@ async def apply_text_continuation(
     batch_review: Dict[str, Any],
     *,
     graph_state: Any,
+    before_commit: Optional[Callable[[dict], None]] = None,
 ) -> Dict[str, Any]:
-    """Persist the final continuation and apply the stage/dispatch boundary."""
+    """Persist the final continuation and apply the stage/dispatch boundary.
+
+    ``before_commit`` runs after the decision fields are written and before any
+    save in the same transaction (including the Stage 1 checkpoint capture), so
+    the attempt outcome can never be left behind by a crash on this path.
+    """
+    if isinstance(graph_state, dict):
+        # A reused graph-state dict must not carry a previous settlement's
+        # exhausted marker into this continuation's attempt outcome.
+        graph_state.pop("execution_revision_budget_exhausted", None)
     loop = analysis_state.round_loop
     plan = analysis_state.current_plan
     stage = str(getattr(plan, "stage", "") or "")
@@ -3698,6 +3708,13 @@ async def apply_text_continuation(
                     "batch_status": str((pending.batch if pending else {}).get("status") or ""),
                 }
                 loop.execution_review_continuation = None
+                if pending is not None:
+                    # The stored decision is only routable to planning once it
+                    # has actually been applied. Recovery uses this marker to
+                    # decide whether the batch-review owner must re-apply it.
+                    pending.continuation_applied = True
+                if before_commit is not None:
+                    before_commit(graph_state)
                 # The revision policy snapshot/context must be durable before
                 # the next planning node can observe or recapture it.
                 if not await persist_review_state(self, analysis_state):
@@ -3713,6 +3730,7 @@ async def apply_text_continuation(
             transaction.rollback(exc)
             raise
         graph_state["plan_revision_needed"] = False
+        graph_state["execution_revision_budget_exhausted"] = True
         review = {
             **review,
             "continuation": "end_analysis",
@@ -3737,6 +3755,21 @@ async def apply_text_continuation(
             pass
     if action != "close_review":
         graph_state["plan_revision_needed"] = False
+        if before_commit is not None:
+            transaction = StateTransaction({
+                "analysis_state": analysis_state,
+                "graph_state": graph_state,
+            })
+            try:
+                before_commit(graph_state)
+                if not await persist_review_state(self, analysis_state):
+                    raise RuntimeError(
+                        "The batch outcome could not be force-saved after its "
+                        "continuation; routing was not applied."
+                    )
+            except BaseException as exc:
+                transaction.rollback(exc)
+                raise
         return graph_state
 
     continuation_value = _legal_continuation(
@@ -3776,6 +3809,10 @@ async def apply_text_continuation(
         loop.execution_review_continuation = continuation
         # Final decision and pending-review clear are one persisted transition.
         loop.pending_execution_review = None
+        if before_commit is not None:
+            # Before the Stage 1 checkpoint capture, whose internal forced save
+            # must already carry the settled attempt.
+            before_commit(graph_state)
         if stage == "stage1" and continuation_value == "stage2_planning":
             _stage1_to_stage2(
                 self, analysis_state, result, review, graph_state,

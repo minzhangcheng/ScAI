@@ -114,6 +114,8 @@ def test_T_SRC_RES_R8_hydration_restores_batch_and_round_context(monkeypatch):
     from backend.services import loop_recovery
     state = _state()
     _pending(state)
+    # Hydration follows an applied continuation (0.68.2 B3.4).
+    state.round_loop.pending_execution_review.continuation_applied = True
     state.round_results = []
     monkeypatch.setattr(
         loop_recovery, "build_continuation_batch_result",

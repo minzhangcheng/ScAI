@@ -32,12 +32,16 @@ def _dispatch(state, state_name="completed") -> DispatchRecord:
     return record
 
 
-def _pending(state, action="close_review", runtime_available=None):
+def _pending(
+    state, action="close_review", runtime_available=None,
+    continuation_applied=False,
+):
     pending = PendingBatchReview(
         batch_id="b", dispatch_id="d1", round_number=2,
         budget_scope="r2:stage1", plan_id="plan-1", review_id="r1",
         review={"control_action": action},
         runtime_resume_available=runtime_available,
+        continuation_applied=continuation_applied,
     )
     state.round_loop.pending_execution_review = pending
     return pending
@@ -60,11 +64,28 @@ def test_summary_wins_over_every_unfinished_owner():
 def test_stored_request_changes_survives_runtime_loss():
     state = _state()
     _dispatch(state)
-    _pending(state, "request_changes", runtime_available=False)
+    # Only an applied decision may route to planning; the fixture represents
+    # the continuation save that recorded the decision as applied.
+    _pending(
+        state, "request_changes", runtime_available=False,
+        continuation_applied=True,
+    )
     entry = resolve_loop_entry(state)
     assert entry.pending_request_changes is True
     assert entry.phase == "discussing"
     assert loop_entry_target(entry) == "planning_dialogue"
+
+
+def test_unapplied_stored_request_changes_reenters_the_batch_review_owner():
+    """A saved but unapplied decision must be re-applied, not skipped."""
+    state = _state()
+    _dispatch(state)
+    _pending(state, "request_changes", runtime_available=False)
+    entry = resolve_loop_entry(state)
+    assert entry.pending_request_changes is False
+    assert entry.pending_review_retry is True
+    assert entry.phase == "reviewing"
+    assert loop_entry_target(entry) == "bioinformatics_analysis"
 
 
 def test_stored_close_survives_runtime_loss_and_reuses_review_owner():

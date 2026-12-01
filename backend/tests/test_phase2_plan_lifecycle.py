@@ -772,6 +772,9 @@ def test_cold_recovery_repopulates_the_execution_revision_request():
             "reasoning": "the current plan omits the key contrast",
             "issues": "missing contrast",
         },
+        # A restart after the continuation save; an unapplied decision is
+        # re-applied by the batch-review owner instead (0.68.2 B3.4).
+        continuation_applied=True,
     )
     workflow_state = {}
     hydrate_continuation_channels(state, workflow_state)

@@ -143,7 +143,7 @@ async def test_request_changes_restart_routes_discussion_with_context():
             "issues": "resolution mismatch",
             "reasoning": "The batch used a different resolution.",
         },
-    )
+    ).continuation_applied = True  # restart after the applied continuation
     wf = _Workflow()
     returned = await wf._initialize_round(
         {"analysis_state": state, "current_round": state.current_round},

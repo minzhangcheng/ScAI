@@ -91,6 +91,10 @@ class PendingBatchReview(BaseModel):
     round_wait_seconds: Optional[int] = None
     # Durable cursor: only a fully validated final review may fast-return.
     decision_finalized: bool = False
+    # True once a stored request_changes decision has been applied by
+    # ``apply_text_continuation``. A cold restore must re-apply a decision that
+    # was saved without this marker instead of routing straight to planning.
+    continuation_applied: bool = False
     proposal_recorded: bool = False
     validated_stages: List[Literal["model", "budget", "design", "readiness"]] = Field(default_factory=list)
     validation_actor: Literal["co_pi", "user", "timer"] = "co_pi"
