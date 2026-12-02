@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.6 · **Last updated**: 2026-12-01
+**Version**: 0.68.7 · **Last updated**: 2026-12-02
 
 ## Architecture and source map
 
@@ -229,6 +229,38 @@ automatic (co-PI or annotation-triggered) supplement, the decision is rolled
 back and a hard question is published on the original gate instead of failing
 the session.
 
+## Plan review gates and the plan envelope (2026-12-02)
+
+A plan is presented through two gate names: `plan_review` for a first
+presentation and `plan_revision` once the plan carries `revision_of`. Both are
+accepted by `backend/services/gate_actions.py` and by the cold/live plan
+receipt path, and `backend/services/escalations.py` now builds the same
+approve/skip options for either name. Publishing a `plan_revision` gate without
+those options raised `ValueError: no actionable options for plan_revision`,
+which failed the workflow and left the durable status at `running` with an open
+decision nobody could see or answer; `stop` with `summarize` then stranded in
+`generating_report`, because report generation needs a live workflow.
+
+The plan envelope's checklist is advisory: `PlanDeliverable.text` is never
+parsed by the Host and the list is bounded so the review stays readable. Neither
+bound is stated to the planner, so `normalize_plan_deliverables`
+(`backend/models/schema_parts/session.py`) truncates an over-long `text` at a
+word boundary and keeps the first 20 items, logging both, instead of rejecting
+the envelope and looping plan generation against the gate.
+
+Approval resolves the revision predecessor through `plan_version_by_id`
+(`backend/services/plan_approval.py`). When the predecessor was itself rejected
+and never committed, the revised plan is approved as a fresh version: the plan
+document is self-contained, and refusing it had no exit because every retry
+produced another revision of an unapproved plan.
+
+`SCAI_PLAN_GATE_TRACE=1` (off by default) logs why a plan-gate receipt is or is
+not applied — missing receipt, closed presentation context, plan or scope
+mismatch, authority refusal, and each step of the approval write
+(`backend/workflow/planning_parts/review.py`). The accepted/rejected receipt
+path is otherwise invisible, and a silently dropped answer only shows up as a
+gate that republishes itself.
+
 ## Batch execution, review, and run budgets
 
 Each text-plan batch is a dispatch counted by `backend/services/execution_cycles.py`.
@@ -244,6 +276,20 @@ recommended judgement action, never cohort consent (`accept_design`), a cycle
 extension, or `request_changes` without a stated change. A mid-batch park
 (`backend/workflow/agent_nodes/mid_batch.py`) accepts only `continue` with
 guidance, `stop`, or `request_plan_revision`.
+
+Result collection goes through `_collect_text_bioinformatics_results`
+(`backend/workflow/agent_nodes/bioinformatics_node.py`), which carries the
+executor's `agent_suggestions` into `final_result` for the batch dossier and the
+independent review. A method reference that survived a refactor without its
+definition failed every first batch with `AttributeError` after its retries;
+`_collect_agent_suggestions` is a module-level helper again, bounded the way its
+consumers are (20 entries, 500 characters).
+
+`_check_review_owner` ends a review only for a recorded stop intent
+(`user_summary_requested`, `summary_request_origin`, or `summary_requested`).
+`round_loop.phase` is computed and also reads `stopped` when a finished batch
+leaves nothing pending, so treating that value as a user stop terminated the run
+right after result collection and skipped synthesis and the final report.
 
 Execution-driven plan revisions are bounded separately from scientific review.
 `consume_execution_revision_attempt` in `backend/workflow/helpers.py` charges
@@ -481,6 +527,12 @@ When changing workflow or serialized state, check restore paths and older
 sessions as well as ordinary execution. Keep schemas at route boundaries and
 business logic in services. Add regression coverage for the affected behavior,
 run the relevant supported checks, and run `git diff --check`.
+
+Gate answers are applied by the running workflow, and the platform republishes a
+parked question only for a connection that is present. A client that speaks only
+REST can record an answer that nothing applies and leave the session `running` at
+an unpublished decision; keep a WebSocket open (`/ws/{session_id}` with the
+`scai.jwt.v1` subprotocol the SPA uses) when a session is driven headlessly.
 
 For a release, synchronize the backend and Python client versions, README,
 this guide, and both administrator manuals. Add release notes to

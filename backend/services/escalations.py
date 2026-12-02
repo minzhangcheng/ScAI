@@ -1098,7 +1098,12 @@ def build_safe_escalation(
         and not citations["unknown_authority_reference"]
         and effective.autonomy in ("manual", "tiered")
     )
-    if gate == "plan_review":
+    if gate in {"plan_review", "plan_revision"}:
+        # A gate for a *revised* plan is named ``plan_revision``; it takes the
+        # same two user answers. Leaving it out raised
+        # "no actionable options for plan_revision" the moment a plan was
+        # republished after PI feedback, which killed the workflow (or parked
+        # the session with no published question) instead of asking the user.
         opts = [
             _option("Approve the plan", {"action": "approve"}),
             _option("Skip review", {"action": "skip"}),

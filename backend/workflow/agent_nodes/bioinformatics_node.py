@@ -1038,6 +1038,33 @@ async def _execute_text_bioinformatics(self, ctx):
     return result
 
 
+def _collect_agent_suggestions(result) -> list[str]:
+    """Suggestions an executor batch carries into its dossier and next round.
+
+    This used to be a bound method on the workflow. The call site survived a
+    refactor that removed the attribute, so every collected bioinformatics
+    batch raised ``AttributeError: 'SingleCellAnalysisWorkflow' object has no
+    attribute '_collect_agent_suggestions'``, retried, and failed the node --
+    no run could get past its first executed batch. Bounds match the consumers
+    (batch dossier and independent review): at most 20 entries, 500 characters
+    each, whitespace collapsed.
+    """
+    if not isinstance(result, dict):
+        return []
+    raw = result.get("agent_suggestions")
+    if raw is None:
+        raw = result.get("suggestions")
+    if isinstance(raw, str):
+        raw = [raw]
+    collected: list[str] = []
+    for entry in list(raw or [])[:20]:
+        text = entry if isinstance(entry, str) else str(entry)
+        text = " ".join(text.split())
+        if text:
+            collected.append(text[:500])
+    return collected
+
+
 async def _collect_text_bioinformatics_results(self, ctx, result):
     from ...services.finding_evidence import bind_result_finding_evidence
     from ...services.working_memory.handoff import maybe_record_handoff
@@ -1268,7 +1295,7 @@ async def _collect_text_bioinformatics_results(self, ctx, result):
         "evidence_gate_findings": list(result.get("evidence_gate_findings") or []),
         "execution_attempt_id": result.get("execution_attempt_id")
         or ctx.get("execution_attempt_id"),
-        "agent_suggestions": self._collect_agent_suggestions(result),
+        "agent_suggestions": _collect_agent_suggestions(result),
         "executor_run_kind": result.get("executor_run_kind"),
         "executor_run_scope_id": result.get("executor_run_scope_id"),
         "executor_settlement_scope_id": result.get("executor_settlement_scope_id"),
