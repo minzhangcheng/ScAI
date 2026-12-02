@@ -1718,7 +1718,18 @@ async def _check_review_owner(self, state, pending):
 
     if getattr(self, "_restore_superseded", False) is True:
         raise WorkflowSupersededError("Batch review workflow was replaced")
-    if state.round_loop.user_summary_requested or state.round_loop.phase == "stopped":
+    # ``round_loop.phase`` is a *computed* value: it also reads "stopped" when a
+    # finished batch left nothing pending (no review, no revision, no live
+    # runtime). Treating that neutral state as an explicit stop terminated the
+    # workflow right after the executor's report_findings, with no user stop
+    # recorded and no final report. Only a recorded stop intent ends the batch.
+    loop = state.round_loop
+    stop_requested = bool(
+        getattr(loop, "user_summary_requested", False)
+        or getattr(loop, "summary_request_origin", None)
+        or getattr(loop, "summary_requested", None)
+    )
+    if stop_requested:
         raise WorkflowTerminatedError("User stopped the batch review")
     pause = getattr(self, "_pause_event", None)
     if pause is not None and not pause.is_set():

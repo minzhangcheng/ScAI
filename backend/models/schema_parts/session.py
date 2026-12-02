@@ -332,6 +332,12 @@ class PlanStep(BaseModel):
 
 PlanDeliverableKind = Literal["figure", "table", "method"]
 MAX_PLAN_DELIVERABLES = 20
+#: `text` is a display-only checklist line.  The cap keeps the plan review
+#: readable, but a planner model that writes a paragraph into it would otherwise
+#: invalidate the whole plan envelope -- the model is never told the limit, and
+#: the bounded JSON repair only fixes syntax, so every attempt fails the same way
+#: and the run loops between plan generation and the review gate.
+PLAN_DELIVERABLE_TEXT_LIMIT = 500
 
 
 class PlanDeliverable(BaseModel):
@@ -344,13 +350,52 @@ class PlanDeliverable(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     id: str = Field(min_length=1, max_length=80)
     kind: PlanDeliverableKind
-    text: str = Field(min_length=1, max_length=500)
+    text: str = Field(min_length=1, max_length=PLAN_DELIVERABLE_TEXT_LIMIT)
+
+
+def _clamped_deliverable_text(value: Any) -> Any:
+    """Shorten an over-long checklist line to the display limit.
+
+    Truncates at a word boundary and marks the cut, so the checklist stays
+    readable.  Only the display-only ``text`` field is clamped: ``id`` and
+    ``kind`` remain strictly validated because other code keys on them.
+    """
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if len(text) <= PLAN_DELIVERABLE_TEXT_LIMIT:
+        return text
+    clipped = text[: PLAN_DELIVERABLE_TEXT_LIMIT - 1].rstrip()
+    space = clipped.rfind(" ")
+    if space >= PLAN_DELIVERABLE_TEXT_LIMIT - 60:
+        clipped = clipped[:space]
+    logger.warning(
+        "Plan deliverable text exceeded %d characters (%d); truncated for the "
+        "checklist: %r",
+        PLAN_DELIVERABLE_TEXT_LIMIT, len(text), text[:120],
+    )
+    return clipped + "\u2026"
 
 
 def normalize_plan_deliverables(raw: Any) -> List[PlanDeliverable]:
-    if not isinstance(raw, list) or len(raw) > MAX_PLAN_DELIVERABLES:
-        raise ValueError("deliverables must be a list of at most 20 items")
-    items = [PlanDeliverable.model_validate(item) for item in raw]
+    if not isinstance(raw, list):
+        raise ValueError("deliverables must be a list")
+    if len(raw) > MAX_PLAN_DELIVERABLES:
+        # Same unstated-cap problem as an over-long ``text``: the planner is
+        # never told the checklist length, and rejecting the whole plan for a
+        # 21st checklist line loops plan generation against the review gate.
+        # Keep the first MAX_PLAN_DELIVERABLES and say so in the log.
+        logger.warning(
+            "Plan listed %d deliverables (limit %d); keeping the first %d",
+            len(raw), MAX_PLAN_DELIVERABLES, MAX_PLAN_DELIVERABLES,
+        )
+        raw = raw[:MAX_PLAN_DELIVERABLES]
+    prepared = [
+        ({**item, "text": _clamped_deliverable_text(item.get("text"))}
+         if isinstance(item, dict) else item)
+        for item in raw
+    ]
+    items = [PlanDeliverable.model_validate(item) for item in prepared]
     if len({item.id for item in items}) != len(items):
         raise ValueError("duplicate deliverable id")
     return items

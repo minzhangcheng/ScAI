@@ -1,8 +1,11 @@
 """Pure technical preparation shared by cold and live plan approval."""
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class PlanPreparationError(ValueError):
@@ -173,6 +176,19 @@ def complete_text_plan_approval(
         plan_version_by_id(state, getattr(plan, "revision_of", None))
         if getattr(plan, "revision_of", None) else None
     )
+    if getattr(plan, "revision_of", None) and previous is None:
+        # A revision whose predecessor was never committed as a plan version
+        # (the usual cause: the predecessor was rejected by this same boundary)
+        # could never be approved: every retry produced another revision of an
+        # unapproved plan, so the review gate republished itself forever.  The
+        # revised plan carries its whole document, so approve it as a fresh
+        # version instead of raising, and keep the old id as a soft note.
+        logger.warning(
+            "Plan %s declares revision_of=%s which is not a committed plan "
+            "version; approving it as a fresh version",
+            getattr(plan, "id", ""), getattr(plan, "revision_of", None),
+        )
+        plan.revision_of = None
     try:
         if getattr(plan, "revision_of", None):
             if previous is None:

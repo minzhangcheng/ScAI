@@ -258,6 +258,12 @@ async def _approve_plan(
 ) -> bool:
     gate = _plan_gate_name(analysis_state, plan, state)
     durable = effective_gate_mode(analysis_state, gate) != "legacy"
+    _plan_gate_trace(
+        "approve_enter", gate=gate, plan=str(getattr(plan, "id", "")),
+        plan_status=getattr(plan, "status", None), action=action,
+        durability=durable,
+        plan_format=str(getattr(analysis_state, "plan_format", "structured")),
+    )
     # Legacy (text) approvals must also roll back atomically when the durable
     # commit fails: a failed save may never expose a half-applied approval or
     # a fresh revision that masks the retained receipt.
@@ -618,6 +624,8 @@ async def _approve_plan_impl(
             "action": "skip" if action == "skipped" else "approve",
         }
         record_id = gate_decision_id(analysis_state, gate, "terminal")
+        _plan_gate_trace("approve_apply_gate_action", gate=gate,
+                         action=apply_action, decision_id=record_id)
         try:
             apply_gate_action(
                 analysis_state,
@@ -668,6 +676,7 @@ async def _approve_plan_impl(
         # pending answer, so the node (or a cold owner) retries it unchanged.
         from ...services.gate_receipts import mark_answer_applied
 
+        _plan_gate_trace("approve_mark_answer_applied", gate=gate)
         mark_answer_applied(
             analysis_state,
             gate,
@@ -746,23 +755,56 @@ def _pending_plan_action(answer):
     return str(data.get("action") or ""), data
 
 
+def _plan_gate_trace(reason: str, **fields) -> None:
+    """Opt-in trace of why a plan-gate receipt is or is not applied.
+
+    Enabled with SCAI_PLAN_GATE_TRACE=1; off by default so the production log
+    is unchanged.  Kept because the accepted/rejected receipt path is otherwise
+    invisible: a silently dropped answer produces an endless gate loop with no
+    diagnostic in the log.
+    """
+    import os
+
+    if os.environ.get("SCAI_PLAN_GATE_TRACE", "").lower() not in ("1", "true", "yes"):
+        return
+    detail = " ".join(f"{key}={value!r}" for key, value in fields.items())
+    logger.info("[plan-gate] %s %s", reason, detail)
+
+
 def _plan_pending_answer(analysis_state, gate: str, plan):
     """The durable answer a plan gate may apply right now, if any."""
     from ...services.gate_receipts import answer_scope_matches, pending_answer
 
     answer = pending_answer(analysis_state, gate)
     if answer is None:
+        _plan_gate_trace("no_receipt", gate=gate)
         return None
     context = gate_context(analysis_state, gate)
     if context.get("terminal_recorded") or context.get("stop_recorded"):
+        _plan_gate_trace(
+            "context_closed", gate=gate,
+            terminal_recorded=context.get("terminal_recorded"),
+            stop_recorded=context.get("stop_recorded"),
+        )
         return None
     answer_plan = str(answer.get("plan_id") or "")
     current_plan = str(getattr(plan, "id", "") or "")
     if answer_plan and current_plan and answer_plan != current_plan:
         # A receipt for another plan version is not authority for this one.
+        _plan_gate_trace("plan_mismatch", gate=gate, receipt_plan=answer_plan,
+                         current_plan=current_plan)
         return None
     if not answer_scope_matches(answer, analysis_state, gate, context):
+        _plan_gate_trace("scope_mismatch", gate=gate,
+                         instance=context.get("instance_id"),
+                         receipt_instance=(answer.get("instance_id")
+                                           or (answer.get("extra") or {}).get("instance_id")),
+                         revision=context.get("presentation_revision"),
+                         receipt_revision=answer.get("presentation_revision"))
         return None
+    _plan_gate_trace("receipt_usable", gate=gate, plan=current_plan,
+                     action=(answer.get("action") or {}).get("action"),
+                     actor=answer.get("actor"))
     return answer
 
 
@@ -1176,6 +1218,8 @@ async def _save_plan_answer(workflow, analysis_state, change):
     promoted = promote_next_queued_escalation(analysis_state)
     if promoted is not None:
         prepare_promoted_question(analysis_state, promoted)
+    _plan_gate_trace("save_plan_answer_enter", change=change,
+                     promoted=bool(promoted))
     try:
         await workflow._send_state_sync(analysis_state, change, raise_on_save_error=True)
     except (WorkflowSupersededError, WorkflowTerminatedError):
@@ -1257,12 +1301,19 @@ async def _apply_pending_plan_answer(
         action, action_data = _pending_plan_action(answer)
         actor = _plan_answer_actor(answer)
         context = gate_context(analysis_state, gate)
-        if not _pending_plan_answer_allowed(answer, action, context):
+        allowed = _pending_plan_answer_allowed(answer, action, context)
+        _plan_gate_trace(
+            "apply_attempt", gate=gate, action=action, actor=actor, allowed=allowed,
+            hard_wait=_plan_context_hard_wait(context),
+            terminal_recorded=context.get("terminal_recorded"),
+        )
+        if not allowed:
             # Not valid authority for this display (hard skip, unconfirmed
             # hard approval, foreign actor).  Keep it pending: only a
             # withdrawal or a fresh answer may change it.
             return "retry"
         if not pending_answer_may_apply(self, analysis_state, answer):
+            _plan_gate_trace("apply_blocked_pause", gate=gate)
             return "retry"
         if action in ("approve", "skip"):
             mark_gate_context(
@@ -2076,6 +2127,16 @@ async def _nonlegacy_plan_review_gate(
             analysis_state, gate, context.get("instance_id"),
         )
         pending = _plan_pending_answer(analysis_state, gate, plan)
+        _plan_gate_trace(
+            "gate_loop", gate=gate, instance=context.get("instance_id"),
+            session_status=str(getattr(analysis_state, "status", "")),
+            row_status=getattr(row, "status", None),
+            row_phase=getattr(row, "resolution_phase", None),
+            pending=bool(pending),
+            terminal_recorded=context.get("terminal_recorded"),
+            plan_approved=state.get("plan_approved"),
+            plan_status=getattr(plan, "status", None),
+        )
         if pending is not None:
             # A durable answer owns this presentation.  Apply it before any
             # new question can be published over the display it answered.
