@@ -120,7 +120,6 @@ def _workflow(*, sync=None, intervention=None, run=None, state_callback=None):
         _figure_review_callback=None,
         _supervisor_callback=None,
         _current_graph_state=None,
-        _collect_agent_suggestions=lambda _result: [],
         state_callback=state_callback,
         supervisor_agent=None,
         _pause_event=None,

@@ -377,29 +377,52 @@ def _clamped_deliverable_text(value: Any) -> Any:
     return clipped + "\u2026"
 
 
-def normalize_plan_deliverables(raw: Any) -> List[PlanDeliverable]:
+def normalize_plan_deliverables(
+    raw: Any, *, clamp_text: bool = False,
+) -> List[PlanDeliverable]:
+    """Validate the B8-lite checklist.
+
+    ``clamp_text`` is the load path for already-persisted plans: 0.68.6
+    rejected over-long text and 0.68.7 truncated it, so stored data is never
+    longer than the limit and a clamp only protects against older writes.
+    New model output is always validated strictly; the caller gives the model
+    one correction round and only falls back to ``clamp_text=True`` when the
+    sole remaining error is over-long display text.
+    """
     if not isinstance(raw, list):
         raise ValueError("deliverables must be a list")
     if len(raw) > MAX_PLAN_DELIVERABLES:
-        # Same unstated-cap problem as an over-long ``text``: the planner is
-        # never told the checklist length, and rejecting the whole plan for a
-        # 21st checklist line loops plan generation against the review gate.
-        # Keep the first MAX_PLAN_DELIVERABLES and say so in the log.
-        logger.warning(
-            "Plan listed %d deliverables (limit %d); keeping the first %d",
-            len(raw), MAX_PLAN_DELIVERABLES, MAX_PLAN_DELIVERABLES,
+        raise ValueError(
+            "deliverables must be a list of at most "
+            f"{MAX_PLAN_DELIVERABLES} items (got {len(raw)})"
         )
-        raw = raw[:MAX_PLAN_DELIVERABLES]
-    prepared = [
-        ({**item, "text": _clamped_deliverable_text(item.get("text"))}
-         if isinstance(item, dict) else item)
-        for item in raw
-    ]
+    prepared: List[Any] = []
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            prepared.append(item)
+            continue
+        kind = item.get("kind")
+        if kind not in ("figure", "table", "method"):
+            raise ValueError(
+                f"deliverable {index} has invalid kind {kind!r}"
+            )
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"deliverable {index} text is empty")
+        length = len(text.strip())
+        if length > PLAN_DELIVERABLE_TEXT_LIMIT:
+            if not clamp_text:
+                raise ValueError(
+                    "deliverable text exceeds "
+                    f"{PLAN_DELIVERABLE_TEXT_LIMIT} characters "
+                    f"(item {index}: {length} characters)"
+                )
+            item = {**item, "text": _clamped_deliverable_text(text)}
+        prepared.append(item)
     items = [PlanDeliverable.model_validate(item) for item in prepared]
     if len({item.id for item in items}) != len(items):
         raise ValueError("duplicate deliverable id")
     return items
-
 
 class PlanChecklistEdit(BaseModel):
     type: Literal["edit_plan_deliverables"]
@@ -482,7 +505,7 @@ class AnalysisPlan(BaseModel):
     @field_validator("deliverables", mode="before")
     @classmethod
     def _validate_deliverables(cls, value: Any) -> List[PlanDeliverable]:
-        return normalize_plan_deliverables(value)
+        return normalize_plan_deliverables(value, clamp_text=True)
 
     # AnnData source selection is a PI-owned plan input. Application identity
     # is separate: adata_source_preparation_id survives same-source plan

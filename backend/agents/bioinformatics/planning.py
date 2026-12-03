@@ -317,12 +317,12 @@ def _validate_text_plan_envelope(payload: Dict[str, Any]) -> Tuple[str, Dict[str
     return body, raw_draft
 
 
-def _plan_deliverables(raw: Any) -> List[Any]:
+def _plan_deliverables(raw: Any, *, clamp_text: bool = False) -> List[Any]:
     """Validate raw B8-lite checklist items through the AnalysisPlan model."""
     from ...models.schema_parts.session import normalize_plan_deliverables
 
     try:
-        return normalize_plan_deliverables(raw)
+        return normalize_plan_deliverables(raw, clamp_text=clamp_text)
     except ValueError as exc:
         raise PlanGenerationFailure(f"invalid plan deliverables: {exc}") from exc
 
@@ -331,13 +331,16 @@ def _resolve_revised_deliverables(
     payload: Dict[str, Any],
     *,
     previous: Any,
+    clamp_text: bool = False,
 ) -> List[Any]:
     """Revised checklist: omitted keeps the previous one, [] clears it."""
     if "deliverables" not in payload:
         if previous is None:
             return []
-        return _plan_deliverables(getattr(previous, "deliverables", []))
-    return _plan_deliverables(payload.get("deliverables"))
+        return _plan_deliverables(
+            getattr(previous, "deliverables", []), clamp_text=clamp_text,
+        )
+    return _plan_deliverables(payload.get("deliverables"), clamp_text=clamp_text)
 
 
 def _render_deliverables(plan: Any) -> str:
@@ -916,8 +919,9 @@ Do not invent plan ids or plan versions; the host binds them.
 Also emit an approved deliverable checklist `deliverables`: at most 20 items,
 each {{"id": "<unique short slug or id>", "kind": "figure" | "table" | "method",
 "text": "<what the deliverable must show>"}}. Ids must be unique and non-blank;
-text must be non-blank. On a revision, omit `deliverables` to keep the current
-plan's checklist, or send the full replacement list (an empty list clears it).
+text must be non-blank and at most 500 characters (one sentence). On a revision,
+omit `deliverables` to keep the current plan's checklist, or send the full
+replacement list (an empty list clears it).
 
 Return strict JSON:
 {{"body": "<complete Markdown plan document>",
@@ -942,6 +946,7 @@ change_explanation describing what changed and why.
             phase=phase,
             planning_stage=planning_stage,
             revision=revision,
+            previous=existing_plan,
         )
         from ...models.schema_parts.cohort import CohortDeclarationDraft
         from ...models.plan_text import derive_overview
@@ -1058,7 +1063,8 @@ stage and address every requested change; retain prior work unless the change
 requires revising it.
 
 Also return `deliverables`: at most 20 items, each {{"id": "<unique non-blank id>",
-"kind": "figure" | "table" | "method", "text": "<non-blank requirement>"}}.
+"kind": "figure" | "table" | "method", "text": "<non-blank requirement, at
+most 500 characters (one sentence)>"}}.
 Omit `deliverables` to keep the current checklist unchanged; send the full
 replacement list to change it, and an empty list to clear it.
 
@@ -1074,6 +1080,7 @@ Return strict JSON:
             phase=str(getattr(current_plan, "phase", "exploration")),
             planning_stage=str(getattr(current_plan, "stage", "full")),
             revision=True,
+            previous=current_plan,
         )
         from ...models.schema_parts.cohort import CohortDeclarationDraft
         from ...models.plan_text import derive_overview
@@ -1139,31 +1146,68 @@ Return strict JSON:
         phase: str,
         planning_stage: str,
         revision: bool,
+        previous: Any = None,
     ) -> Dict[str, Any]:
+        last_error = ""
         for attempt in range(2):
-            request = (
-                prompt
-                if attempt == 0 else (
-                    prompt
-                    + "\n\nCORRECTION: reply with strict JSON only, including a "
-                    "non-empty `body` and a complete `cohort_declaration` object."
+            request = prompt
+            if attempt:
+                request = prompt + (
+                    "\n\nCORRECTION: the previous response could not be accepted ("
+                    + (last_error or "reply with strict JSON")[:500]
+                    + "). Reply with strict JSON only, including a non-empty "
+                    "`body` and a complete `cohort_declaration` object."
                 )
-            )
             response = await self._call_planning_llm(request, temperature=0.3)
             payload = _parse_text_plan_json(response)
-            if isinstance(payload, dict) and (
-                str(payload.get("body") or "").strip()
-                or isinstance(payload.get("steps"), list)
-            ) and isinstance(payload.get("cohort_declaration"), dict):
-                if not revision or str(payload.get("change_explanation") or "").strip():
-                    return payload
-            if attempt == 1:
-                raise PlanGenerationFailure(
-                    "text plan response was not a valid JSON plan with a cohort "
-                    "declaration" + (" and change explanation" if revision else ""),
-                    phase=phase,
-                    stage=planning_stage,
+            valid_envelope = bool(
+                isinstance(payload, dict)
+                and (
+                    str(payload.get("body") or "").strip()
+                    or isinstance(payload.get("steps"), list)
                 )
+                and isinstance(payload.get("cohort_declaration"), dict)
+                and (
+                    not revision
+                    or str(payload.get("change_explanation") or "").strip()
+                )
+            )
+            if not valid_envelope:
+                last_error = (
+                    "the response was not a strict JSON plan with a non-empty "
+                    "body, a complete cohort_declaration object"
+                    + (" and change_explanation" if revision else "")
+                )
+                if attempt == 1:
+                    raise PlanGenerationFailure(
+                        "text plan response was not a valid JSON plan with a "
+                        "cohort declaration"
+                        + (" and change explanation" if revision else ""),
+                        phase=phase,
+                        stage=planning_stage,
+                    )
+                continue
+            try:
+                deliverables = _resolve_revised_deliverables(
+                    payload, previous=previous,
+                )
+            except PlanGenerationFailure as exc:
+                text_only = "deliverable text exceeds" in str(exc)
+                if text_only and attempt == 1:
+                    deliverables = _resolve_revised_deliverables(
+                        payload, previous=previous, clamp_text=True,
+                    )
+                else:
+                    last_error = str(exc)
+                    if attempt == 1:
+                        raise PlanGenerationFailure(
+                            str(exc), phase=phase, stage=planning_stage,
+                        ) from exc
+                    continue
+            payload["deliverables"] = [
+                item.model_dump(mode="json") for item in deliverables
+            ]
+            return payload
         raise PlanGenerationFailure(
             "text plan response was not parseable",
             phase=phase,

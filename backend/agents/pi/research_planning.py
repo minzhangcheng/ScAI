@@ -617,8 +617,9 @@ Return strict JSON only. To commit:
   "deliverables":[{{"id":"<unique id>","kind":"figure|table|method","text":"<requirement>"}}]}}
 
 `deliverables` is the B8-lite checklist: at most 20 items with unique non-blank
-ids and non-blank text. When revising, omit it to keep the current checklist or
-send the full replacement list (an empty list clears it).
+ids and non-blank text of at most 500 characters (one sentence each). When
+revising, omit it to keep the current checklist or send the full replacement
+list (an empty list clears it).
 """
         if revision:
             prompt += (

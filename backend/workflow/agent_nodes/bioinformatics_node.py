@@ -1038,32 +1038,42 @@ async def _execute_text_bioinformatics(self, ctx):
     return result
 
 
-def _collect_agent_suggestions(result) -> list[str]:
-    """Suggestions an executor batch carries into its dossier and next round.
+_MAX_AGENT_SUGGESTIONS = 20
+_MAX_AGENT_SUGGESTION_LEN = 600
 
-    This used to be a bound method on the workflow. The call site survived a
-    refactor that removed the attribute, so every collected bioinformatics
-    batch raised ``AttributeError: 'SingleCellAnalysisWorkflow' object has no
-    attribute '_collect_agent_suggestions'``, retried, and failed the node --
-    no run could get past its first executed batch. Bounds match the consumers
-    (batch dossier and independent review): at most 20 entries, 500 characters
-    each, whitespace collapsed.
+
+def _collect_agent_suggestions(result) -> list[str]:
+    """The executing agent's own follow-up suggestions.
+
+    ``report_findings`` carries a ``findings_suggestions`` array in every real
+    executor call, and the fixed-key result dict drops it. Read it back off the
+    analysis log -- the same contract the pre-refactor implementation used.
+    A dict payload and an ``AnalysisStep`` object are both accepted, and the
+    recovered/cached dispatch paths preserve one of those two shapes.
     """
     if not isinstance(result, dict):
         return []
-    raw = result.get("agent_suggestions")
-    if raw is None:
-        raw = result.get("suggestions")
-    if isinstance(raw, str):
-        raw = [raw]
-    collected: list[str] = []
-    for entry in list(raw or [])[:20]:
-        text = entry if isinstance(entry, str) else str(entry)
-        text = " ".join(text.split())
-        if text:
-            collected.append(text[:500])
-    return collected
-
+    suggestions: list[str] = []
+    seen: set[str] = set()
+    for step in result.get("analysis_log") or []:
+        if isinstance(step, dict):
+            if step.get("step_type") != "report_findings":
+                continue
+            items = step.get("findings_suggestions") or []
+        else:
+            if getattr(step, "step_type", "") != "report_findings":
+                continue
+            items = getattr(step, "findings_suggestions", None) or []
+        for item in items:
+            text = str(item or "").strip()
+            if not text or text in seen:
+                continue
+            text = text[:_MAX_AGENT_SUGGESTION_LEN]
+            seen.add(text)
+            suggestions.append(text)
+            if len(suggestions) >= _MAX_AGENT_SUGGESTIONS:
+                return suggestions
+    return suggestions
 
 async def _collect_text_bioinformatics_results(self, ctx, result):
     from ...services.finding_evidence import bind_result_finding_evidence

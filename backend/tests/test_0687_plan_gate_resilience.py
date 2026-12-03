@@ -43,28 +43,29 @@ def _state(*, autonomy: str = "manual", phase: str = "reviewing", **loop_flags):
 # ── the plan envelope ───────────────────────────────────────────────
 
 
-def test_over_long_deliverable_text_is_clamped():
-    """A paragraph in a display-only checklist line must not void the plan."""
+def test_over_long_deliverable_text_is_strict_or_clamped_explicitly():
+    """New model output is rejected; only the persisted-load path clamps."""
     paragraph = "Bulk QC and design: " + "sample-level inventory; " * 60
-    items = normalize_plan_deliverables([
-        {"id": "tab-input", "kind": "table", "text": paragraph},
-    ])
+    raw = [{"id": "tab-input", "kind": "table", "text": paragraph}]
+    with pytest.raises(ValueError, match="deliverable text exceeds"):
+        normalize_plan_deliverables(raw)
+    items = normalize_plan_deliverables(raw, clamp_text=True)
     assert len(items) == 1
     assert len(items[0].text) <= PLAN_DELIVERABLE_TEXT_LIMIT
     assert items[0].text.endswith("\u2026")
     assert items[0].id == "tab-input"
 
 
-def test_deliverable_list_is_clamped_to_the_limit():
-    """A 21st checklist line must not void the plan; the first 20 are kept."""
+def test_deliverable_list_over_the_limit_is_rejected_not_truncated():
+    """The planner must correct a 21st checklist line, never lose it silently."""
     raw = [
         {"id": f"d{index}", "kind": "figure", "text": f"Figure {index}"}
         for index in range(MAX_PLAN_DELIVERABLES + 5)
     ]
-    items = normalize_plan_deliverables(raw)
-    assert len(items) == MAX_PLAN_DELIVERABLES
-    assert [item.id for item in items] == [f"d{i}" for i in range(MAX_PLAN_DELIVERABLES)]
-
+    with pytest.raises(ValueError, match="at most 20 items"):
+        normalize_plan_deliverables(raw)
+    with pytest.raises(ValueError, match="at most 20 items"):
+        normalize_plan_deliverables(raw, clamp_text=True)
 
 def test_structural_plan_errors_are_still_rejected():
     """Only the two display caps are tolerated; identity stays strict."""
@@ -100,20 +101,36 @@ def test_plan_revision_gate_publishes_approve_and_skip():
 # ── batch collection and review ownership ───────────────────────────
 
 
-def test_agent_suggestions_are_bounded_strings():
+def test_agent_suggestions_are_read_from_the_analysis_log():
+    """Suggestions live on the report_findings step, not the result envelope."""
     suggestions = _collect_agent_suggestions({
-        "agent_suggestions": [
-            "  keep   this  ",
-            {"nested": 1},
-            "x" * 900,
-        ] + [f"extra-{i}" for i in range(30)],
+        "agent_suggestions": ["fictitious envelope field"],
+        "analysis_log": [
+            {"step_type": "execute", "findings_suggestions": ["ignore"]},
+            {
+                "step_type": "report_findings",
+                "findings_suggestions": [
+                    " keep this ",
+                    {"nested": 1},
+                    "keep this",
+                    "x" * 900,
+                ] + [f"extra-{i}" for i in range(30)],
+            },
+        ],
     })
     assert len(suggestions) == 20
     assert suggestions[0] == "keep this"
-    assert len(suggestions[2]) == 500
-    assert _collect_agent_suggestions({"suggestions": "single"}) == ["single"]
+    assert len(suggestions[2]) == 600
+    assert _collect_agent_suggestions({
+        "analysis_log": [
+            SimpleNamespace(
+                step_type="report_findings",
+                findings_suggestions=["object form"],
+            ),
+        ],
+    }) == ["object form"]
+    assert _collect_agent_suggestions({"analysis_log": []}) == []
     assert _collect_agent_suggestions(None) == []
-
 
 @pytest.mark.asyncio
 async def test_computed_stopped_phase_does_not_end_the_batch_review():
@@ -126,6 +143,28 @@ async def test_computed_stopped_phase_does_not_end_the_batch_review():
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_plan_gate_trace_tolerates_odd_receipts(monkeypatch):
+    """Diagnostics must never change a gate's behavior."""
+    from backend.workflow.planning_parts.review import (
+        _plan_answer_extra,
+        _plan_gate_trace,
+    )
+
+    monkeypatch.setenv("SCAI_PLAN_GATE_TRACE", "1")
+    assert _plan_answer_extra({"extra": "not a dict"}) == {}
+    _plan_gate_trace(
+        "scope_mismatch", gate="plan_review",
+        receipt_instance=_plan_answer_extra({"extra": "not a dict"}).get(
+            "instance_id"
+        ),
+    )
+    _plan_gate_trace(
+        "boom", build=lambda: (_ for _ in ()).throw(RuntimeError("bad")),
+    )
+    await __import__("asyncio").sleep(0)
+
+
 async def test_recorded_stop_still_ends_the_batch_review():
     state = _state(phase="stopped", user_summary_requested=True)
     pending = SimpleNamespace(dispatch_id="dispatch-x", plan_id="plan-x",

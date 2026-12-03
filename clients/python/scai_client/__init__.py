@@ -68,4 +68,4 @@ __all__ = [
 ]
 # The client follows the application release version rather than maintaining
 # an independent release line.
-__version__ = "0.68.8"
+__version__ = "0.68.9"

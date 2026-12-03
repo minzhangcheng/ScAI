@@ -473,7 +473,6 @@ async def _collect(monkeypatch, result, prior):
         session_id="collection",
         supervisor_agent=None,
         _send_message=AsyncMock(),
-        _collect_agent_suggestions=lambda _result: [],
         bioinformatics_agent=SimpleNamespace(model="test-model"),
     )
     ctx = {
