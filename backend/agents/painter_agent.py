@@ -28,6 +28,7 @@ from .base import BaseAgent, AgentConfig
 from ..models.schemas import AgentType, AnalysisState, GraphicAbstract
 from ..utils.llm_client import OpenAICompatibleClient
 from ..utils.settings_provider import AgentSettingsProvider
+from ..utils.llm_client_parts.media import VisionPayloadError, validate_image_payload
 
 import sys
 from .painter_parts import prompts as painter_prompts
@@ -145,6 +146,10 @@ class PainterAgent(BaseAgent):
 
         # Call image generation via OpenRouter
         image_base64 = await self._generate_image(prompt)
+        try:
+            image_base64, _ = validate_image_payload(image_base64)
+        except VisionPayloadError as exc:
+            raise ValueError("Model returned text instead of image") from exc
 
         graphic_abstract = GraphicAbstract(
             prompt=prompt,
@@ -247,6 +252,7 @@ class PainterAgent(BaseAgent):
                     max_rounds=_REVISION_MAX_RETRY_ROUNDS,
                     total_timeout=_REVISION_TOTAL_TIMEOUT,
                 )
+            new_image, _ = validate_image_payload(new_image)
             logger.info(f"[{self.session_id}][Painter] Graphic abstract revision successful")
             return new_image
         except PainterPromptBudgetError:

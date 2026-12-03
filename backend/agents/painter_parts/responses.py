@@ -107,7 +107,7 @@ def _extract_image_from_response(self, response) -> str:
 
                 if len(content) > 100 and not content.startswith("{"):
                     try:
-                        base64.b64decode(content[:100])
+                        validate_image_payload(content)
                         return content
                     except Exception:
                         pass

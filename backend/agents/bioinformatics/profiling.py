@@ -38,6 +38,13 @@ logger = logging.getLogger(__name__)
 #: not a failure.
 MAX_PROFILING_STEPS = 12
 
+_REGISTRATION_REMINDER = (
+    "Before finishing, call register_sample_counts exactly once with one record "
+    "per (group, data type) pair, using detected_count 0 and method 'undetermined' "
+    "when a count cannot be established. Do not end the profiling pass without "
+    "registering the counts you inspected."
+)
+
 _SYSTEM_PROMPT = """You are inspecting uploaded sequencing data to determine \
 how many biological replicates each experimental group actually contains. \
 This is a read-only pass. Do not normalize, filter, cluster, or analyze. \
@@ -112,8 +119,14 @@ class ProfilingMixin:
         # -- the model is told what was wrong and gets another turn, unless it
         # has already had one and still sent nothing usable.
         failed_registration_attempts = 0
+        reminder_sent = False
 
-        for step in range(MAX_PROFILING_STEPS):
+        for step in range(MAX_PROFILING_STEPS + 1):
+            if step == MAX_PROFILING_STEPS:
+                if records or reminder_sent:
+                    break
+                messages.append({"role": "user", "content": _REGISTRATION_REMINDER})
+                reminder_sent = True
             try:
                 call_kwargs = {
                     "model": self.model,
@@ -143,6 +156,10 @@ class ProfilingMixin:
             tool_calls = list(getattr(response, "tool_calls", None) or [])
             if not tool_calls:
                 summary = (getattr(response, "content", "") or "")[:2000]
+                if not records and not reminder_sent:
+                    reminder_sent = True
+                    messages.append({"role": "user", "content": _REGISTRATION_REMINDER})
+                    continue
                 break
 
             # Mirrors the executor's own replay construction (bioinformatics_agent.py):
@@ -246,6 +263,18 @@ class ProfilingMixin:
                     "summary": summary or (
                         "register_sample_counts was called but no usable "
                         "records were ever accepted.")}
+        if not records:
+            # The model never registered anything (it ended its turn, or used
+            # every step) even after the one reminder. Keep the pass visible:
+            # planning must not treat the declared design as measured.
+            return {"status": "incomplete", "records": records,
+                    "design_maps": design_maps, "objects": objects,
+                    "summary": summary or (
+                        "The profiling model did not register any sample counts "
+                        "after one reminder."),
+                    "reason": (
+                        "register_sample_counts was not called with usable "
+                        "records after one reminder.")}
         return {"status": "completed", "records": records,
                 "design_maps": design_maps, "objects": objects,
                 "summary": summary}

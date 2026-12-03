@@ -317,7 +317,7 @@ docker build -t ghcr.io/minzhangcheng/scai:latest .
 ```
 
 ```bash
-./build.sh --version 0.68.9
+./build.sh --version 0.68.10
 ./build.sh --version 0.68.9 --push
 ```
 

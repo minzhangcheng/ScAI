@@ -10,6 +10,8 @@ from pathlib import Path
 from PIL import Image
 import numpy as np
 
+from .llm_client_parts.media import VisionPayloadError, validate_image_payload
+
 _logger = logging.getLogger(__name__)
 
 
@@ -343,6 +345,11 @@ def save_graphic_abstract_image(image_base64: str, figures_dir) -> Optional[str]
     Shared by the live supervisor report path and services/report/generator so
     both produce identical, valid JPEGs (see memory: two-report-generators)."""
     if not image_base64:
+        return None
+    try:
+        image_base64, _ = validate_image_payload(image_base64)
+    except VisionPayloadError as exc:
+        _logger.warning(f"Refusing to persist invalid graphic abstract image: {exc}")
         return None
     figures_dir = Path(figures_dir)
     figures_dir.mkdir(parents=True, exist_ok=True)

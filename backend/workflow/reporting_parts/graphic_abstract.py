@@ -18,6 +18,7 @@ from ...models.schemas import (
     IntegratedReportFigureRef,
 )
 from ...utils.llm_client import UpstreamExhaustedError
+from ...utils.llm_client_parts.media import VisionPayloadError, validate_image_payload
 from ...constants import LlmFailureAction
 from ..helpers import reset_unattended_gate_budget
 from ...config import get_session_reports, get_session_workspace
@@ -147,6 +148,14 @@ def _round_coverage_floor(candidates, selected_names) -> set:
         )
     return admitted
 
+
+
+def _validated_graphic_image(value: str):
+    """Return canonical base64 for a real image, or None for non-image text."""
+    try:
+        return validate_image_payload(value)[0]
+    except VisionPayloadError:
+        return None
 
 class GraphicAbstractMixin:
     """Graphic abstract: brief figure gallery, image and text variants, reviewer selection."""
@@ -632,7 +641,11 @@ class GraphicAbstractMixin:
                 summary_prompt
             )
 
-            candidates = [graphic.image_base64]
+            initial_image = _validated_graphic_image(graphic.image_base64)
+            if initial_image is None:
+                raise ValueError("Graphic abstract image is not a supported image")
+            graphic.image_base64 = initial_image
+            candidates = [initial_image]
             revision_history = []
             review_by_candidate: Dict[int, Optional[bool]] = {}
             review_path_unavailable = False
@@ -688,6 +701,21 @@ class GraphicAbstractMixin:
 
                 if review_unavailable:
                     review_path_unavailable = True
+                    validated_candidates = [
+                        value for item in candidates
+                        if (value := _validated_graphic_image(item)) is not None
+                    ]
+                    if not validated_candidates:
+                        raise ValueError(
+                            "Graphic abstract review unavailable and no valid image candidate"
+                        )
+                    if len(validated_candidates) != len(candidates):
+                        logger.warning(
+                            f"[{self.session_id}] Dropped {len(candidates) - len(validated_candidates)} "
+                            "non-image graphic abstract candidate(s) after an unavailable review"
+                        )
+                        candidates = validated_candidates
+                        review_by_candidate = {}
                     logger.info(
                         f"[{self.session_id}] Graphic abstract review unavailable for "
                         f"candidate {candidate_index + 1}; retaining the latest valid image"
@@ -711,6 +739,14 @@ class GraphicAbstractMixin:
                         review.get("must_fix", []),
                         revision_history
                     )
+                    validated_new_image = _validated_graphic_image(new_image)
+                    if validated_new_image is None:
+                        logger.warning(
+                            f"[{self.session_id}] Graphic abstract revision "
+                            f"{revision_round + 1} returned a non-image payload; ignoring it"
+                        )
+                        break
+                    new_image = validated_new_image
                     candidates.append(new_image)
 
                     # Send revised image to frontend
@@ -777,8 +813,20 @@ class GraphicAbstractMixin:
 
             selected_review_available = review_by_candidate.get(selected_idx)
 
+            selected_image = _validated_graphic_image(candidates[selected_idx])
+            if selected_image is None:
+                for fallback_idx in range(len(candidates) - 1, -1, -1):
+                    selected_image = _validated_graphic_image(candidates[fallback_idx])
+                    if selected_image is not None:
+                        selected_idx = fallback_idx
+                        selection_available = False
+                        break
+            if selected_image is None:
+                raise ValueError("Graphic abstract has no valid image candidate")
+            candidates[selected_idx] = selected_image
+
             # Update graphic abstract with selected image and metadata
-            graphic.image_base64 = candidates[selected_idx]
+            graphic.image_base64 = selected_image
             graphic.revision_count = len(candidates) - 1
             graphic.revision_history = revision_history
             graphic.all_candidates = candidates

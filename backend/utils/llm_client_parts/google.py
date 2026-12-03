@@ -49,6 +49,8 @@ class GoogleDeepResearchClient:
     GROUNDING_REDIRECT_MARKER = "grounding-api-redirect"
 
     def __init__(self, api_key: str, proxy_url: Optional[str] = None, model: Optional[str] = None):
+        from ..llm_credentials import reject_scai_api_key
+        reject_scai_api_key(api_key)
         self.api_key = api_key
         self.model = model or self.DEFAULT_MODEL
         self._default_headers = {

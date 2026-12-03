@@ -17,6 +17,7 @@ from backend.models.schemas import (
     RedLine,
     RunBudget,
 )
+from backend.utils.llm_credentials import reject_scai_api_key
 
 
 VALID_AGENTS = Literal["pi", "pathology", "bioinformatics", "biochemistry", "literature", "painter", "supervisor", "technique"]
@@ -28,11 +29,21 @@ class ConfigRequest(BaseModel):
     proxy_url: Optional[str] = None
     google_api_key: str = ""  # Deprecated: kept for backward compat, now in literature_config
 
+    @field_validator("api_key", "google_api_key")
+    @classmethod
+    def _reject_scai_api_key(cls, value: str) -> str:
+        return reject_scai_api_key(value)
+
 
 class ValidateKeyRequest(BaseModel):
     api_key: str
     llm_base_url: str = "https://openrouter.ai/api/v1"
     proxy_url: Optional[str] = None
+
+    @field_validator("api_key")
+    @classmethod
+    def _reject_scai_api_key(cls, value: str) -> str:
+        return reject_scai_api_key(value)
 
 
 class PromptUpdateRequest(BaseModel):
@@ -63,6 +74,11 @@ class LiteratureConfigRequest(BaseModel):
     google_api_key: str = ""
     pubmed_email: str = ""
     max_search_rounds: int = Field(default=20, ge=1, le=50)
+
+    @field_validator("deep_research_api_key", "google_api_key")
+    @classmethod
+    def _reject_scai_api_key(cls, value: str) -> str:
+        return reject_scai_api_key(value)
 
 
 class AgentServerSnapshotRequest(BaseModel):
@@ -104,6 +120,11 @@ class AgentServerConfigRequest(BaseModel):
     api_key: str = ""
     context_window: Optional[int] = Field(default=None, ge=8_192)
 
+    @field_validator("api_key")
+    @classmethod
+    def _reject_scai_api_key(cls, value: str) -> str:
+        return reject_scai_api_key(value)
+
 
 class AgentSettingsUpdateRequest(BaseModel):
     """Atomically update all editable settings for one agent."""
@@ -117,6 +138,11 @@ class AgentSettingsUpdateRequest(BaseModel):
     vision_enabled: bool
     literature_config: Optional[LiteratureConfigRequest] = None
     save_as_user_default: bool = False
+
+    @field_validator("api_key")
+    @classmethod
+    def _reject_scai_api_key(cls, value: str) -> str:
+        return reject_scai_api_key(value)
 
 
 class AgentConfigUpdateRequest(BaseModel):

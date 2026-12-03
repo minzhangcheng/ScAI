@@ -358,7 +358,7 @@ The release helper always builds both the selected tag and `latest`:
 ```
 
 ```bash
-./build.sh --version 0.68.9
+./build.sh --version 0.68.10
 ./build.sh --version 0.68.9 --push
 ```
 

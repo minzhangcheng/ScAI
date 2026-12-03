@@ -2000,11 +2000,23 @@ class AnalysisState(BaseModel):
     def _serialize_graphic_abstract(ga):
         if not ga:
             return None
+        from backend.utils.llm_client_parts.media import (
+            VisionPayloadError, validate_image_payload,
+        )
+        image_base64 = ga.get("image_base64")
+        image_invalid = False
+        if image_base64:
+            try:
+                image_base64, _ = validate_image_payload(image_base64)
+            except VisionPayloadError:
+                image_base64 = None
+                image_invalid = True
         return {
             "id": ga["id"], "prompt": ga["prompt"],
-            "image_base64": ga["image_base64"],
+            "image_base64": image_base64,
+            "image_invalid": image_invalid,
             "text_diagram": ga["text_diagram"],
-            "is_text_mode": bool(ga.get("text_diagram") and not ga.get("image_base64")),
+            "is_text_mode": bool(ga.get("text_diagram") and not image_base64),
             "created_at": ga["created_at"],
         }
 

@@ -539,6 +539,20 @@ alternative and its consequence in the plan body for PI review.
             stage_lines.extend(modality_lines)
         else:
             stage_lines.append("- No sequencing modality is recorded in the uploaded design.")
+        profiling_status = dict(
+            dict(getattr(state, "sandbox_state", None) or {}).get("profiling_status")
+            or {}
+        )
+        if profiling_status and (
+            str(profiling_status.get("status") or "") != "completed"
+            or int(profiling_status.get("records") or 0) == 0
+        ):
+            reason = str(profiling_status.get("summary") or "").strip()[:500]
+            stage_lines.append(
+                "- Replicate counts are unverified by data profiling"
+                + (f" ({reason})" if reason else "")
+                + "; use the declared design as fallback and do not claim measured counts."
+            )
         if {"scRNA-seq", "bulk RNA-seq"}.issubset(modalities):
             stage_lines.append("Keep the single-cell and bulk objects distinct; establish whether their samples are shared before comparing them.")
         stage_lines.append(

@@ -757,6 +757,7 @@ def persist_html_render(self, ctx):
 
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     from ...services.report.claim_section import link_report_claim_markers
+    from ...utils.llm_client_parts.media import VisionPayloadError, validate_image_payload
     abstract_html = link_report_claim_markers(self._markdown_to_html(abstract), report)
     conclusions_html = link_report_claim_markers(self._markdown_to_html(conclusions), report)
 
@@ -765,11 +766,25 @@ def persist_html_render(self, ctx):
     ga_b64 = (getattr(_ga_obj, "image_base64", "") or "") if _ga_obj else ""
     ga_html = ""
     if ga_b64:
-        ga_html = (
-            '<section id="graphic-abstract"><h2>Graphic Abstract</h2>'
-            f'<figure><img src="data:image/jpeg;base64,{ga_b64}" '
-            'alt="Graphic Abstract" style="max-width:100%"/></figure></section>'
-        )
+        ga_image = ""
+        ga_mime = ""
+        try:
+            ga_image, ga_mime = validate_image_payload(ga_b64)
+        except VisionPayloadError:
+            ga_image = ""
+        if ga_image:
+            ga_html = (
+                '<section id="graphic-abstract"><h2>Graphic Abstract</h2>'
+                f'<figure><img src="data:{html_module.escape(ga_mime, quote=True)};base64,'
+                f'{html_module.escape(ga_image, quote=True)}" '
+                'alt="Graphic Abstract" style="max-width:100%"/></figure></section>'
+            )
+        else:
+            ga_html = (
+                '<section id="graphic-abstract"><h2>Graphic Abstract</h2>'
+                '<p class="notice">The image model did not return a valid image; '
+                'this report does not include a graphic abstract.</p></section>'
+            )
 
     html_content = f'''<!DOCTYPE html>
     <html lang="en">
