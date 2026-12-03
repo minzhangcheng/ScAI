@@ -10,6 +10,18 @@ readonly LOCAL_IDENTITY=".scai-test-deps-image.json"
 readonly PROFILES_TOML="test-profiles.toml"
 
 die() { echo "error: $*" >&2; exit 2; }
+
+# Delegated agents and restricted umasks have produced 600-mode test files that
+# the packaged profile runner then could not read on another account.  Fail
+# before pytest with the exact paths instead of an opaque collection error.
+while IFS= read -r -d '' tracked_file; do
+    [[ -f "$tracked_file" ]] || continue
+    tracked_mode="$(stat -c '%a' "$tracked_file" 2>/dev/null || true)"
+    [[ -n "$tracked_mode" ]] || continue
+    if (( (8#$tracked_mode & 004) == 0 )); then
+        die "tracked file is not other-readable: $tracked_file (mode $tracked_mode)"
+    fi
+done < <(git ls-files -z -- backend clients)
 usage() {
     cat >&2 <<'EOF'
 Usage:

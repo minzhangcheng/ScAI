@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.8 · **Last updated**: 2026-12-03
+**Version**: 0.68.9 · **Last updated**: 2026-12-03
 
 ## Architecture and source map
 
@@ -244,11 +244,19 @@ or answer; `stop` with `summarize` then stranded in `generating_report`, because
 report generation needs a live workflow.
 
 The plan envelope's checklist is advisory: `PlanDeliverable.text` is never
-parsed by the Host and the list is bounded so the review stays readable. Neither
-bound is stated to the planner, so `normalize_plan_deliverables`
-(`backend/models/schema_parts/session.py`) truncates an over-long `text` at a
-word boundary and keeps the first 20 items, logging both, instead of rejecting
-the envelope and looping plan generation against the gate.
+parsed by the Host and the list is bounded so the review stays readable. Both
+bounds — at most 20 items and 500 characters per text item — are stated to the
+planning model in the generation, revision, and PI-finalizer prompts. A
+structural checklist error (item count, duplicate id, invalid kind, empty
+text) gets one correction round whose message names the concrete violation
+(e.g. "deliverables 有 23 项，上限 20；第 3 项 text 有 812 字符"). If it
+persists, `PlanGenerationFailure` reaches the existing LLM-failure
+intervention instead of dropping commitments. Only over-long text is clamped,
+and only after that correction round, by
+`normalize_plan_deliverables(..., clamp_text=True)`
+(`backend/models/schema_parts/session.py`); user checklist edits stay strict.
+Persisted plans load with the clamp because 0.68.6 rejected and 0.68.7
+truncated over-limit checklists.
 
 New plans carry a `lineage_contract` marker and never point `revision_of` at
 an uncommitted draft: generation walks the previous plan's own chain to its last
@@ -272,7 +280,9 @@ action-not-allowed code.
 `SCAI_PLAN_GATE_TRACE=1` (off by default) logs why a plan-gate receipt is or is
 not applied — missing receipt, closed presentation context, plan or scope
 mismatch, authority refusal, and each step of the approval write
-(`backend/workflow/planning_parts/review.py`). The accepted/rejected receipt
+(`backend/workflow/planning_parts/review.py`). Tracing is tolerant: a malformed
+receipt or a failed lazy field is logged at debug level and never changes the
+gate's decision. The accepted/rejected receipt
 path is otherwise invisible, and a silently dropped answer only shows up as a
 gate that republishes itself.
 
@@ -298,12 +308,15 @@ executor's `agent_suggestions` into `final_result` for the batch dossier and the
 independent review. A method reference that survived a refactor without its
 definition failed every first batch with `AttributeError` after its retries;
 `_collect_agent_suggestions` is a module-level helper again, bounded the way its
-consumers are (20 entries, 500 characters).
+consumers are (20 entries, 600 characters). It reads the `report_findings`
+analysis-log step (dict or `AnalysisStep`) and its `findings_suggestions`
+field; the executor result has no top-level suggestion keys.
 
-`_check_review_owner` ends a review only for a recorded stop intent
-(`user_summary_requested`, `summary_request_origin`, or `summary_requested`).
-`round_loop.phase` is computed and also reads `stopped` when a finished batch
-leaves nothing pending, so treating that value as a user stop terminated the run
+`_check_review_owner` ends a review only for a recorded stop intent, read
+through the derived `round_loop.summary_requested` property (a user request or
+a Co-PI/timer origin). `round_loop.phase` is a stored field whose default is
+`stopped` and is not advanced to `executing` by the first approval, so treating
+that value as a user stop terminated the run
 right after result collection and skipped synthesis and the final report.
 
 Execution-driven plan revisions are bounded separately from scientific review.

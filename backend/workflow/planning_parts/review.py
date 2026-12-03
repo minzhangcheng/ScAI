@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import uuid
 from typing import Optional
 from ...services.gate_decisions import (
@@ -45,6 +46,8 @@ from ..gate_protocol import (
     wait_until_resumed, pending_answer_may_apply,
 )
 from ..helpers import WorkflowTerminatedError
+
+logger = logging.getLogger(__name__)
 
 
 def bind_facade(facade) -> None:
@@ -841,21 +844,33 @@ def _pending_plan_action(answer):
     return str(data.get("action") or ""), data
 
 
-def _plan_gate_trace(reason: str, **fields) -> None:
+def _plan_gate_trace(reason: str, build=None, **fields) -> None:
     """Opt-in trace of why a plan-gate receipt is or is not applied.
 
     Enabled with SCAI_PLAN_GATE_TRACE=1; off by default so the production log
     is unchanged.  Kept because the accepted/rejected receipt path is otherwise
     invisible: a silently dropped answer produces an endless gate loop with no
-    diagnostic in the log.
+    diagnostic in the log.  Tracing must never change behavior: a bad receipt
+    shape or a failed repr is swallowed after the switch is on.
     """
     import os
 
     if os.environ.get("SCAI_PLAN_GATE_TRACE", "").lower() not in ("1", "true", "yes"):
         return
-    detail = " ".join(f"{key}={value!r}" for key, value in fields.items())
-    logger.info("[plan-gate] %s %s", reason, detail)
+    try:
+        if callable(build):
+            built = build()
+            if isinstance(built, dict):
+                fields = {**built, **fields}
+        detail = " ".join(f"{key}={value!r}" for key, value in fields.items())
+        logger.info("[plan-gate] %s %s", reason, detail)
+    except Exception:  # pragma: no cover - diagnostics must never break a gate
+        logger.debug("[plan-gate] could not format trace %s", reason, exc_info=True)
 
+
+def _plan_answer_extra(answer) -> dict:
+    extra = answer.get("extra") if isinstance(answer, dict) else None
+    return extra if isinstance(extra, dict) else {}
 
 def _plan_pending_answer(analysis_state, gate: str, plan):
     """The durable answer a plan gate may apply right now, if any."""
@@ -884,7 +899,7 @@ def _plan_pending_answer(analysis_state, gate: str, plan):
         _plan_gate_trace("scope_mismatch", gate=gate,
                          instance=context.get("instance_id"),
                          receipt_instance=(answer.get("instance_id")
-                                           or (answer.get("extra") or {}).get("instance_id")),
+                                           or _plan_answer_extra(answer).get("instance_id")),
                          revision=context.get("presentation_revision"),
                          receipt_revision=answer.get("presentation_revision"))
         return None

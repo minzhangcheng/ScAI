@@ -49,7 +49,6 @@ def _workflow(*, sync=None, intervention=None, run=None):
         _figure_review_callback=None,
         _supervisor_callback=None,
         _current_graph_state=None,
-        _collect_agent_suggestions=lambda _result: [],
         bioinformatics_agent=SimpleNamespace(
             run_autonomous_analysis=run or AsyncMock(return_value={"status": "completed"})
         ),

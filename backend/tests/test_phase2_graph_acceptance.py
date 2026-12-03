@@ -243,7 +243,6 @@ class _GraphHarness:
         self.wf._figure_review_callback = None
         self.wf._supervisor_callback = None
         self.wf._build_planning_context = lambda graph_state: {}
-        self.wf._collect_agent_suggestions = lambda result: []
         self.wf._require_core_agent = AsyncMock(return_value=None)
         self.wf._wait_for_llm_intervention = AsyncMock()
 
