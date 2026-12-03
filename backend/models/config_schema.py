@@ -1,6 +1,8 @@
 """Configuration JSON schema v1.0 for ScAI export/import."""
 from typing import Literal, Optional, List, Dict, get_args
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from backend.utils.llm_credentials import reject_scai_api_key
 
 from backend.models.schema_parts.mandate import ResearchMandate
 
@@ -30,6 +32,11 @@ class DefaultLlm(BaseModel):
     model: str = ""
     proxy_url: Optional[str] = None
 
+    @field_validator("api_key")
+    @classmethod
+    def _reject_scai_api_key(cls, value: str) -> str:
+        return reject_scai_api_key(value)
+
 
 class LiteratureConfig(BaseModel):
     mode: Literal["pubmed_llm", "deep_research", "gemini_deep_research", "disabled"]
@@ -39,6 +46,11 @@ class LiteratureConfig(BaseModel):
     google_api_key: Optional[str] = None
     pubmed_email: Optional[str] = None
     max_search_rounds: int = Field(ge=1, le=50, default=20)
+
+    @field_validator("deep_research_api_key", "google_api_key")
+    @classmethod
+    def _reject_scai_api_key(cls, value: Optional[str]) -> Optional[str]:
+        return reject_scai_api_key(value)
 
 
 class ApiConfigSection(BaseModel):
@@ -96,6 +108,11 @@ class AgentOverride(BaseModel):
     temperature: Optional[float] = None
     vision: Optional[bool] = None
     context_window: Optional[int] = Field(default=None, ge=8_192)
+
+    @field_validator("api_key")
+    @classmethod
+    def _reject_scai_api_key(cls, value: Optional[str]) -> Optional[str]:
+        return reject_scai_api_key(value)
 
 
 class ConfigV1(BaseModel):

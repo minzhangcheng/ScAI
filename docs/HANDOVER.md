@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.9 · **Last updated**: 2026-12-03
+**Version**: 0.68.10 · **Last updated**: 2026-12-03
 
 ## Architecture and source map
 
@@ -390,6 +390,15 @@ method guidance records relevant limitations of the Python alternatives.
 Prompts and defaults remain neutral to organism, tissue, disease, and research
 direction.
 
+The pre-planning profiling pass (`backend/agents/bioinformatics/profiling.py`)
+is the only place replicate counts are measured. It returns `completed` only
+when `register_sample_counts` produced usable records; a model that ends its
+turn without registering gets one reminder, an exhausted step budget gets one
+extra turn, and a still-empty pass returns `incomplete`. The profiling node
+records `sandbox_state["profiling_status"]` and warns/notifies on anything other
+than `completed`; `_plan_shared_context` then tells the planner that replicate
+counts are unverified so the declared design is only a fallback.
+
 The Data tab lists uploaded files and manually entered biochemistry indicators.
 Image-extracted values and legacy indicators remain available to analysis but
 are excluded from the input table and counts. Preserve indicator origin and
@@ -496,6 +505,15 @@ fallback is `backend/services/report/generator.py`. Keep both aligned with the
 shared report services. Scientific caveats are disclosed to readers and the PI;
 host validation checks structure, artifact references, and renderability.
 
+Graphic-abstract images are validated at every exit by
+`validate_image_payload` in `backend/utils/llm_client_parts/media.py`: line
+breaks and an optional `data:` prefix are stripped, base64 is decoded strictly,
+and the bytes must carry a PNG/JPEG/GIF/WebP signature (SVG and text are not
+images). The Painter, the review-unavailable candidate set, the report HTML
+(sniffed MIME, escaped attributes, omission disclosure), the JPEG writer, the
+session/report serializer and `GET /graphic-abstract` all use that check; an
+invalid persisted payload is omitted with `image_invalid=true`, never embedded.
+
 ## Accounts and access
 
 Users can change their username after current-password verification;
@@ -517,6 +535,13 @@ record before a mutating loader runs.
 
 The login page displays the demo account hint (`demo` / `scaidemo`) in both
 Chinese and English.
+
+Model-provider keys are never ScAI platform keys. Every save path
+(`ConfigV1` default/agent/literature/Google entries, the agent-settings request
+bodies and the user config route) rejects a value starting with `scai_` with
+`这是 ScAI API key，请填写模型服务的 key`; `OpenAICompatibleClient` and
+`GoogleDeepResearchClient` repeat the check at construction so a config saved
+before this validation fails visibly instead of returning opaque 401s.
 
 ## Development and verification
 

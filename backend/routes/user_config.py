@@ -11,6 +11,7 @@ from backend.utils.llm_probe import validate_llm_credentials
 from backend.utils.db import AppDB
 from cryptography.fernet import InvalidToken
 from backend.utils import crypto
+from backend.utils.llm_credentials import reject_scai_api_key
 from backend.utils.secret_redaction import mask_api_key
 from backend.utils.settings_provider import MASKED_SECRET_VALUE
 from backend.utils.url_validation import validated_http_url, validated_proxy_url
@@ -220,6 +221,8 @@ async def set_user_config(
     db: AppDB = Depends(get_db),
 ):
     """Save per-user LLM config. Requires active user (pending/readonly users are rejected)."""
+    if body.api_key:
+        reject_scai_api_key(body.api_key)
     if body.llm_base_url:
         _validate_url(body.llm_base_url, "llm_base_url")
     if body.proxy_url and body.proxy_url != MASKED_PROXY_URL:

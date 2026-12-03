@@ -185,6 +185,137 @@ async def test_profile_data_registers_what_the_model_reports():
 
 
 @pytest.mark.asyncio
+async def test_profile_data_reminds_the_model_before_ending_without_registration():
+    """Ending the turn without register_sample_counts gets one nudge, not silence."""
+    from backend.agents.bioinformatics.profiling import ProfilingMixin
+
+    class Agent(ProfilingMixin):
+        def __init__(self):
+            self.sandbox = _FakeSandbox()
+            self.model = "m"
+            self.llm_client = self
+            self.config = type("C", (), {"temperature": 0.2})()
+            self.sent_messages = []
+            self._responses = [
+                _FakeResponse([], "I inspected the files."),
+                _FakeResponse([ToolCall(id="c2", name="register_sample_counts",
+                                        arguments={"records": [{
+                                            "group_name": "Con",
+                                            "data_type": "scRNA-seq",
+                                            "detected_count": 1,
+                                            "method": "obs_column:sample",
+                                            "evidence": "1 unique value",
+                                        }]})]),
+            ]
+
+        async def chat_with_tools(self, **kwargs):
+            self.sent_messages.append(list(kwargs["messages"]))
+            return self._responses.pop(0)
+
+        def _validate_code(self, code):
+            return True, ""
+
+        async def _notify(self, kind, payload):
+            return None
+
+    state = AnalysisState(name="s", user_id="u")
+    state.treatment_groups = [TreatmentGroup(id="g1", name="Con", sample_count=3)]
+    agent = Agent()
+    result = await agent.profile_data(state)
+
+    assert result["status"] == "completed"
+    assert len(result["records"]) == 1
+    reminder = agent.sent_messages[1]
+    assert any(
+        "register_sample_counts" in str(m.get("content") or "")
+        for m in reminder if m.get("role") == "user"
+    )
+
+
+@pytest.mark.asyncio
+async def test_profile_data_reports_incomplete_when_registration_never_happens():
+    """A text-only pass must not look like a completed zero-record profile."""
+    from backend.agents.bioinformatics.profiling import ProfilingMixin
+
+    class Agent(ProfilingMixin):
+        def __init__(self):
+            self.sandbox = _FakeSandbox()
+            self.model = "m"
+            self.llm_client = self
+            self.config = type("C", (), {"temperature": 0.2})()
+            self.sent_messages = []
+            self._responses = [
+                _FakeResponse([], "I inspected the files."),
+                _FakeResponse([], "I am done."),
+            ]
+
+        async def chat_with_tools(self, **kwargs):
+            self.sent_messages.append(list(kwargs["messages"]))
+            return self._responses.pop(0)
+
+        def _validate_code(self, code):
+            return True, ""
+
+        async def _notify(self, kind, payload):
+            return None
+
+    state = AnalysisState(name="s", user_id="u")
+    state.treatment_groups = [TreatmentGroup(id="g1", name="Con", sample_count=3)]
+    agent = Agent()
+    result = await agent.profile_data(state)
+
+    assert result["status"] == "incomplete"
+    assert result["records"] == []
+    assert "register_sample_counts" in result["reason"]
+    assert len(agent.sent_messages) == 2
+
+
+@pytest.mark.asyncio
+async def test_profile_data_gets_one_extra_turn_when_steps_are_exhausted():
+    """Hitting MAX_PROFILING_STEPS without registration still gets one reminder turn."""
+    from backend.agents.bioinformatics.profiling import (
+        MAX_PROFILING_STEPS, ProfilingMixin,
+    )
+
+    class Agent(ProfilingMixin):
+        def __init__(self):
+            self.sandbox = _FakeSandbox()
+            self.model = "m"
+            self.llm_client = self
+            self.config = type("C", (), {"temperature": 0.2})()
+            self.sent_messages = []
+            self._responses = [
+                _FakeResponse([ToolCall(id=f"c{i}", name="execute_code", arguments={
+                    "code": "print('inspect')", "description": "inspect",
+                    "step_type": "technical", "persistent_outputs": [],
+                })]) for i in range(MAX_PROFILING_STEPS + 1)
+            ]
+
+        async def chat_with_tools(self, **kwargs):
+            self.sent_messages.append(list(kwargs["messages"]))
+            return self._responses.pop(0)
+
+        def _validate_code(self, code):
+            return True, ""
+
+        async def _notify(self, kind, payload):
+            return None
+
+    state = AnalysisState(name="s", user_id="u")
+    state.treatment_groups = [TreatmentGroup(id="g1", name="Con", sample_count=3)]
+    agent = Agent()
+    result = await agent.profile_data(state)
+
+    assert result["status"] == "incomplete"
+    assert len(agent.sent_messages) == MAX_PROFILING_STEPS + 1
+    final_messages = agent.sent_messages[-1]
+    assert any(
+        "register_sample_counts" in str(m.get("content") or "")
+        for m in final_messages if m.get("role") == "user"
+    )
+
+
+@pytest.mark.asyncio
 async def test_profile_data_retries_registration_when_a_group_name_is_unrecognized():
     """A group_name that matches no group must not silently succeed as "0
     records registered" -- the model is told which names it sent and which

@@ -103,6 +103,11 @@ class ProfilingNodeMixin:
 
         sandbox_state = analysis_state.sandbox_state or {}
         sandbox_state[PROFILED_OBJECTS_KEY] = list(result.get("objects") or [])
+        sandbox_state["profiling_status"] = {
+            "status": str(result.get("status") or ""),
+            "summary": str(result.get("summary") or "")[:1000],
+            "records": len(records),
+        }
         analysis_state.sandbox_state = sandbox_state
 
         tentative_maps = list(result.get("design_maps") or [])

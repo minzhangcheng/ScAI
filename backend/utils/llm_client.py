@@ -256,6 +256,8 @@ class OpenAICompatibleClient(
         self.api_key = api_key
         if not self.api_key:
             raise ValueError("LLM api_key is not configured; set it in Config")
+        from .llm_credentials import reject_scai_api_key
+        reject_scai_api_key(self.api_key)
         self.base_url = base_url or self.DEFAULT_BASE_URL
         self.proxy_url = proxy_url
         self.session_id = session_id

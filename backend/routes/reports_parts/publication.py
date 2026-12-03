@@ -507,11 +507,25 @@ async def get_graphic_abstract(session_id: str, request: Request):
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
 
     if state.graphic_abstract:
+        from backend.utils.llm_client_parts.media import (
+            VisionPayloadError, validate_image_payload,
+        )
+        image_base64 = state.graphic_abstract.image_base64
+        image_mime = None
+        image_invalid = False
+        if image_base64:
+            try:
+                image_base64, image_mime = validate_image_payload(image_base64)
+            except VisionPayloadError:
+                image_base64 = None
+                image_invalid = True
         return {
             "success": True,
             "graphic_abstract": {
                 "id": state.graphic_abstract.id,
-                "image_base64": state.graphic_abstract.image_base64,
+                "image_base64": image_base64,
+                "image_mime": image_mime,
+                "image_invalid": image_invalid,
                 "prompt": state.graphic_abstract.prompt,
                 "created_at": state.graphic_abstract.created_at.isoformat()
             }
