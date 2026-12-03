@@ -739,6 +739,7 @@ export interface LlmFailureInfo {
   error: string
   failureKind?: string
   questionToken?: string
+  allowedActions?: string[]
   nodeName: string
   generation: number
   waitSeconds?: number

@@ -973,6 +973,8 @@ change_explanation describing what changed and why.
                 stage=planning_stage,
             )
         previous = existing_plan
+        from ...services.plan_versions import lineage_parent_for
+
         plan = AnalysisPlan(
             phase=phase,
             stage=planning_stage,
@@ -983,7 +985,8 @@ change_explanation describing what changed and why.
             key_decision_points=[],
             expected_runtime="",
             status="draft",
-            revision_of=previous.id if previous is not None else None,
+            revision_of=lineage_parent_for(state, previous),
+            lineage_contract=1,
             revision_reason=(
                 str(getattr(previous, "revision_reason", "") or "")
             )[:500] if previous is not None else None,
@@ -1103,6 +1106,8 @@ Return strict JSON:
                 phase=str(getattr(current_plan, "phase", "exploration")),
                 stage=str(getattr(current_plan, "stage", "full")),
             )
+        from ...services.plan_versions import lineage_parent_for
+
         return AnalysisPlan(
             phase=current_plan.phase,
             stage=current_plan.stage,
@@ -1113,7 +1118,8 @@ Return strict JSON:
             key_decision_points=[],
             expected_runtime="",
             status="draft",
-            revision_of=current_plan.id,
+            revision_of=lineage_parent_for(state, current_plan),
+            lineage_contract=1,
             revision_reason=feedback[:500],
             change_explanation=change_explanation,
             cohort_declaration_draft=draft.model_dump(mode="json"),

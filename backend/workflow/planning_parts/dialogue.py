@@ -21,6 +21,8 @@ async def _approve_text_revision_directly(
     from ...models.plan_text import plan_body
     from ...services.plan_approval import (
         PlanCohortTriggerError,
+        PlanDeclarationError,
+        PlanHostIntegrityError,
         PlanPreparationError,
         PlanScopeApprovalError,
         complete_text_plan_approval,
@@ -201,6 +203,87 @@ async def _approve_text_revision_directly(
                 "detail": exc.decision.detail,
             },
         )
+    except PlanHostIntegrityError as exc:
+        # Host lineage damage is not a plan-content error: do not write model
+        # feedback.  The approval transaction rolled back, so the durable
+        # answer (when one exists) is still pending.  Ask after the rollback.
+        transaction.rollback()
+        from ...models.schemas import TaskStatus
+        from .review import _ask_plan_host_integrity, _record_plan_host_outcome
+
+        action = await _ask_plan_host_integrity(self, state, exc)
+        plan.status = "user_reviewing"
+        state["plan_approved"] = False
+        state["user_plan_feedback"] = None
+        if action == "retry":
+            _record_plan_host_outcome(self, state, "replan", exc)
+            state["plan_lineage_replans"] = (
+                int(state.get("plan_lineage_replans") or 0) + 1
+            )
+            state["plan_revision_needed"] = True
+            state["should_continue"] = True
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            return False
+        if action == "terminate":
+            from ...services.execution_cycles import record_user_summary_request
+
+            _record_plan_host_outcome(self, state, "terminate", exc)
+            record_user_summary_request(
+                analysis_state,
+                reason="User stopped after a Host plan-lineage failure.",
+            )
+            state["should_continue"] = False
+            state["human_stop_requested"] = True
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            return False
+        return False
+    except PlanDeclarationError as exc:
+        # Direct revision approval has no gate context to ask through later,
+        # so it asks here after rolling the failed approval back.
+        transaction.rollback()
+        from ...models.schemas import TaskStatus
+        from ...services.plan_scope import plan_scope_correction_key
+        from .review import _ask_plan_declaration
+
+        detail = str(exc)[:1200]
+        key = (
+            plan_scope_correction_key(analysis_state, plan)
+            + ":declaration"
+        )
+        rejections = analysis_state.plan_declaration_rejections
+        count = int(rejections.get(key, 0)) + 1
+        rejections[key] = count
+        plan.status = "user_reviewing"
+        state["plan_approved"] = False
+        if count < 3:
+            state["user_plan_feedback"] = (
+                "The plan's cohort declaration is invalid: " + detail
+            )
+            return False
+        action = await _ask_plan_declaration(self, state, detail, key)
+        if action == "retry":
+            grants = state.setdefault("plan_declaration_grants", {})
+            grants[key] = int(grants.get(key, 0) or 0) + 1
+            state["user_plan_feedback"] = (
+                "The plan's cohort declaration is still invalid after "
+                "repeated corrections: " + detail
+                + ". Please correct the declaration once more."
+            )
+            state["plan_revision_needed"] = True
+            state["should_continue"] = True
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+            return False
+        if action == "terminate":
+            from ...services.execution_cycles import record_user_summary_request
+
+            record_user_summary_request(
+                analysis_state,
+                reason="User stopped after repeated cohort declaration failures.",
+            )
+            state["should_continue"] = False
+            state["human_stop_requested"] = True
+            self._set_status(analysis_state, TaskStatus.RUNNING)
+        return False
     except PlanPreparationError as exc:
         transaction.rollback()
         plan.status = "user_reviewing"

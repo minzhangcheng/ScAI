@@ -464,6 +464,10 @@ class AnalysisPlan(BaseModel):
     expected_runtime: str = ""
     status: PlanStatus = "draft"
     revision_of: Optional[str] = None  # parent plan ID if this is a revision
+    # Lineage contract version.  New code writes 1, which promises
+    # ``revision_of`` is a committed plan id or None.  Old persisted plans
+    # (None) are migrated only by the bounded approval-time resolver.
+    lineage_contract: Optional[int] = None
     revision_reason: Optional[str] = None  # why this plan was revised
     scope_contract_version: Optional[int] = None
     foundation_inventory_id: Optional[str] = None

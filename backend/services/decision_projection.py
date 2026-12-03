@@ -227,7 +227,8 @@ def analysis_run_projection(state, *, consumer="live"):
         return {"run_state": takeover_state or raw, "blocking": None}
     if state.wait_input_reason == WaitInputReason.LLM_FAILURE.value:
         info = state.llm_failure_info or {}
-        if info.get("failure_kind") == "foundation_checkpoint_unavailable":
+        failure_kind = str(info.get("failure_kind") or "")
+        if failure_kind == "foundation_checkpoint_unavailable":
             return {
                 "run_state": "needs_decision",
                 "blocking": {
@@ -240,6 +241,26 @@ def analysis_run_projection(state, *, consumer="live"):
                         "continue_without_checkpoint",
                         "stop_and_report",
                     ],
+                    "requires_human": True,
+                    "hard_wait": True,
+                },
+            }
+        if failure_kind in {
+            "plan_lineage_unresolved",
+            "plan_declaration_unresolved",
+        }:
+            actions = [
+                str(item) for item in (info.get("allowed_actions") or [])
+                if str(item) in {"retry", "skip", "terminate"}
+            ]
+            return {
+                "run_state": "needs_decision",
+                "blocking": {
+                    "kind": "web_intervention",
+                    "reason": failure_kind,
+                    "answerable_via": "web",
+                    "detail": str(info.get("detail") or "")[:4000],
+                    "options": actions or ["retry", "terminate"],
                     "requires_human": True,
                     "hard_wait": True,
                 },

@@ -1,7 +1,9 @@
 """Immutable plan versions and the single host-owned cohort declaration writer."""
 from __future__ import annotations
 
-from typing import Any, Optional
+import logging
+from dataclasses import dataclass
+from typing import Any, Optional, Tuple
 
 from backend.models.schema_parts.cohort import CohortDeclaration
 from backend.services.cohort_design import (
@@ -12,13 +14,167 @@ from backend.services.cohort_design import (
     validate_declaration,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class PlanVersionError(ValueError):
     """A plan version or declaration violates the durable identity contract."""
 
 
+@dataclass(frozen=True)
+class LineageResolution:
+    """Where a plan's revision lineage lands.
+
+    ``kind`` is ``committed`` (a real approved ancestor was found), ``root``
+    (the chain reaches a plan with no predecessor) or ``unresolved`` (the chain
+    references an id this session does not hold).  ``step`` records which
+    resolution rule produced the answer so tests can distinguish the paths.
+    """
+
+    kind: str
+    plan_id: Optional[str]
+    step: str
+    chain_ids: Tuple[str, ...] = ()
+
+
 def _plan_id(plan: Any) -> str:
     return str(getattr(plan, "id", "") or "")
+
+
+def _plan_field(plan: Any, name: str) -> Any:
+    if isinstance(plan, dict):
+        return plan.get(name)
+    return getattr(plan, name, None)
+
+
+def committed_plan_version(state: Any, plan_id: Optional[str]) -> Any:
+    """Return the approved version with this id, if any.
+
+    ``plan_version_by_id`` intentionally ignores status because approval needs
+    to inspect a draft predecessor; lineage decisions must not, so this helper
+    only ever returns a version the host has committed.
+    """
+    target = str(plan_id or "").strip()
+    if not target:
+        return None
+    current = getattr(state, "current_plan", None)
+    if _plan_id(current) == target and str(
+        getattr(current, "status", "") or ""
+    ) == "approved":
+        return current
+    for entry in getattr(state, "plan_versions", None) or []:
+        if _plan_id(entry) == target and str(
+            getattr(entry, "status", "") or ""
+        ) == "approved":
+            return entry
+    return None
+
+
+def _lineage_hop_limit() -> int:
+    try:
+        from backend.workflow.planning_parts.shared import MAX_PLANNING_ROUNDS
+
+        return max(1, int(MAX_PLANNING_ROUNDS))
+    except Exception:  # pragma: no cover - defensive import boundary
+        return 5
+
+
+def _lineage_lookup(state: Any) -> dict[str, Any]:
+    """id -> plan snapshot for the current plan, committed versions and history."""
+    plans: dict[str, Any] = {}
+    current = getattr(state, "current_plan", None)
+    if current is not None and _plan_id(current):
+        plans[_plan_id(current)] = current
+    for entry in getattr(state, "plan_versions", None) or []:
+        plan_id = _plan_id(entry)
+        if plan_id:
+            plans.setdefault(plan_id, entry)
+    for entry in getattr(state, "plan_dialogue_history", None) or []:
+        if not isinstance(entry, dict):
+            continue
+        snapshot = entry.get("plan")
+        if snapshot is None:
+            continue
+        plan_id = str(_plan_field(snapshot, "id") or "")
+        if plan_id:
+            plans.setdefault(plan_id, snapshot)
+    return plans
+
+
+def resolve_lineage(
+    state: Any,
+    start_id: Optional[str],
+    *,
+    plan_stage: Optional[str] = None,
+) -> LineageResolution:
+    """Walk ``revision_of`` links from ``start_id`` to a committed version.
+
+    This is the single lineage resolver shared by plan generation (A1) and
+    approval (A2).  It never treats a draft as committed and never guesses past
+    an id that the session does not hold.
+    """
+    current_id = str(start_id or "").strip()
+    if not current_id:
+        return LineageResolution("root", None, "root")
+    plans = _lineage_lookup(state)
+    chain: list[str] = []
+    seen: set[str] = set()
+    for _ in range(_lineage_hop_limit()):
+        if not current_id or current_id in seen:
+            return LineageResolution("unresolved", None, "unresolved", tuple(chain))
+        seen.add(current_id)
+        committed = committed_plan_version(state, current_id)
+        if committed is not None and (
+            not plan_stage
+            or str(getattr(committed, "stage", "") or "") == str(plan_stage)
+        ):
+            return LineageResolution(
+                "committed", current_id, "committed", tuple(chain),
+            )
+        snapshot = plans.get(current_id)
+        if snapshot is None:
+            return LineageResolution("unresolved", None, "unresolved", tuple(chain))
+        parent = str(_plan_field(snapshot, "revision_of") or "").strip()
+        if not parent:
+            return LineageResolution("root", None, "root", tuple(chain))
+        chain.append(current_id)
+        current_id = parent
+    return LineageResolution("unresolved", None, "unresolved", tuple(chain))
+
+
+def lineage_parent_for(state: Any, previous: Any) -> Optional[str]:
+    """The parent a new plan should declare, or ``None`` for first planning.
+
+    A committed predecessor is used as-is.  A draft predecessor resolves to its
+    first committed ancestor.  A broken chain keeps the declared predecessor:
+    swallowing it here would make approval silently treat the plan as fresh,
+    exactly the failure 0.68.7 introduced.
+    """
+    if previous is None:
+        return None
+    previous_id = _plan_id(previous)
+    if not previous_id:
+        return None
+    if committed_plan_version(state, previous_id) is not None:
+        return previous_id
+    parent_id = str(getattr(previous, "revision_of", None) or "").strip()
+    if not parent_id:
+        return None
+    resolution = resolve_lineage(
+        state, parent_id, plan_stage=getattr(previous, "stage", None),
+    )
+    if resolution.kind == "committed":
+        return resolution.plan_id
+    if resolution.kind == "root":
+        return None
+    logger.warning(
+        "Plan %s declares revision_of=%s with an unresolved lineage; keeping "
+        "the declared predecessor so approval reports it instead of silently "
+        "approving a fresh plan",
+        previous_id,
+        parent_id,
+    )
+    return previous_id
 
 
 def plan_version_by_id(analysis_state: Any, plan_id: Optional[str]) -> Any:

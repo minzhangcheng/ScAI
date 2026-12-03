@@ -701,6 +701,7 @@ send the full replacement list (an empty list clears it).
                                     deliverables=deliverables,
                                     status="user_reviewing",
                                     revision_of=pending.plan_id if pending is not None else None,
+                                    lineage_contract=1,
                                     change_explanation=explanation,
                                     cohort_declaration_draft=declaration.model_dump(
                                         mode="json"

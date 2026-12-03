@@ -86,8 +86,20 @@ export default function LlmTimeoutDialog({
   const isParseFailure = llmFailureInfo.failureKind === 'parse_error'
   const isFoundationDecision =
     llmFailureInfo.failureKind === 'foundation_checkpoint_unavailable'
+  const isPlanLineageDecision =
+    llmFailureInfo.failureKind === 'plan_lineage_unresolved'
+  const isPlanDeclarationDecision =
+    llmFailureInfo.failureKind === 'plan_declaration_unresolved'
+  const isPlanDecision = isPlanLineageDecision || isPlanDeclarationDecision
+  const allowedActions = llmFailureInfo.allowedActions
+  const canChoose = (action: string) =>
+    !allowedActions || allowedActions.includes(action)
 
-  const title = isFoundationDecision
+  const title = isPlanLineageDecision
+    ? t('planLineageDecisionTitle')
+    : isPlanDeclarationDecision
+      ? t('planDeclarationDecisionTitle')
+      : isFoundationDecision
     ? t('foundationDecisionTitle')
     : isMarkerDb
     ? t('markerDbMissingTitle')
@@ -99,9 +111,13 @@ export default function LlmTimeoutDialog({
           ? t('llmOutputInvalid')
           : t('llmCallFailed')
 
-  const description = isFoundationDecision
-    ? t('foundationDecisionDesc')
-    : isMarkerDb ? t('markerDbMissingDesc') : null
+  const description = isPlanLineageDecision
+    ? t('planLineageDecisionDesc')
+    : isPlanDeclarationDecision
+      ? t('planDeclarationDecisionDesc')
+      : isFoundationDecision
+        ? t('foundationDecisionDesc')
+        : isMarkerDb ? t('markerDbMissingDesc') : null
 
   return (
     <div
@@ -145,7 +161,7 @@ export default function LlmTimeoutDialog({
                 -- stays in a server log the user cannot open. That reason is
                 what the choice turns on: a dropped TLS handshake is worth
                 retrying, a 404 is not. */}
-            {isFoundationDecision ? (
+            {isFoundationDecision || isPlanDecision ? (
               <div className="p-3 bg-amber-50 rounded-lg text-xs text-amber-900 whitespace-pre-wrap break-words" role="note">
                 {llmFailureInfo.error}
               </div>
@@ -173,7 +189,7 @@ export default function LlmTimeoutDialog({
         )}
 
         {/* Info Section */}
-        {!isMarkerDb && (<div className="px-6 py-4 space-y-3">
+        {!isMarkerDb && !isPlanDecision && (<div className="px-6 py-4 space-y-3">
           {isAnnotationFailure && (
             <p className="text-sm text-gray-600">{t('annotationToolFailureDesc')}</p>
           )}
@@ -232,7 +248,35 @@ export default function LlmTimeoutDialog({
 
         {/* Action Buttons */}
         <div className="px-6 pb-4 space-y-2">
-          {isFoundationDecision ? (
+          {isPlanDecision ? (
+            <>
+              {canChoose('retry') && (
+                <button
+                  onClick={onRetry}
+                  data-autofocus
+                  className="w-full px-4 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium transition-colors"
+                >
+                  {t(isPlanLineageDecision ? 'planLineageRetry' : 'planDeclarationRetry')}
+                </button>
+              )}
+              {isPlanLineageDecision && canChoose('skip') && (
+                <button
+                  onClick={onSkip}
+                  className="w-full px-4 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl font-medium transition-colors"
+                >
+                  {t('planLineageFresh')}
+                </button>
+              )}
+              {canChoose('terminate') && (
+                <button
+                  onClick={onTerminate}
+                  className="w-full px-4 py-3 bg-red-50 hover:bg-red-100 text-red-700 rounded-xl font-medium transition-colors border border-red-200 text-left"
+                >
+                  {t(isPlanLineageDecision ? 'planLineageStopReport' : 'planDeclarationStopReport')}
+                </button>
+              )}
+            </>
+          ) : isFoundationDecision ? (
             <>
               <button
                 onClick={onRetry}
@@ -347,7 +391,7 @@ export default function LlmTimeoutDialog({
         </div>
 
         <div className="px-6 pb-4 text-center text-xs text-gray-400">
-          {t(isFoundationDecision ? 'foundationDecisionReopenHint' : isAnnotationFailure ? 'annotationReopenHint'
+          {t(isPlanLineageDecision ? 'planLineageReopenHint' : isPlanDeclarationDecision ? 'planDeclarationReopenHint' : isFoundationDecision ? 'foundationDecisionReopenHint' : isAnnotationFailure ? 'annotationReopenHint'
             : isParseFailure ? 'llmOutputInvalidReopenHint' : 'llmReopenHint')}
         </div>
       </div>

@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.7 · **Last updated**: 2026-12-02
+**Version**: 0.68.8 · **Last updated**: 2026-12-03
 
 ## Architecture and source map
 
@@ -231,15 +231,17 @@ the session.
 
 ## Plan review gates and the plan envelope (2026-12-02)
 
-A plan is presented through two gate names: `plan_review` for a first
-presentation and `plan_revision` once the plan carries `revision_of`. Both are
-accepted by `backend/services/gate_actions.py` and by the cold/live plan
-receipt path, and `backend/services/escalations.py` now builds the same
-approve/skip options for either name. Publishing a `plan_revision` gate without
-those options raised `ValueError: no actionable options for plan_revision`,
-which failed the workflow and left the durable status at `running` with an open
-decision nobody could see or answer; `stop` with `summarize` then stranded in
-`generating_report`, because report generation needs a live workflow.
+A plan is presented through two gate names: `plan_review` for a planning-
+dialogue presentation and `plan_revision` for an execution-review-initiated
+revision (a pending `pending_execution_review` whose review asked for changes)
+or an explicit revision gate. Both are accepted by
+`backend/services/gate_actions.py` and by the cold/live plan receipt path, and
+`backend/services/escalations.py` builds the same approve/skip options for
+either name. Publishing a `plan_revision` gate without those options raised
+`ValueError: no actionable options for plan_revision`, which failed the workflow
+and left the durable status at `running` with an open decision nobody could see
+or answer; `stop` with `summarize` then stranded in `generating_report`, because
+report generation needs a live workflow.
 
 The plan envelope's checklist is advisory: `PlanDeliverable.text` is never
 parsed by the Host and the list is bounded so the review stays readable. Neither
@@ -248,11 +250,24 @@ bound is stated to the planner, so `normalize_plan_deliverables`
 word boundary and keeps the first 20 items, logging both, instead of rejecting
 the envelope and looping plan generation against the gate.
 
-Approval resolves the revision predecessor through `plan_version_by_id`
-(`backend/services/plan_approval.py`). When the predecessor was itself rejected
-and never committed, the revised plan is approved as a fresh version: the plan
-document is self-contained, and refusing it had no exit because every retry
-produced another revision of an unapproved plan.
+New plans carry a `lineage_contract` marker and never point `revision_of` at
+an uncommitted draft: generation walks the previous plan's own chain to its last
+committed ancestor (`lineage_parent_for`,
+`backend/services/plan_versions.py`) and leaves the pointer empty when there is
+none. Approval resolves the predecessor before writing anything
+(`resolve_revision_predecessor`, `backend/services/plan_approval.py`): a
+committed `revision_of` first, then the dialogue history, then a pending
+`request_changes` review whose plan and stage match the current round. Only
+pre-0.68.7 data with no committed ancestor may be approved once as first
+planning. Any other unresolved lineage raises `PlanHostIntegrityError`: the
+approval rolls back, the user's answer stays pending, the gate is not terminal,
+and the web intervention offers re-plan (once), approve as a brand-new plan
+(only without a pending execution review), or stop with the report. Repeated
+invalid cohort declarations are counted per stable scope key; after two
+corrections the same dialog offers one more model correction (up to two grants)
+or a stop. Both decisions are recorded on the gate-decision audit row with
+`applied=false`; cold REST gate answers return 409 with a stale-question or
+action-not-allowed code.
 
 `SCAI_PLAN_GATE_TRACE=1` (off by default) logs why a plan-gate receipt is or is
 not applied — missing receipt, closed presentation context, plan or scope
