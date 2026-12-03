@@ -617,6 +617,10 @@ class AnalysisState(BaseModel):
     # One independent, Host-owned repair of technical Innovation scope identity
     # fields. It is never part of the executor revision budget.
     plan_scope_correction_attempts: Dict[str, int] = Field(default_factory=dict)
+    # Consecutive host-rejected cohort declarations, keyed by the stable
+    # lineage/round/stage/task correction key.  Reset by a successful approval;
+    # the model gets bounded correction rounds before the gate asks the user.
+    plan_declaration_rejections: Dict[str, int] = Field(default_factory=dict)
     # Durable evidence-gap disclosure. Set when approval must wait for a real
     # source instead of asking a model to invent the missing Round 1 identity.
     foundation_evidence_pending: Optional[Dict[str, Any]] = None

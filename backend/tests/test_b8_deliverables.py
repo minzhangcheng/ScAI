@@ -76,7 +76,10 @@ async def test_generated_revised_and_user_requested_checklists():
     agent._call_text_plan_json = AsyncMock(return_value=revision)
     revised = await agent._revise_text_analysis_plan(state, current_plan=plan, pi_feedback="Edit", pi_tasks=[],
                                                      overview="", pi_modifications=[])
-    assert revised.id != plan.id and revised.revision_of == plan.id and revised.deliverables == plan.deliverables
+    # A revision of a not-yet-approved draft has no committed ancestor, so the
+    # A1 lineage contract leaves the pointer empty while marking new-code data.
+    assert revised.id != plan.id and revised.revision_of is None
+    assert revised.lineage_contract == 1 and revised.deliverables == plan.deliverables
     agent._call_text_plan_json.return_value = {**revision, "deliverables": []}
     cleared = await agent._revise_text_analysis_plan(state, current_plan=plan, pi_feedback="clear", pi_tasks=[],
                                                      overview="", pi_modifications=[])

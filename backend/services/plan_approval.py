@@ -12,6 +12,23 @@ class PlanPreparationError(ValueError):
     pass
 
 
+class PlanHostIntegrityError(PlanPreparationError):
+    """The Host's own plan identity/lineage contract is broken.
+
+    The model cannot repair this by rewriting the plan: retrying the same
+    approval raises the same error.  The gate must ask the user instead of
+    feeding the message back as planner feedback.
+    """
+
+    def __init__(self, message: str, *, code: str = "plan_host_integrity") -> None:
+        self.code = code
+        super().__init__(message)
+
+
+class PlanDeclarationError(PlanPreparationError):
+    """The plan's cohort declaration is malformed and the model can fix it."""
+
+
 class PlanCohortTriggerError(PlanPreparationError):
     """Approval would accept a cohort change that requires the user gate."""
 
@@ -41,6 +58,117 @@ class PlanScopeApprovalError(PlanPreparationError):
         )
 
 
+def _cohort_declaration_or_host_error(state: Any, plan: Any) -> Any:
+    from backend.services.plan_versions import (
+        PlanVersionError,
+        cohort_declaration_for_plan,
+    )
+
+    try:
+        return cohort_declaration_for_plan(state, plan)
+    except PlanVersionError as exc:
+        raise PlanHostIntegrityError(str(exc)) from exc
+
+
+def _classify_approval_error(exc: BaseException) -> PlanPreparationError:
+    """Map one low-level approval failure onto the two routed categories."""
+    from backend.services.plan_versions import PlanVersionError
+
+    if isinstance(exc, PlanPreparationError):
+        return exc
+    if isinstance(exc, PlanVersionError):
+        return PlanHostIntegrityError(str(exc))
+    if isinstance(exc, (ValueError, TypeError)):
+        return PlanDeclarationError(str(exc))
+    return PlanHostIntegrityError(str(exc))
+
+
+def resolve_revision_predecessor(
+    state: Any,
+    plan: Any,
+    *,
+    lineage_override: Optional[str] = None,
+) -> Any:
+    """Resolve which committed version this plan revises (A2 order).
+
+    Called before any approval ``try`` so the typed result cannot be rewritten
+    by a generic exception handler.
+    """
+    from backend.services.plan_versions import (
+        LineageResolution,
+        committed_plan_version,
+        resolve_lineage,
+    )
+
+    revision_of = str(getattr(plan, "revision_of", None) or "").strip()
+    lineage_contract = getattr(plan, "lineage_contract", None)
+    pending_review = getattr(
+        getattr(state, "round_loop", None), "pending_execution_review", None,
+    )
+    plan_stage = str(getattr(plan, "stage", "") or "")
+
+    if lineage_override == "fresh":
+        if pending_review is not None:
+            raise PlanHostIntegrityError(
+                "a fresh approval is not allowed while an execution review is "
+                "pending",
+                code="plan_lineage_unresolved",
+            )
+        return LineageResolution("root", None, "lineage_override")
+
+    if not revision_of:
+        return LineageResolution("root", None, "fresh")
+
+    committed = committed_plan_version(state, revision_of)
+    if committed is not None and (
+        not plan_stage
+        or str(getattr(committed, "stage", "") or "") == plan_stage
+    ):
+        return LineageResolution("committed", revision_of, "committed")
+
+    walked = resolve_lineage(state, revision_of, plan_stage=plan_stage or None)
+    if walked.kind == "committed":
+        return LineageResolution(
+            "committed", walked.plan_id, "dialogue_chain", walked.chain_ids,
+        )
+
+    if pending_review is not None:
+        review = getattr(pending_review, "review", None)
+        control_action = (
+            review.get("control_action") if isinstance(review, dict) else None
+        )
+        pending_plan_id = str(getattr(pending_review, "plan_id", "") or "")
+        committed_pending = committed_plan_version(state, pending_plan_id)
+        if (
+            control_action == "request_changes"
+            and int(getattr(pending_review, "round_number", -1) or 0)
+            == int(getattr(state, "current_round", -2) or 0)
+            and committed_pending is not None
+            and (
+                not plan_stage
+                or str(getattr(committed_pending, "stage", "") or "") == plan_stage
+            )
+        ):
+            return LineageResolution(
+                "committed", pending_plan_id, "execution_review",
+            )
+
+    if lineage_contract is None and pending_review is None:
+        logger.warning(
+            "Plan %s declares legacy revision_of=%s with no committed ancestor "
+            "(%s); treating it as first planning",
+            getattr(plan, "id", ""),
+            revision_of,
+            walked.kind,
+        )
+        return LineageResolution("root", None, "legacy_fresh", walked.chain_ids)
+
+    raise PlanHostIntegrityError(
+        "the plan revision lineage cannot be resolved to a committed version",
+        code="plan_lineage_unresolved",
+    )
+
+
 def prepare_plan_approval(
     state: Any,
     plan: Any,
@@ -58,7 +186,7 @@ def prepare_plan_approval(
         raise PlanPreparationError("no plan to approve")
     if not plan_body(plan):
         raise PlanPreparationError("the text plan body is empty")
-    declaration = cohort_declaration_for_plan(state, plan)
+    declaration = _cohort_declaration_or_host_error(state, plan)
     if declaration is None and not isinstance(
         getattr(plan, "cohort_declaration_draft", None), dict,
     ):
@@ -102,6 +230,7 @@ def complete_text_plan_approval(
     planning_stage: str,
     escalation_id: Optional[str] = None,
     allow_legacy_approved: bool = False,
+    lineage_override: Optional[str] = None,
 ) -> Any:
     """Shared live/cold text approval after ``prepare_plan_approval``.
 
@@ -119,10 +248,8 @@ def complete_text_plan_approval(
     from backend.services.plan_versions import (
         PlanVersionError,
         bind_cohort_declaration,
-        cohort_declaration_for_plan,
         consume_stage2_planning_continuation,
         install_revision,
-        plan_version_by_id,
         record_approved_version,
         record_revision_decision,
     )
@@ -133,7 +260,7 @@ def complete_text_plan_approval(
     if plan is None or not plan_body(plan):
         raise PlanPreparationError("the text plan body is empty")
     approval_actor = actor if actor in {"user", "co_pi", "timer"} else "user"
-    declaration = cohort_declaration_for_plan(state, plan)
+    declaration = _cohort_declaration_or_host_error(state, plan)
     declaration_source = (
         declaration
         if declaration is not None
@@ -146,7 +273,7 @@ def complete_text_plan_approval(
             else validate_declaration(state, plan, declaration_source)
         )
     except (PlanVersionError, ValueError, TypeError) as exc:
-        raise PlanPreparationError(str(exc)) from exc
+        raise _classify_approval_error(exc) from exc
     baseline = accepted_declaration_baseline(
         state,
         stage=str(getattr(plan, "stage", "") or ""),
@@ -172,36 +299,68 @@ def complete_text_plan_approval(
     if not scope_decision.valid:
         raise PlanScopeApprovalError(scope_decision)
 
-    previous = (
-        plan_version_by_id(state, getattr(plan, "revision_of", None))
-        if getattr(plan, "revision_of", None) else None
+    resolution = resolve_revision_predecessor(
+        state, plan, lineage_override=lineage_override,
     )
-    if getattr(plan, "revision_of", None) and previous is None:
-        # A revision whose predecessor was never committed as a plan version
-        # (the usual cause: the predecessor was rejected by this same boundary)
-        # could never be approved: every retry produced another revision of an
-        # unapproved plan, so the review gate republished itself forever.  The
-        # revised plan carries its whole document, so approve it as a fresh
-        # version instead of raising, and keep the old id as a soft note.
-        logger.warning(
-            "Plan %s declares revision_of=%s which is not a committed plan "
-            "version; approving it as a fresh version",
-            getattr(plan, "id", ""), getattr(plan, "revision_of", None),
-        )
+    previous = None
+    if resolution.kind == "committed":
+        from backend.services.plan_versions import committed_plan_version
+
+        previous = committed_plan_version(state, resolution.plan_id)
+        if previous is None:
+            raise PlanHostIntegrityError(
+                "the resolved revision predecessor is not a committed plan version",
+                code="plan_lineage_unresolved",
+            )
+        if str(getattr(plan, "revision_of", None) or "") != resolution.plan_id:
+            # The chain pointed at a draft; the approval must install against
+            # the real committed ancestor.  This rewrite rolls back with the
+            # approval transaction if anything below fails.
+            plan.revision_of = resolution.plan_id
+    elif resolution.kind == "root":
         plan.revision_of = None
+    else:
+        raise PlanHostIntegrityError(
+            "the plan revision lineage cannot be resolved",
+            code="plan_lineage_unresolved",
+        )
+
+    pending_review = state.round_loop.pending_execution_review
+    pending_control = (
+        (pending_review.review or {}).get("control_action")
+        if pending_review is not None else None
+    )
+    if (
+        pending_control == "request_changes"
+        and resolution.kind != "committed"
+    ):
+        # An execution-requested revision must resolve its executed plan;
+        # approving it as fresh would leave the review hanging.
+        raise PlanHostIntegrityError(
+            "an execution review is pending but the revision has no committed "
+            "predecessor",
+            code="plan_lineage_unresolved",
+        )
     try:
         if getattr(plan, "revision_of", None):
-            if previous is None:
-                raise PlanVersionError(
-                    "the revision predecessor is not an approved plan version"
-                )
             current = getattr(state, "current_plan", None)
             if current is plan:
                 state.current_plan = previous
             elif current is not previous:
-                raise PlanVersionError(
-                    "the current plan is not the revision predecessor"
+                draft_on_chain = (
+                    current is not None
+                    and str(getattr(current, "id", "") or "")
+                    in resolution.chain_ids
+                    and committed_plan_version(
+                        state, getattr(current, "id", None)
+                    )
+                    is None
                 )
+                if not draft_on_chain:
+                    raise PlanVersionError(
+                        "the current plan is not on the revision lineage"
+                    )
+                state.current_plan = previous
             install_revision(state, plan)
         else:
             state.current_plan = plan
@@ -215,7 +374,7 @@ def complete_text_plan_approval(
             mandate=mandate,
         )
     except (PlanVersionError, ValueError, TypeError) as exc:
-        raise PlanPreparationError(str(exc)) from exc
+        raise _classify_approval_error(exc) from exc
     plan.status = "approved"
     plan.approved_by = approval_actor
     if getattr(plan, "approved_at", None) is None:

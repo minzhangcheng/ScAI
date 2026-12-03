@@ -72,11 +72,28 @@ async def _llm_failure_action_locked(session_id: str, user_id: str, req: LlmFail
         raise HTTPException(status_code=404, detail="Workflow not found")
 
     info = state.llm_failure_info or {}
-    if info.get("failure_kind") == "foundation_checkpoint_unavailable":
+    gate_failure_kind = str(info.get("failure_kind") or "")
+    if gate_failure_kind in {
+        "foundation_checkpoint_unavailable",
+        "plan_lineage_unresolved",
+        "plan_declaration_unresolved",
+    }:
         expected = str(info.get("question_token") or "")
         if not req.question_token or req.question_token != expected:
             raise HTTPException(
-                409, {"code": "stale_foundation_question"},
+                409,
+                {
+                    "code": (
+                        "stale_foundation_question"
+                        if gate_failure_kind == "foundation_checkpoint_unavailable"
+                        else "stale_gate_question"
+                    )
+                },
+            )
+        allowed = info.get("allowed_actions")
+        if isinstance(allowed, list) and allowed and req.action not in allowed:
+            raise HTTPException(
+                409, {"code": "action_not_allowed"},
             )
 
     ok = workflow.signal_llm_failure_action(req.node_name, req.action, req.generation)

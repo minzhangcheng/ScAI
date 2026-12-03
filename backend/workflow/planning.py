@@ -64,7 +64,7 @@ class PlanningMixin:
     async def _approve_plan(
         self, state, plan, analysis_state, action, *,
         allow_legacy_approved: bool = False, escalation=None,
-        receipt_answer=None, receipt_result=None,
+        receipt_answer=None, receipt_result=None, lineage_override=None,
     ):
         planning_review.bind_facade(sys.modules[__name__])
         return await planning_review._approve_plan(
@@ -77,6 +77,7 @@ class PlanningMixin:
             escalation=escalation,
             receipt_answer=receipt_answer,
             receipt_result=receipt_result,
+            lineage_override=lineage_override,
         )
 
     async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
@@ -85,11 +86,13 @@ class PlanningMixin:
 
     async def _nonlegacy_plan_review_gate(
         self, state, plan, analysis_state, *, allow_legacy_approved: bool,
+        lineage_override=None,
     ):
         planning_review.bind_facade(sys.modules[__name__])
         return await planning_review._nonlegacy_plan_review_gate(
             self, state, plan, analysis_state,
             allow_legacy_approved=allow_legacy_approved,
+            lineage_override=lineage_override,
         )
 
     @staticmethod

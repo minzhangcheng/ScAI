@@ -125,6 +125,9 @@ function handleStateSync(data: any, context: MessageHandlerContext): void {
         error: info.error,
         failureKind: typeof info.failure_kind === 'string' ? info.failure_kind : undefined,
         questionToken: typeof info.question_token === 'string' ? info.question_token : undefined,
+        allowedActions: Array.isArray(info.allowed_actions)
+          ? info.allowed_actions.filter((item: unknown): item is string => typeof item === 'string')
+          : undefined,
         nodeName: info.node_name,
         generation: info.generation,
         waitSeconds: typeof info.wait_seconds === 'number' ? info.wait_seconds : undefined,
