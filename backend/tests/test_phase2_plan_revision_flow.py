@@ -176,3 +176,96 @@ async def test_direct_approval_retires_the_revision_gate_context():
         plan_id=str(getattr(state.current_plan, "id", "") or ""),
     )
     assert _current_plan_gate(state) == "plan_review"
+
+
+@pytest.mark.asyncio
+async def test_replan_continues_the_dialogue_from_the_committed_predecessor(
+    monkeypatch,
+):
+    """A failed direct approval that the user wants to replan must not fall
+    through to the user gate with the already-executed predecessor."""
+    from backend.workflow import planning as planning_facade
+    from backend.workflow.planning_parts import dialogue
+    from backend.workflow.planning_parts import review as review_module
+
+    dialogue.bind_facade(planning_facade)
+
+    state = _state("tiered")
+    # The revision names an unknown predecessor and its stage does not match
+    # the pending review, so the Host cannot use the execution-review fallback.
+    failed = _revision().model_copy(deep=True)
+    failed.id = "plan-2-bad"
+    failed.revision_of = "ghost-predecessor"
+    failed.stage = "full"
+    retry_plan = AnalysisPlan(
+        id="plan-3", phase="innovation", stage="stage2",
+        body="# Revised again\n\nAdd the contrast.", steps=[],
+        status="draft", revision_of="plan-1",
+        change_explanation="Added the contrast after replanning.",
+        cohort_declaration_draft={"scope": "full"},
+    )
+
+    wf = SimpleNamespace(
+        session_id="s",
+        config=SimpleNamespace(max_rounds=5),
+        _send_message=AsyncMock(),
+        _send_state_sync=AsyncMock(),
+        _set_status=lambda analysis_state, status: setattr(
+            analysis_state, "status", status,
+        ),
+        _unattended_gate_retries={},
+        bioinformatics_agent=SimpleNamespace(
+            revise_plan_incrementally=AsyncMock(
+                side_effect=[failed, retry_plan],
+            ),
+        ),
+        pi_agent=SimpleNamespace(
+            review_bioinfo_plan=AsyncMock(return_value={
+                "decision": "approved",
+                "feedback": "",
+                "modifications": [],
+                "adata_source": None,
+            }),
+        ),
+    )
+    monkeypatch.setattr(
+        review_module, "_ask_plan_host_integrity",
+        AsyncMock(return_value="retry"),
+    )
+
+    graph = {
+        "analysis_state": state,
+        "planning_stage": "stage2",
+        "plan_revision_needed": True,
+        "should_continue": True,
+    }
+    ctx = {
+        "analysis_state": state,
+        "stage": "stage2",
+        "phase": "innovation",
+        "bioinf_tasks": [],
+        "overview": "",
+        "combined_previous": None,
+        "execution_revision_feedback": "",
+        "dialogue_history": [],
+        "existing_plan": state.current_plan,
+        "round_num": 1,
+        "finalization_reason": None,
+    }
+
+    await dialogue.run_planning_dialogue_rounds(wf, ctx, graph)
+
+    calls = wf.bioinformatics_agent.revise_plan_incrementally.await_args_list
+    assert len(calls) == 2
+    assert calls[1].kwargs["current_plan"].id == "plan-1"
+    assert state.current_plan.id == "plan-3"
+    assert state.current_plan.status == "approved"
+    assert state.current_plan.approved_by == "co_pi"
+    assert state.round_loop.pending_execution_review is None
+    assert graph["plan_approved"] is True
+    assert graph.get("plan_revision_needed") is False
+    assert graph.get("plan_lineage_replan_requested") is None
+    assert any(
+        row.action.get("action") == "replan"
+        for row in state.gate_decision_records
+    )

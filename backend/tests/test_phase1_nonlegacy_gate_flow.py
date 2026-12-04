@@ -435,3 +435,47 @@ async def test_direction_supplementary_budget_refusal_returns_to_gate(monkeypatc
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+async def test_tiered_host_lineage_skip_approves_as_the_user(monkeypatch):
+    """A user choosing 'approve as brand-new' after a Co-PI Host failure must
+    be the approval actor, not hand the gate back to another Co-PI attempt."""
+    from backend.constants import LlmFailureAction
+
+    state = AnalysisState(
+        user_id="owner",
+        plan_format="text",
+        current_round=1,
+        status=TaskStatus.WAITING_PLAN_REVIEW,
+        research_mandate=ResearchMandate(objective="x", autonomy="tiered"),
+    )
+    plan = _plan()
+    plan.revision_of = "ghost-predecessor"
+    plan.lineage_contract = 1
+    state.current_plan = plan
+    decision = GateDecision(
+        gate="plan_review",
+        outcome="decide",
+        action={"action": "approve"},
+        rationale="plan is bounded",
+    )
+    wf = _plan_workflow(decision)
+    wf._set_status = lambda analysis_state, status: setattr(
+        analysis_state, "status", status,
+    )
+    wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.SKIP)
+
+    await wf._user_review_gate(
+        {"analysis_state": state, "planning_stage": "stage1"},
+    )
+
+    assert plan.status == "approved"
+    assert plan.revision_of is None
+    # The gate must not re-run the model after the user's explicit choice.
+    assert wf.pi_agent.review_bioinfo_plan.await_count == 1
+    assert wf._drive_hitl_gate.await_count == 1
+    record = state.gate_decision_records[-1]
+    assert record.actor == "user"
+    assert record.action["lineage_override"] == "fresh"
+    assert record.action["unresolved_revision_of"] == "ghost-predecessor"
