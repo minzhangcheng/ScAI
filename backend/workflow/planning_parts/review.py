@@ -2118,6 +2118,7 @@ async def _approve_fresh_plan_as_user(
     # accepted receipt: losing it means the user withdrew, not that the plan
     # may now be approved without one.
     requires_receipt = False
+    parked_identity: tuple = ()
     while True:
         save_error = None
         async with get_receipt_lock(lock_id):
@@ -2126,7 +2127,14 @@ async def _approve_fresh_plan_as_user(
             # for this approval.  Read it under the lock: another waiter may
             # apply or withdraw it while the question above was open.
             receipt = _plan_pending_answer(analysis_state, gate, plan)
-            if requires_receipt and receipt is None:
+            if requires_receipt and (
+                receipt is None
+                or _plan_receipt_identity(receipt) != parked_identity
+            ):
+                # The answer was withdrawn, or replaced by a new one (for
+                # example a fresh "modify").  Either way this call must not
+                # apply anything: the gate consumes the new answer with its
+                # own interpretation.
                 raise _PlanAnswerWithdrawn()
             receipt_action, receipt_data = (
                 _pending_plan_action(receipt)
@@ -2183,6 +2191,11 @@ async def _approve_fresh_plan_as_user(
                 # The approval rolled back and the receipt is still pending.
                 save_error = exc
                 requires_receipt = True
+                parked_identity = (
+                    _plan_receipt_identity(receipt)
+                    if isinstance(receipt, dict)
+                    else ()
+                )
         if save_error is None:
             break
         # Park outside the receipt lock so Pause, Resume, Stop and withdrawal
@@ -2191,13 +2204,20 @@ async def _approve_fresh_plan_as_user(
         # rejects Resume, which is the only recovery that re-applies the
         # pending receipt.
         self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
+        # The parked status must reach an open page without a reload: the
+        # answer-received bar, withdraw and Resume all appear from this sync.
+        # It is a projection only; the persisted status is the one the rollback
+        # already kept.
+        await self._send_state_sync(analysis_state, gate, persist=False)
         self._plan_review_event.clear()
         self._plan_review_action = None
         state["plan_approved"] = False
         state["user_plan_feedback"] = previous_feedback
         await _notify_plan_receipt_retry(self, gate, save_error)
-        if _plan_pending_answer(analysis_state, gate, plan) is None:
-            # Withdrawn before the wait started: back to the gate.
+        pending = _plan_pending_answer(analysis_state, gate, plan)
+        if pending is None or _plan_receipt_identity(pending) != parked_identity:
+            # Withdrawn or replaced before the wait started: back to the gate
+            # so a new answer is interpreted instead of being consumed here.
             raise _PlanAnswerWithdrawn()
         await _wait_for_plan_receipt_retry(self, analysis_state, gate)
         context = gate_context(analysis_state, gate)

@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.15 · **Last updated**: 2026-12-04
+**Version**: 0.68.16 · **Last updated**: 2026-12-04
 
 ## Architecture and source map
 
@@ -291,10 +291,12 @@ that budget is spent. A refused save during that fresh approval is treated like
 any other durable answer: the approval rolls back, the plan and the pending
 receipt are unchanged, and the session parks at `waiting_plan_review` (not as a
 running task) so Resume can re-apply the same answer, exactly as the gate does
-for a durable receipt; the parked answer is required, so withdrawing it during
-or just before the park returns the wrapper to the gate for a new decision
-instead of approving without a receipt or dropping into another planning
-round. The V1 `blocking` payload for a plan-lineage question carries
+for a durable receipt; the parked status is pushed to the open page as a
+projection-only sync (`persist=False`). The parked answer is required and
+identity-checked: withdrawing or replacing it during or just before the park
+returns the wrapper to the gate, which interprets a new answer itself, instead
+of approving without a receipt, consuming a replacement as the original, or
+dropping into another planning round. The V1 `blocking` payload for a plan-lineage question carries
 `replan_available`, so non-web callers can tell re-plan from "keep this
 revision". The offered actions keep the stable `retry`, `skip`,
 `terminate` order. Repeated
