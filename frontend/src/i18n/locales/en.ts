@@ -282,6 +282,7 @@ export const en = {
     planLineageDecisionDesc: 'The Host cannot prove which approved plan this revision belongs to. Choose how to continue.',
     planLineageDecisionBadge: 'Plan lineage decision',
     planLineageRetry: 'Re-plan from the last approved plan',
+    planLineageKeepRevision: 'Keep this revision for review',
     planLineageFresh: 'Approve as a brand-new plan',
     planLineageStopReport: 'Stop and write report',
     planLineageReopenHint: 'After closing, click the "Plan lineage decision" badge to reopen',

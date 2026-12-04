@@ -1925,13 +1925,20 @@ def _plan_lineage_replan_key(analysis_state) -> str:
     return base + ":lineage"
 
 
-async def _ask_plan_host_integrity(self, state, exc) -> Optional[str]:
+async def _ask_plan_host_integrity(
+    self, state, exc, *, replan_available: bool = True,
+) -> Optional[str]:
     """Ask how to resolve Host lineage/identity damage, outside every lock.
 
     The failed approval already rolled back, so the receipt is still pending
     and the gate context is not terminal.  This dialog only decides what the
     next step is; the durable outcome is written by the caller in the node's
     own save.
+
+    ``replan_available=False`` is used by the one-shot PI finalizer, which has
+    no dialogue loop left to regenerate the plan: there, "retry" means "keep
+    this revision for the review gate", so it is offered under its own label
+    instead of claiming a re-plan that cannot happen.
     """
     import uuid as _uuid
 
@@ -1946,7 +1953,9 @@ async def _ask_plan_host_integrity(self, state, exc) -> Optional[str]:
     # review, so offering it there would strand the run after approval.
     allowed = [
         action for action, offered in (
-            ("retry", replans < 1),
+            # A spent replan budget only hides "retry" when a replan is what
+            # the option offers; without one it means "keep this revision".
+            ("retry", (not replan_available) or replans < 1),
             (
                 "skip",
                 getattr(
@@ -1964,6 +1973,7 @@ async def _ask_plan_host_integrity(self, state, exc) -> Optional[str]:
         "error": str(exc)[:2000],
         "allowed_actions": allowed,
         "replan_count": replans,
+        "replan_available": bool(replan_available),
         "plan_id": str(getattr(analysis_state.current_plan, "id", "") or ""),
     }
     resolution = await self._drive_hitl_gate(
@@ -2081,50 +2091,76 @@ async def _approve_fresh_plan_as_user(
     report the failure back to the user.  The approval is audited as a user
     decision carrying the override.
     """
+    from backend.state import get_receipt_lock
     from ...services.escalations import escalation_for_gate
-    from ...services.gate_receipts import pending_answer
 
     analysis_state = state["analysis_state"]
     plan = analysis_state.current_plan
     gate = _plan_gate_name(analysis_state, plan, state)
-    context = gate_context(analysis_state, gate)
-    row = escalation_for_gate(
-        analysis_state, gate, context.get("instance_id") if context else None,
+    lock_id = str(
+        getattr(self, "session_id", "") or getattr(analysis_state, "id", "") or ""
     )
-    pending = pending_answer(analysis_state, gate)
-    mark_gate_context(
-        analysis_state, gate,
-        pending_actor="user", pending_action={"action": "approve"},
-    )
-    try:
-        approved = await self._approve_plan(
-            state, plan, analysis_state, "approved",
-            allow_legacy_approved=bool(
-                plan is not None
-                and plan.status == "approved"
-                and plan.scope_contract_version is None
-            ),
-            escalation=row,
-            receipt_answer=pending if isinstance(pending, dict) else None,
-            receipt_result=(
-                {"action": "approve"} if isinstance(pending, dict) else None
-            ),
-            lineage_override=lineage_override,
+    async with get_receipt_lock(lock_id):
+        # Same receipt validation as a gate application: a receipt for another
+        # plan version or a stale presentation is not authority for this
+        # approval.  Read it under the lock: another waiter may apply or
+        # withdraw it while the question above was open.
+        receipt = _plan_pending_answer(analysis_state, gate, plan)
+        receipt_action, receipt_data = (
+            _pending_plan_action(receipt)
+            if isinstance(receipt, dict)
+            else ("", {})
         )
-    except PlanHostIntegrityError as exc:
-        _record_plan_host_outcome(self, state, "approve_fresh", exc)
-        await self._send_message(
-            "error",
-            "The plan still cannot be approved as a new plan: " + str(exc)[:1200],
-            AgentType.PI,
+        # A "modify" receipt that the PI interpreted as "proceed" is the only
+        # way to reach Host damage here; 0.68.12 consumed it, so consume it
+        # too instead of leaving an answered receipt on a closed gate.
+        applies_receipt = receipt_action in {"approve", "skip", "modify"}
+        if receipt_action in {"approve", "skip"}:
+            receipt_result = {"action": receipt_action}
+        elif applies_receipt:
+            receipt_result = {
+                "action": "modify",
+                "outcome": str(receipt_data.get("outcome") or "proceed"),
+            }
+        else:
+            receipt_result = None
+        context = gate_context(analysis_state, gate)
+        row = escalation_for_gate(
+            analysis_state, gate, context.get("instance_id") if context else None,
         )
-        state["plan_approved"] = False
-        return state
+        mark_gate_context(
+            analysis_state, gate,
+            pending_actor="user", pending_action={"action": "approve"},
+        )
+        try:
+            approved = await self._approve_plan(
+                state, plan, analysis_state, "approved",
+                allow_legacy_approved=bool(
+                    plan is not None
+                    and plan.status == "approved"
+                    and plan.scope_contract_version is None
+                ),
+                escalation=row,
+                receipt_answer=receipt if applies_receipt else None,
+                receipt_result=receipt_result,
+                lineage_override=lineage_override,
+            )
+        except PlanHostIntegrityError as exc:
+            _record_plan_host_outcome(self, state, "approve_fresh", exc)
+            await self._send_message(
+                "error",
+                "The plan still cannot be approved as a new plan: "
+                + str(exc)[:1200],
+                AgentType.PI,
+            )
+            state["plan_approved"] = False
+            return state
     if approved:
         state.pop("plan_lineage_replan_requested", None)
         return state
     state["plan_approved"] = False
     return state
+
 
 async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
     """Run the plan gate and surface Host lineage damage as a user question.
@@ -2136,6 +2172,13 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
     only, no pending review), stops with a report, or leaves the receipt
     pending for a fixed build plus Resume.
     """
+    from ..gate_recovery import bind_cold_gate_state
+
+    # A cold reuse hands the wrapper a deserialized checkpoint copy; only the
+    # inner gate rebound it.  Bind once here so questions, replan counters and
+    # the fresh approval land on the live session owner.  Later calls are
+    # no-ops because the binding is consumed.
+    state = bind_cold_gate_state(self, state, "user_review_gate")
     while True:
         try:
             result = await _user_review_gate_once(self, state)
@@ -2146,9 +2189,11 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 # Apply the user's fresh approval directly instead of
                 # re-entering the whole gate.  In tiered mode a re-entry lets
                 # a Co-PI or timer approval run again without the override,
-                # fail identically, and hand the user an error.
-                return await _approve_fresh_plan_as_user(self, state)
-            if action == "retry":
+                # fail identically, and hand the user an error.  Fall through
+                # to the declaration check below: the fresh approval can still
+                # end in a rejected cohort declaration.
+                result = await _approve_fresh_plan_as_user(self, state)
+            elif action == "retry":
                 _record_plan_host_outcome(self, state, "replan", exc)
                 _withdraw_plan_receipt(analysis_state, _plan_gate_name(
                     analysis_state, analysis_state.current_plan, state,
@@ -2163,7 +2208,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 state["user_plan_feedback"] = None
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 return state
-            if action == "terminate":
+            elif action == "terminate":
                 from ...services.execution_cycles import record_user_summary_request
 
                 _record_plan_host_outcome(self, state, "terminate", exc)
@@ -2176,10 +2221,11 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 state["human_stop_requested"] = True
                 self._set_status(analysis_state, TaskStatus.RUNNING)
                 return state
-            # Dialog closed or cancelled: leave the receipt pending.  A fixed
-            # build plus Resume re-enters this same path.
-            state["plan_approved"] = False
-            return state
+            else:
+                # Dialog closed or cancelled: leave the receipt pending.  A
+                # fixed build plus Resume re-enters this same path.
+                state["plan_approved"] = False
+                return state
 
         pending_question = state.pop("plan_declaration_exhausted", None)
         if isinstance(pending_question, dict):

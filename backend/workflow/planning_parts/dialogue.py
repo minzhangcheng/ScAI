@@ -14,8 +14,32 @@ def bind_facade(facade) -> None:
     )
 
 
+def _revision_base(analysis_state):
+    """The committed plan an execution-requested revision must revise.
+
+    The dialogue keeps a just-drafted revision in ``current_plan`` for the
+    model to approve.  That draft is only a sibling of the next revision (both
+    branch off the executed plan), so using it as the predecessor makes the
+    Host reject the approval as "the current plan is not on the revision
+    lineage".  The execution review names the executed plan; use that.
+    """
+    from ...services.plan_versions import committed_plan_version
+
+    pending = getattr(
+        getattr(analysis_state, "round_loop", None), "pending_execution_review",
+        None,
+    )
+    if pending is not None:
+        committed = committed_plan_version(
+            analysis_state, str(getattr(pending, "plan_id", "") or ""),
+        )
+        if committed is not None:
+            return committed
+    return getattr(analysis_state, "current_plan", None)
+
+
 async def _approve_text_revision_directly(
-    self, state, analysis_state, plan, *, previous_plan,
+    self, state, analysis_state, plan, *, previous_plan, replan_available: bool = True,
 ) -> bool:
     """Approve an in-scope revision without the user gate when policy allows."""
     from ...models.plan_text import plan_body
@@ -148,11 +172,28 @@ async def _approve_text_revision_directly(
     transaction = StateTransaction(analysis_state)
     try:
         prepare_plan_approval(analysis_state, plan)
-        restore_draft = prior_current is plan
-        if restore_draft:
+        declared = str(getattr(plan, "revision_of", "") or "")
+        target = str(getattr(previous_plan, "id", "") or "")
+        if previous_plan is not None and declared != target:
+            # A revision drafted from a sibling draft may name that sibling.
+            # Normalise only when the declared predecessor resolves to the
+            # same committed plan; any other declaration is a real anomaly
+            # and must reach the Host as an error instead of being rewritten
+            # away here (which would also bypass its round/stage checks).
+            from ...services.plan_versions import resolve_lineage
+
+            resolved = resolve_lineage(analysis_state, declared) if declared else None
+            if (
+                resolved is not None
+                and resolved.kind == "committed"
+                and str(resolved.plan_id or "") == target
+            ):
+                plan.revision_of = previous_plan.id
+        if prior_current is not previous_plan:
             # ``install_revision`` is the only revision installer.  The dialogue
-            # has already made the draft current for presentation; restore the
-            # predecessor so the installer can archive it and install the draft.
+            # has already made the draft (or its sibling) current for
+            # presentation; restore the committed predecessor so the installer
+            # can archive it and install the draft.
             analysis_state.current_plan = previous_plan
         complete_text_plan_approval(
             analysis_state,
@@ -211,11 +252,25 @@ async def _approve_text_revision_directly(
         from ...models.schemas import TaskStatus
         from .review import _ask_plan_host_integrity, _record_plan_host_outcome
 
-        action = await _ask_plan_host_integrity(self, state, exc)
+        action = await _ask_plan_host_integrity(
+            self, state, exc, replan_available=replan_available,
+        )
         plan.status = "user_reviewing"
         state["plan_approved"] = False
         state["user_plan_feedback"] = None
         if action == "retry":
+            if not replan_available:
+                # The one-shot PI finalizer has no dialogue loop left to
+                # regenerate: keep this revision as the gate subject instead of
+                # spending the dialogue's re-plan budget on an approval that
+                # would fail again.
+                _record_plan_host_outcome(self, state, "keep_revision", exc)
+                analysis_state.current_plan = plan
+                plan.status = "user_reviewing"
+                state["plan_revision_needed"] = True
+                state["should_continue"] = True
+                self._set_status(analysis_state, TaskStatus.RUNNING)
+                return False
             _record_plan_host_outcome(self, state, "replan", exc)
             from .review import _plan_lineage_replan_key
 
@@ -228,7 +283,7 @@ async def _approve_text_revision_directly(
             # broken revision back into the user gate: resubmitting it would
             # fail identically.  The next planning round regenerates from the
             # last approved plan.
-            if prior_current is plan and previous_plan is not None:
+            if previous_plan is not None:
                 analysis_state.current_plan = previous_plan
             plan.status = "rejected"
             state["plan_revision_needed"] = True
@@ -1225,7 +1280,7 @@ async def run_planning_dialogue_rounds(self, ctx, state):
         })
 
         if review["decision"] == "approved":
-            previous_plan = analysis_state.current_plan
+            previous_plan = _revision_base(analysis_state)
             plan.status = "pi_reviewing"
             analysis_state.current_plan = plan
             analysis_state.plan_dialogue_history = dialogue_history
@@ -1258,7 +1313,7 @@ async def run_planning_dialogue_rounds(self, ctx, state):
                     # already-approved predecessor (A) back to the user gate,
                     # where approving A hits the pending execution review with
                     # no revision predecessor and the user has no way out.
-                    committed = analysis_state.current_plan
+                    committed = _revision_base(analysis_state)
                     if committed is not None:
                         existing_plan = committed
                         round_num += 1
@@ -1399,7 +1454,7 @@ async def _finalize_text_plan_from_dialogue(
         ):
             direct = await _approve_text_revision_directly(
                 self, state, analysis_state, final_plan,
-                previous_plan=previous_plan,
+                previous_plan=previous_plan, replan_available=False,
             )
         if direct:
             state["plan_approved"] = True
@@ -1418,11 +1473,9 @@ async def _finalize_text_plan_from_dialogue(
             # Initial planning and manual/cohort revisions still go through
             # the user plan gate.  A failed finalizer never approves a draft.
             if state.pop("plan_lineage_replan_requested", False):
-                # This one-shot finalizer has no dialogue loop left to
-                # re-enter.  Keep the finalized revision (which points at the
-                # committed predecessor) as the gate subject; leaving the
-                # executed predecessor as current would make its approval hit
-                # the pending execution review with no revision predecessor.
+                # Defensive: a replan request must never leave the executed
+                # predecessor as the gate subject here (its approval would hit
+                # the pending execution review with no revision predecessor).
                 final_plan.status = "user_reviewing"
                 analysis_state.current_plan = final_plan
             state["plan_approved"] = False

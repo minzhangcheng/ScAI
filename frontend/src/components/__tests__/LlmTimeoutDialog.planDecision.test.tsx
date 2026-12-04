@@ -56,6 +56,18 @@ describe('LlmTimeoutDialog plan decisions', () => {
     expect(screen.queryByText('Approve as a brand-new plan')).toBeNull()
   })
 
+  it('labels retry as keeping the revision when no re-plan is possible', () => {
+    const handlers = props(
+      'plan_lineage_unresolved', ['retry', 'skip', 'terminate'],
+    )
+    ;(handlers.llmFailureInfo as LlmFailureInfo).replanAvailable = false
+    render(<LlmTimeoutDialog {...handlers} />)
+    expect(screen.getByText('Keep this revision for review')).toBeInTheDocument()
+    expect(screen.queryByText('Re-plan from the last approved plan')).toBeNull()
+    fireEvent.click(screen.getByText('Keep this revision for review'))
+    expect(handlers.onRetry).toHaveBeenCalled()
+  })
+
   it('never offers fresh approval for a declaration failure', () => {
     render(<LlmTimeoutDialog {...props('plan_declaration_unresolved', ['retry', 'terminate'])} />)
     expect(screen.getByText('Plan cohort declaration still invalid')).toBeInTheDocument()

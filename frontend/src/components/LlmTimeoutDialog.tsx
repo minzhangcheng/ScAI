@@ -256,7 +256,13 @@ export default function LlmTimeoutDialog({
                   data-autofocus
                   className="w-full px-4 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium transition-colors"
                 >
-                  {t(isPlanLineageDecision ? 'planLineageRetry' : 'planDeclarationRetry')}
+                  {t(
+                    isPlanLineageDecision
+                      ? (llmFailureInfo?.replanAvailable === false
+                        ? 'planLineageKeepRevision'
+                        : 'planLineageRetry')
+                      : 'planDeclarationRetry',
+                  )}
                 </button>
               )}
               {isPlanLineageDecision && canChoose('skip') && (

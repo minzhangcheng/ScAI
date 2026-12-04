@@ -915,6 +915,7 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
       allowedActions: Array.isArray(info.allowed_actions)
         ? info.allowed_actions.filter((item: unknown): item is string => typeof item === 'string')
         : undefined,
+      replanAvailable: typeof info.replan_available === 'boolean' ? info.replan_available : undefined,
       nodeName: info.node_name,
       generation: info.generation,
       waitSeconds: typeof info.wait_seconds === 'number' ? info.wait_seconds : undefined,

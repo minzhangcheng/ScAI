@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.12 · **Last updated**: 2026-12-04
+**Version**: 0.68.13 · **Last updated**: 2026-12-04
 
 ## Architecture and source map
 
@@ -273,12 +273,22 @@ and the web intervention offers re-plan (once), approve as a brand-new plan
 (only without a pending execution review), or stop with the report. A re-plan
 keeps the planning dialogue running from the committed predecessor instead of
 ending the dialogue and presenting that already-executed plan to the gate
-again; the one-shot PI finalizer keeps its finalized revision as the gate
-subject. "Approve as a brand-new plan" is applied directly as a user approval
-(`pending_actor="user"` with `lineage_override="fresh"`) rather than by
-re-entering the gate, so in tiered mode a Co-PI or timer approval cannot run
-again without the override; the offered actions keep the stable `retry`,
-`skip`, `terminate` order. Repeated
+again. The next round still revises the draft the gate rejected, so the
+correction feedback reaches the content the user already reviewed, while the
+executed plan stays the lineage and approval base; direct approval only
+rewrites a declared predecessor that resolves to that same committed plan, and
+any other declaration reaches the Host as lineage damage instead of being
+re-based silently. The one-shot PI finalizer has no dialogue loop left: its
+"retry" keeps the finalized revision as the gate subject without spending the
+dialogue's re-plan budget, and the intervention payload's `replan_available:false`
+makes the button read "keep this revision". "Approve as a brand-new plan" is
+applied directly as a user approval (`pending_actor="user"` with
+`lineage_override="fresh"`) rather than by re-entering the gate, so in tiered
+mode a Co-PI or timer approval cannot run again without the override; it reads
+the pending receipt under the receipt lock, consumes a `modify` receipt the PI
+interpreted as "proceed", and still asks the cohort-declaration question when
+that budget is spent. The offered actions keep the stable `retry`, `skip`,
+`terminate` order. Repeated
 invalid cohort declarations are counted per stable scope key; after two
 corrections the same dialog offers one more model correction (up to two grants)
 or a stop. The chosen action is recorded on the gate-decision audit row (a
