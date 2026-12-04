@@ -1306,14 +1306,22 @@ async def _notify_plan_receipt_retry(self, gate: str, exc: BaseException) -> Non
     await self._send_message(
         "error",
         "Your plan answer is saved but could not be applied. The session is "
-        "still waiting at the plan review; retry the same answer, or withdraw "
-        "it before choosing a different one.",
+        "still waiting at the plan review; fix the cause and Resume to retry "
+        "the same answer, or withdraw it before choosing a different one.",
         AgentType.PI,
     )
 
 
 class _PlanAnswerSaveError(RuntimeError):
     """The previously accepted receipt remains on disk."""
+
+
+class _PlanAnswerWithdrawn(Exception):
+    """The parked plan answer was withdrawn while it could not be saved.
+
+    The gate must wait for a new decision instead of approving without a
+    receipt or dropping back into planning.
+    """
 
 
 async def _save_plan_answer(workflow, analysis_state, change):
@@ -2106,6 +2114,10 @@ async def _approve_fresh_plan_as_user(
         getattr(self, "session_id", "") or getattr(analysis_state, "id", "") or ""
     )
     previous_feedback = state.get("user_plan_feedback")
+    # Once a save had to be retried, this call is only an application of that
+    # accepted receipt: losing it means the user withdrew, not that the plan
+    # may now be approved without one.
+    requires_receipt = False
     while True:
         save_error = None
         async with get_receipt_lock(lock_id):
@@ -2114,6 +2126,8 @@ async def _approve_fresh_plan_as_user(
             # for this approval.  Read it under the lock: another waiter may
             # apply or withdraw it while the question above was open.
             receipt = _plan_pending_answer(analysis_state, gate, plan)
+            if requires_receipt and receipt is None:
+                raise _PlanAnswerWithdrawn()
             receipt_action, receipt_data = (
                 _pending_plan_action(receipt)
                 if isinstance(receipt, dict)
@@ -2168,18 +2182,23 @@ async def _approve_fresh_plan_as_user(
             except _PlanAnswerSaveError as exc:
                 # The approval rolled back and the receipt is still pending.
                 save_error = exc
+                requires_receipt = True
         if save_error is None:
             break
         # Park outside the receipt lock so Pause, Resume, Stop and withdrawal
-        # stay serviceable while the answer cannot be committed.
+        # stay serviceable while the answer cannot be committed.  The session
+        # waits at the plan gate, not as a running task: a RUNNING status
+        # rejects Resume, which is the only recovery that re-applies the
+        # pending receipt.
+        self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
         self._plan_review_event.clear()
         self._plan_review_action = None
+        state["plan_approved"] = False
         state["user_plan_feedback"] = previous_feedback
         await _notify_plan_receipt_retry(self, gate, save_error)
         if _plan_pending_answer(analysis_state, gate, plan) is None:
-            # Withdrawn while the save failed: nothing is left to apply.
-            state["plan_approved"] = False
-            return state
+            # Withdrawn before the wait started: back to the gate.
+            raise _PlanAnswerWithdrawn()
         await _wait_for_plan_receipt_retry(self, analysis_state, gate)
         context = gate_context(analysis_state, gate)
         if context.get("stop_recorded"):
@@ -2226,7 +2245,14 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 # fail identically, and hand the user an error.  Fall through
                 # to the declaration check below: the fresh approval can still
                 # end in a rejected cohort declaration.
-                result = await _approve_fresh_plan_as_user(self, state)
+                try:
+                    result = await _approve_fresh_plan_as_user(self, state)
+                except _PlanAnswerWithdrawn:
+                    # The answer being applied was withdrawn while it could
+                    # not be saved.  Re-enter the gate so it waits for the
+                    # user's next decision instead of approving without a
+                    # receipt or dropping into a new planning round.
+                    continue
             elif action == "retry":
                 _record_plan_host_outcome(self, state, "replan", exc)
                 _withdraw_plan_receipt(analysis_state, _plan_gate_name(

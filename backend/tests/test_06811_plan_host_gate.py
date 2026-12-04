@@ -579,6 +579,7 @@ def test_fresh_approval_parks_until_the_decision_can_be_saved(monkeypatch):
 
     async def record_retry_wait(workflow, analysis_state, gate):
         observed["plan_status"] = plan.status
+        observed["status"] = analysis_state.status
         observed["receipt_pending"] = (
             pending_answer(analysis_state, gate) is not None
         )
@@ -594,13 +595,143 @@ def test_fresh_approval_parks_until_the_decision_can_be_saved(monkeypatch):
     )
 
     assert saves == ["plan_approved", "plan_approved"]
-    # The refused save rolled the approval back and kept the receipt.
-    assert observed == {"plan_status": "draft", "receipt_pending": True}
+    # The refused save rolled the approval back and kept the receipt.  The
+    # session parks at the plan gate, not as a running task, so Resume can
+    # wake it and an SDK does not read it as active work.
+    assert observed == {
+        "plan_status": "draft",
+        "status": TaskStatus.WAITING_PLAN_REVIEW,
+        "receipt_pending": True,
+    }
     messages = [str(call.args[1]) for call in wf._send_message.await_args_list]
     assert any("could not be applied" in text for text in messages)
     assert result["plan_approved"] is True
     assert plan.status == "approved"
     assert pending_answer(state, "plan_review") is None
+
+
+def test_fresh_approval_returns_to_the_gate_when_the_answer_is_withdrawn(monkeypatch):
+    """A withdrawal while parked must not approve the plan without an answer."""
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    wf = _workflow()
+
+    async def failing_save(workflow, analysis_state, change):
+        raise review_module._PlanAnswerSaveError(
+            "Could not save the plan decision"
+        )
+
+    async def withdraw_then_wake(workflow, analysis_state, gate):
+        review_module._withdraw_plan_receipt(analysis_state, gate)
+        return None
+
+    monkeypatch.setattr(review_module, "_save_plan_answer", failing_save)
+    monkeypatch.setattr(
+        review_module, "_wait_for_plan_receipt_retry", withdraw_then_wake,
+    )
+
+    graph = _graph(state)
+    with pytest.raises(review_module._PlanAnswerWithdrawn):
+        asyncio.run(
+            review_module._approve_fresh_plan_as_user(wf, graph)
+        )
+
+    assert plan.status == "draft"
+    assert plan.revision_of == "ghost"
+    assert graph["plan_approved"] is False
+    assert pending_answer(state, "plan_review") is None
+
+
+def test_fresh_approval_withdrawal_before_the_wait_returns_to_the_gate(
+    monkeypatch,
+):
+    """Withdrawing just before the park must not fall through to planning."""
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    wf = _workflow()
+    waited: list[int] = []
+
+    async def failing_save(workflow, analysis_state, change):
+        raise review_module._PlanAnswerSaveError(
+            "Could not save the plan decision"
+        )
+
+    async def notify_then_withdraw(workflow, gate, exc):
+        review_module._withdraw_plan_receipt(state, gate)
+
+    async def record_wait(workflow, analysis_state, gate):
+        waited.append(1)
+        return None
+
+    monkeypatch.setattr(review_module, "_save_plan_answer", failing_save)
+    monkeypatch.setattr(
+        review_module, "_notify_plan_receipt_retry", notify_then_withdraw,
+    )
+    monkeypatch.setattr(
+        review_module, "_wait_for_plan_receipt_retry", record_wait,
+    )
+
+    graph = _graph(state)
+    with pytest.raises(review_module._PlanAnswerWithdrawn):
+        asyncio.run(
+            review_module._approve_fresh_plan_as_user(wf, graph)
+        )
+
+    assert waited == []
+    assert plan.status == "draft"
+    assert graph["plan_approved"] is False
+
+
+def test_withdrawn_fresh_approval_reenters_the_gate():
+    """The wrapper waits for a new decision instead of approving or replanning."""
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    _open_gate(state, plan)
+    wf = _workflow()
+    calls: list[str] = []
+
+    async def gate_again(w, graph_state):
+        calls.append("gate")
+        if len(calls) == 1:
+            raise PlanHostIntegrityError(
+                "the plan revision lineage cannot be resolved",
+                code="plan_lineage_unresolved",
+            )
+        graph_state["plan_approved"] = True
+        return graph_state
+
+    async def host_question(w, graph_state, exc, **kwargs):
+        return "skip"
+
+    async def withdrawn(w, graph_state):
+        raise review_module._PlanAnswerWithdrawn()
+
+    originals = (
+        review_module._user_review_gate_once,
+        review_module._approve_fresh_plan_as_user,
+        review_module._ask_plan_host_integrity,
+    )
+    review_module._user_review_gate_once = gate_again
+    review_module._approve_fresh_plan_as_user = withdrawn
+    review_module._ask_plan_host_integrity = host_question
+    try:
+        result = asyncio.run(wf._user_review_gate(_graph(state)))
+    finally:
+        (
+            review_module._user_review_gate_once,
+            review_module._approve_fresh_plan_as_user,
+            review_module._ask_plan_host_integrity,
+        ) = originals
+
+    assert calls == ["gate", "gate"]
+    assert result["plan_approved"] is True
 
 
 def test_fresh_approval_stop_during_a_refused_save_ends_the_run(monkeypatch):
