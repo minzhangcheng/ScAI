@@ -158,6 +158,13 @@ class ProfilingMixin:
                 summary = (getattr(response, "content", "") or "")[:2000]
                 if not records and not reminder_sent:
                     reminder_sent = True
+                    # Keep the model's own turn in the transcript before the
+                    # reminder; two consecutive user messages are rejected by
+                    # some providers and confuse the reminder's context.
+                    if summary:
+                        messages.append(
+                            {"role": "assistant", "content": summary}
+                        )
                     messages.append({"role": "user", "content": _REGISTRATION_REMINDER})
                     continue
                 break

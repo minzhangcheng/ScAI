@@ -207,7 +207,10 @@ async def test_host_question_actions_follow_replan_and_pending_state():
 
     from backend.constants import LlmFailureAction
     from backend.workflow import SingleCellAnalysisWorkflow
-    from backend.workflow.planning_parts.review import _ask_plan_host_integrity
+    from backend.workflow.planning_parts.review import (
+        _ask_plan_host_integrity,
+        _plan_lineage_replan_key,
+    )
 
     analysis_state = _state()
     graph_state = {"analysis_state": analysis_state}
@@ -228,7 +231,9 @@ async def test_host_question_actions_follow_replan_and_pending_state():
         review={"control_action": "request_changes"},
         mandate_snapshot={}, mandate_captured=True,
     )
-    graph_state["plan_lineage_replans"] = 1
+    # The budget lives on AnalysisState: an undeclared graph-state key would
+    # be dropped between LangGraph nodes and the limit would never apply.
+    analysis_state.plan_lineage_replans[_plan_lineage_replan_key(analysis_state)] = 1
     wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.TERMINATE)
     assert await _ask_plan_host_integrity(
         wf, graph_state, PlanHostIntegrityError("broken", code="plan_lineage_unresolved"),
@@ -256,7 +261,7 @@ async def test_declaration_question_grants_are_bounded():
     info = wf._drive_hitl_gate.await_args.kwargs["info_payload"]
     assert info["allowed_actions"] == ["retry", "terminate"]
 
-    graph_state["plan_declaration_grants"] = {"scope:declaration": 2}
+    analysis_state.plan_declaration_grants["scope:declaration"] = 2
     wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.TERMINATE)
     assert await _ask_plan_declaration(
         wf, graph_state, "bad declaration", "scope:declaration",

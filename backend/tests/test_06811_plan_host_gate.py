@@ -1,0 +1,400 @@
+"""0.68.11: the plan Host-integrity dialog at gate level.
+
+These tests drive ``_user_review_gate`` (the wrapper that asks the user when
+approval discovers Host lineage damage) with a durable pending receipt, so the
+whole path is exercised: approval raises before any terminal write, the wrapper
+asks outside the receipt lock, and the chosen action either approves the plan as
+brand-new, re-plans, or stops with a report.
+"""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from backend.constants import LlmFailureAction
+from backend.models.schemas import (
+    AnalysisPlan,
+    AnalysisState,
+    CohortDeclaration,
+    PendingBatchReview,
+    ResearchMandate,
+    TaskStatus,
+)
+from backend.services.gate_decisions import (
+    begin_gate_context,
+    bind_gate_mandate,
+    gate_context,
+    mark_gate_context,
+    publish_gate_presentation,
+)
+from backend.services.gate_receipts import (
+    answer_digest,
+    pending_answer,
+    record_pending_answer,
+)
+from backend.services.plan_approval import (
+    PlanHostIntegrityError,
+    complete_text_plan_approval,
+    prepare_plan_approval,
+)
+from backend.services.plan_versions import committed_plan_version
+from backend.workflow import SingleCellAnalysisWorkflow
+from backend.workflow.planning_parts.review import (
+    _plan_lineage_replan_key,
+    _user_review_gate_once,
+)
+from backend.workflow.state import make_initial_workflow_state
+
+
+def _plan(plan_id, *, status="draft", revision_of=None, stage="stage1",
+          lineage_contract=1, body="# Plan\n\nQC and annotate.") -> AnalysisPlan:
+    return AnalysisPlan(
+        id=plan_id,
+        phase="exploration",
+        stage=stage,
+        body=body,
+        cohort_declaration_draft={"scope": "full"},
+        steps=[],
+        status=status,
+        revision_of=revision_of,
+        lineage_contract=lineage_contract,
+        change_explanation="expand the QC step" if revision_of else None,
+    )
+
+
+def _state(*, round_number=1, autonomy="manual") -> AnalysisState:
+    return AnalysisState(
+        user_id="owner",
+        plan_format="text",
+        current_round=round_number,
+        status=TaskStatus.WAITING_PLAN_REVIEW,
+        research_mandate=ResearchMandate(objective="x", autonomy=autonomy),
+    )
+
+
+def _workflow(session_id="s") -> SingleCellAnalysisWorkflow:
+    wf = object.__new__(SingleCellAnalysisWorkflow)
+    wf.session_id = session_id
+    wf._settings_provider = None
+    wf._plan_review_event = asyncio.Event()
+    wf._plan_review_action = None
+    wf._pause_event = asyncio.Event()
+    wf._pause_transition_event = asyncio.Event()
+    wf._send_message = AsyncMock()
+    wf._send_state_sync = AsyncMock()
+    wf._wait_for_llm_intervention = AsyncMock()
+    wf._build_plan_dialogue_html = lambda history: ""
+    return wf
+
+
+def _open_gate(state, plan, *, stage="stage1", wait_seconds=-1,
+               gate="plan_review"):
+    begin_gate_context(
+        state, gate, round_number=state.current_round,
+        stage=stage, plan_id=plan.id,
+    )
+    bind_gate_mandate(state, gate)
+    mark_gate_context(state, gate, pending_actor="user",
+                      pending_action={"action": "approve"})
+    ctx = publish_gate_presentation(
+        state, gate, wait_seconds=wait_seconds, plan_id=plan.id,
+    )
+    return ctx
+
+
+def _pending_approval(state, ctx, gate="plan_review"):
+    return record_pending_answer(
+        state, gate,
+        instance_id=ctx["instance_id"],
+        presentation_revision=ctx["presentation_revision"],
+        digest=answer_digest(action={"action": "approve"}),
+        client_request_id="click-approve",
+        action={"action": "approve"},
+        actor="user",
+        extra={"origin": "user", "hard_wait_confirmed": True},
+    )
+
+
+def _graph(state, *, stage="stage1"):
+    return {"analysis_state": state, "planning_stage": stage,
+            "plan_approved": False}
+
+
+@pytest.fixture(autouse=True)
+def _isolated_sessions():
+    from backend.state import sessions
+
+    saved = dict(sessions)
+    yield
+    sessions.clear()
+    sessions.update(saved)
+
+
+@pytest.mark.asyncio
+async def test_skip_approves_the_plan_as_brand_new():
+    """The 0.68.10 defect: recording a terminal row first made skip a no-op."""
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+
+    wf = _workflow()
+    wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.SKIP)
+
+    result = await wf._user_review_gate(_graph(state))
+
+    assert wf._drive_hitl_gate.await_count == 1
+    info = wf._drive_hitl_gate.await_args.kwargs["info_payload"]
+    assert info["allowed_actions"] == ["retry", "skip", "terminate"]
+    assert result["plan_approved"] is True
+    assert plan.status == "approved"
+    assert plan.revision_of is None
+    assert state.current_plan is plan
+    assert pending_answer(state, "plan_review") is None
+    records = [
+        row for row in state.gate_decision_records
+        if row.gate == "plan_review"
+    ]
+    assert [row.action.get("action") for row in records] == ["approve"]
+    assert records[0].action.get("lineage_override") == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_question_is_asked_without_holding_the_receipt_lock():
+    from backend.state import get_receipt_lock
+
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    seen_lock = []
+
+    wf = _workflow()
+
+    async def ask(*args, **kwargs):
+        seen_lock.append(get_receipt_lock(wf.session_id).locked())
+        return LlmFailureAction.TERMINATE
+
+    wf._drive_hitl_gate = ask
+    await wf._user_review_gate(_graph(state))
+
+    assert seen_lock == [False]
+    # The failed approval kept the user's answer on disk for a fixed build.
+    assert pending_answer(state, "plan_review") is not None
+
+
+@pytest.mark.asyncio
+async def test_retry_withdraws_the_answer_and_counts_one_replan():
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+
+    wf = _workflow()
+    wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.RETRY)
+
+    result = await wf._user_review_gate(_graph(state))
+
+    key = _plan_lineage_replan_key(state)
+    assert state.plan_lineage_replans[key] == 1
+    assert pending_answer(state, "plan_review") is None
+    assert result["plan_approved"] is False
+    assert result["should_continue"] is True
+    assert state.current_plan is plan and plan.status == "draft"
+    outcomes = [
+        row.action for row in state.gate_decision_records
+        if row.gate == "plan_review"
+    ]
+    assert outcomes[0]["action"] == "replan"
+    assert outcomes[0]["reason"] == "plan_lineage_unresolved"
+
+
+@pytest.mark.asyncio
+async def test_spent_replan_is_no_longer_offered():
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    state.plan_lineage_replans[_plan_lineage_replan_key(state)] = 1
+
+    wf = _workflow()
+    wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.TERMINATE)
+
+    await wf._user_review_gate(_graph(state))
+
+    info = wf._drive_hitl_gate.await_args.kwargs["info_payload"]
+    # One replan is already spent, so only skip/terminate remain; skip stays
+    # offered because no execution review is pending.
+    assert info["allowed_actions"] == ["terminate", "skip"]
+    assert state.round_loop.user_summary_requested is True
+
+
+@pytest.mark.asyncio
+async def test_terminate_stops_with_a_report():
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+
+    wf = _workflow()
+    wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.TERMINATE)
+
+    result = await wf._user_review_gate(_graph(state))
+
+    assert result["plan_approved"] is False
+    assert result["should_continue"] is False
+    assert result["human_stop_requested"] is True
+    assert state.round_loop.user_summary_requested is True
+    outcomes = [
+        row.action for row in state.gate_decision_records
+        if row.gate == "plan_review"
+    ]
+    assert outcomes[0]["action"] == "terminate"
+
+
+@pytest.mark.asyncio
+async def test_wedged_session_replay_clears_the_legacy_feedback():
+    """A5: terminal context with a pi_reviewing plan re-enters planning."""
+    state = _state()
+    draft = _plan("d1")
+    current = _plan("p3", revision_of="d1", status="pi_reviewing")
+    state.current_plan = current
+    state.plan_dialogue_history = [
+        {"round": 1, "plan": draft.model_dump(mode="json"),
+         "pi_decision": "revise"},
+    ]
+    begin_gate_context(
+        state, "plan_review", round_number=1, stage="stage1",
+        plan_id=current.id,
+    )
+    bind_gate_mandate(state, "plan_review")
+    mark_gate_context(state, "plan_review", terminal_recorded=True)
+
+    seed = make_initial_workflow_state(state)
+    seed["user_plan_feedback"] = (
+        "The plan's cohort declaration is invalid: the revision predecessor "
+        "is not an approved plan version"
+    )
+    wf = _workflow()
+    wf._drive_hitl_gate = AsyncMock()
+
+    result = await _user_review_gate_once(wf, seed)
+
+    assert seed["planning_stage"] == "stage1"
+    assert result["plan_approved"] is False
+    assert result["user_plan_feedback"] is None
+    assert wf._drive_hitl_gate.await_count == 0
+    assert result["should_continue"] is True
+
+
+@pytest.mark.asyncio
+async def test_failed_install_rolls_back_the_revision_rewrite():
+    """The resolver rewrites ``revision_of``; a later failure must undo it."""
+    state = _state()
+    ancestor = _plan("a", status="approved")
+    state.plan_versions = [ancestor]
+    plan = _plan("c", revision_of="b")
+    # ``install_revision`` refuses an empty explanation, which happens after
+    # the pointer was rewritten from "b" to the committed ancestor "a".
+    plan.change_explanation = ""
+    draft = _plan("b", revision_of="a")
+    state.current_plan = plan
+    state.plan_dialogue_history = [
+        {"round": 1, "plan": draft.model_dump(mode="json"),
+         "pi_decision": "revise"},
+    ]
+    _open_gate(state, plan)
+
+    wf = _workflow()
+    with pytest.raises(PlanHostIntegrityError):
+        await wf._approve_plan(_graph(state), plan, state, "approved")
+
+    # The rewrite to "a" never survives a rejected approval.
+    assert plan.revision_of == "b"
+    assert state.current_plan is plan
+    assert plan.status == "draft"
+
+
+def test_duplicate_declarations_are_a_host_error_before_any_write():
+    state = _state()
+    plan = _plan("p1", status="user_reviewing")
+    state.current_plan = plan
+    for _ in range(2):
+        state.cohort_declarations.append(
+            CohortDeclaration(
+                plan_id="p1", plan_version="p1", scope="full",
+            )
+        )
+
+    with pytest.raises(PlanHostIntegrityError) as prepare_error:
+        prepare_plan_approval(state, plan)
+    assert prepare_error.value.code in {"plan_host_integrity",
+                                        "plan_lineage_unresolved"}
+    with pytest.raises(PlanHostIntegrityError):
+        complete_text_plan_approval(
+            state, plan, actor="user", decision_id="decision-1",
+            mandate=None, planning_stage="stage1",
+        )
+    assert plan.status == "user_reviewing"
+    assert committed_plan_version(state, "p1") is None
+
+
+@pytest.mark.asyncio
+async def test_current_plan_off_the_lineage_is_a_host_error():
+    state = _state()
+    ancestor = _plan("a", status="approved")
+    state.plan_versions = [ancestor]
+    draft = _plan("b", revision_of="a")
+    plan = _plan("c", revision_of="b")
+    unrelated = _plan("u", revision_of="somewhere-else")
+    state.current_plan = unrelated
+    state.plan_dialogue_history = [
+        {"round": 1, "plan": draft.model_dump(mode="json"),
+         "pi_decision": "revise"},
+    ]
+    _open_gate(state, plan)
+
+    wf = _workflow()
+    with pytest.raises(PlanHostIntegrityError):
+        await wf._approve_plan(_graph(state), plan, state, "approved")
+    assert state.current_plan is unrelated
+    assert plan.status == "draft"
+
+
+@pytest.mark.asyncio
+async def test_skip_is_not_offered_while_an_execution_review_is_pending():
+    state = _state(round_number=1)
+    executed = _plan("a", status="approved", stage="stage1")
+    state.plan_versions = [executed]
+    # The execution review points at a plan that never committed, so the
+    # lineage stays unresolved even though a review is pending.
+    state.round_loop.pending_execution_review = PendingBatchReview(
+        review_id="r", batch_id="b", dispatch_id="d", round_number=2,
+        budget_scope="r2:stage2", plan_id="gone", plan_version_text="gone",
+        review={"control_action": "request_changes"},
+        mandate_snapshot={}, mandate_captured=True,
+    )
+    revision = _plan("c", revision_of="ghost", stage="stage1")
+    state.current_plan = revision
+    # An execution-requested revision is presented through ``plan_revision``.
+    ctx = _open_gate(state, revision, stage="stage1", gate="plan_revision")
+    _pending_approval(state, ctx, gate="plan_revision")
+
+    wf = _workflow()
+    wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.TERMINATE)
+
+    await wf._user_review_gate(_graph(state))
+
+    info = wf._drive_hitl_gate.await_args.kwargs["info_payload"]
+    assert "skip" not in info["allowed_actions"]
+    assert info["allowed_actions"] == ["retry", "terminate"]
+    # Stop cancels the runnable review, so only assert the answer survived.
+    assert pending_answer(state, "plan_revision") is not None

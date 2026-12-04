@@ -546,13 +546,11 @@ async def _approve_plan_impl(
         detail = str(exc)[:1200]
         state["plan_approved"] = False
         state["user_plan_feedback"] = (
-            "Host technical validation requires a corrected Innovation scope "
-            f"declaration: {detail}"
+            "The plan could not be approved: " + detail
         )
         rejection_notice = (
             "error",
-            "This Innovation plan was not approved because its structured foundation "
-            f"references are invalid: {detail}. The planner will make one bounded correction.",
+            "The plan could not be approved: " + detail,
             AgentType.PI,
         )
         if not commit_durable:
@@ -690,14 +688,14 @@ async def _approve_plan_impl(
             return False
         else:
             # A successful approval clears the consecutive declaration budget
-            # for this scope context.
+            # and any user grant for this scope context.
             if declaration_key:
                 analysis_state.plan_declaration_rejections.pop(
                     declaration_key, None,
                 )
-                grants = state.get("plan_declaration_grants")
-                if isinstance(grants, dict):
-                    grants.pop(declaration_key, None)
+                analysis_state.plan_declaration_grants.pop(
+                    declaration_key, None,
+                )
     if actor in ("user", "co_pi", "timer"):
         record_action = (
             dict(pending_action)
@@ -903,9 +901,13 @@ def _plan_pending_answer(analysis_state, gate: str, plan):
                          revision=context.get("presentation_revision"),
                          receipt_revision=answer.get("presentation_revision"))
         return None
-    _plan_gate_trace("receipt_usable", gate=gate, plan=current_plan,
-                     action=(answer.get("action") or {}).get("action"),
-                     actor=answer.get("actor"))
+    _plan_gate_trace(
+        "receipt_usable", gate=gate, plan=current_plan,
+        build=lambda: {
+            "action": _pending_plan_action(answer)[0],
+            "actor": answer.get("actor"),
+        },
+    )
     return answer
 
 
@@ -1501,6 +1503,7 @@ async def _apply_pending_plan_answer(
                 escalation=escalation,
                 receipt_answer=current,
                 receipt_result={"action": "modify", "outcome": "proceed"},
+                **({"lineage_override": lineage_override} if lineage_override else {}),
             )
             return "terminal"
 
@@ -1700,6 +1703,12 @@ async def _user_review_gate_once(
             if retained.get("stop_recorded"):
                 state["should_continue"] = False
                 state["human_stop_requested"] = True
+            # A wedged 0.68.7 session can carry the old lineage refusal text.
+            # The repair path re-plans, so leaving it would feed a Host bug back
+            # to the planner as if it were plan feedback.
+            feedback = str(state.get("user_plan_feedback") or "")
+            if "revision predecessor is not an approved plan version" in feedback:
+                state["user_plan_feedback"] = None
             pending = [row for row in analysis_state.escalations
                        if row.gate == gate and row.gate_instance_id == retained.get("instance_id")
                        and row.status in {"answered", "timed_out"} and row.resolution_phase != "consumed"]
@@ -1904,6 +1913,18 @@ async def _user_review_gate_once(
     return state
 
 
+def _plan_lineage_replan_key(analysis_state) -> str:
+    """Stable lineage/round/stage key for the bounded Host replan budget."""
+    from ...services.plan_scope import plan_scope_correction_key
+
+    plan = getattr(analysis_state, "current_plan", None)
+    try:
+        base = plan_scope_correction_key(analysis_state, plan)
+    except Exception:  # pragma: no cover - diagnostic key only
+        base = str(getattr(analysis_state, "restore_branch_id", None) or "main")
+    return base + ":lineage"
+
+
 async def _ask_plan_host_integrity(self, state, exc) -> Optional[str]:
     """Ask how to resolve Host lineage/identity damage, outside every lock.
 
@@ -1917,7 +1938,8 @@ async def _ask_plan_host_integrity(self, state, exc) -> Optional[str]:
     from ...constants import LlmFailureAction, StateSyncChangeType, WaitInputReason
 
     analysis_state = state["analysis_state"]
-    replans = int(state.get("plan_lineage_replans") or 0)
+    key = _plan_lineage_replan_key(analysis_state)
+    replans = int(analysis_state.plan_lineage_replans.get(key, 0) or 0)
     allowed = ["terminate"]
     if replans < 1:
         allowed.insert(0, "retry")
@@ -2007,10 +2029,7 @@ async def _ask_plan_declaration(self, state, detail: str, key: str) -> Optional[
     from ...constants import LlmFailureAction, StateSyncChangeType, WaitInputReason
 
     analysis_state = state["analysis_state"]
-    grants = state.get("plan_declaration_grants")
-    if not isinstance(grants, dict):
-        grants = {}
-        state["plan_declaration_grants"] = grants
+    grants = analysis_state.plan_declaration_grants
     used = int(grants.get(key, 0) or 0)
     allowed = ["terminate"]
     if used < 2:
@@ -2061,12 +2080,18 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             action = await _ask_plan_host_integrity(self, state, exc)
             analysis_state = state["analysis_state"]
             if action == "skip":
-                _record_plan_host_outcome(self, state, "approve_fresh", exc)
+                # Do not record a terminal decision here: the gate context for
+                # this presentation must stay open so the fresh approval can
+                # write its own terminal row.  Recording it first marked the
+                # presentation resolved and made the re-entry below treat the
+                # same plan as "already terminal", so the approval silently
+                # never happened.  _approve_plan_impl audits the override.
                 try:
                     return await _user_review_gate_once(
                         self, state, lineage_override="fresh",
                     )
                 except PlanHostIntegrityError as again:
+                    _record_plan_host_outcome(self, state, "approve_fresh", again)
                     await self._send_message(
                         "error",
                         "The plan still cannot be approved as a new plan: "
@@ -2080,8 +2105,9 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
                 _withdraw_plan_receipt(analysis_state, _plan_gate_name(
                     analysis_state, analysis_state.current_plan, state,
                 ))
-                state["plan_lineage_replans"] = (
-                    int(state.get("plan_lineage_replans") or 0) + 1
+                key = _plan_lineage_replan_key(analysis_state)
+                analysis_state.plan_lineage_replans[key] = (
+                    int(analysis_state.plan_lineage_replans.get(key, 0) or 0) + 1
                 )
                 state["plan_approved"] = False
                 state["should_continue"] = True
@@ -2114,7 +2140,7 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             action = await _ask_plan_declaration(self, state, detail, key)
             analysis_state = state["analysis_state"]
             if action == "retry":
-                grants = state.setdefault("plan_declaration_grants", {})
+                grants = analysis_state.plan_declaration_grants
                 grants[key] = int(grants.get(key, 0) or 0) + 1
                 state["user_plan_feedback"] = (
                     "The plan's cohort declaration is still invalid after "
@@ -2302,6 +2328,10 @@ async def _nonlegacy_plan_review_gate(
                             "approved_after_clarification",
                             allow_legacy_approved=allow_legacy_approved,
                             escalation=row,
+                            **(
+                                {"lineage_override": lineage_override}
+                                if lineage_override else {}
+                            ),
                         )
                     except BaseException as exc:
                         transaction.rollback(exc)
@@ -2513,6 +2543,7 @@ async def _nonlegacy_plan_review_gate(
                 self, state, plan, analysis_state, gate,
                 allow_legacy_approved=allow_legacy_approved,
                 escalation=escalation_row,
+                lineage_override=lineage_override,
             )
             if consumed in ("terminal", "revise"):
                 return state

@@ -121,3 +121,24 @@ def test_user_checklist_edit_stays_strict():
                 "text": "x" * (PLAN_DELIVERABLE_TEXT_LIMIT + 1),
             }],
         )
+
+
+@pytest.mark.asyncio
+async def test_correction_lists_every_checklist_error():
+    """One correction round must name all violations, not just the first."""
+    bad = _items(MAX_PLAN_DELIVERABLES + 1)
+    bad[0] = {"id": "d0", "kind": "video", "text": ""}
+    bad[1] = {"id": "d1", "kind": "figure", "text": "x" * (PLAN_DELIVERABLE_TEXT_LIMIT + 40)}
+    bad[2] = {"id": "d2", "kind": "figure", "text": "dup"}
+    bad[3] = {"id": "d2", "kind": "table", "text": "dup"}
+    agent = _agent([_payload(bad), _payload(_items(3))])
+    payload = await agent._call_text_plan_json(
+        "prompt", phase="exploration", planning_stage="stage1", revision=False,
+    )
+    assert len(payload["deliverables"]) == 3
+    correction = agent._call_planning_llm.await_args_list[1].args[0]
+    assert "at most 20 items" in correction
+    assert "invalid kind 'video'" in correction
+    assert "text is empty" in correction
+    assert "limit 500" in correction
+    assert "duplicate deliverable id: d2" in correction

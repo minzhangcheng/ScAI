@@ -1168,7 +1168,7 @@ Return strict JSON:
             if attempt:
                 request = prompt + (
                     "\n\nCORRECTION: the previous response could not be accepted ("
-                    + (last_error or "reply with strict JSON")[:500]
+                    + (last_error or "reply with strict JSON")[:1200]
                     + "). Reply with strict JSON only, including a non-empty "
                     "`body` and a complete `cohort_declaration` object."
                 )
@@ -1206,7 +1206,11 @@ Return strict JSON:
                     payload, previous=previous,
                 )
             except PlanGenerationFailure as exc:
-                text_only = "deliverable text exceeds" in str(exc)
+                from ...models.schema_parts.session import (
+                    deliverable_errors_are_text_length_only,
+                )
+
+                text_only = deliverable_errors_are_text_length_only(str(exc))
                 if text_only and attempt == 1:
                     deliverables = _resolve_revised_deliverables(
                         payload, previous=previous, clamp_text=True,

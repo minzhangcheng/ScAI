@@ -80,6 +80,18 @@ class ProfilingNodeMixin:
             # transient LLM error.
             logger.warning("[%s] data_profiling failed, continuing without "
                            "detected counts: %s", self.session_id, exc)
+            # Planning reads profiling_status to disclose unverified counts.
+            # Without this write a raised pass is indistinguishable from one
+            # that never ran, so the plan could claim measured replicates.
+            sandbox_state = analysis_state.sandbox_state or {}
+            sandbox_state["profiling_status"] = {
+                "status": "failed",
+                "summary": str(exc)[:1000],
+                "records": len(
+                    getattr(analysis_state, "detected_sample_counts", None) or []
+                ),
+            }
+            analysis_state.sandbox_state = sandbox_state
             await self._send_message(
                 "status",
                 "Replicate-count detection failed; continuing with the declared "

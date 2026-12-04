@@ -144,10 +144,10 @@ async def _approve_text_revision_directly(
             ),
         )
 
+    prior_current = analysis_state.current_plan
     transaction = StateTransaction(analysis_state)
     try:
         prepare_plan_approval(analysis_state, plan)
-        prior_current = analysis_state.current_plan
         restore_draft = prior_current is plan
         if restore_draft:
             # ``install_revision`` is the only revision installer.  The dialogue
@@ -217,9 +217,20 @@ async def _approve_text_revision_directly(
         state["user_plan_feedback"] = None
         if action == "retry":
             _record_plan_host_outcome(self, state, "replan", exc)
-            state["plan_lineage_replans"] = (
-                int(state.get("plan_lineage_replans") or 0) + 1
+            from .review import _plan_lineage_replan_key
+
+            replan_key = _plan_lineage_replan_key(analysis_state)
+            analysis_state.plan_lineage_replans[replan_key] = (
+                int(analysis_state.plan_lineage_replans.get(replan_key, 0) or 0)
+                + 1
             )
+            # Return to the committed predecessor instead of routing the same
+            # broken revision back into the user gate: resubmitting it would
+            # fail identically.  The next planning round regenerates from the
+            # last approved plan.
+            if prior_current is plan and previous_plan is not None:
+                analysis_state.current_plan = previous_plan
+            plan.status = "rejected"
             state["plan_revision_needed"] = True
             state["should_continue"] = True
             self._set_status(analysis_state, TaskStatus.RUNNING)
@@ -262,7 +273,7 @@ async def _approve_text_revision_directly(
             return False
         action = await _ask_plan_declaration(self, state, detail, key)
         if action == "retry":
-            grants = state.setdefault("plan_declaration_grants", {})
+            grants = analysis_state.plan_declaration_grants
             grants[key] = int(grants.get(key, 0) or 0) + 1
             state["user_plan_feedback"] = (
                 "The plan's cohort declaration is still invalid after "
