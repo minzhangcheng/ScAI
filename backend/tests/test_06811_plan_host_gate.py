@@ -734,6 +734,104 @@ def test_withdrawn_fresh_approval_reenters_the_gate():
     assert result["plan_approved"] is True
 
 
+def test_fresh_approval_pushes_the_parked_status(monkeypatch):
+    """The parked status reaches the open page without a durable write."""
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    wf = _workflow()
+    seen: list[tuple[str, object]] = []
+
+    real_save = review_module._save_plan_answer
+    attempts: list[str] = []
+
+    async def failing_once(workflow, analysis_state, change):
+        attempts.append(change)
+        if len(attempts) == 1:
+            raise review_module._PlanAnswerSaveError(
+                "Could not save the plan decision"
+            )
+        return await real_save(workflow, analysis_state, change)
+
+    async def record_sync(workflow, analysis_state, gate):
+        seen.extend(
+            (call.args[1], call.kwargs.get("persist"))
+            for call in workflow._send_state_sync.await_args_list
+        )
+        return None
+
+    monkeypatch.setattr(review_module, "_save_plan_answer", failing_once)
+    monkeypatch.setattr(
+        review_module, "_wait_for_plan_receipt_retry", record_sync,
+    )
+
+    asyncio.run(
+        review_module._approve_fresh_plan_as_user(wf, _graph(state))
+    )
+
+    # The answer-received bar, withdraw and Resume all hang off this sync.
+    assert ("plan_review", False) in seen
+
+
+def test_fresh_approval_does_not_apply_a_replaced_answer(monkeypatch):
+    """A 'modify' submitted while parked is interpreted by the gate, not here."""
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    wf = _workflow()
+
+    real_save = review_module._save_plan_answer
+    attempts: list[str] = []
+
+    async def failing_once(workflow, analysis_state, change):
+        attempts.append(change)
+        if len(attempts) == 1:
+            raise review_module._PlanAnswerSaveError(
+                "Could not save the plan decision"
+            )
+        return await real_save(workflow, analysis_state, change)
+
+    async def replace_the_answer(workflow, analysis_state, gate):
+        review_module._withdraw_plan_receipt(analysis_state, gate)
+        record_pending_answer(
+            state, gate,
+            instance_id=ctx["instance_id"],
+            presentation_revision=ctx["presentation_revision"],
+            digest=answer_digest(
+                action={"action": "modify", "outcome": "proceed"}
+            ),
+            client_request_id="click-modify-2",
+            action={"action": "modify", "outcome": "proceed"},
+            actor="user",
+            extra={"origin": "user", "hard_wait_confirmed": True},
+        )
+        return None
+
+    monkeypatch.setattr(review_module, "_save_plan_answer", failing_once)
+    monkeypatch.setattr(
+        review_module, "_wait_for_plan_receipt_retry", replace_the_answer,
+    )
+
+    graph = _graph(state)
+    with pytest.raises(review_module._PlanAnswerWithdrawn):
+        asyncio.run(
+            review_module._approve_fresh_plan_as_user(wf, graph)
+        )
+
+    # The new answer is left for the gate's own interpretation: a modify must
+    # not be consumed as "proceed" just because the save of the first answer
+    # was refused.
+    assert plan.status == "draft"
+    assert graph["plan_approved"] is False
+    pending = pending_answer(state, "plan_review")
+    assert pending is not None
+    assert pending["client_request_id"] == "click-modify-2"
+
+
 def test_fresh_approval_stop_during_a_refused_save_ends_the_run(monkeypatch):
     """Stop while the decision cannot be saved is honoured, not ignored."""
     state = _state()
