@@ -164,6 +164,48 @@ async def test_skip_approves_the_plan_as_brand_new():
 
 
 @pytest.mark.asyncio
+async def test_fresh_approval_consumes_a_modify_receipt_that_proceeded():
+    """m04053 issue 1: a "modify" receipt the PI interpreted as "proceed" is the
+    one that sends the approval into Host damage, so "approve as brand-new" must
+    consume it instead of leaving it pending on a closed gate."""
+    from backend.services.gate_receipts import answer_receipts
+    from backend.workflow.planning_parts.review import _approve_fresh_plan_as_user
+
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    mark_gate_context(
+        state, "plan_review",
+        pending_actor="user", pending_action={"action": "modify"},
+    )
+    record_pending_answer(
+        state, "plan_review",
+        instance_id=ctx["instance_id"],
+        presentation_revision=ctx["presentation_revision"],
+        digest=answer_digest(action={"action": "modify", "outcome": "proceed"}),
+        client_request_id="click-modify",
+        action={"action": "modify", "outcome": "proceed"},
+        actor="user",
+        extra={"origin": "user", "hard_wait_confirmed": True},
+    )
+
+    wf = _workflow()
+    result = await _approve_fresh_plan_as_user(wf, _graph(state))
+
+    assert result["plan_approved"] is True
+    assert plan.status == "approved"
+    assert plan.revision_of is None
+    assert pending_answer(state, "plan_review") is None
+    applied = [
+        row for row in answer_receipts(state, "plan_review")
+        if row.get("state") == "answer_applied"
+    ]
+    assert applied[-1]["action"]["action"] == "modify"
+    assert applied[-1]["result"] == {"action": "modify", "outcome": "proceed"}
+
+
+@pytest.mark.asyncio
 async def test_question_is_asked_without_holding_the_receipt_lock():
     from backend.state import get_receipt_lock
 
@@ -398,3 +440,112 @@ async def test_skip_is_not_offered_while_an_execution_review_is_pending():
     assert info["allowed_actions"] == ["retry", "terminate"]
     # Stop cancels the runnable review, so only assert the answer survived.
     assert pending_answer(state, "plan_revision") is not None
+
+
+@pytest.mark.asyncio
+async def test_cold_gate_wrapper_binds_the_live_session_owner():
+    """m02960 issue 2: the wrapper must bind the recovered owner, not the copy.
+
+    Only ``_user_review_gate_once`` rebound the checkpoint copy before 0.68.13,
+    so a question, the replan counter, or a receipt written by the wrapper
+    landed on the deserialized copy and was lost.
+    """
+    from backend.state import sessions
+    from backend.workflow.gate_recovery import capture_cold_gate_owner
+
+    owner = _state()
+    plan = _plan("p1", revision_of="ghost")
+    owner.current_plan = plan
+    ctx = _open_gate(owner, plan)
+    _pending_approval(owner, ctx)
+
+    # The graph was reloaded from a checkpoint: the node receives a copy, while
+    # the live session object stays in the registry.
+    copy = owner.model_copy(deep=True)
+    sessions[str(owner.id)] = owner
+
+    wf = _workflow(owner.id)
+    wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.RETRY)
+    capture_cold_gate_owner(wf, owner, "user_review_gate")
+
+    result = await wf._user_review_gate(_graph(copy))
+
+    assert result["analysis_state"] is owner
+    key = _plan_lineage_replan_key(owner)
+    # The counter and the withdrawal landed on the live owner, not the copy.
+    assert owner.plan_lineage_replans[key] == 1
+    assert copy.plan_lineage_replans == {}
+    assert pending_answer(owner, "plan_review") is None
+    assert pending_answer(copy, "plan_review") is not None
+    assert wf._cold_gate_owner_binding is None
+
+
+@pytest.mark.asyncio
+async def test_skip_approval_still_asks_after_the_declaration_budget():
+    """m02960 issue 3a: a fresh approval must still reach the declaration check.
+
+    ``_approve_fresh_plan_as_user`` used to return immediately, so when "approve
+    as brand-new" coincided with the third rejected declaration the user was
+    never asked and the next planning round got no feedback.
+    """
+    from backend.workflow.planning_parts import review as review_module
+
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    asked = []
+
+    async def host_question(w, graph_state, exc):
+        asked.append("host")
+        return "skip"
+
+    async def declaration_question(w, graph_state, detail, key):
+        asked.append("declaration")
+        return "retry"
+
+    async def raise_host(w, graph_state):
+        raise PlanHostIntegrityError(
+            "the plan revision lineage cannot be resolved",
+            code="plan_lineage_unresolved",
+        )
+
+    async def fresh_hits_the_budget(w, graph_state):
+        # Emulate a fresh approval that is rejected on its declaration for the
+        # third time: ``_approve_plan`` leaves this signal for the wrapper.
+        graph_state["plan_declaration_exhausted"] = {
+            "key": "scope:declaration",
+            "detail": "a subset declaration must name exclusions",
+            "count": 3,
+        }
+        graph_state["plan_approved"] = False
+        return graph_state
+
+    wf = _workflow()
+    originals = (
+        review_module._user_review_gate_once,
+        review_module._approve_fresh_plan_as_user,
+        review_module._ask_plan_host_integrity,
+        review_module._ask_plan_declaration,
+    )
+    review_module._user_review_gate_once = raise_host
+    review_module._approve_fresh_plan_as_user = fresh_hits_the_budget
+    review_module._ask_plan_host_integrity = host_question
+    review_module._ask_plan_declaration = declaration_question
+    try:
+        result = await wf._user_review_gate(_graph(state))
+    finally:
+        (
+            review_module._user_review_gate_once,
+            review_module._approve_fresh_plan_as_user,
+            review_module._ask_plan_host_integrity,
+            review_module._ask_plan_declaration,
+        ) = originals
+
+    # Skip applied the fresh approval and then still asked about the declaration.
+    assert asked == ["host", "declaration"]
+    assert state.plan_declaration_grants["scope:declaration"] == 1
+    assert result["plan_approved"] is False
+    assert result["should_continue"] is True
+    assert "cohort declaration is still invalid" in result["user_plan_feedback"]

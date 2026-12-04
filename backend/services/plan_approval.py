@@ -348,15 +348,27 @@ def complete_text_plan_approval(
             if current is plan:
                 state.current_plan = previous
             elif current is not previous:
-                draft_on_chain = (
-                    current is not None
-                    and str(getattr(current, "id", "") or "")
-                    in resolution.chain_ids
-                    and committed_plan_version(
-                        state, getattr(current, "id", None)
-                    )
-                    is None
-                )
+                current_id = str(getattr(current, "id", "") or "")
+                uncommitted = bool(current_id) and committed_plan_version(
+                    state, current_id
+                ) is None
+                if uncommitted and current_id in resolution.chain_ids:
+                    # A draft on this revision's own chain.
+                    draft_on_chain = True
+                else:
+                    # A sibling draft: another uncommitted revision of the same
+                    # committed plan.  It is not this plan's ancestor, but
+                    # restoring the shared committed predecessor is correct and
+                    # the dialogue legitimately leaves it current.
+                    draft_on_chain = False
+                    if uncommitted:
+                        from backend.services.plan_versions import resolve_lineage
+
+                        sibling = resolve_lineage(state, current_id)
+                        draft_on_chain = (
+                            sibling.kind == "committed"
+                            and sibling.plan_id == str(resolution.plan_id or "")
+                        )
                 if not draft_on_chain:
                     raise PlanVersionError(
                         "the current plan is not on the revision lineage"

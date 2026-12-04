@@ -277,6 +277,7 @@ export const zh = {
     planLineageDecisionDesc: 'Host 无法确认这次修订属于哪一个已批准的方案。请选择继续方式。',
     planLineageDecisionBadge: '方案谱系决策',
     planLineageRetry: '从上一个已批准方案重新规划',
+    planLineageKeepRevision: '保留这次修订并交由评审',
     planLineageFresh: '作为全新方案批准',
     planLineageStopReport: '停止并写报告',
     planLineageReopenHint: '关闭后，可点击“方案谱系决策”标签重新打开',

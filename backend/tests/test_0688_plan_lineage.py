@@ -240,6 +240,20 @@ async def test_host_question_actions_follow_replan_and_pending_state():
     ) == "terminate"
     info = wf._drive_hitl_gate.await_args.kwargs["info_payload"]
     assert info["allowed_actions"] == ["terminate"]
+    assert info["replan_available"] is True
+
+    # The one-shot PI finalizer offers no re-plan: the same "retry" button
+    # keeps the revision instead, so the budget must not hide it.
+    wf._drive_hitl_gate = AsyncMock(return_value=LlmFailureAction.RETRY)
+    assert await _ask_plan_host_integrity(
+        wf, graph_state,
+        PlanHostIntegrityError("broken", code="plan_lineage_unresolved"),
+        replan_available=False,
+    ) == "retry"
+    info = wf._drive_hitl_gate.await_args.kwargs["info_payload"]
+    # "skip" stays hidden: this state still has an execution review pending.
+    assert info["allowed_actions"] == ["retry", "terminate"]
+    assert info["replan_available"] is False
 
 
 @pytest.mark.asyncio

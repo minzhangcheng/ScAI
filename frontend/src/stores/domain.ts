@@ -740,6 +740,7 @@ export interface LlmFailureInfo {
   failureKind?: string
   questionToken?: string
   allowedActions?: string[]
+  replanAvailable?: boolean
   nodeName: string
   generation: number
   waitSeconds?: number
