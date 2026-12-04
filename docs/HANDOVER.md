@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.13 · **Last updated**: 2026-12-04
+**Version**: 0.68.14 · **Last updated**: 2026-12-04
 
 ## Architecture and source map
 
@@ -287,7 +287,13 @@ applied directly as a user approval (`pending_actor="user"` with
 mode a Co-PI or timer approval cannot run again without the override; it reads
 the pending receipt under the receipt lock, consumes a `modify` receipt the PI
 interpreted as "proceed", and still asks the cohort-declaration question when
-that budget is spent. The offered actions keep the stable `retry`, `skip`,
+that budget is spent. A refused save during that fresh approval is treated like
+any other durable answer: the approval rolls back, the plan and the pending
+receipt are unchanged, the user is told to retry the same answer, and the gate
+parks until that retry, a withdrawal or Stop instead of failing the review
+node. The V1 `blocking` payload for a plan-lineage question carries
+`replan_available`, so non-web callers can tell re-plan from "keep this
+revision". The offered actions keep the stable `retry`, `skip`,
 `terminate` order. Repeated
 invalid cohort declarations are counted per stable scope key; after two
 corrections the same dialog offers one more model correction (up to two grants)

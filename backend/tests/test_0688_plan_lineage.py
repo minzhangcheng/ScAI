@@ -304,3 +304,11 @@ def test_projection_exposes_plan_lineage_decision_to_web_only():
     assert blocking["answerable_via"] == "web"
     assert blocking["options"] == ["retry", "terminate"]
     assert blocking["requires_human"] is True
+    # A lineage "retry" is a re-plan unless the caller has no plan to go back
+    # to; the one-shot PI finalizer path says so on the same payload.
+    assert blocking["replan_available"] is True
+    state.llm_failure_info = {
+        **state.llm_failure_info,
+        "replan_available": False,
+    }
+    assert analysis_run_projection(state)["blocking"]["replan_available"] is False
