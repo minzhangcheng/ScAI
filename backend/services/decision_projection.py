@@ -253,18 +253,23 @@ def analysis_run_projection(state, *, consumer="live"):
                 str(item) for item in (info.get("allowed_actions") or [])
                 if str(item) in {"retry", "skip", "terminate"}
             ]
-            return {
-                "run_state": "needs_decision",
-                "blocking": {
-                    "kind": "web_intervention",
-                    "reason": failure_kind,
-                    "answerable_via": "web",
-                    "detail": str(info.get("detail") or "")[:4000],
-                    "options": actions or ["retry", "terminate"],
-                    "requires_human": True,
-                    "hard_wait": True,
-                },
+            blocking = {
+                "kind": "web_intervention",
+                "reason": failure_kind,
+                "answerable_via": "web",
+                "detail": str(info.get("detail") or "")[:4000],
+                "options": actions or ["retry", "terminate"],
+                "requires_human": True,
+                "hard_wait": True,
             }
+            if failure_kind == "plan_lineage_unresolved":
+                # "retry" means "re-plan from the committed predecessor"
+                # unless the caller has none, in which case it means "keep
+                # this revision" (the one-shot PI finalizer path).
+                blocking["replan_available"] = bool(
+                    info.get("replan_available", True)
+                )
+            return {"run_state": "needs_decision", "blocking": blocking}
     # One projection reuses the exact open question's reasons; nothing here
     # survives this call.
     reason_cache: dict = {}

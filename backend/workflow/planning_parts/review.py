@@ -2090,6 +2090,11 @@ async def _approve_fresh_plan_as_user(
     timer approval run without the lineage override, fail identically, and
     report the failure back to the user.  The approval is audited as a user
     decision carrying the override.
+
+    A refused save keeps the accepted receipt pending, exactly like the normal
+    durable-receipt path: the gate parks until the same answer is retried,
+    withdrawn or stopped instead of failing the review node, which has no
+    retry of its own.
     """
     from backend.state import get_receipt_lock
     from ...services.escalations import escalation_for_gate
@@ -2100,61 +2105,90 @@ async def _approve_fresh_plan_as_user(
     lock_id = str(
         getattr(self, "session_id", "") or getattr(analysis_state, "id", "") or ""
     )
-    async with get_receipt_lock(lock_id):
-        # Same receipt validation as a gate application: a receipt for another
-        # plan version or a stale presentation is not authority for this
-        # approval.  Read it under the lock: another waiter may apply or
-        # withdraw it while the question above was open.
-        receipt = _plan_pending_answer(analysis_state, gate, plan)
-        receipt_action, receipt_data = (
-            _pending_plan_action(receipt)
-            if isinstance(receipt, dict)
-            else ("", {})
-        )
-        # A "modify" receipt that the PI interpreted as "proceed" is the only
-        # way to reach Host damage here; 0.68.12 consumed it, so consume it
-        # too instead of leaving an answered receipt on a closed gate.
-        applies_receipt = receipt_action in {"approve", "skip", "modify"}
-        if receipt_action in {"approve", "skip"}:
-            receipt_result = {"action": receipt_action}
-        elif applies_receipt:
-            receipt_result = {
-                "action": "modify",
-                "outcome": str(receipt_data.get("outcome") or "proceed"),
-            }
-        else:
-            receipt_result = None
-        context = gate_context(analysis_state, gate)
-        row = escalation_for_gate(
-            analysis_state, gate, context.get("instance_id") if context else None,
-        )
-        mark_gate_context(
-            analysis_state, gate,
-            pending_actor="user", pending_action={"action": "approve"},
-        )
-        try:
-            approved = await self._approve_plan(
-                state, plan, analysis_state, "approved",
-                allow_legacy_approved=bool(
-                    plan is not None
-                    and plan.status == "approved"
-                    and plan.scope_contract_version is None
-                ),
-                escalation=row,
-                receipt_answer=receipt if applies_receipt else None,
-                receipt_result=receipt_result,
-                lineage_override=lineage_override,
+    previous_feedback = state.get("user_plan_feedback")
+    while True:
+        save_error = None
+        async with get_receipt_lock(lock_id):
+            # Same receipt validation as a gate application: a receipt for
+            # another plan version or a stale presentation is not authority
+            # for this approval.  Read it under the lock: another waiter may
+            # apply or withdraw it while the question above was open.
+            receipt = _plan_pending_answer(analysis_state, gate, plan)
+            receipt_action, receipt_data = (
+                _pending_plan_action(receipt)
+                if isinstance(receipt, dict)
+                else ("", {})
             )
-        except PlanHostIntegrityError as exc:
-            _record_plan_host_outcome(self, state, "approve_fresh", exc)
-            await self._send_message(
-                "error",
-                "The plan still cannot be approved as a new plan: "
-                + str(exc)[:1200],
-                AgentType.PI,
+            # A "modify" receipt that the PI interpreted as "proceed" is the
+            # only way to reach Host damage here; 0.68.12 consumed it, so
+            # consume it too instead of leaving an answered receipt on a
+            # closed gate.
+            applies_receipt = receipt_action in {"approve", "skip", "modify"}
+            if receipt_action in {"approve", "skip"}:
+                receipt_result = {"action": receipt_action}
+            elif applies_receipt:
+                receipt_result = {
+                    "action": "modify",
+                    "outcome": str(receipt_data.get("outcome") or "proceed"),
+                }
+            else:
+                receipt_result = None
+            context = gate_context(analysis_state, gate)
+            row = escalation_for_gate(
+                analysis_state, gate,
+                context.get("instance_id") if context else None,
             )
+            mark_gate_context(
+                analysis_state, gate,
+                pending_actor="user", pending_action={"action": "approve"},
+            )
+            try:
+                approved = await self._approve_plan(
+                    state, plan, analysis_state, "approved",
+                    allow_legacy_approved=bool(
+                        plan is not None
+                        and plan.status == "approved"
+                        and plan.scope_contract_version is None
+                    ),
+                    escalation=row,
+                    receipt_answer=receipt if applies_receipt else None,
+                    receipt_result=receipt_result,
+                    lineage_override=lineage_override,
+                )
+            except PlanHostIntegrityError as exc:
+                _record_plan_host_outcome(self, state, "approve_fresh", exc)
+                await self._send_message(
+                    "error",
+                    "The plan still cannot be approved as a new plan: "
+                    + str(exc)[:1200],
+                    AgentType.PI,
+                )
+                state["plan_approved"] = False
+                return state
+            except _PlanAnswerSaveError as exc:
+                # The approval rolled back and the receipt is still pending.
+                save_error = exc
+        if save_error is None:
+            break
+        # Park outside the receipt lock so Pause, Resume, Stop and withdrawal
+        # stay serviceable while the answer cannot be committed.
+        self._plan_review_event.clear()
+        self._plan_review_action = None
+        state["user_plan_feedback"] = previous_feedback
+        await _notify_plan_receipt_retry(self, gate, save_error)
+        if _plan_pending_answer(analysis_state, gate, plan) is None:
+            # Withdrawn while the save failed: nothing is left to apply.
             state["plan_approved"] = False
             return state
+        await _wait_for_plan_receipt_retry(self, analysis_state, gate)
+        context = gate_context(analysis_state, gate)
+        if context.get("stop_recorded"):
+            state.update(
+                plan_approved=False, should_continue=False,
+                human_stop_requested=True,
+            )
+            return state
+        previous_feedback = state.get("user_plan_feedback")
     if approved:
         state.pop("plan_lineage_replan_requested", None)
         return state

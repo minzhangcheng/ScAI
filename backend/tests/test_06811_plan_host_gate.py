@@ -42,6 +42,7 @@ from backend.services.plan_approval import (
 )
 from backend.services.plan_versions import committed_plan_version
 from backend.workflow import SingleCellAnalysisWorkflow
+from backend.workflow.planning_parts import review as review_module
 from backend.workflow.planning_parts.review import (
     _plan_lineage_replan_key,
     _user_review_gate_once,
@@ -549,3 +550,85 @@ async def test_skip_approval_still_asks_after_the_declaration_budget():
     assert result["plan_approved"] is False
     assert result["should_continue"] is True
     assert "cohort declaration is still invalid" in result["user_plan_feedback"]
+
+def test_fresh_approval_parks_until_the_decision_can_be_saved(monkeypatch):
+    """A refused save keeps the gate parked for a retry, not the node failing.
+
+    "Approve as brand-new" runs outside the durable-receipt consumer, so it
+    must reproduce that consumer's behaviour on its own: the approval rolls
+    back, the receipt stays pending, and the user is told how to retry.
+    """
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    wf = _workflow()
+
+    real_save = review_module._save_plan_answer
+    saves: list[str] = []
+    observed: dict = {}
+
+    async def flaky_save(workflow, analysis_state, change):
+        saves.append(change)
+        if len(saves) == 1:
+            raise review_module._PlanAnswerSaveError(
+                "Could not save the plan decision"
+            )
+        return await real_save(workflow, analysis_state, change)
+
+    async def record_retry_wait(workflow, analysis_state, gate):
+        observed["plan_status"] = plan.status
+        observed["receipt_pending"] = (
+            pending_answer(analysis_state, gate) is not None
+        )
+        return None
+
+    monkeypatch.setattr(review_module, "_save_plan_answer", flaky_save)
+    monkeypatch.setattr(
+        review_module, "_wait_for_plan_receipt_retry", record_retry_wait,
+    )
+
+    result = asyncio.run(
+        review_module._approve_fresh_plan_as_user(wf, _graph(state))
+    )
+
+    assert saves == ["plan_approved", "plan_approved"]
+    # The refused save rolled the approval back and kept the receipt.
+    assert observed == {"plan_status": "draft", "receipt_pending": True}
+    messages = [str(call.args[1]) for call in wf._send_message.await_args_list]
+    assert any("could not be applied" in text for text in messages)
+    assert result["plan_approved"] is True
+    assert plan.status == "approved"
+    assert pending_answer(state, "plan_review") is None
+
+
+def test_fresh_approval_stop_during_a_refused_save_ends_the_run(monkeypatch):
+    """Stop while the decision cannot be saved is honoured, not ignored."""
+    state = _state()
+    plan = _plan("p1", revision_of="ghost")
+    state.current_plan = plan
+    ctx = _open_gate(state, plan)
+    _pending_approval(state, ctx)
+    wf = _workflow()
+
+    async def refuse_save(workflow, analysis_state, change):
+        raise review_module._PlanAnswerSaveError(
+            "Could not save the plan decision"
+        )
+
+    async def stop_wait(workflow, analysis_state, gate):
+        mark_gate_context(analysis_state, gate, stop_recorded=True)
+        return None
+
+    monkeypatch.setattr(review_module, "_save_plan_answer", refuse_save)
+    monkeypatch.setattr(review_module, "_wait_for_plan_receipt_retry", stop_wait)
+
+    result = asyncio.run(
+        review_module._approve_fresh_plan_as_user(wf, _graph(state))
+    )
+
+    assert result["plan_approved"] is False
+    assert result["should_continue"] is False
+    assert result["human_stop_requested"] is True
+    assert plan.status == "draft"
