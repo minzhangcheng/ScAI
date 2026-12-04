@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.11 · **Last updated**: 2026-12-04
+**Version**: 0.68.12 · **Last updated**: 2026-12-04
 
 ## Architecture and source map
 
@@ -270,7 +270,15 @@ pre-0.68.7 data with no committed ancestor may be approved once as first
 planning. Any other unresolved lineage raises `PlanHostIntegrityError`: the
 approval rolls back, the user's answer stays pending, the gate is not terminal,
 and the web intervention offers re-plan (once), approve as a brand-new plan
-(only without a pending execution review), or stop with the report. Repeated
+(only without a pending execution review), or stop with the report. A re-plan
+keeps the planning dialogue running from the committed predecessor instead of
+ending the dialogue and presenting that already-executed plan to the gate
+again; the one-shot PI finalizer keeps its finalized revision as the gate
+subject. "Approve as a brand-new plan" is applied directly as a user approval
+(`pending_actor="user"` with `lineage_override="fresh"`) rather than by
+re-entering the gate, so in tiered mode a Co-PI or timer approval cannot run
+again without the override; the offered actions keep the stable `retry`,
+`skip`, `terminate` order. Repeated
 invalid cohort declarations are counted per stable scope key; after two
 corrections the same dialog offers one more model correction (up to two grants)
 or a stop. The chosen action is recorded on the gate-decision audit row (a

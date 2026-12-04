@@ -232,6 +232,7 @@ async def _approve_text_revision_directly(
                 analysis_state.current_plan = previous_plan
             plan.status = "rejected"
             state["plan_revision_needed"] = True
+            state["plan_lineage_replan_requested"] = True
             state["should_continue"] = True
             self._set_status(analysis_state, TaskStatus.RUNNING)
             return False
@@ -1242,12 +1243,28 @@ async def run_planning_dialogue_rounds(self, ctx, state):
                     state["plan_approved"] = True
                     state["plan_revision_resume"] = True
                     state["plan_revision_needed"] = False
+                    state.pop("plan_lineage_replan_requested", None)
                     planning_result = state.get("planning_result") or {}
                     state["planning_result"] = {
                         **planning_result,
                         "plan": plan.model_dump(mode="json"),
                         "direct_revision_dispatch": True,
                     }
+                    break
+                if state.pop("plan_lineage_replan_requested", False):
+                    # The Host could not approve this revision and the user
+                    # asked to replan from the committed predecessor.  Stay
+                    # inside the dialogue: breaking here would route the
+                    # already-approved predecessor (A) back to the user gate,
+                    # where approving A hits the pending execution review with
+                    # no revision predecessor and the user has no way out.
+                    committed = analysis_state.current_plan
+                    if committed is not None:
+                        existing_plan = committed
+                        round_num += 1
+                        if round_num <= MAX_PLANNING_ROUNDS:
+                            continue
+                        finalization_reason = "max_rounds"
             break
         elif review["decision"] == "reject":
             plan.status = "rejected"
@@ -1400,6 +1417,14 @@ async def _finalize_text_plan_from_dialogue(
         else:
             # Initial planning and manual/cohort revisions still go through
             # the user plan gate.  A failed finalizer never approves a draft.
+            if state.pop("plan_lineage_replan_requested", False):
+                # This one-shot finalizer has no dialogue loop left to
+                # re-enter.  Keep the finalized revision (which points at the
+                # committed predecessor) as the gate subject; leaving the
+                # executed predecessor as current would make its approval hit
+                # the pending execution review with no revision predecessor.
+                final_plan.status = "user_reviewing"
+                analysis_state.current_plan = final_plan
             state["plan_approved"] = False
             state["planning_result"] = {
                 "plan": final_plan.model_dump(mode="json"),

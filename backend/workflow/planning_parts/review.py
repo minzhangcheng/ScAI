@@ -1940,14 +1940,22 @@ async def _ask_plan_host_integrity(self, state, exc) -> Optional[str]:
     analysis_state = state["analysis_state"]
     key = _plan_lineage_replan_key(analysis_state)
     replans = int(analysis_state.plan_lineage_replans.get(key, 0) or 0)
-    allowed = ["terminate"]
-    if replans < 1:
-        allowed.insert(0, "retry")
+    # Keep the projection/UI order stable: retry, skip, terminate.
     # "Approve as a brand-new plan" is safe only when no execution review is
     # waiting for a revision: a fresh approval does not clear that pending
     # review, so offering it there would strand the run after approval.
-    if getattr(analysis_state.round_loop, "pending_execution_review", None) is None:
-        allowed.insert(1, "skip")
+    allowed = [
+        action for action, offered in (
+            ("retry", replans < 1),
+            (
+                "skip",
+                getattr(
+                    analysis_state.round_loop, "pending_execution_review", None,
+                ) is None,
+            ),
+            ("terminate", True),
+        ) if offered
+    ]
     info = {
         "failure_kind": "plan_lineage_unresolved",
         "question_token": _uuid.uuid4().hex,
@@ -2063,6 +2071,61 @@ async def _ask_plan_declaration(self, state, detail: str, key: str) -> Optional[
     return None
 
 
+async def _approve_fresh_plan_as_user(
+    self, state: WorkflowState, *, lineage_override: str = "fresh",
+) -> WorkflowState:
+    """Apply the user's "approve as brand-new" choice with user identity.
+
+    The plan gate is not re-entered: in tiered mode that would let a Co-PI or
+    timer approval run without the lineage override, fail identically, and
+    report the failure back to the user.  The approval is audited as a user
+    decision carrying the override.
+    """
+    from ...services.escalations import escalation_for_gate
+    from ...services.gate_receipts import pending_answer
+
+    analysis_state = state["analysis_state"]
+    plan = analysis_state.current_plan
+    gate = _plan_gate_name(analysis_state, plan, state)
+    context = gate_context(analysis_state, gate)
+    row = escalation_for_gate(
+        analysis_state, gate, context.get("instance_id") if context else None,
+    )
+    pending = pending_answer(analysis_state, gate)
+    mark_gate_context(
+        analysis_state, gate,
+        pending_actor="user", pending_action={"action": "approve"},
+    )
+    try:
+        approved = await self._approve_plan(
+            state, plan, analysis_state, "approved",
+            allow_legacy_approved=bool(
+                plan is not None
+                and plan.status == "approved"
+                and plan.scope_contract_version is None
+            ),
+            escalation=row,
+            receipt_answer=pending if isinstance(pending, dict) else None,
+            receipt_result=(
+                {"action": "approve"} if isinstance(pending, dict) else None
+            ),
+            lineage_override=lineage_override,
+        )
+    except PlanHostIntegrityError as exc:
+        _record_plan_host_outcome(self, state, "approve_fresh", exc)
+        await self._send_message(
+            "error",
+            "The plan still cannot be approved as a new plan: " + str(exc)[:1200],
+            AgentType.PI,
+        )
+        state["plan_approved"] = False
+        return state
+    if approved:
+        state.pop("plan_lineage_replan_requested", None)
+        return state
+    state["plan_approved"] = False
+    return state
+
 async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
     """Run the plan gate and surface Host lineage damage as a user question.
 
@@ -2080,26 +2143,11 @@ async def _user_review_gate(self, state: WorkflowState) -> WorkflowState:
             action = await _ask_plan_host_integrity(self, state, exc)
             analysis_state = state["analysis_state"]
             if action == "skip":
-                # Do not record a terminal decision here: the gate context for
-                # this presentation must stay open so the fresh approval can
-                # write its own terminal row.  Recording it first marked the
-                # presentation resolved and made the re-entry below treat the
-                # same plan as "already terminal", so the approval silently
-                # never happened.  _approve_plan_impl audits the override.
-                try:
-                    return await _user_review_gate_once(
-                        self, state, lineage_override="fresh",
-                    )
-                except PlanHostIntegrityError as again:
-                    _record_plan_host_outcome(self, state, "approve_fresh", again)
-                    await self._send_message(
-                        "error",
-                        "The plan still cannot be approved as a new plan: "
-                        + str(again)[:1200],
-                        AgentType.PI,
-                    )
-                    state["plan_approved"] = False
-                    return state
+                # Apply the user's fresh approval directly instead of
+                # re-entering the whole gate.  In tiered mode a re-entry lets
+                # a Co-PI or timer approval run again without the override,
+                # fail identically, and hand the user an error.
+                return await _approve_fresh_plan_as_user(self, state)
             if action == "retry":
                 _record_plan_host_outcome(self, state, "replan", exc)
                 _withdraw_plan_receipt(analysis_state, _plan_gate_name(

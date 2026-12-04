@@ -232,7 +232,7 @@ async def test_spent_replan_is_no_longer_offered():
     info = wf._drive_hitl_gate.await_args.kwargs["info_payload"]
     # One replan is already spent, so only skip/terminate remain; skip stays
     # offered because no execution review is pending.
-    assert info["allowed_actions"] == ["terminate", "skip"]
+    assert info["allowed_actions"] == ["skip", "terminate"]
     assert state.round_loop.user_summary_requested is True
 
 
