@@ -120,13 +120,14 @@ def resolve_revision_predecessor(
         return LineageResolution("root", None, "fresh")
 
     committed = committed_plan_version(state, revision_of)
-    if committed is not None and (
-        not plan_stage
-        or str(getattr(committed, "stage", "") or "") == plan_stage
-    ):
+    if committed is not None:
+        # Stage is not part of lineage identity: the generation side does not
+        # consider it, and a planning-dialogue revision may legitimately revise
+        # a committed plan from another stage.  Only the execution-review
+        # fallback below compares stages.
         return LineageResolution("committed", revision_of, "committed")
 
-    walked = resolve_lineage(state, revision_of, plan_stage=plan_stage or None)
+    walked = resolve_lineage(state, revision_of)
     if walked.kind == "committed":
         return LineageResolution(
             "committed", walked.plan_id, "dialogue_chain", walked.chain_ids,

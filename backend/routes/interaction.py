@@ -2270,11 +2270,22 @@ async def _apply_structured_answer(
         ) is None
     )
     if gate in {"plan_review", "plan_revision"} and workflow is None:
+        from backend.services.plan_approval import PlanHostIntegrityError
+
         try:
             prepare_plan_approval(
                 state, state.current_plan,
                 allow_legacy_approved=allow_legacy_plan_approval,
             )
+        except PlanHostIntegrityError as exc:
+            raise HTTPException(
+                409,
+                {
+                    "code": getattr(exc, "code", "") or "plan_lineage_unresolved",
+                    "message": str(exc),
+                    "return_to_gate": True,
+                },
+            ) from exc
         except PlanPreparationError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -2295,6 +2306,7 @@ async def _apply_structured_answer(
         from backend.services.gate_decisions import effective_gate_mandate
         from backend.services.plan_approval import (
             PlanCohortTriggerError,
+            PlanHostIntegrityError,
             PlanScopeApprovalError,
             complete_text_plan_approval,
         )
@@ -2315,6 +2327,18 @@ async def _apply_structured_answer(
                 escalation_id=row.id,
                 allow_legacy_approved=allow_legacy_plan_approval,
             )
+        except PlanHostIntegrityError as exc:
+            # Host lineage damage cannot be repaired by the model or by
+            # retrying the same answer: surface the code and leave the gate
+            # open so the web client can ask how to proceed.
+            raise HTTPException(
+                409,
+                {
+                    "code": getattr(exc, "code", "") or "plan_lineage_unresolved",
+                    "message": str(exc),
+                    "return_to_gate": True,
+                },
+            ) from exc
         except PlanCohortTriggerError as exc:
             raise HTTPException(
                 422,
@@ -5333,6 +5357,7 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                         )
                         from backend.services.plan_approval import (
                             PlanCohortTriggerError,
+                            PlanHostIntegrityError,
                             PlanScopeApprovalError,
                             complete_text_plan_approval,
                         )
@@ -5382,6 +5407,16 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
                                     allow_legacy_plan_approval
                                 ),
                             )
+                        except PlanHostIntegrityError as exc:
+                            raise HTTPException(
+                                409,
+                                {
+                                    "code": getattr(exc, "code", "")
+                                    or "plan_lineage_unresolved",
+                                    "message": str(exc),
+                                    "return_to_gate": True,
+                                },
+                            ) from exc
                         except PlanCohortTriggerError as exc:
                             raise HTTPException(
                                 422,

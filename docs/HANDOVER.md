@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.68.10 · **Last updated**: 2026-12-03
+**Version**: 0.68.11 · **Last updated**: 2026-12-04
 
 ## Architecture and source map
 
@@ -273,9 +273,13 @@ and the web intervention offers re-plan (once), approve as a brand-new plan
 (only without a pending execution review), or stop with the report. Repeated
 invalid cohort declarations are counted per stable scope key; after two
 corrections the same dialog offers one more model correction (up to two grants)
-or a stop. Both decisions are recorded on the gate-decision audit row with
-`applied=false`; cold REST gate answers return 409 with a stale-question or
-action-not-allowed code.
+or a stop. The chosen action is recorded on the gate-decision audit row (a
+successful fresh approval with `lineage_override="fresh"`; a re-plan or stop with
+`applied=false`). REST callers see two distinct 409 families: a cold plan
+approval that hits Host-integrity damage returns 409 with the failure `code` and
+`return_to_gate=true` (nothing was written, the gate stays open), while the
+intervention endpoint returns 409 `stale_gate_question` or `action_not_allowed`
+when the question token or the offered action set does not match.
 
 `SCAI_PLAN_GATE_TRACE=1` (off by default) logs why a plan-gate receipt is or is
 not applied — missing receipt, closed presentation context, plan or scope
@@ -581,11 +585,19 @@ sessions as well as ordinary execution. Keep schemas at route boundaries and
 business logic in services. Add regression coverage for the affected behavior,
 run the relevant supported checks, and run `git diff --check`.
 
-Gate answers are applied by the running workflow, and the platform republishes a
-parked question only for a connection that is present. A client that speaks only
-REST can record an answer that nothing applies and leave the session `running` at
-an unpublished decision; keep a WebSocket open (`/ws/{session_id}` with the
-`scai.jwt.v1` subprotocol the SPA uses) when a session is driven headlessly.
+Gate answers reach the workflow through three distinct paths, and a REST-only
+driver must know which one applies. A **running** workflow consumes REST answers
+itself: the answer is saved durably and the live gate loop picks it up, with or
+without a WebSocket. When the workflow object is **not loaded** (process restart,
+idle unload) but the question was already published, the cold answer is saved and
+starts a headless consumer that applies it
+(`backend/tests/test_b3_host_answer_restart.py`). Only when a workflow failed
+before it published the question — the pre-0.68.7 `plan_revision` crash is the
+recorded case — is there nothing for REST to answer: the session shows no open
+question, and the operator must Resume in the web UI (or reconnect the
+`scai.jwt.v1` WebSocket and reopen the presentation). Holding a WebSocket is
+convenient for observing republished questions but is not required for the first
+two paths.
 
 For a release, synchronize the backend and Python client versions, README,
 this guide, and both administrator manuals. Add release notes to

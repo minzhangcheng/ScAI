@@ -621,6 +621,14 @@ class AnalysisState(BaseModel):
     # lineage/round/stage/task correction key.  Reset by a successful approval;
     # the model gets bounded correction rounds before the gate asks the user.
     plan_declaration_rejections: Dict[str, int] = Field(default_factory=dict)
+    # Bounded user grants for a Host lineage replan, keyed by the stable
+    # lineage/round/stage correction key.  This lives on AnalysisState because
+    # undeclared graph-state keys are dropped between LangGraph nodes; keeping
+    # it in ``state`` let the "replan at most once" limit reset on every pass.
+    plan_lineage_replans: Dict[str, int] = Field(default_factory=dict)
+    # Bounded user grants for one more cohort-declaration correction after the
+    # consecutive rejection budget is spent, same stable key.
+    plan_declaration_grants: Dict[str, int] = Field(default_factory=dict)
     # Durable evidence-gap disclosure. Set when approval must wait for a real
     # source instead of asking a model to invent the missing Round 1 identity.
     foundation_evidence_pending: Optional[Dict[str, Any]] = None

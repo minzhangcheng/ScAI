@@ -112,7 +112,15 @@ def resolve_lineage(
     This is the single lineage resolver shared by plan generation (A1) and
     approval (A2).  It never treats a draft as committed and never guesses past
     an id that the session does not hold.
+
+    ``plan_stage`` is accepted for callers that already know their stage but is
+    deliberately not a filter: a planning-dialogue revision may legitimately
+    revise a committed plan from a different stage (for example an Innovation
+    round planned as ``full`` after a ``stage2`` commit).  Stage identity only
+    disambiguates the execution-review fallback in
+    :func:`backend.services.plan_approval.resolve_revision_predecessor`.
     """
+    del plan_stage  # stage is not part of lineage identity
     current_id = str(start_id or "").strip()
     if not current_id:
         return LineageResolution("root", None, "root")
@@ -124,10 +132,7 @@ def resolve_lineage(
             return LineageResolution("unresolved", None, "unresolved", tuple(chain))
         seen.add(current_id)
         committed = committed_plan_version(state, current_id)
-        if committed is not None and (
-            not plan_stage
-            or str(getattr(committed, "stage", "") or "") == str(plan_stage)
-        ):
+        if committed is not None:
             return LineageResolution(
                 "committed", current_id, "committed", tuple(chain),
             )
@@ -160,9 +165,7 @@ def lineage_parent_for(state: Any, previous: Any) -> Optional[str]:
     parent_id = str(getattr(previous, "revision_of", None) or "").strip()
     if not parent_id:
         return None
-    resolution = resolve_lineage(
-        state, parent_id, plan_stage=getattr(previous, "stage", None),
-    )
+    resolution = resolve_lineage(state, parent_id)
     if resolution.kind == "committed":
         return resolution.plan_id
     if resolution.kind == "root":

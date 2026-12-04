@@ -47,7 +47,7 @@ def test_over_long_deliverable_text_is_strict_or_clamped_explicitly():
     """New model output is rejected; only the persisted-load path clamps."""
     paragraph = "Bulk QC and design: " + "sample-level inventory; " * 60
     raw = [{"id": "tab-input", "kind": "table", "text": paragraph}]
-    with pytest.raises(ValueError, match="deliverable text exceeds"):
+    with pytest.raises(ValueError, match="text has \\d+ characters"):
         normalize_plan_deliverables(raw)
     items = normalize_plan_deliverables(raw, clamp_text=True)
     assert len(items) == 1
@@ -143,7 +143,6 @@ async def test_computed_stopped_phase_does_not_end_the_batch_review():
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_plan_gate_trace_tolerates_odd_receipts(monkeypatch):
     """Diagnostics must never change a gate's behavior."""
     from backend.workflow.planning_parts.review import (
@@ -165,6 +164,7 @@ async def test_plan_gate_trace_tolerates_odd_receipts(monkeypatch):
     await __import__("asyncio").sleep(0)
 
 
+@pytest.mark.asyncio
 async def test_recorded_stop_still_ends_the_batch_review():
     state = _state(phase="stopped", user_summary_requested=True)
     pending = SimpleNamespace(dispatch_id="dispatch-x", plan_id="plan-x",

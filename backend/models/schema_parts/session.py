@@ -377,6 +377,67 @@ def _clamped_deliverable_text(value: Any) -> Any:
     return clipped + "\u2026"
 
 
+def plan_deliverable_errors(raw: Any, *, clamp_text: bool = False) -> List[str]:
+    """Every concrete checklist violation, so one correction round can fix all.
+
+    Report-only: nothing is clamped or dropped here.  Text length is checked
+    last so a caller that only wants to clamp display text can still see every
+    structural error.
+    """
+    if not isinstance(raw, list):
+        return ["deliverables must be a list"]
+    errors: List[str] = []
+    if len(raw) > MAX_PLAN_DELIVERABLES:
+        errors.append(
+            "deliverables must be a list of at most "
+            f"{MAX_PLAN_DELIVERABLES} items (got {len(raw)})"
+        )
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "").strip()
+        if item_id:
+            if item_id in seen:
+                duplicates.add(item_id)
+            seen.add(item_id)
+        kind = item.get("kind")
+        if kind not in ("figure", "table", "method"):
+            errors.append(f"deliverable {index} has invalid kind {kind!r}")
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            errors.append(f"deliverable {index} text is empty")
+            continue
+        length = len(text.strip())
+        if length > PLAN_DELIVERABLE_TEXT_LIMIT and not clamp_text:
+            errors.append(
+                f"deliverable {index} text has {length} characters "
+                f"(limit {PLAN_DELIVERABLE_TEXT_LIMIT})"
+            )
+    if duplicates:
+        errors.append(
+            "duplicate deliverable id: " + ", ".join(sorted(duplicates))
+        )
+    return errors
+
+
+def deliverable_errors_are_text_length_only(message: str) -> bool:
+    """True when every reported checklist error is only over-long text.
+
+    The plan caller gives the model one correction round for structural
+    violations; when the only remaining problem is display text length it
+    clamps instead, so this predicate decides between those two paths.
+    """
+    parts = [part.strip() for part in str(message or "").split(";") if part.strip()]
+    if not parts:
+        return False
+    return all(
+        "text has " in part and f"(limit {PLAN_DELIVERABLE_TEXT_LIMIT})" in part
+        for part in parts
+    )
+
+
 def normalize_plan_deliverables(
     raw: Any, *, clamp_text: bool = False,
 ) -> List[PlanDeliverable]:
@@ -389,35 +450,19 @@ def normalize_plan_deliverables(
     one correction round and only falls back to ``clamp_text=True`` when the
     sole remaining error is over-long display text.
     """
-    if not isinstance(raw, list):
-        raise ValueError("deliverables must be a list")
-    if len(raw) > MAX_PLAN_DELIVERABLES:
-        raise ValueError(
-            "deliverables must be a list of at most "
-            f"{MAX_PLAN_DELIVERABLES} items (got {len(raw)})"
-        )
+    errors = plan_deliverable_errors(raw, clamp_text=clamp_text)
+    if errors:
+        raise ValueError("; ".join(errors))
     prepared: List[Any] = []
-    for index, item in enumerate(raw, start=1):
-        if not isinstance(item, dict):
-            prepared.append(item)
-            continue
-        kind = item.get("kind")
-        if kind not in ("figure", "table", "method"):
-            raise ValueError(
-                f"deliverable {index} has invalid kind {kind!r}"
-            )
-        text = item.get("text")
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"deliverable {index} text is empty")
-        length = len(text.strip())
-        if length > PLAN_DELIVERABLE_TEXT_LIMIT:
-            if not clamp_text:
-                raise ValueError(
-                    "deliverable text exceeds "
-                    f"{PLAN_DELIVERABLE_TEXT_LIMIT} characters "
-                    f"(item {index}: {length} characters)"
-                )
-            item = {**item, "text": _clamped_deliverable_text(text)}
+    for item in raw:
+        if isinstance(item, dict):
+            text = item.get("text")
+            if (
+                isinstance(text, str)
+                and len(text.strip()) > PLAN_DELIVERABLE_TEXT_LIMIT
+                and clamp_text
+            ):
+                item = {**item, "text": _clamped_deliverable_text(text)}
         prepared.append(item)
     items = [PlanDeliverable.model_validate(item) for item in prepared]
     if len({item.id for item in items}) != len(items):

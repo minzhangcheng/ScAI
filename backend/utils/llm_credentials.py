@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from typing import Optional
 
-SCAI_API_KEY_MISUSE = "这是 ScAI API key，请填写模型服务的 key"
+SCAI_API_KEY_MISUSE = (
+    "这是 ScAI API key，请填写模型服务的 key"
+    " / This is a ScAI API key; enter the model provider's key instead"
+)
 
 
 def reject_scai_api_key(value: Optional[str]) -> Optional[str]:
