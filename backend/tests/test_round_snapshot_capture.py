@@ -18,6 +18,7 @@ import time
 import pytest
 
 from backend.constants import (
+    GATE_ANNOTATION_CONFIRMATION,
     GATE_DIRECTION_SELECTION,
     GATE_ROUND_WAIT,
 )
@@ -323,6 +324,42 @@ async def test_a_committed_generation_is_captured_whole(capture):
         assert target.is_file(), relpath
         assert _digest_of(target) == entry["sha256"], relpath
         assert target.stat().st_size == entry["size"], relpath
+
+
+@pytest.mark.asyncio
+async def test_annotation_snapshot_restores_paired_channels_before_node_finishes(capture):
+    from backend.models.schemas import TaskStatus
+    from backend.services.round_snapshots.restore import restore_snapshot_into_new_session
+    from backend.services.session_store import load_session_from_disk
+
+    workflow, state = capture(round_number=1)
+    snapshot = await capture_decision_snapshot(
+        workflow,
+        state,
+        gate=GATE_ANNOTATION_CONFIRMATION,
+        workflow_state={
+            "current_round": 1,
+            "auto_revision_dispatch": False,
+            "bound_dispatch_id": "dispatch-1",
+            "bioinformatics_early_return": None,
+        },
+        prepare=lambda: asyncio.sleep(0),
+    )
+
+    assert snapshot == "r001-annotation-g57"
+    capsule = json.loads((_bundle(state.id, snapshot) / layout.CONTINUATION_NAME).read_text())
+    paired_channels = {
+        "current_round": 1, "planning_stage": "full", "plan_approved": True,
+        "should_continue": True,
+    }
+    assert capsule["workflow_state_keys"] == sorted(paired_channels)
+    new_id = await restore_snapshot_into_new_session(
+        source_session_id=state.id, snapshot=snapshot, user_id=state.user_id,
+    )
+    restored = load_session_from_disk(new_id)
+    assert restored.status == TaskStatus.WAITING_ANNOTATION
+    assert restored.restore_resume_gate == GATE_ANNOTATION_CONFIRMATION
+    assert restored.restore_resume_workflow_state == paired_channels
 
 
 @pytest.mark.asyncio

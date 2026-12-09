@@ -124,7 +124,16 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
     )
     await loadBatchesForRound(target)
   }
-  const viewPlanVersion = async (versionId: string) => {
+  const closeViewedPlan = () => {
+    planRequestSeq.current += 1
+    setPlanLoading(null)
+    setViewedPlan(null)
+  }
+  const togglePlanVersion = async (versionId: string) => {
+    if (viewedPlan?.id === versionId) {
+      closeViewedPlan()
+      return
+    }
     const seq = ++planRequestSeq.current
     setPlanLoading(versionId)
     try {
@@ -326,10 +335,13 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
                   )}
                   <button
                     className="text-accent-600 hover:underline"
-                    onClick={() => void viewPlanVersion(version.id)}
+                    onClick={() => void togglePlanVersion(version.id)}
                     disabled={planLoading === version.id}
+                    aria-expanded={viewedPlan?.id === version.id}
                   >
-                    {planLoading === version.id ? '...' : 'View'}
+                    {planLoading === version.id ? '...' : viewedPlan?.id === version.id
+                      ? (language === 'zh' ? '收起' : 'Collapse')
+                      : (language === 'zh' ? '查看' : 'View')}
                   </button>
                 </div>
               ))}
@@ -342,7 +354,12 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
                     {viewedPlan.stage ? ` · ${viewedPlan.stage}` : ''}
                     {viewedPlan.status ? ` · ${viewedPlan.status}` : ''}
                   </span>
-                  <button onClick={() => setViewedPlan(null)}>×</button>
+                  <button
+                    aria-label={language === 'zh' ? '关闭计划详情' : 'Close plan details'}
+                    onClick={closeViewedPlan}
+                  >
+                    ×
+                  </button>
                 </div>
                 {viewedPlan.body ? (
                   <div className="max-h-80 overflow-auto text-sm">

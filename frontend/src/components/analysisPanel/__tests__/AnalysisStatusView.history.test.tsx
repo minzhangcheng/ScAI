@@ -60,7 +60,7 @@ describe('AnalysisStatusView historical batch/plan owners', () => {
     expect(screen.getByRole('button', { name: 'View' })).toBeEnabled()
   })
 
-  it('fetches a historical plan through the authenticated client and renders its body', async () => {
+  it('uses the plan-version button to view and collapse a historical plan', async () => {
     mockedApiFetch.mockResolvedValueOnce({
       id: 'plan-1',
       body: '# Historical plan\n\nRun QC.',
@@ -73,6 +73,13 @@ describe('AnalysisStatusView historical batch/plan owners', () => {
 
     await screen.findByText('Run QC.')
     expect(mockedApiFetch).toHaveBeenCalledWith('/session/session-a/plans/plan-1')
+
+    const collapse = screen.getByRole('button', { name: 'Collapse' })
+    expect(collapse).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(collapse)
+    expect(screen.queryByText('Run QC.')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'View' })).toHaveAttribute('aria-expanded', 'false')
+    expect(mockedApiFetch).toHaveBeenCalledTimes(1)
   })
 
   it('loads an arbitrary historical round and renders its full declaration', async () => {
