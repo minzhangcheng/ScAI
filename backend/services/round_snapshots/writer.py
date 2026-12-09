@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from backend.constants import GATE_ANNOTATION_CONFIRMATION
 from backend.services.session_save_receipt import require_session_write
 from .gates import retention_rank
 from .layout import (
@@ -513,12 +514,12 @@ def _verify_pinned_generation(session_id: str, pinned: dict[str, Path], revision
 
 def _verify_continuation_capsule(
     session_id: str, checkpoint: Path, capsule: dict[str, Any],
-) -> None:
+) -> dict[str, Any]:
     """Run restore's continuation check before a bundle can be published."""
     from .restore import SnapshotRestoreError, _continuation_channels
 
     try:
-        _continuation_channels(checkpoint, session_id, capsule)
+        return _continuation_channels(checkpoint, session_id, capsule)
     except SnapshotRestoreError as exc:
         raise SnapshotPrecondition(exc.reason) from exc
 
@@ -818,6 +819,7 @@ async def capture_decision_snapshot(
     except SnapshotPrecondition as unmet:
         logger.info(
             "[%s] no decision snapshot at %s: %s", session_id, gate, unmet.reason,
+            exc_info=unmet.reason == "continuation_unreadable",
         )
         _record_failure(
             session_id, _provisional_id(analysis_state, sandbox, gate),
@@ -910,10 +912,16 @@ async def _capture(
         pinned = _pin_generation(sandbox, session_id, revision, pin_dir)
         runtime_manifest = _verify_pinned_generation(session_id, pinned, revision)
 
-        capsule = _capsule(analysis_state, workflow_state, gate)
-        _verify_continuation_capsule(
+        # Annotation runs inside the executor. Its in-progress position is in
+        # the paired executor checkpoint, while the live node dict also holds
+        # updates and temporary keys that LangGraph has not checkpointed.
+        is_annotation = gate == GATE_ANNOTATION_CONFIRMATION
+        capsule = _capsule(analysis_state, None if is_annotation else workflow_state, gate)
+        channels = _verify_continuation_capsule(
             session_id, pinned["pair_checkpoint"], capsule,
         )
+        if is_annotation:
+            capsule["workflow_state_keys"] = sorted(channels)
         files = await _watched(
             lambda: _stage_session_files(
                 session_id=session_id, sandbox=sandbox, staging=staging,

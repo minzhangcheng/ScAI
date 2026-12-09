@@ -84,7 +84,6 @@ async def _capture_annotation_snapshot(self, state):
         self,
         state,
         gate=GATE_ANNOTATION_CONFIRMATION,
-        workflow_state=getattr(self, "_current_graph_state", None),
         prepare=prepare,
     )
     mark_gate_context(

@@ -530,6 +530,7 @@ describe('DecisionLogPanel', () => {
         onOpenSession={onOpenSession}
       />,
     )
+    fireEvent.click(screen.getByText('Decision log'))
     expect(screen.getAllByText(/A is tractable/).length).toBe(2)
     expect(screen.getAllByText('Co-PI')).toHaveLength(2)
     expect(screen.getAllByRole('button', { name: /Restore before/ })).toHaveLength(1)
@@ -566,9 +567,16 @@ describe('DecisionLogPanel', () => {
         }]}
       />,
     )
+    const summary = screen.getByText('Decision log')
+    expect(summary.closest('details')).not.toHaveAttribute('open')
+    expect(screen.getByText(/clustering resolution/)).not.toBeVisible()
+    fireEvent.click(summary)
+    expect(summary.closest('details')).toHaveAttribute('open')
     expect(screen.getByText(/Batch reviews/)).toBeInTheDocument()
-    expect(screen.getByText(/clustering resolution/)).toBeInTheDocument()
-    expect(screen.getByText(/Repeat clustering/)).toBeInTheDocument()
+    expect(screen.getByText(/clustering resolution/)).toBeVisible()
+    expect(screen.getByText(/Repeat clustering/)).toBeVisible()
+    fireEvent.click(summary)
+    expect(screen.getByText(/Repeat clustering/)).not.toBeVisible()
   })
 
   it('does not expose restore controls without snapshots', () => {
@@ -578,6 +586,7 @@ describe('DecisionLogPanel', () => {
         records={[{ ...record, snapshotId: null }]}
       />,
     )
+    fireEvent.click(screen.getByText('Decision log'))
     expect(screen.queryByRole('button', { name: /Restore before/ })).toBeNull()
   })
 })
