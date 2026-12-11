@@ -1,0 +1,1030 @@
+"""Mechanical plan-book operations on living Markdown plan documents (0.69.x).
+
+The host only performs mechanical text operations here; it never judges plan
+content. This module is the single writer of ``PlanDoc.markdown``. Rendered
+files under ``<session>/plans/`` are projections that are never read back.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import List, Literal, Optional, Sequence, Set, Tuple
+
+from backend.config import get_session_plans
+from backend.models.schemas import AnalysisState, PlanDoc, PlanDocStage, PlanRevision
+from backend.utils.files import atomic_write_text
+
+logger = logging.getLogger(__name__)
+
+MAX_PLAN_CHARS = 40_000
+MAX_SUMMARY_CHARS = 300
+HISTORY_RESULT_CHARS = 120
+PLAN_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+_TRUNCATION_NOTE = "_(Plan text truncated by host at 40000 characters.)_"
+
+#: Steps section header written and parsed by the host (``## Steps``).
+STEPS_HEADER_RE = re.compile(r"^##\s+steps\s*:?\s*$", re.IGNORECASE)
+#: LLM-authored revision log header that the host always strips.
+REVISIONS_HEADER_RE = re.compile(r"^##\s+revisions\s*:?\s*$", re.IGNORECASE)
+
+# A revisions section ends at the next level-1 or level-2 heading (or EOF).
+_SECTION_HEADING_RE = re.compile(r"^#{1,2}\s")
+# A steps section ends at the next heading of any level (or EOF).
+_ANY_HEADING_RE = re.compile(r"^#{1,6}\s")
+# Any top-level list item (used to decide where the steps section starts).
+_TOP_LEVEL_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+# Top-level list item, optionally carrying a checkbox and/or a step number.
+_LIST_ITEM_RE = re.compile(
+    r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(?:\d+[.)]\s+)?(?P<title>.*)$"
+)
+# Canonical step line: ``- [ ] 1. Title``.
+_STEP_LINE_RE = re.compile(r"^- \[([ xX])\] (\d+)\. ?(.*)$")
+
+
+class PlanBookError(ValueError):
+    """A plan-book operation that the host refuses for mechanical reasons.
+
+    The message is forwarded verbatim to the LLM, so every raise site must say
+    what the caller should do next (for example: re-read the plan, then retry
+    with an existing step number).
+    """
+
+
+@dataclass(frozen=True)
+class PlanStepView:
+    """One parsed step, including every markdown line that belongs to it."""
+
+    number: int
+    checked: bool
+    title: str
+    lines: Tuple[str, ...]
+
+
+def _as_lines(text: str) -> List[str]:
+    """Normalize CRLF/CR newlines and split ``text`` into lines."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def _unwrap_code_fence(text: str) -> Optional[str]:
+    """Return the content of a whole-document fence, or ``None`` when absent."""
+    stripped = text.strip()
+    if not (stripped.startswith("```") and stripped.endswith("```")):
+        return None
+    lines = stripped.split("\n")
+    if len(lines) < 2:
+        return None
+    return "\n".join(lines[1:-1])
+
+
+def _fence_flags(lines: Sequence[str]) -> List[bool]:
+    """Return a flag per line: ``True`` for fence delimiters and fenced content.
+
+    Fenced code is opaque to plan parsing: it is never scanned as a heading,
+    list item or revision marker and it must keep its bytes intact. An
+    unterminated fence is treated as covering every remaining line.
+    """
+    flags: List[bool] = []
+    marker: Optional[str] = None
+    for line in lines:
+        stripped = line.lstrip()
+        if marker is None:
+            if stripped.startswith("```"):
+                marker = "```"
+            elif stripped.startswith("~~~"):
+                marker = "~~~"
+            flags.append(marker is not None)
+        else:
+            flags.append(True)
+            if stripped.startswith(marker):
+                marker = None
+    return flags
+
+
+def _unclosed_fence_marker(lines: Sequence[str]) -> Optional[str]:
+    """Return the delimiter of a fence left open at EOF, or ``None``."""
+    marker: Optional[str] = None
+    for line in lines:
+        stripped = line.lstrip()
+        if marker is None:
+            if stripped.startswith("```"):
+                marker = "```"
+            elif stripped.startswith("~~~"):
+                marker = "~~~"
+        elif stripped.startswith(marker):
+            marker = None
+    return marker
+
+
+def _drop_revisions_sections(text: str) -> str:
+    """Remove every unfenced ``## Revisions`` section, header included.
+
+    A fenced example of a revisions section is document content, not a section
+    to strip, so fence delimiters and their content are skipped.
+    """
+    lines = text.split("\n")
+    fenced = _fence_flags(lines)
+    kept: List[str] = []
+    index = 0
+    while index < len(lines):
+        if not fenced[index] and REVISIONS_HEADER_RE.match(lines[index]):
+            index += 1
+            while index < len(lines) and not (
+                not fenced[index] and _SECTION_HEADING_RE.match(lines[index])
+            ):
+                index += 1
+            continue
+        kept.append(lines[index])
+        index += 1
+    return "\n".join(kept)
+
+
+def _find_steps_header(lines: List[str]) -> Optional[int]:
+    """Index of the first unfenced ``## Steps`` line, if any."""
+    fenced = _fence_flags(lines)
+    for index, line in enumerate(lines):
+        if not fenced[index] and STEPS_HEADER_RE.match(line):
+            return index
+    return None
+
+
+def _section_end(lines: List[str], start: int) -> int:
+    """Index of the first unfenced heading at or after ``start`` (or EOF)."""
+    fenced = _fence_flags(lines)
+    for index in range(start, len(lines)):
+        if not fenced[index] and _ANY_HEADING_RE.match(lines[index]):
+            return index
+    return len(lines)
+
+
+def _rewrite_step_lines(body: List[str], *, start: int) -> List[str]:
+    """Rewrite the lines of a steps section into canonical host form.
+
+    Fenced code lines are opaque: they are kept byte-for-byte and are never
+    promoted to steps, so an example block inside a plan cannot change the
+    canonical step list or lose its fence indentation.
+    """
+    fenced = _fence_flags(body)
+    rewritten: List[str] = []
+    number = start
+    seen_item = False
+    for index, line in enumerate(body):
+        if fenced[index]:
+            rewritten.append(line)
+            continue
+        item = _LIST_ITEM_RE.match(line)
+        if item is not None:
+            seen_item = True
+            title = item.group("title").strip()
+            rewritten.append(f"- [ ] {number}. {title}")
+            number += 1
+            continue
+        if not seen_item:
+            # Content before the first list item is kept verbatim.
+            rewritten.append(line)
+            continue
+        if not line.strip() or line[:1] in (" ", "\t"):
+            # Blank and indented lines already belong to the step above.
+            rewritten.append(line)
+            continue
+        # A bare continuation line is indented so it belongs to its step.
+        rewritten.append("  " + line)
+    return rewritten
+
+
+def _strip_truncation_note(text: str) -> Tuple[str, bool]:
+    """Remove the host truncation note from the start of ``text``, if present.
+
+    Returns the remaining text and whether a note was found. Stripping first
+    keeps the note itself out of the body-cap measurement and stops notes from
+    stacking on repeated normalization.
+    """
+    if not text.startswith(_TRUNCATION_NOTE):
+        return text, False
+    return text[len(_TRUNCATION_NOTE):].strip("\n"), True
+
+
+def _strip_host_wrappers(text: str) -> Tuple[str, bool]:
+    """Remove an outer code fence and a leading truncation note, in any order.
+
+    A fenced echo of a previously truncated plan carries the note *inside* the
+    fence, so a single note-then-fence pass would add a second note on
+    re-normalization. Peeling until neither wrapper applies keeps the output
+    at exactly one truncation note.
+    """
+    note_was_present = False
+    for _ in range(3):
+        unwrapped = _unwrap_code_fence(text)
+        if unwrapped is not None:
+            text = unwrapped
+            continue
+        stripped, found = _strip_truncation_note(text)
+        if not found:
+            break
+        text = stripped
+        note_was_present = True
+    return text, note_was_present
+
+
+def _finalize_plan_markdown(body: str, *, truncated: bool) -> str:
+    """Enforce the body cap on assembled Markdown and emit the note once.
+
+    Step rewriting grows list items (``- a`` -> ``- [ ] 1. a``), so the body is
+    re-measured after assembly; an input under the cap can still exceed it.
+    """
+    body = body.rstrip()
+    if len(body) > MAX_PLAN_CHARS:
+        logger.warning(
+            "Normalized plan markdown exceeded %d characters; truncating.",
+            MAX_PLAN_CHARS,
+        )
+        body = body[:MAX_PLAN_CHARS].rstrip()
+        truncated = True
+    if truncated:
+        body = _TRUNCATION_NOTE + "\n\n" + body
+    return body.rstrip() + "\n"
+
+
+def normalize_plan_markdown(text: str, *, start: int = 1) -> str:
+    """Return ``text`` as a canonical host-owned plan document.
+
+    The operation is purely mechanical: newlines are normalized, an outer code
+    fence, a previous truncation note and any ``## Revisions`` section are
+    removed, oversized text is truncated (never rejected), the ``## Steps``
+    section is located or inserted, and every top-level list item becomes
+    ``- [ ] {n}. {title}`` starting at ``start``. Fenced code blocks are
+    opaque: their bytes are preserved and they are never parsed as plan
+    structure. The assembled output is re-checked against ``MAX_PLAN_CHARS``
+    because step rewriting expands it; when the host appends its own
+    ``## Steps`` header the body is truncated first so the header always
+    survives intact.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    text, note_was_present = _strip_host_wrappers(text)
+
+    truncated = note_was_present or len(text) > MAX_PLAN_CHARS
+    if len(text) > MAX_PLAN_CHARS:
+        logger.warning("Plan markdown exceeded %d characters; truncating.", MAX_PLAN_CHARS)
+        text = text[:MAX_PLAN_CHARS]
+
+    text = _drop_revisions_sections(text)
+    lines = text.split("\n")
+    fenced = _fence_flags(lines)
+
+    header = _find_steps_header(lines)
+    if header is not None:
+        body_start = header + 1
+        body_end = _section_end(lines, body_start)
+        prefix = lines[:body_start]
+        body = lines[body_start:body_end]
+        suffix = lines[body_end:]
+    else:
+        first_item = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if not fenced[index] and _TOP_LEVEL_ITEM_RE.match(line)
+            ),
+            None,
+        )
+        if first_item is None:
+            # The host appends the steps header itself: budget the body cap for
+            # that suffix (and for closing an unterminated fence) so truncation
+            # can never clip the header into a dangling fragment.
+            appended = "\n\n## Steps"
+            open_fence = _unclosed_fence_marker(lines)
+            if open_fence is not None:
+                appended = "\n" + open_fence + appended
+            budget = MAX_PLAN_CHARS - len(appended)
+            if len(text) > budget:
+                logger.warning(
+                    "Plan markdown exceeded %d characters; truncating.",
+                    MAX_PLAN_CHARS,
+                )
+                text = text[:budget].rstrip()
+                truncated = True
+            result = text.rstrip() + appended + "\n"
+            return _finalize_plan_markdown(result, truncated=truncated)
+        body_start = first_item
+        body_end = _section_end(lines, body_start)
+        insertion = ["## Steps"]
+        if first_item > 0 and lines[first_item - 1].strip():
+            insertion = ["", "## Steps"]
+        prefix = lines[:first_item] + insertion
+        body = lines[body_start:body_end]
+        suffix = lines[body_end:]
+
+    rewritten = _rewrite_step_lines(body, start=start)
+    result = "\n".join(prefix + rewritten + suffix)
+    return _finalize_plan_markdown(result, truncated=truncated)
+
+
+def _steps_section(lines: List[str]) -> Optional[Tuple[int, int]]:
+    """Return ``(header_index, end_index)`` of the steps section, if any."""
+    header = _find_steps_header(lines)
+    if header is None:
+        return None
+    return header, _section_end(lines, header + 1)
+
+
+def _step_line_ranges_in(lines: List[str]) -> List[Tuple[int, int]]:
+    """Return ``(start, end)`` line ranges (end exclusive) for each step."""
+    section = _steps_section(lines)
+    if section is None:
+        return []
+    header, end = section
+    fenced = _fence_flags(lines)
+    starts = [
+        index
+        for index in range(header + 1, end)
+        if not fenced[index] and _STEP_LINE_RE.match(lines[index])
+    ]
+    ranges: List[Tuple[int, int]] = []
+    for position, step_start in enumerate(starts):
+        step_end = starts[position + 1] if position + 1 < len(starts) else end
+        while step_end > step_start + 1 and not lines[step_end - 1].strip():
+            step_end -= 1
+        ranges.append((step_start, step_end))
+    return ranges
+
+
+def _step_line_ranges(markdown: str) -> List[Tuple[int, int]]:
+    """Return ``(start, end)`` line ranges (end exclusive) of every step.
+
+    Later operations splice these ranges instead of doing string replacement on
+    the whole document.
+    """
+    return _step_line_ranges_in(_as_lines(markdown))
+
+
+def parse_steps(markdown: str) -> List[PlanStepView]:
+    """Parse the canonical steps of ``markdown`` into ``PlanStepView`` objects."""
+    lines = _as_lines(markdown)
+    steps: List[PlanStepView] = []
+    for step_start, step_end in _step_line_ranges_in(lines):
+        match = _STEP_LINE_RE.match(lines[step_start])
+        if match is None:  # defensive: ranges only point at step lines
+            continue
+        steps.append(
+            PlanStepView(
+                number=int(match.group(2)),
+                checked=match.group(1).lower() == "x",
+                title=match.group(3).strip(),
+                lines=tuple(lines[step_start:step_end]),
+            )
+        )
+    return steps
+
+
+#: Human-readable outcome labels used by result lines.
+_OUTCOME_LABELS = {"done": "Done", "partial": "Partial", "failed": "Failed"}
+
+#: Human-readable actor labels used by revision lines.
+_ACTOR_LABELS = {"bioinformatics": "Bioinformatics", "pi": "PI", "user": "User"}
+
+
+def _one_line_summary(text: str, max_chars: int) -> str:
+    """Collapse ``text`` to one trimmed line, truncating with an ellipsis.
+
+    Every whitespace run (newlines included) becomes a single space, so an LLM
+    summary can never inject extra steps or break the step structure. Later
+    tasks reuse this helper with their own length limits.
+    """
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
+def _cells_text(cells: Sequence[int]) -> str:
+    """Render cell references as ``cells 12–13, 15`` (runs joined by an en dash)."""
+    numbers = sorted(set(cells))
+    runs: List[str] = []
+    run_start = run_end = numbers[0]
+    for number in numbers[1:]:
+        if number == run_end + 1:
+            run_end = number
+            continue
+        runs.append(f"{run_start}–{run_end}" if run_end > run_start else str(run_start))
+        run_start = run_end = number
+    runs.append(f"{run_start}–{run_end}" if run_end > run_start else str(run_start))
+    prefix = "cell " if len(numbers) == 1 else "cells "
+    return prefix + ", ".join(runs)
+
+
+def _join_markdown(lines: List[str]) -> str:
+    """Join edited step lines back into a document ending in exactly one newline."""
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _validate_revision_actors(*, proposed_by: str, decided_by: str) -> None:
+    """Reject revision actors outside the allowed literals at runtime.
+
+    Type hints are erased at runtime, so an LLM can still pass arbitrary
+    strings here; only a ``PlanBookError`` is safe to surface back to it.
+    """
+    if proposed_by not in _ACTOR_LABELS:
+        raise PlanBookError(
+            f"Invalid proposed_by {proposed_by!r}; use 'bioinformatics', 'pi' or 'user'."
+        )
+    if decided_by not in ("pi", "user"):
+        raise PlanBookError(f"Invalid decided_by {decided_by!r}; use 'pi' or 'user'.")
+
+
+def _require_revisable(doc: PlanDoc) -> None:
+    """Reject revision operations unless the plan is approved or executing."""
+    if doc.status not in ("approved", "executing"):
+        raise PlanBookError(
+            f"Plan {doc.key} is {doc.status}; only approved or executing plans "
+            "can record revisions."
+        )
+
+
+def _revision_line(revision: PlanRevision) -> str:
+    """Render one revision as the canonical revisions-section line."""
+    return (
+        f"- Rev {revision.number} · {revision.at:%H:%M} · proposed by "
+        f"{_ACTOR_LABELS[revision.proposed_by]}, {revision.decision} by "
+        f"{_ACTOR_LABELS[revision.decided_by]} — {revision.reason}"
+    )
+
+
+def _with_revision_lines(lines: List[str], new_lines: List[str]) -> List[str]:
+    """Return ``lines`` with ``new_lines`` appended at the revisions section end.
+
+    The section ends right before the next unfenced level-1/2 heading (usually
+    EOF); a fenced example of a revisions section is never used or edited. A
+    document without a revisions section gets one appended before ``new_lines``.
+    """
+    fenced = _fence_flags(lines)
+    header = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if not fenced[index] and REVISIONS_HEADER_RE.match(line)
+        ),
+        None,
+    )
+    if header is None:
+        kept = list(lines)
+        while kept and not kept[-1].strip():
+            kept.pop()
+        return kept + ["", "## Revisions"] + list(new_lines)
+
+    end = len(lines)
+    for index in range(header + 1, len(lines)):
+        if not fenced[index] and _SECTION_HEADING_RE.match(lines[index]):
+            end = index
+            break
+    insert_at = end
+    while insert_at > header + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    return lines[:insert_at] + list(new_lines) + lines[insert_at:]
+
+
+def _plan_slug(direction: str) -> str:
+    """Return the key slug for ``direction`` (``[a-z0-9-]``, at most 32 chars)."""
+    slug = re.sub(r"[^a-z0-9]+", "-", direction.lower()).strip("-")
+    return slug[:32].strip("-")
+
+
+def next_plan_key(
+    state: AnalysisState,
+    *,
+    round_number: int,
+    stage: PlanDocStage,
+    direction: str = "",
+) -> str:
+    """Return an unused plan key for ``stage`` and ``round_number``.
+
+    ``stage1``/``stage2`` keys carry the round, ``full`` keys carry a slug of
+    the direction (``plan`` when the direction has no usable slug), and
+    ``chat``/``supp`` keys are numbered independently. An existing base key is
+    reused as a prefix and suffixed with ``-2``, ``-3``, and so on.
+    """
+    if stage in ("stage1", "stage2"):
+        base = f"r{round_number:02d}-{stage}"
+    elif stage == "full":
+        base = f"r{round_number:02d}-{_plan_slug(direction) or 'plan'}"
+    else:
+        prefix = f"{stage}-"
+        count = sum(1 for doc in state.plan_docs if doc.key.startswith(prefix))
+        base = f"{stage}-{count + 1:03d}"
+
+    used = {doc.key for doc in state.plan_docs}
+    if base not in used:
+        return base
+    suffix = 2
+    while f"{base}-{suffix}" in used:
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def create_plan_doc(
+    state: AnalysisState,
+    *,
+    round_number: int,
+    stage: PlanDocStage,
+    markdown: str,
+    direction: str = "",
+    at: Optional[datetime] = None,
+) -> PlanDoc:
+    """Create, store and activate a draft plan document from ``markdown``."""
+    doc = PlanDoc(
+        key=next_plan_key(
+            state, round_number=round_number, stage=stage, direction=direction
+        ),
+        round_number=round_number,
+        stage=stage,
+        direction=direction,
+        lineage_id=state.restore_branch_id or "main",
+        markdown=normalize_plan_markdown(markdown),
+        created_at=at or datetime.now(),
+    )
+    state.plan_docs.append(doc)
+    state.active_plan_key = doc.key
+    return doc
+
+
+def get_plan_doc(state: AnalysisState, key: str) -> Optional[PlanDoc]:
+    """Return the stored document for ``key`` itself (never a copy)."""
+    for doc in state.plan_docs:
+        if doc.key == key:
+            return doc
+    return None
+
+
+def active_plan_doc(state: AnalysisState) -> Optional[PlanDoc]:
+    """Return the stored document named by ``state.active_plan_key``."""
+    if state.active_plan_key is None:
+        return None
+    return get_plan_doc(state, state.active_plan_key)
+
+
+def revise_draft(doc: PlanDoc, markdown: str) -> None:
+    """Replace the full text of a draft plan; frozen steps are handled later."""
+    if doc.status != "draft":
+        raise PlanBookError(
+            f"Plan {doc.key} is {doc.status}; only draft plans can be revised. "
+            "Use replace_pending to change the unexecuted steps of an approved plan."
+        )
+    doc.markdown = normalize_plan_markdown(markdown)
+
+
+def approve(doc: PlanDoc, *, by: Sequence[str], at: Optional[datetime] = None) -> None:
+    """Approve a draft plan, freezing its text and step list."""
+    if doc.status != "draft":
+        raise PlanBookError(
+            f"Plan {doc.key} is {doc.status}; only draft plans can be approved."
+        )
+    doc.status = "approved"
+    doc.approved_at = at or datetime.now()
+    doc.approved_by = list(by)
+
+
+def tick(
+    doc: PlanDoc,
+    step: int,
+    outcome: Literal["done", "partial", "failed"],
+    summary: str,
+    *,
+    at: Optional[datetime] = None,
+    cells: Sequence[int] = (),
+) -> PlanStepView:
+    """Append one result line to ``step`` and check it off.
+
+    Re-ticking an already checked step appends another result line; existing
+    lines are never rewritten. The plan moves from ``approved`` to
+    ``executing`` on the first tick.
+    """
+    if doc.status not in ("approved", "executing"):
+        raise PlanBookError(
+            f"Plan {doc.key} is {doc.status}; steps can only be ticked on an "
+            "approved or executing plan."
+        )
+    if outcome not in _OUTCOME_LABELS:
+        raise PlanBookError(
+            f"Invalid outcome {outcome!r}; use 'done', 'partial' or 'failed'."
+        )
+
+    at = at or datetime.now()
+    lines = _as_lines(doc.markdown)
+    ranges = _step_line_ranges_in(lines)
+    target: Optional[Tuple[int, int]] = None
+    for start, end in ranges:
+        match = _STEP_LINE_RE.match(lines[start])
+        if match is not None and int(match.group(2)) == step:
+            target = (start, end)
+            break
+    if target is None:
+        pending = [str(view.number) for view in parse_steps(doc.markdown) if not view.checked]
+        raise PlanBookError(
+            f"Step {step} does not exist in plan {doc.key}. "
+            f"Pending steps: {', '.join(pending) or 'none'}."
+        )
+
+    start, end = target
+    lines[start] = re.sub(r"^- \[ \]", "- [x]", lines[start], count=1)
+    parts = [f"**{_OUTCOME_LABELS[outcome]}**", at.strftime("%H:%M")]
+    if cells:
+        parts.append(_cells_text(cells))
+    result = "  - " + " · ".join(parts)
+    if summary.strip():
+        result += f" — {_one_line_summary(summary, MAX_SUMMARY_CHARS)}"
+    lines.insert(end, result)
+    doc.markdown = _join_markdown(lines)
+    doc.status = "executing"
+    return next(view for view in parse_steps(doc.markdown) if view.number == step)
+
+
+def finish(doc: PlanDoc, *, at: Optional[datetime] = None) -> None:
+    """Mark every unrun step as skipped and finish the plan (idempotent)."""
+    if doc.status == "finished":
+        return
+    if doc.status == "draft":
+        raise PlanBookError(
+            f"Plan {doc.key} is a draft; approve it before finishing."
+        )
+
+    at = at or datetime.now()
+    lines = _as_lines(doc.markdown)
+    stamp = f"  - Not run — execution ended {at.strftime('%H:%M')}"
+    for start, end in reversed(_step_line_ranges_in(lines)):
+        match = _STEP_LINE_RE.match(lines[start])
+        if match is None or match.group(1).lower() == "x":
+            continue
+        lines.insert(end, stamp)
+    doc.markdown = _join_markdown(lines)
+    doc.status = "finished"
+    doc.finished_at = at
+
+
+def replace_pending(
+    doc: PlanDoc,
+    new_pending_markdown: str,
+    *,
+    reason: str,
+    proposed_by: Literal["bioinformatics", "pi", "user"],
+    decided_by: Literal["pi", "user"],
+    decision: Literal["accepted", "edited"] = "accepted",
+    at: Optional[datetime] = None,
+) -> PlanRevision:
+    """Replace the unrun steps of an approved or executing plan.
+
+    Checked steps are frozen: their lines are kept verbatim and in document
+    order, never renumbered or rewritten. New steps are normalized starting
+    after the highest frozen step number, so they can never reuse a frozen
+    number. The steps section is rebuilt by splicing line ranges; the rest of
+    the document is untouched. The revision is appended to ``doc.revisions``
+    and rendered in the revisions section.
+    """
+    if decision not in ("accepted", "edited"):
+        raise PlanBookError(
+            f"Invalid decision {decision!r}; use 'accepted' or 'edited'."
+        )
+    _validate_revision_actors(proposed_by=proposed_by, decided_by=decided_by)
+    _require_revisable(doc)
+
+    at = at or datetime.now()
+    lines = _as_lines(doc.markdown)
+    section = _steps_section(lines)
+    if section is None:
+        raise PlanBookError(
+            f"Plan {doc.key} has no '## Steps' section; re-read the plan and retry."
+        )
+    _header, section_end = section
+    ranges = _step_line_ranges_in(lines)
+    old_steps = parse_steps(doc.markdown)
+    frozen_blocks = [view.lines for view in old_steps if view.checked]
+    old_pending = [view for view in old_steps if not view.checked]
+
+    start = max((view.number for view in old_steps if view.checked), default=0) + 1
+    new_markdown = normalize_plan_markdown(new_pending_markdown, start=start)
+    new_steps = parse_steps(new_markdown)
+
+    if ranges:
+        prefix = lines[: ranges[0][0]]
+        between = lines[ranges[-1][1] : section_end]
+    else:
+        prefix = lines[:section_end]
+        while prefix and not prefix[-1].strip():
+            prefix.pop()
+        between = []
+
+    rebuilt: List[str] = list(prefix)
+    for block in frozen_blocks + [view.lines for view in new_steps]:
+        rebuilt.extend(block)
+    rebuilt.extend(between)
+    rebuilt.extend(lines[section_end:])
+
+    revision = PlanRevision(
+        number=len(doc.revisions) + 1,
+        at=at,
+        proposed_by=proposed_by,
+        decided_by=decided_by,
+        decision=decision,
+        reason=_one_line_summary(reason, MAX_SUMMARY_CHARS),
+        removed_pending="\n".join(
+            line for view in old_pending for line in view.lines
+        ),
+        added_pending="\n".join(
+            line for view in new_steps for line in view.lines
+        ),
+    )
+    revision_lines = [_revision_line(revision)]
+    if old_pending:
+        replaced = _one_line_summary(
+            ", ".join(f"{view.number}. {view.title}" for view in old_pending),
+            MAX_SUMMARY_CHARS,
+        )
+        revision_lines.append(f"  - Replaced pending steps: {replaced}")
+
+    doc.markdown = _join_markdown(_with_revision_lines(rebuilt, revision_lines))
+    doc.revisions.append(revision)
+    return revision
+
+
+def record_change_decision(
+    doc: PlanDoc,
+    *,
+    reason: str,
+    proposed_by: Literal["bioinformatics", "pi", "user"],
+    decided_by: Literal["pi", "user"],
+    decision: Literal["rejected", "escalated"],
+    proposal: str = "",
+    at: Optional[datetime] = None,
+) -> PlanRevision:
+    """Record a rejected or escalated step-change proposal without editing steps.
+
+    The plan text is left alone; only a revision row (no child line) is added,
+    carrying the proposal's first ``MAX_PLAN_CHARS`` characters as context.
+    """
+    if decision not in ("rejected", "escalated"):
+        raise PlanBookError(
+            f"Invalid decision {decision!r}; use 'rejected' or 'escalated'."
+        )
+    _validate_revision_actors(proposed_by=proposed_by, decided_by=decided_by)
+    _require_revisable(doc)
+
+    at = at or datetime.now()
+    revision = PlanRevision(
+        number=len(doc.revisions) + 1,
+        at=at,
+        proposed_by=proposed_by,
+        decided_by=decided_by,
+        decision=decision,
+        reason=_one_line_summary(reason, MAX_SUMMARY_CHARS),
+        added_pending=proposal[:MAX_PLAN_CHARS],
+    )
+    doc.markdown = _join_markdown(
+        _with_revision_lines(_as_lines(doc.markdown), [_revision_line(revision)])
+    )
+    doc.revisions.append(revision)
+    return revision
+
+
+def pending_markdown(doc: PlanDoc) -> str:
+    """Return the lines of every unrun step, or ``""`` when all are checked."""
+    blocks = [
+        "\n".join(view.lines)
+        for view in parse_steps(doc.markdown)
+        if not view.checked
+    ]
+    return "\n".join(blocks)
+
+
+def progress(doc: PlanDoc) -> tuple[int, int]:
+    """Return ``(checked steps, total steps)`` for ``doc``."""
+    steps = parse_steps(doc.markdown)
+    return sum(1 for view in steps if view.checked), len(steps)
+
+
+#: Entry tiers used by ``history_for_prompt`` and how each one downgrades.
+_HISTORY_DOWNGRADE = {
+    "full": ("full", "compressed", "title"),
+    "compressed": ("compressed", "title"),
+    "title": ("title",),
+}
+#: Separator between history entries in the prompt projection.
+_HISTORY_SEPARATOR = "\n\n"
+
+
+def _plan_title(doc: PlanDoc) -> str:
+    """Return the text of the plan's first top-level heading, else its key."""
+    for line in _as_lines(doc.markdown):
+        if line.startswith("# "):
+            return line[2:].strip() or doc.key
+    return doc.key
+
+
+def _plan_heading(doc: PlanDoc) -> str:
+    """Return the one-line history heading for ``doc``."""
+    done, total = progress(doc)
+    return f"### {doc.key} — {_plan_title(doc)} ({done}/{total} done)"
+
+
+def _history_result(view: PlanStepView) -> Optional[str]:
+    """Return the single-line result of ``view`` when it has one.
+
+    The step's last child line counts as a result only when, trimmed, it
+    starts with a tick result (``- **...``) or the finish stamp
+    (``- Not run``); the host is the only writer of those lines. The leading
+    ``- `` is dropped and the rest is collapsed to one line capped at
+    ``HISTORY_RESULT_CHARS``.
+    """
+    if len(view.lines) < 2:
+        return None
+    last = view.lines[-1].strip()
+    if not (last.startswith("- **") or last.startswith("- Not run")):
+        return None
+    return _one_line_summary(last[2:], HISTORY_RESULT_CHARS)
+
+
+def _compressed_plan_text(doc: PlanDoc) -> str:
+    """Return the heading plus one line per step for an older plan."""
+    lines = [_plan_heading(doc)]
+    for view in parse_steps(doc.markdown):
+        line = f"- [{'x' if view.checked else ' '}] {view.number}. {view.title}"
+        result = _history_result(view)
+        if result:
+            line += f" — {result}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _full_plan_text(doc: PlanDoc) -> str:
+    """Return the heading plus the full plan body."""
+    return _plan_heading(doc) + "\n" + doc.markdown.strip()
+
+
+def _plan_text_for_tier(doc: PlanDoc, tier: str) -> str:
+    """Return ``doc`` rendered at the requested history ``tier``."""
+    if tier == "full":
+        return _full_plan_text(doc)
+    if tier == "compressed":
+        return _compressed_plan_text(doc)
+    return _plan_heading(doc)
+
+
+def _visible_plans(
+    state: AnalysisState, *, exclude_key: Optional[str] = None
+) -> List[PlanDoc]:
+    """Return the plans a prompt may see, oldest first.
+
+    Only non-draft plans on the current lineage are visible; ``exclude_key``
+    drops the plan an operation is currently working on. The stable sort by
+    ``created_at`` keeps the recorded order of plans created at the same time.
+    """
+    lineage = state.restore_branch_id or "main"
+    visible = [
+        doc
+        for doc in state.plan_docs
+        if doc.lineage_id == lineage
+        and doc.status != "draft"
+        and doc.key != exclude_key
+    ]
+    visible.sort(key=lambda doc: doc.created_at)
+    return visible
+
+
+def _default_history_tier(rank: int) -> str:
+    """Return the default tier for a plan ``rank`` positions from the newest."""
+    if rank == 0:
+        return "full"
+    if rank <= 3:
+        return "compressed"
+    return "title"
+
+
+def history_for_prompt(
+    state: AnalysisState,
+    *,
+    budget_chars: int,
+    exclude_key: Optional[str] = None,
+) -> str:
+    """Return a deterministic prompt projection of the recorded plans.
+
+    The newest visible plan gets its full text, the next three are compressed
+    to a heading plus one line per step, and older plans keep only their
+    heading. Plans are processed newest first: an entry that would exceed
+    ``budget_chars`` (including the ``"\\n\\n"`` separator before it) is
+    downgraded one tier, and selection stops when even its heading no longer
+    fits, so older plans are omitted entirely. Selected entries are returned
+    oldest first, joined with ``"\\n\\n"``, so the prompt reads chronologically.
+    The projection is pure: no state is mutated and nothing is written to disk.
+    """
+    if budget_chars <= 0:
+        return ""
+    visible = _visible_plans(state, exclude_key=exclude_key)
+    if not visible:
+        return ""
+
+    selected: List[str] = []
+    used = 0
+    for rank, doc in enumerate(reversed(visible)):
+        for tier in _HISTORY_DOWNGRADE[_default_history_tier(rank)]:
+            entry = _plan_text_for_tier(doc, tier)
+            extra = len(entry) + (len(_HISTORY_SEPARATOR) if selected else 0)
+            if used + extra <= budget_chars:
+                selected.append(entry)
+                used += extra
+                break
+        else:
+            break
+    selected.reverse()
+    return _HISTORY_SEPARATOR.join(selected)
+
+
+# ---------------------------------------------------------------------------
+# Rendering to <session>/plans/ (write-only projections, never read back)
+# ---------------------------------------------------------------------------
+
+def render_plan_file(doc: PlanDoc) -> str:
+    """Render one plan document as a standalone Markdown file.
+
+    The status header is generated from ``PlanDoc`` fields, never stored in
+    ``doc.markdown``, so a status or timestamp change re-renders the header
+    without rewriting the plan body. The rendered text is a projection only.
+    """
+    header = (
+        f"> Plan {doc.key} · Round {doc.round_number} · {doc.stage} · "
+        f"Status: {doc.status}\n"
+    )
+    stamps = f"> Created {doc.created_at:%Y-%m-%d %H:%M}"
+    if doc.approved_at is not None:
+        stamps += f" · Approved {doc.approved_at:%Y-%m-%d %H:%M}"
+        if doc.approved_by:
+            stamps += f" by {', '.join(doc.approved_by)}"
+    if doc.finished_at is not None:
+        stamps += f" · Finished {doc.finished_at:%Y-%m-%d %H:%M}"
+    return header + stamps + "\n\n" + doc.markdown
+
+
+def analysis_record_markdown(state: AnalysisState) -> str:
+    """Render the merged, chronological record of every visible plan.
+
+    The record uses the same plan selection as the prompt history (same
+    lineage, no drafts) but includes the full rendered file for each plan,
+    oldest first; it is the human-readable running log of the session.
+    """
+    docs = _visible_plans(state)
+    if not docs:
+        return "# Analysis record\n\nNo approved plans yet.\n"
+    entries = "\n\n---\n\n".join(render_plan_file(doc).strip() for doc in docs)
+    return "# Analysis record\n\n" + entries + "\n"
+
+
+def render_plan_files(plans_dir: Path, state: AnalysisState) -> None:
+    """Render all plan projections, the index and the analysis record.
+
+    This is a best-effort sync of ``state.plan_docs`` to ``plans_dir``: the
+    whole body is wrapped in ``try/except OSError`` because a projection
+    failure must never fail the state change that triggered it. Plans whose
+    persisted key does not fully match ``PLAN_KEY_RE`` are skipped with a
+    warning so a hand-edited session file can never write outside
+    ``plans_dir``. After writing, ``*.md`` files directly under ``plans_dir``
+    that this render did not write are deleted (stale keys, e.g. after a
+    rollback); subdirectories and non-Markdown files are left alone.
+    """
+    try:
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        written: Set[str] = set()
+        index_lines: List[str] = []
+        for doc in state.plan_docs:
+            if not PLAN_KEY_RE.match(doc.key):
+                logger.warning("Skipping plan with unsafe key %r", doc.key)
+                continue
+            atomic_write_text(plans_dir / f"{doc.key}.md", render_plan_file(doc))
+            written.add(f"{doc.key}.md")
+            done, total = progress(doc)
+            index_lines.append(
+                f"- [{doc.key}]({doc.key}.md) · Round {doc.round_number} · "
+                f"{doc.stage} · {doc.status} · {done}/{total} done"
+            )
+        if index_lines:
+            index_text = "# Plans\n\n" + "\n".join(index_lines) + "\n"
+        else:
+            index_text = "# Plans\n\nNo plans yet.\n"
+        atomic_write_text(plans_dir / "index.md", index_text)
+        written.add("index.md")
+        atomic_write_text(
+            plans_dir / "analysis-record.md", analysis_record_markdown(state)
+        )
+        written.add("analysis-record.md")
+        for path in plans_dir.iterdir():
+            if path.is_file() and path.suffix == ".md" and path.name not in written:
+                path.unlink()
+    except OSError:
+        logger.warning(
+            "Could not render plan files to %s", plans_dir, exc_info=True
+        )
+        return
+
+
+def render_session_plan_files(session_id: str, state: AnalysisState) -> None:
+    """Render the plan projections of ``state`` into ``session_id``'s plans dir."""
+    render_plan_files(get_session_plans(session_id), state)

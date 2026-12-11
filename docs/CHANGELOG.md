@@ -9,6 +9,10 @@ for the current architecture, maintenance guidance, and supported workflows.
 Version groups, release entries, and dates follow the original release record;
 some early versions are summarized together.
 
+## 0.69.x — (2026-12-11 onward)
+
+- `0.69.0` — Start the simplify-plan-execute line from 0.66.19. Add the Markdown plan document model (`PlanDoc`, `PlanRevision`; `AnalysisState.plan_docs` and `active_plan_key`) and the host-side `plan_book` service: checklist normalization, ticking with result lines, pending-only revision that keeps executed steps verbatim, end-of-run marking, budgeted plan history and rendering to `<session>/plans/`. Nothing calls it yet; workflow behavior is unchanged.
+
 ## 0.66.x — (2026-11-28 onward)
 
 - `0.66.19` — Record cross-phase verification of specimen counts, report links, Agent configuration, portable state and bounded logs.

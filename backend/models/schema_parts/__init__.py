@@ -77,4 +77,10 @@ from .adata_checkpoints import (  # noqa: F401
     canonical_id_set_digest,
     normalize_id_set,
 )
+from .plan_doc import (  # noqa: F401
+    PlanDoc,
+    PlanDocStage,
+    PlanDocStatus,
+    PlanRevision,
+)
 from .snapshot_failure import sanitize_snapshot_failure  # noqa: F401

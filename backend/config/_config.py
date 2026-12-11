@@ -335,6 +335,11 @@ def get_session_logs(session_id: str) -> Path:
     return get_session_dir(session_id) / "logs"
 
 
+def get_session_plans(session_id: str) -> Path:
+    """Rendered plan documents; a projection of AnalysisState.plan_docs that is never read back."""
+    return get_session_dir(session_id) / "plans"
+
+
 def ensure_session_dirs(session_id: str) -> Path:
     """Create all subdirectories for a session, return session root."""
     root = get_session_dir(session_id)

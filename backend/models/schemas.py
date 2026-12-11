@@ -117,6 +117,12 @@ from .schema_parts.adata_checkpoints import (  # noqa: F401
     canonical_id_set_digest,
     normalize_id_set,
 )
+from .schema_parts.plan_doc import (  # noqa: F401
+    PlanDoc,
+    PlanDocStage,
+    PlanDocStatus,
+    PlanRevision,
+)
 from .schema_parts.outputs import (  # noqa: F401
     ExplorationReport,
     PathologyCoverageRecord,
@@ -297,6 +303,10 @@ class AnalysisState(BaseModel):
     # Collaborative analysis planning
     current_plan: Optional[AnalysisPlan] = None
     plan_dialogue_history: List[Dict[str, Any]] = Field(default_factory=list)  # PI↔生信对话记录
+    # Living Markdown plans (0.69.x). backend/services/plan_book.py is the
+    # only writer of PlanDoc.markdown; nothing reads the rendered files back.
+    plan_docs: List[PlanDoc] = Field(default_factory=list)
+    active_plan_key: Optional[str] = None
     accepted_foundation_inventories: List[AcceptedFoundationInventory] = Field(
         default_factory=list, max_length=8
     )

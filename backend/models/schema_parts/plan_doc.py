@@ -1,0 +1,44 @@
+"""Living Markdown plan documents (0.69.x).
+
+``PlanDoc.markdown`` is the only plan text. backend/services/plan_book.py is
+its only writer; rendered files under <session>/plans/ are projections.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+from .adata_checkpoints import AdataSourceSelection
+
+PlanDocStage = Literal["stage1", "stage2", "full", "chat", "supp"]
+PlanDocStatus = Literal["draft", "approved", "executing", "finished", "superseded"]
+
+
+class PlanRevision(BaseModel):
+    number: int
+    at: datetime = Field(default_factory=datetime.now)
+    proposed_by: Literal["bioinformatics", "pi", "user"]
+    decided_by: Literal["pi", "user"]
+    decision: Literal["accepted", "edited", "rejected", "escalated"]
+    reason: str = ""
+    removed_pending: str = ""
+    added_pending: str = ""
+
+
+class PlanDoc(BaseModel):
+    key: str
+    round_number: int
+    stage: PlanDocStage
+    direction: str = ""
+    lineage_id: str = "main"
+    status: PlanDocStatus = "draft"
+    markdown: str
+    revisions: List[PlanRevision] = Field(default_factory=list)
+    planning_notes: List[Dict[str, Any]] = Field(default_factory=list)
+    adata_source: AdataSourceSelection = Field(default_factory=AdataSourceSelection)
+    created_at: datetime = Field(default_factory=datetime.now)
+    approved_at: Optional[datetime] = None
+    approved_by: List[str] = Field(default_factory=list)
+    finished_at: Optional[datetime] = None
