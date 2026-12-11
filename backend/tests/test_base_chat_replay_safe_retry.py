@@ -117,20 +117,3 @@ async def test_chat_escalates_to_the_gate_when_replays_are_exhausted(entrypoint)
     assert exc_info.value.failure_kind == "stream_interrupted"
     assert "remained incomplete after 3 retries" in str(exc_info.value)
     assert client.chat.await_count == 4
-
-
-@pytest.mark.asyncio
-async def test_planning_spends_one_replay_budget_not_two():
-    from backend.agents.bioinformatics_agent import BioinformaticsAgent
-
-    agent, client, provider = _make_agent(
-        _stream_interrupted("eof"), BioinformaticsAgent,
-    )
-    provider.get_vision_setting.return_value = False
-    with pytest.raises(UpstreamExhaustedError):
-        await agent.generate_analysis_plan(
-            state=AnalysisState(user_id="owner"), pi_tasks=["QC"],
-            overview="overview", phase="exploration",
-        )
-    assert client.chat.await_count == 4
-    assert provider.budget_text_dispatch.await_count == 1

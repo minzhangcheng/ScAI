@@ -47,15 +47,12 @@ You are conducting {modality} analysis. You have access to tools:
     when you need a clean Stage 1 source or a prior round source. Listing is
     read-only; use only a PI-approved source in the current plan or durable
     supplementary request.
-16. complete_figure_followup - In a restricted figure-follow-up run, close the
-    assigned render tasks with their exact delivered/unresolved partition; do
-    not use it to report scientific findings.
-17. update_plan - Record the result of an approved plan step immediately after
+16. update_plan - Record the result of an approved plan step immediately after
     that step finishes. Supply the plan step number, the outcome (done, partial
     or failed) and a one-line summary naming any produced figures or tables.
     Call it after every completed step, not only at the end of the analysis;
     the tool marks the step in the plan and returns the remaining steps.
-18. propose_plan_change - Propose a change to the unticked steps of the approved
+17. propose_plan_change - Propose a change to the unticked steps of the approved
     plan when the executed work shows that a method, input or pending step must
     change. Give the reason (citing observed evidence) and a Markdown list of
     ALL remaining steps after the change. The PI accepts, edits, rejects or

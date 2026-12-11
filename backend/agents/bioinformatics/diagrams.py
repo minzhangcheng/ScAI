@@ -122,7 +122,6 @@ from .shared import (  # noqa: F401
     EMPTY_CONTENT_PLACEHOLDER,
     tool_calls_are_paired,
     append_missing_tool_results,
-    PLAN_REVISION_NEEDED_TAG,
     strip_ansi,
     extract_error_type,
     TECHNICAL_ERROR_TYPES,

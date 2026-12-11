@@ -62,7 +62,6 @@ from .bioinformatics.executor_checkpoints import (
 )
 from .bioinformatics.executor_collaboration import (
     handle_annotate_clusters,
-    handle_complete_figure_followup,
     handle_consult_pi,
     handle_lookup_documentation,
     handle_publication_figure,
@@ -285,8 +284,6 @@ from .bioinformatics.shared import (  # noqa: F401
     validate_mechanism_program_payload,
     TOOLS,
     KNOWN_TOOL_NAMES,
-    FIGURE_FOLLOWUP_TOOLS,
-    FIGURE_FOLLOWUP_TOOL_NAMES,
     build_gate_skip_note,
     count_saved_figures,
     AgentType,
@@ -307,7 +304,6 @@ from .bioinformatics.shared import (  # noqa: F401
     EMPTY_CONTENT_PLACEHOLDER,
     tool_calls_are_paired,
     append_missing_tool_results,
-    PLAN_REVISION_NEEDED_TAG,
     compact_traceback,
     extract_error_type,
     TECHNICAL_ERROR_TYPES,
@@ -414,7 +410,6 @@ class BioinformaticsAgent(
         message_callback: Optional[Callable[[str, str], Awaitable[None]]] = None,
         figure_review_callback: Optional[Callable[[PublicationFigure], Awaitable[Dict[str, Any]]]] = None,
         supervisor_callback: Optional[Callable[['AnalysisStep', List[str]], Awaitable[SupervisorEvalResult]]] = None,
-        figure_plan_binding_callback: Optional[Callable[[AnalysisState, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         technique_agent=None,
         species_validation_callback: Optional[Callable[[List[str], str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         marker_db_intervention_callback: Optional[Callable[[], Awaitable["LlmFailureAction"]]] = None,
@@ -433,7 +428,6 @@ class BioinformaticsAgent(
         self.message_callback = message_callback
         self.figure_review_callback = figure_review_callback
         self.supervisor_callback = supervisor_callback
-        self.figure_plan_binding_callback = figure_plan_binding_callback
         self.technique_agent = technique_agent
         self.species_validation_callback = species_validation_callback
         self.marker_db_intervention_callback = marker_db_intervention_callback
@@ -826,7 +820,6 @@ class BioinformaticsAgent(
         supervisor_callback: Optional[Callable] = None,
         resume_from_checkpoint: bool = True,
         planning_stage: PlanStage = "full",
-        figure_followup: bool = False,
         adata_source: Any = None,
         run_scope_id: Optional[str] = None,
         settlement_scope_id: Optional[str] = None,
@@ -842,7 +835,6 @@ class BioinformaticsAgent(
             supervisor_callback=supervisor_callback,
             resume_from_checkpoint=resume_from_checkpoint,
             planning_stage=planning_stage,
-            figure_followup=figure_followup,
             adata_source=adata_source,
             run_scope_id=run_scope_id,
             settlement_scope_id=settlement_scope_id,

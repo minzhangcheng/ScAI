@@ -474,7 +474,6 @@ async def persist_round_result(self, ctx):
         capture_and_persist_boundary,
         clear_settlement_scope_callback,
     )
-    from ...services.plan_scope import capture_accepted_foundation_inventory
 
     _plan = getattr(analysis_state, "current_plan", None)
     _prep_ids = []
@@ -503,35 +502,13 @@ async def persist_round_result(self, ctx):
                 )
                 or []
             )
-    _inventory_error = []
     _clear_settlement = clear_settlement_scope_callback(
         analysis_state,
         bioinformatics_result.get("executor_settlement_scope_id"),
     )
 
     def _settle_round_checkpoint(outcome):
-        changed = _clear_settlement(outcome)
-        if (
-            int(analysis_state.current_round or 0) == 1
-            and str(getattr(_plan, "stage", "full") or "full") == "full"
-            and outcome.available
-        ):
-            try:
-                capture_accepted_foundation_inventory(
-                    analysis_state,
-                    _plan,
-                    outcome.record,
-                    provenance="captured",
-                )
-                changed = True
-            except Exception as exc:
-                _inventory_error.append(str(exc)[:500])
-                logger.warning(
-                    "[%s] Round 1 full-plan foundation inventory capture failed: %s",
-                    self.session_id,
-                    exc,
-                )
-        return changed
+        return _clear_settlement(outcome)
 
     _capture_outcome = await capture_and_persist_boundary(
         self,
@@ -577,13 +554,6 @@ async def persist_round_result(self, ctx):
         round_result.evidence_notes = list(round_result.evidence_notes or []) + [
             "No canonical AnnData checkpoint was captured at this boundary "
             f"({_capture_outcome.disclosure})."
-        ]
-    elif _inventory_error:
-        round_result.evidence_notes = list(round_result.evidence_notes or []) + [
-            "The Round 1 full-plan checkpoint was captured, but accepted foundation "
-            "inventory could not be recorded; a later Innovation plan requires "
-            "reconstruction from retained approved-plan and execution records. "
-            + _inventory_error[0]
         ]
     if int(getattr(analysis_state, "current_round", 0) or 0) == 1 and not any(
         str(getattr(record, "boundary", "")) == "stage1_complete"
@@ -795,34 +765,6 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     equivalent to "let PI decide" (sets user_chosen_direction = [PI_DECIDE]).
     """
     analysis_state = state["analysis_state"]
-
-    pending_foundation = getattr(analysis_state, "foundation_evidence_pending", None)
-    if (isinstance(pending_foundation, dict) and pending_foundation) or state.get("plan_scope_waiting_for_input"):
-        from ...services.plan_scope import foundation_evidence_report
-
-        # This is an unfinished planning round. Its normal end-of-round timer,
-        # runtime snapshot and convergence decision do not apply.
-        async def set_evidence_status(status, change):
-            previous = (analysis_state.status, analysis_state.waiting_input_started_at,
-                        analysis_state.state_version, analysis_state.last_sync_timestamp)
-            self._set_status(analysis_state, status)
-            try:
-                await self._send_state_sync(analysis_state, change, raise_on_save_error=True)
-            except Exception:
-                (analysis_state.status, analysis_state.waiting_input_started_at,
-                 analysis_state.state_version, analysis_state.last_sync_timestamp) = previous
-                raise
-
-        while not analysis_state.final_report_requested and not state.get("human_stop_requested"):
-            if foundation_evidence_report(analysis_state)["available"]:
-                await set_evidence_status(TaskStatus.RUNNING, "plan_scope_evidence_available")
-                return {**state, "plan_scope_waiting_for_input": True, "should_continue": True}
-            # The public continue and human-input routes mark RUNNING when they wake us.
-            if analysis_state.status != TaskStatus.WAITING_INPUT:
-                await set_evidence_status(TaskStatus.WAITING_INPUT, "plan_scope_evidence_missing")
-            await self._continue_event.wait()
-            self._continue_event.clear()
-        return {**state, "should_continue": False}
 
     # Spec 6.4's round boundary. The graph runs pi_synthesis -> this gate ->
     # check_convergence, so this is the last point at which a round's work is

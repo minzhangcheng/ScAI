@@ -179,46 +179,6 @@ async def prepare_report_attempt(context, tool_call) -> ReportAttempt | None:
             subject="cell-type-annotation",
             severity="advise",
         ))
-    from ...services.figure_contract import (
-        audit_figure_contract,
-        format_missing_figure_feedback,
-    )
-    _figure_contract = audit_figure_contract(
-        state,
-        plan=state.current_plan,
-        planning_stage=context.planning_stage,
-        include_stage_baseline=False,
-        defer_platform_baseline=True,
-    )
-    if not _figure_contract.passed:
-        missing_text = format_missing_figure_feedback(
-            _figure_contract
-        )
-        logger.warning(
-            "[Bioinformatics] %d required figure deliverable(s) "
-            "unmet at report_findings; recorded for PI review",
-            len(_figure_contract.missing),
-        )
-        _figure_gap_detail = (
-            "Required result figures were not complete at "
-            "report submission. They are unrendered, stale, "
-            "or held back by review/layout gates, so the PI "
-            "must decide whether to repair them, accept the "
-            "result with a limitation, or drop the "
-            "deliverable:\n"
-            f"{missing_text}"
-        )
-        _escaped_notes.append(
-            "[PI review observation; non-blocking] "
-            + _figure_gap_detail
-        )
-        _attempt_gate_findings.append(_evidence_gate_record(
-            gate="required-figure-observation",
-            rule_id="scai-native/required-figure-observation",
-            detail=_figure_gap_detail,
-            subject="required-publication-figures",
-            severity="advise",
-        ))
     _stats_report = run_statistical_gates(
         finding_records,
         score_definitions=_gate_score_definitions(state),

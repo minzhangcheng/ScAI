@@ -11,6 +11,7 @@ some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
 
+- `0.69.3` — Remove the retired JSON-plan path: plan scope and foundation gating, post-execution reconciliation/audit/review, figure contracts and follow-up, supervisor figure-plan binding, plan-deviation heuristics and the execution revision budget, with their tests.
 - `0.69.2` — Switch planning and execution to living Markdown checklist plans: text drafting and PI review, user review of Markdown, update_plan/propose_plan_change executor tools with in-loop PI decisions and user escalation, one PI end-of-run check, mechanical finding-evidence linkage, live plan panel, and read-only legacy sessions (created before 0.69.2).
 - `0.69.1` — Harden plan-book normalization: unwrap fenced plans with surrounding text or a missing closing fence, accept heading variants and sub-headings in the steps section, reject prose-only revision proposals, and tighten key, finish and revision-line handling.
 - `0.69.0` — Start the simplify-plan-execute line from 0.66.19. Add the Markdown plan document model (`PlanDoc`, `PlanRevision`; `AnalysisState.plan_docs` and `active_plan_key`) and the host-side `plan_book` service: checklist normalization, ticking with result lines, pending-only revision that keeps executed steps verbatim, end-of-run marking, budgeted plan history and rendering to `<session>/plans/`. Nothing calls it yet; workflow behavior is unchanged.

@@ -2,10 +2,7 @@
 from __future__ import annotations
 
 import ast
-import hashlib
-import json
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any, Iterable
 
 from backend.services.execution_evidence import (
@@ -13,12 +10,10 @@ from backend.services.execution_evidence import (
     execution_is_current_receipt,
 )
 
-
+# Persisted sandbox-state namespace for legacy figure-follow-up scopes.
 SCOPE_KEY = "figure_followup_scopes_v1"
-ANALYSIS_REQUESTS_KEY = "figure_followup_analysis_requests_v1"
-MAX_SCOPE_TASKS = 12
-MAX_SCOPE_RECEIPTS = 256
-MAX_PENDING_ANALYSIS_REQUESTS = 40
+
+
 
 # The source session predates schema-v2 figure provenance. This exact artifact
 # was audited as a post-hoc Scrublet rerun that conflicts with the accepted
@@ -84,91 +79,6 @@ def _value(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
-def _lineage_id(state: Any) -> str:
-    return str(getattr(state, "restore_branch_id", None) or "main")
-
-
-def _active_preparation_id(state: Any) -> str | None:
-    value = str(
-        getattr(getattr(state, "current_plan", None), "adata_source_preparation_id", "")
-        or ""
-    ).strip()
-    return value or None
-
-
-def _plan_step_ids(plan: Any, *, completed_only: bool = False) -> list[int]:
-    result = []
-    for step in getattr(plan, "steps", None) or []:
-        if completed_only and str(getattr(step, "status", "")) != "completed":
-            continue
-        try:
-            step_id = int(getattr(step, "id", 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        if step_id > 0:
-            result.append(step_id)
-    return sorted(set(result))
-
-
-def figure_followup_source_prompt(state: Any, scope: dict[str, Any]) -> str:
-    """Describe exact persisted task capabilities without inventing source IDs."""
-    import json
-
-    receipts = _receipt_map(state)
-    descriptions = {
-        _value(step, "execution_id"): _value(step, "code_description", "")
-        for step in getattr(state, "analysis_log", []) or []
-        if _value(step, "execution_id")
-    }
-    tasks = []
-    for task in scope.get("tasks", []):
-        allowed = list(task.get("eligible_execution_ids") or [])
-        tasks.append({
-            "figure_task_id": task["task_id"],
-            "logical_figure_id": task["logical_figure_id"],
-            "plan_step_id": task["plan_step_id"],
-            "eligible_execution_ids": allowed,
-            "source_receipts": [{
-                "execution_id": aid,
-                "plan_step_ids": _value(receipts.get(aid), "plan_step_ids", []),
-                "description": str(descriptions.get(aid) or "")[:240],
-                "declared_persistent_outputs": _value(
-                    receipts.get(aid), "declared_persistent_outputs", [],
-                ),
-                "realized_persistent_outputs": _value(
-                    receipts.get(aid), "realized_persistent_outputs", [],
-                ),
-            } for aid in allowed],
-        })
-    return (
-        "Figure follow-up source contract: copy evidence_execution_id exactly from "
-        "the current task's eligible_execution_ids. figure_task_id identifies the task; "
-        "logical_figure_id identifies the figure, NOT its source execution. Never extract "
-        "a UUID from logical_figure_id or borrow another task's execution IDs. "
-        "Choose the listed receipt supporting the plotted result. If none supports it, "
-        "report the task unresolved rather than inventing an ID. Persistent output "
-        "names describe historical execution outputs; check the measured live input "
-        "inventory for current paths and structure. Inventory membership alone does "
-        "not establish a task's execution provenance or scientific suitability.\n"
-        + json.dumps(tasks, ensure_ascii=False)
-    )
-
-
-def figure_followup_output_names(state: Any, scope: dict[str, Any]) -> list[str]:
-    """Prioritize bounded output names from this scope's source receipts."""
-    receipts = _receipt_map(state)
-    names = []
-    for task in scope.get("tasks", []):
-        for aid in task.get("eligible_execution_ids", []):
-            receipt = receipts.get(aid)
-            for field in ("realized_persistent_outputs", "declared_persistent_outputs"):
-                for name in _value(receipt, field, []) or []:
-                    if isinstance(name, str) and name.isidentifier() and name not in names:
-                        names.append(name)
-                        if len(names) >= 128:
-                            return names
-    return names
-
 
 def _receipt_map(state: Any, current_receipts: Iterable[Any] = ()) -> dict[str, Any]:
     receipts = [
@@ -182,163 +92,6 @@ def _receipt_map(state: Any, current_receipts: Iterable[Any] = ()) -> dict[str, 
     }
 
 
-def eligible_figure_source_ids(
-    state: Any, *, plan_step_id: int | None = None, pi_authorized_redraw: bool = False,
-) -> list[str]:
-    """Return successful receipts for completed steps or an explicit PI redraw.
-
-    A step can remain pending because its figure is missing. The PI's redraw
-    authorization permits rendering its existing receipts without granting the
-    step scientific completion or authorizing new analysis.
-    """
-    plan = getattr(state, "current_plan", None)
-    plan_id = str(getattr(plan, "id", "") or "")
-    round_number = int(getattr(state, "current_round", 0) or 0)
-    lineage_id = _lineage_id(state)
-    source_step_ids = set(_plan_step_ids(
-        plan, completed_only=not (pi_authorized_redraw and plan_step_id is not None),
-    ))
-    if plan_step_id is not None:
-        source_step_ids &= {int(plan_step_id)}
-    if not plan_id or round_number < 1 or not source_step_ids:
-        return []
-    preparation_id = _active_preparation_id(state)
-    eligible = []
-    for receipt in getattr(state, "code_history", None) or []:
-        if str(getattr(receipt, "executor_run_kind", "") or "") != "ordinary":
-            continue
-        if not execution_is_current_receipt(
-            receipt,
-            round_number=round_number,
-            plan_id=plan_id,
-            lineage_id=lineage_id,
-        ):
-            continue
-        if (
-            str(getattr(receipt, "plan_binding_status", "") or "")
-            not in PLAN_LINKED_RECEIPT_STATUSES
-        ):
-            continue
-        receipt_steps = {
-            int(raw)
-            for raw in (getattr(receipt, "plan_step_ids", None) or [])
-            if str(raw).isdigit() and int(raw) > 0
-        }
-        if not receipt_steps.intersection(source_step_ids):
-            continue
-        source_preparation_id = str(
-            getattr(receipt, "adata_source_preparation_id", "") or ""
-        ).strip() or None
-        if preparation_id and source_preparation_id != preparation_id:
-            continue
-        if not preparation_id and source_preparation_id:
-            continue
-        eligible.append(str(getattr(receipt, "id", "")))
-    return sorted(set(eligible))[:MAX_SCOPE_RECEIPTS]
-
-
-def build_figure_followup_scope(
-    state: Any,
-    tasks: Iterable[Any],
-    *,
-    run_scope_id: str,
-) -> dict[str, Any]:
-    """Build the bounded immutable pre-dispatch scope used by one redraw pass."""
-    plan = getattr(state, "current_plan", None)
-    plan_id = str(getattr(plan, "id", "") or "")
-    round_number = int(getattr(state, "current_round", 0) or 0)
-    lineage_id = _lineage_id(state)
-    if not plan_id or round_number < 1 or not run_scope_id:
-        raise ValueError("Figure follow-up scope has no current plan, round, or run identity")
-    completed_ids = set(_plan_step_ids(plan, completed_only=True))
-    plan_step_ids = set(_plan_step_ids(plan))
-    receipt_map = _receipt_map(state)
-    task_entries = []
-    seen_task_ids = set()
-    task_list = list(tasks)
-    if len(task_list) > MAX_SCOPE_TASKS:
-        raise ValueError(
-            f"Figure follow-up scope supports at most {MAX_SCOPE_TASKS} tasks"
-        )
-    for task in task_list:
-        task_id = str(_value(task, "id", "") or "").strip()
-        try:
-            step_id = int(_value(task, "plan_step_id", 0) or 0)
-        except (TypeError, ValueError):
-            step_id = 0
-        authorized_redraw = (
-            _value(task, "pi_disposition") == "targeted_redraw"
-            and _value(task, "plan_id") == plan_id
-            and int(_value(task, "round_number", 0) or 0) == round_number
-            and (_value(task, "lineage_id") or "main") == lineage_id
-        )
-        if (
-            not task_id or task_id in seen_task_ids or step_id not in plan_step_ids
-            or (step_id not in completed_ids and not authorized_redraw)
-        ):
-            continue
-        allowed_ids = eligible_figure_source_ids(
-            state, plan_step_id=step_id, pi_authorized_redraw=authorized_redraw,
-        )
-        task_entries.append({
-            "task_id": task_id[:240],
-            "logical_figure_id": str(_value(task, "logical_figure_id", "") or "")[:240],
-            "plan_requirement_key": str(
-                _value(task, "plan_requirement_key", "") or ""
-            )[:300] or None,
-            "plan_step_id": step_id,
-            "eligible_execution_ids": [
-                execution_id for execution_id in allowed_ids
-                if execution_id in receipt_map
-            ][:MAX_SCOPE_RECEIPTS],
-        })
-        seen_task_ids.add(task_id)
-    all_receipt_ids = sorted({
-        execution_id
-        for entry in task_entries
-        for execution_id in entry["eligible_execution_ids"]
-    })[:MAX_SCOPE_RECEIPTS]
-    scope = {
-        "schema_version": 1,
-        "run_scope_id": str(run_scope_id)[:240],
-        "plan_id": plan_id[:240],
-        "round_number": round_number,
-        "lineage_id": lineage_id[:240],
-        "source_preparation_id": _active_preparation_id(state),
-        "completed_plan_step_ids": sorted(completed_ids)[:128],
-        "eligible_execution_ids": all_receipt_ids,
-        "tasks": task_entries,
-        "captured_at": datetime.now().isoformat(),
-    }
-    digest_source = {key: value for key, value in scope.items() if key != "captured_at"}
-    payload = json.dumps(digest_source, sort_keys=True, separators=(",", ":"))
-    scope["scope_digest"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    return scope
-
-
-def persist_figure_followup_scope(state: Any, scope: dict[str, Any]) -> dict[str, Any]:
-    """Persist each scope idempotently for later figure and report validation."""
-    sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
-    scopes = dict(sandbox_state.get(SCOPE_KEY) or {})
-    scope_id = str(scope.get("run_scope_id") or "")
-    if not scope_id:
-        raise ValueError("Figure follow-up scope requires a run scope ID")
-    existing = scopes.get(scope_id)
-    if isinstance(existing, dict):
-        for identity_key in (
-            "plan_id", "round_number", "lineage_id", "scope_digest",
-        ):
-            if existing.get(identity_key) != scope.get(identity_key):
-                raise ValueError("Figure follow-up run scope was reused with different identity")
-        scope = existing
-    else:
-        scopes[scope_id] = dict(scope)
-    # Published figures reference these scopes across subsequent rounds.
-    sandbox_state[SCOPE_KEY] = scopes
-    state.sandbox_state = sandbox_state
-    return dict(scope)
-
-
 def get_figure_followup_scope(state: Any, run_scope_id: str | None) -> dict[str, Any] | None:
     if not run_scope_id:
         return None
@@ -346,96 +99,6 @@ def get_figure_followup_scope(state: Any, run_scope_id: str | None) -> dict[str,
     scopes = sandbox_state.get(SCOPE_KEY) or {}
     scope = scopes.get(str(run_scope_id)) if isinstance(scopes, Mapping) else None
     return dict(scope) if isinstance(scope, Mapping) else None
-
-
-def create_needs_new_analysis_request(state: Any, task: Any) -> dict[str, Any]:
-    """Persist a bounded PI request without dispatching analytical execution."""
-    sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
-    requests = list(sandbox_state.get(ANALYSIS_REQUESTS_KEY) or [])
-    task_id = str(_value(task, "id", "") or "")[:240]
-    request_id = "figure_analysis_" + hashlib.sha256(
-        f"{getattr(getattr(state, 'current_plan', None), 'id', '')}|{task_id}".encode()
-    ).hexdigest()[:32]
-    existing = next(
-        (item for item in requests if isinstance(item, dict) and item.get("id") == request_id),
-        None,
-    )
-    request = existing or {
-        "id": request_id,
-        "task_id": task_id,
-        "plan_id": str(getattr(getattr(state, "current_plan", None), "id", "") or "")[:240],
-        "round_number": int(getattr(state, "current_round", 0) or 0),
-        "lineage_id": _lineage_id(state),
-        "plan_step_id": _value(task, "plan_step_id", None),
-        "plan_requirement_key": str(_value(task, "plan_requirement_key", "") or "")[:300] or None,
-        "logical_figure_id": str(_value(task, "logical_figure_id", "") or "")[:240],
-        "request": str(_value(task, "pi_instruction", "") or "")[:2000],
-        "rationale": str(_value(task, "pi_rationale", "") or "")[:1000],
-        "status": "pending_review",
-        "created_at": datetime.now().isoformat(),
-    }
-    if existing is None:
-        requests.append(request)
-    sandbox_state[ANALYSIS_REQUESTS_KEY] = requests[-MAX_PENDING_ANALYSIS_REQUESTS:]
-    state.sandbox_state = sandbox_state
-    return dict(request)
-
-
-def pending_figure_analysis_context(state: Any) -> str:
-    """Bounded planning projection of PI-declared work that needs analysis."""
-    sandbox_state = getattr(state, "sandbox_state", None) or {}
-    requests = [
-        item for item in (sandbox_state.get(ANALYSIS_REQUESTS_KEY) or [])
-        if isinstance(item, dict) and item.get("status") == "pending_review"
-        and str(item.get("lineage_id") or "main") == _lineage_id(state)
-    ][-12:]
-    if not requests:
-        return ""
-    return (
-        "\n\n## Pending PI figure requests requiring separately approved analysis\n"
-        "These requests are durable planning context only. Do not execute them as "
-        "figure rendering; include them in the next normal plan/review if appropriate.\n"
-        + json.dumps(requests, ensure_ascii=False, sort_keys=True)[:5000]
-    )
-
-
-def record_figure_followup_completion(
-    state: Any,
-    run_scope_id: str,
-    *,
-    delivered_task_ids: list[str],
-    unresolved_task_ids: list[str],
-    summary: str,
-) -> dict[str, Any]:
-    """Store a bounded completion record without changing the frozen scope."""
-    sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
-    scopes = dict(sandbox_state.get(SCOPE_KEY) or {})
-    scope = scopes.get(str(run_scope_id))
-    if not isinstance(scope, dict):
-        raise ValueError("Figure follow-up scope is not persisted")
-    expected = {
-        str(item.get("task_id"))
-        for item in (scope.get("tasks") or [])
-        if isinstance(item, Mapping) and item.get("task_id")
-    }
-    delivered = [str(item)[:240] for item in delivered_task_ids]
-    unresolved = [str(item)[:240] for item in unresolved_task_ids]
-    if len(delivered) != len(set(delivered)) or len(unresolved) != len(set(unresolved)):
-        raise ValueError("Figure completion task IDs must be unique")
-    if set(delivered) & set(unresolved) or set(delivered) | set(unresolved) != expected:
-        raise ValueError("Figure completion must partition the persisted task scope")
-    completion = {
-        "delivered_task_ids": delivered,
-        "unresolved_task_ids": unresolved,
-        "summary": " ".join(str(summary or "").split())[:1200],
-        "completed_at": datetime.now().isoformat(),
-    }
-    scope = dict(scope)
-    scope["completion"] = completion
-    scopes[str(run_scope_id)] = scope
-    sandbox_state[SCOPE_KEY] = scopes
-    state.sandbox_state = sandbox_state
-    return completion
 
 
 def _dotted_name(node: ast.AST) -> str:

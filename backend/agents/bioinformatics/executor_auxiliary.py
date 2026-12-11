@@ -63,15 +63,6 @@ async def finalize_run(context) -> dict:
                 context.step_count,
                 exc,
             )
-    from ...services.figure_contract import audit_figure_contract
-
-    figure_contract = audit_figure_contract(
-        context.analysis_state,
-        plan=context.analysis_state.current_plan,
-        planning_stage=context.planning_stage,
-        include_stage_baseline=False,
-        defer_platform_baseline=True,
-    )
     saved_figure_count = count_saved_figures(context.analysis_log)
     steps_executed = context.step_count - context.attempt_start_step
     logger.info(
@@ -181,7 +172,6 @@ async def finalize_run(context) -> dict:
         "evidence_execution_ids": [],
         "candidate_evidence_execution_ids": context.reported_evidence_ids,
         "evidence_gate_findings": context.evidence_gate_findings,
-        "figure_contract": figure_contract.summary(),
         "executor_run_kind": _run_kind,
         "executor_run_scope_id": _run_scope_id or None,
         "executor_settlement_scope_id": _scope_id,

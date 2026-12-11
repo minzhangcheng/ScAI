@@ -66,8 +66,6 @@ from ..bioinformatics.mechanism_validation import (  # noqa: F401
 from ..bioinformatics.tool_schemas import (  # noqa: F401
     TOOLS,
     KNOWN_TOOL_NAMES,
-    FIGURE_FOLLOWUP_TOOLS,
-    FIGURE_FOLLOWUP_TOOL_NAMES,
 )
 
 
@@ -141,7 +139,7 @@ from ...utils.llm_client import (
     EMPTY_CONTENT_PLACEHOLDER,
 )
 from ...utils.tool_messages import tool_calls_are_paired, append_missing_tool_results
-from ...constants import PLAN_REVISION_NEEDED_TAG, PROFILED_OBJECTS_KEY
+from ...constants import PROFILED_OBJECTS_KEY
 from ...utils.error_parsing import (
     compact_traceback,
     strip_ansi,

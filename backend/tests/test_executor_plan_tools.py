@@ -16,7 +16,7 @@ from backend.agents.bioinformatics.shared import (
     build_plan_doc_context,
     inject_plan_doc_revision,
 )
-from backend.constants import PLAN_REVISION_NEEDED_TAG, LlmFailureAction
+from backend.constants import LlmFailureAction
 from backend.models.schemas import AnalysisState
 from backend.services import plan_book
 from backend.workflow.callbacks import CallbacksMixin
@@ -350,7 +350,7 @@ async def test_consult_pi_no_longer_triggers_revision():
     state, doc = _state_with_plan()
     agent = _agent(
         pi_callback=AsyncMock(
-            return_value="Use the approved method. " + PLAN_REVISION_NEEDED_TAG
+            return_value="Use the approved method. [__PLAN_REVISION_NEEDED__]"
         ),
     )
     context = _runtime(state, agent)

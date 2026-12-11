@@ -555,22 +555,6 @@ QUESTION: {question}"""
                 f"PI vision review failed: {str(exc)[:400]}"
             )
 
-    async def _figure_plan_binding_callback(
-        self, state: AnalysisState, proposal: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """Ask the Supervisor to judge semantic binding before rendering."""
-        self.ensure_agent_ready("supervisor")
-        if self.supervisor_agent is None:
-            return {
-                "decision": "reject",
-                "plan_requirement_key": None,
-                "reason": "Supervisor is unavailable for semantic plan binding.",
-                "parse_failed": True,
-            }
-        return await self.supervisor_agent.review_figure_plan_binding(
-            state, proposal
-        )
-
     async def _vision_figure_review(
         self,
         agent,

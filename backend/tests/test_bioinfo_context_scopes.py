@@ -216,7 +216,6 @@ async def test_chat_execution_and_report_preserve_links_without_old_plan_credit(
     assert "another Chat request" in current_execution_identity_error(state, foreign, executor_context=context)
     executor_collaboration.bind_facade(bioinformatics_facade)
     agent._handle_generate_publication_figure = AsyncMock(return_value="render requested")
-    agent.figure_plan_binding_callback = AsyncMock(side_effect=AssertionError("Old plan must not bind Chat figures"))
     context.review_callback = None
     figure_call = ToolCall(id="chat-figure", name="generate_publication_figure", arguments={
         "code": "plot_result()", "figure_name": "new-result", "figure_type": "other",
@@ -228,7 +227,6 @@ async def test_chat_execution_and_report_preserve_links_without_old_plan_credit(
     assert kwargs["producer_run_kind"] == "chat"
     assert kwargs["plan_step_id"] is None
     assert kwargs["purpose"] == "supplementary"
-    agent.figure_plan_binding_callback.assert_not_awaited()
     agent._validate_code = MagicMock(return_value=(True, ""))
     attempt, error = await prepare_figure_request(FigureRequestContext(
         agent=agent, diagnostic=False,

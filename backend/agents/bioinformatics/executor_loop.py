@@ -211,10 +211,7 @@ async def start_turn(context) -> TurnStart:
         )
     request_messages = [dict(message) for message in context.messages]
     prompt_cache_plan = None
-    figure_followup = (
-        getattr(context, "executor_run_kind", "ordinary") == "figure_followup"
-    )
-    request_tools = FIGURE_FOLLOWUP_TOOLS if figure_followup else TOOLS
+    request_tools = TOOLS
     state = getattr(context.agent, "_current_analysis_state", None)
     if state is not None:
         input_anchor = context.agent._build_authoritative_input_anchor(state)
@@ -274,40 +271,10 @@ async def start_turn(context) -> TurnStart:
                 "role": "user",
                 "content": input_anchor,
             }
-            # Figure follow-up inserts an earlier protected dynamic anchor,
-            # which owns the sole cache boundary for the whole dynamic suffix.
-            if not figure_followup:
-                anchor_message[PROMPT_CACHE_EPHEMERAL_TAIL_KEY] = True
+            anchor_message[PROMPT_CACHE_EPHEMERAL_TAIL_KEY] = True
             request_messages.append(anchor_message)
             prompt_cache_plan = PromptCachePlan()
     anchor_count = context.agent._context_anchor_count(request_messages)
-    if figure_followup and state is not None:
-        from backend.services.figure_followup import (
-            figure_followup_output_names, figure_followup_source_prompt,
-        )
-        from .figure_context import figure_input_context
-
-        scope = context.figure_followup_scope or {}
-        inventory = await figure_input_context(
-            getattr(context.agent, "sandbox", None), "",
-            preferred_names=figure_followup_output_names(state, scope),
-        )
-
-        # Request-only protected anchor: survives history trimming, checkpoint
-        # resume, and shared context compaction without duplicating transcripts.
-        request_messages.insert(anchor_count, {
-            "role": "user",
-            "content": figure_followup_source_prompt(
-                state, scope,
-            ) + "\nMeasured live input inventory (bounded metadata):\n" + inventory
-            + "\nUse exact listed paths, including dictionary entries. Omission from "
-            "this bounded inventory is not proof that a result is absent. Do not "
-            "recompute analysis or guess a replacement source.",
-            PROMPT_CACHE_EPHEMERAL_TAIL_KEY: True,
-        })
-        anchor_count += 1
-        prompt_cache_plan = PromptCachePlan()
-
     async def dispatch_tool_request(**kwargs):
         # No tool has run yet. Replay only this request, keeping context
         # budgeting, turn counters, checkpointing and tool execution outside.
@@ -391,15 +358,9 @@ async def start_turn(context) -> TurnStart:
             )
         if not _reactive_compacted:
             retry_instruction = (
-                "call generate_publication_figure for a scoped render or "
-                "complete_figure_followup when every assigned figure task has "
-                "been attempted. Do not request new analysis."
-                if figure_followup
-                else (
-                    "call execute_code to run the next analysis step, call another "
-                    "appropriate tool, or call report_findings if every assigned "
-                    "task is already complete."
-                )
+                "call execute_code to run the next analysis step, call another "
+                "appropriate tool, or call report_findings if every assigned "
+                "task is already complete."
             )
             context.messages.append({
                 "role": "user",
@@ -440,11 +401,6 @@ async def start_turn(context) -> TurnStart:
         context.messages.append({
             "role": "user",
             "content": (
-                "Continue only with the scoped publication-figure tasks. Call "
-                "generate_publication_figure for a task or "
-                "complete_figure_followup when each task was attempted. Do not "
-                "perform analysis or request new measurements."
-                if figure_followup else
                 "Please continue the analysis. If you have completed your analysis, "
                 "call the report_findings tool with your key findings. "
                 "Do NOT respond with text only - you must use a tool."
@@ -532,9 +488,6 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
     self = context.agent
     state = context.analysis_state
     messages = context.messages
-    figure_followup = (
-        getattr(context, "executor_run_kind", "ordinary") == "figure_followup"
-    )
     analysis_log = context.analysis_log
     step_count = context.step_count
     planning_stage = context.planning_stage
@@ -657,9 +610,6 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
             "generate_publication_figure": functools.partial(
                 handle_publication_figure, tool_runtime
             ),
-            "complete_figure_followup": functools.partial(
-                handle_complete_figure_followup, tool_runtime
-            ),
             "fetch_gene_set": functools.partial(
                 handle_fetch_gene_set, tool_runtime
             ),
@@ -688,9 +638,7 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
         },
         propagate_exceptions=(UpstreamExhaustedError,),
         error_formatter=lambda exc: compact_traceback(str(exc), max_chars=3000),
-        allowed_tool_names=(
-            FIGURE_FOLLOWUP_TOOL_NAMES if figure_followup else None
-        ),
+        allowed_tool_names=None,
     )
     for tool_call in response.tool_calls:
         tool_name = tool_call.name

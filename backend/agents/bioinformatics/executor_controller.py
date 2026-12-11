@@ -23,7 +23,6 @@ async def run_autonomous_analysis(
     supervisor_callback=None,
     resume_from_checkpoint: bool = True,
     planning_stage="full",
-    figure_followup: bool = False,
     adata_source=None,
     run_scope_id=None,
     settlement_scope_id=None,
@@ -32,18 +31,7 @@ async def run_autonomous_analysis(
     *,
     bindings,
 ):
-    requested_run_kind = str(run_kind or "").strip()
-    if figure_followup and requested_run_kind not in {"", "figure_followup"}:
-        raise ValueError(
-            "figure_followup conflicts with the requested executor run kind."
-        )
-    effective_figure_followup = bool(
-        figure_followup or requested_run_kind == "figure_followup"
-    )
-    effective_run_kind = (
-        "figure_followup" if effective_figure_followup else run_kind
-    )
-
+    effective_run_kind = str(run_kind or "ordinary")
     executor_loop.bind_facade(bindings.facade)
     executor_collaboration.bind_facade(bindings.facade)
     executor_auxiliary.bind_facade(bindings.facade)
@@ -53,22 +41,8 @@ async def run_autonomous_analysis(
     executor_report.bind_facade(bindings.facade)
     executor_report_gates.bind_facade(bindings.facade)
     executor_plan.reset_plan_run_state(agent)
-    parent = {
-        name: getattr(agent, name, None)
-        for name in ("code_history", "analysis_context", "last_result")
-    } if effective_figure_followup else {}
-    main_sandbox = (
-        getattr(agent, "sandbox", None) if effective_figure_followup else None
-    )
-    disposable_runtime = None
     context = None
     try:
-        if effective_figure_followup:
-            from backend.services.figure_followup_runtime import FigureFollowupRuntime
-
-            disposable_runtime = FigureFollowupRuntime(main_sandbox, state)
-            agent.sandbox = await disposable_runtime.__aenter__()
-            agent.code_history = list(getattr(state, "code_history", None) or [])
         context = await executor_loop.prepare_loop_context(
             agent, state, initial_instruction,
             max_steps=max_steps,
@@ -76,11 +50,11 @@ async def run_autonomous_analysis(
             supervisor_callback=supervisor_callback,
             resume_from_checkpoint=resume_from_checkpoint,
             planning_stage=planning_stage,
-            figure_followup=effective_figure_followup,
+            figure_followup=(effective_run_kind == "figure_followup"),
             adata_source=adata_source,
             run_scope_id=run_scope_id,
             settlement_scope_id=settlement_scope_id,
-            run_kind=effective_run_kind,
+            run_kind=run_kind,
             supplementary_request_id=supplementary_request_id,
         )
         return await executor_loop.run_turn_loop(context)
@@ -93,11 +67,7 @@ async def run_autonomous_analysis(
 
         if not isinstance(exc, AdataSourcePreparationError):
             raise
-        effective_kind = (
-            "figure_followup"
-            if effective_figure_followup
-            else str(run_kind or "ordinary")
-        )
+        effective_kind = effective_run_kind
         request_record = {}
         plan = None if effective_kind in {"supplementary", "chat"} else getattr(
             state, "current_plan", None
@@ -200,13 +170,3 @@ async def run_autonomous_analysis(
                 "adata_source_error": error_context,
             },
         }
-    finally:
-        if effective_figure_followup:
-            # Figure rendering is an isolated capability. Restore the parent's
-            # live handle before discarding the disposable kernel; never merge
-            # its namespace, executor transcript, or analysis log.
-            agent.sandbox = main_sandbox
-            if disposable_runtime is not None:
-                await disposable_runtime.__aexit__(None, None, None)
-            for name, value in parent.items():
-                setattr(agent, name, value)

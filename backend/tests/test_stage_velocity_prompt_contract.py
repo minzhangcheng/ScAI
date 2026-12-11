@@ -68,37 +68,6 @@ def test_post_stage1_executor_inspects_original_loom_without_mandating_scvelo(
     assert "register_method_decision" in instruction
     assert "backend='threading'" in instruction
     assert "Do not apply a host-prescribed threshold" in instruction
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["stage2", "full"])
-async def test_pi_post_stage1_review_checks_original_loom_without_requiring_algorithm(stage):
-    agent = _make_pi_agent()
-    agent.chat = AsyncMock(return_value=json.dumps({
-        "decision": "approved",
-        "feedback": "The input inspection and method choice are explicit.",
-        "modifications": [],
-        "adata_source": None,
-        "checkpoint_lookup": None,
-    }))
-    plan = AnalysisPlan(
-        phase="exploration" if stage == "stage2" else "innovation",
-        stage=stage,
-        overview="Evaluate a directional splicing question",
-        steps=[PlanStep(id=1, title="Inspect inputs", method="read-only inspection")],
-    )
-
-    await agent.review_bioinfo_plan(AnalysisState(user_id="test"), plan)
-
-    prompt = agent.chat.await_args.args[0]
-    normalized_prompt = " ".join(prompt.split())
-    assert "inspects the original registered Loom inputs" in prompt
-    assert "accepted atlas lacks spliced / unspliced layers" in prompt
-    assert "does not mandate scVelo or any other algorithm" in prompt
-    assert "selected, not-selected, or inconclusive methods" in normalized_prompt
-    assert "Do not prescribe a velocity method" in prompt
-
-
 def test_velocity_error_feedback_does_not_call_dpt_an_equivalent_fallback():
     feedback = _build_swallowed_error_feedback("PermissionError", "")
 

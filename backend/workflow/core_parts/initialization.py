@@ -575,7 +575,6 @@ async def initialize(self):
         annotate_clusters_callback=self._annotate_clusters_callback,
         message_callback=self._agent_message_callback,
         supervisor_callback=self._supervisor_callback,
-        figure_plan_binding_callback=self._figure_plan_binding_callback,
         technique_agent=self.technique_agent,
         species_validation_callback=self._species_validation_callback,
         marker_db_intervention_callback=self._marker_db_intervention_callback,

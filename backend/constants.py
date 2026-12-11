@@ -5,7 +5,7 @@ action enums, and LLM failure intervention constants.
 """
 from enum import Enum
 
-VERSION = "0.69.2"
+VERSION = "0.69.3"
 
 
 # ── Authoritative graph node registry — single source of truth ─────
@@ -104,7 +104,6 @@ CORE_AGENTS = frozenset({"pi", "bioinformatics", "literature"})
 
 # ── PI-agent signalling constants ──────────────────────────────────
 # Sentinel tag injected into PI responses to signal plan revision is needed
-PLAN_REVISION_NEEDED_TAG = "[__PLAN_REVISION_NEEDED__]"
 
 # sandbox_state key holding the kernel variable names the pre-planning
 # profiling pass left behind. Written by the data_profiling node, read by the

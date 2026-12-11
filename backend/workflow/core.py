@@ -48,7 +48,6 @@ from .initialize import InitializeMixin
 from .graph import GraphMixin
 from .reporting import ReportingMixin
 from .integration import IntegrationMixin
-from .post_execution import PostExecutionReviewMixin
 
 from .restore_entry import build_restore_entry_plan
 
@@ -102,7 +101,7 @@ from .core_parts import interventions as core_interventions
 from .core_parts import shutdown as core_shutdown
 from .core_parts import supplementary as core_supplementary
 
-class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, CallbacksMixin, AnnotationMixin, PlanningMixin, AgentNodesMixin, PostExecutionReviewMixin, SynthesisMixin, InitializeMixin, GraphMixin, ReportingMixin, IntegrationMixin):
+class SingleCellAnalysisWorkflow(RoutingMixin, ContextMixin, MessagingMixin, CallbacksMixin, AnnotationMixin, PlanningMixin, AgentNodesMixin, SynthesisMixin, InitializeMixin, GraphMixin, ReportingMixin, IntegrationMixin):
     """
     Multi-agent workflow for single-cell analysis using LangGraph
     """
