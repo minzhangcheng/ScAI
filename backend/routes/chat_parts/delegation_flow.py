@@ -328,6 +328,29 @@ async def _run_chat_delegation(
     source_context: str = "",
 ):
     """Background task: orchestrate delegated agent work, then PI synthesizes results."""
+    from backend.services.legacy_sessions import (
+        LEGACY_READ_ONLY_MESSAGE,
+        is_legacy_session,
+    )
+
+    if state is not None and is_legacy_session(state):
+        identity = _active_delegation_identity(state)
+        terminal = {
+            "role": "assistant",
+            "content": LEGACY_READ_ONLY_MESSAGE,
+            "pending_figures": False,
+            "timestamp": datetime.now().isoformat(),
+            **identity,
+        }
+        _replace_latest_chat_terminal(state, terminal)
+        if not await _persist_chat_terminal(session_id, state):
+            return _DELEGATION_STOP
+        await _send_chat_ws(session_id, "chat_error", {
+            "error": LEGACY_READ_ONLY_MESSAGE,
+            **terminal,
+        })
+        return _DELEGATION_STOP
+
     import traceback
     from backend.utils.llm_client import LLMManager
 

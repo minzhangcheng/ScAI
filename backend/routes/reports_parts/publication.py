@@ -839,6 +839,14 @@ async def approve_partial_report(
 ):
     validate_session_id(session_id)
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
+    from backend.services.legacy_sessions import assert_session_runnable
+    from backend.services.legacy_state_sanitizer import RecoveryBlockedError
+
+    # Fail closed before prepare persists RUNNING: legacy sessions are read-only.
+    try:
+        assert_session_runnable(state)
+    except RecoveryBlockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     from backend.services.workflow_runner import (
         SessionWorkflowConflictError,
         start_report_generation,

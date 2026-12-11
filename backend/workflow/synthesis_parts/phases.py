@@ -4,6 +4,7 @@ from __future__ import annotations
 from backend.services.round_snapshots.gates import round_boundary_gate
 from backend.services.round_snapshots.writer import capture_decision_snapshot
 from backend.utils.bioinformatics_evidence import render_evidence_briefs
+from backend.utils.formatting import truncate_for_llm
 
 
 _PATHOLOGY_IMAGE_PROJECTION_LIMIT = 20
@@ -107,12 +108,10 @@ async def synthesize_agent_results(self, state):
                 {"status": status, "findings": findings}, ensure_ascii=False
             )
         elif agent_name == "bioinformatics":
-            # The plan audit and the executor's own suggestions are included so
-            # the PI synthesizes against what the round actually ran, not only
-            # against the findings it chose to report. An unmet approved step is
-            # the strongest signal that a conclusion should stay hedged.
-            review = result.get("post_execution_review") or {}
-            audit = result.get("plan_audit") or {}
+            # The executor's own suggestions are included so the PI
+            # synthesizes against what the round actually ran, not only against
+            # the findings it chose to report. The living plan record carries
+            # the approved steps and the checks each one ended with.
             # Three states, not two. `None` means the binding status was never
             # recorded — a cached result, a restored snapshot, or a path that did
             # not carry it — and it must not read as verified. Treating unknown
@@ -164,22 +163,11 @@ async def synthesize_agent_results(self, state):
                     ),
                     "evidence_note": evidence_note,
                     "agent_suggestions": result.get("agent_suggestions", []),
-                    # n_unverifiable belongs here even though nothing acts on
-                    # it: without it the counts do not sum to n_steps, and a
-                    # coverage report that silently omits what it did not
-                    # check reads as a completeness claim the audit never made.
-                    "plan_coverage": {
-                        k: audit.get(k)
-                        for k in ("n_steps", "n_completed", "n_skipped", "n_unmet",
-                                  "n_unverifiable", "n_awaiting_pi_decision",
-                                  "unmet_titles", "unmet_families")
-                        if audit.get(k) is not None
-                    } or None,
-                    "supplementary_pass": {
-                        "status": review.get("review_status"),
-                        "verdict": (review.get("assessment") or {}).get("verdict"),
-                        "remaining_gaps": (review.get("assessment") or {}).get("remaining_gaps", []),
-                    } if review.get("review_status") in ("completed", "partial", "failed") else None,
+                    # Plan execution is reported as what it is: the living
+                    # Markdown record, bounded for the synthesis prompt.
+                    "plan_record": truncate_for_llm(
+                        result.get("plan_record") or "", max_chars=12_000
+                    ) or None,
                 },
                 ensure_ascii=False,
             )

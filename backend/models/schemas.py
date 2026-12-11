@@ -171,7 +171,7 @@ class AnalysisState(BaseModel):
     lifecycle_generation: int = 0
     scai_version: Optional[str] = None
     # For a restored session: the signed source snapshot's application version.
-    # Provenance only; it never selects compatibility behavior.
+    # Also used to decide legacy read-only detection (0.69.2+).
     restore_source_scai_version: Optional[str] = None
     name: str = "Untitled Analysis"
     user_id: str = Field(..., min_length=1)  # Owner user ID (required, non-empty)
@@ -567,6 +567,8 @@ class AnalysisState(BaseModel):
         "last_sync_timestamp": "last_sync_timestamp",
         "current_plan": "current_plan",
         "plan_dialogue_history": "plan_dialogue_history",
+        "plan_docs": "plan_docs",
+        "active_plan_key": "active_plan_key",
         "agent_errors": "agent_errors",
         "runtime_persistence": "runtime_persistence",
         "evidence_gate_degraded": "evidence_gate_degraded",
@@ -915,6 +917,9 @@ class AnalysisState(BaseModel):
                 result[api_key] = self._serialize_graphic_abstract(val)
             elif field_name == "plan_dialogue_history":
                 result[api_key] = self._serialize_dialogue_history(self.plan_dialogue_history)
+            elif field_name == "plan_docs":
+                from backend.services import plan_book
+                result[api_key] = plan_book.api_plan_docs(self)
             elif field_name == "literature_config":
                 from backend.utils.settings_provider import AgentSettingsProvider
                 result[api_key] = AgentSettingsProvider.mask_literature_config(val)
@@ -935,6 +940,9 @@ class AnalysisState(BaseModel):
             f"/api/session/{self.id}/detailed-report/html"
             if getattr(self, 'detailed_report_html_path', None) else None
         )
+        # Sessions created by an older version are read-only views.
+        from backend.services.legacy_sessions import is_legacy_session
+        result["legacy_read_only"] = is_legacy_session(self)
         return result
 
     def _legacy_restore_source_lineage(self) -> Optional[str]:

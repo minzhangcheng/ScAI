@@ -1,10 +1,10 @@
 import type { RoundSummary } from '../../types'
 import type { AnnotationData } from '../../utils/annotationGate'
-import type { AnalysisPlan } from '../PlanReviewDialog'
+import type { PlanReviewPlan } from '../PlanReviewDialog'
 import type { ExplorationReport } from '../ExplorationReportDialog'
 
 export interface PlanReviewData {
-  plan?: AnalysisPlan | null
+  plan?: PlanReviewPlan | null
   dialogue_html?: string
   phase?: string
   round?: number

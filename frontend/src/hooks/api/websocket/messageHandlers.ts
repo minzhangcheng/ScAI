@@ -1,6 +1,7 @@
-import { useAppStore, Message, Session, AgentType, RoundResult } from '../../../stores/appStore'
+import { useAppStore, Message, Session, AgentType, RoundResult, type PlanDocView } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import { transformRoundResults } from '../../../utils/transformLoadResponse'
+import { upsertPlanDoc } from '../../../utils/planDocs'
 import { devLog } from '../../../utils/logger'
 import { resultIdentityKey } from '../../../utils/roundKey'
 import { normalizeTrustedApiUrl } from '../../../utils/urlSafety'
@@ -415,6 +416,23 @@ export function handleWebSocketMessage(
 
     if (data.type === 'exploration_report') {
       handleExplorationReport(data)
+    }
+
+    // plan_updated projects one living-plan change. It refreshes the plan book
+    // in the session but is not a chat/analysis message, so return before the
+    // stream append below.
+    if (data.type === 'plan_updated') {
+      const content = data.content
+      if (!content || typeof content !== 'object' || typeof content.key !== 'string') {
+        return
+      }
+      const currentSession = useAppStore.getState().currentSession
+      if (!currentSession || currentSession.id !== session.id) return
+      useAppStore.getState().updateSession({
+        planDocs: upsertPlanDoc(currentSession.planDocs, content as PlanDocView),
+        activePlanKey: content.key as string,
+      })
+      return
     }
 
     const message: Message = {

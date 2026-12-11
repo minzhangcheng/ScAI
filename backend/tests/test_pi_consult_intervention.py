@@ -1,4 +1,4 @@
-"""PI consultation failures retain unresolved facts and explicit revision requests."""
+"""PI consultation failures retain unresolved facts without revision signals."""
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -24,9 +24,7 @@ def _host():
     host._settings_provider = SimpleNamespace(get_temperature=lambda _: 0.1)
     host._send_message = AsyncMock()
     host._wait_for_llm_intervention = AsyncMock(return_value=LlmFailureAction.SKIP)
-    host.pi_agent = SimpleNamespace(
-        chat_without_history=AsyncMock(), judge_plan_deviation=AsyncMock(),
-    )
+    host.pi_agent = SimpleNamespace(chat_without_history=AsyncMock())
     return host
 
 
@@ -58,19 +56,31 @@ async def test_pi_consult_retry_repeats_only_failed_call():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["consult", "deviation"])
+async def test_pi_consult_does_not_trigger_plan_revision():
+    host = _host()
+    answer = '{"plan_revision_needed": true} [__PLAN_REVISION_NEEDED__]'
+    host.pi_agent.chat_without_history.return_value = answer
+
+    response = await host._pi_callback("Change method?", "Context")
+
+    assert response == answer
+    host._wait_for_llm_intervention.assert_not_awaited()
+    assert [call.args[0] for call in host._send_message.await_args_list] == [
+        "status", "pi_question", "pi_response",
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("control", ["terminate", "superseded"])
-async def test_pi_consult_control_exceptions_propagate(stage, control):
+async def test_pi_consult_control_exceptions_propagate(control):
     host = _host()
     host.pi_agent.chat_without_history.return_value = '{"plan_revision_needed": true}'
-    target = (host.pi_agent.chat_without_history if stage == "consult"
-              else host.pi_agent.judge_plan_deviation)
     if control == "terminate":
-        target.side_effect = _error()
+        host.pi_agent.chat_without_history.side_effect = _error()
         host._wait_for_llm_intervention.return_value = LlmFailureAction.TERMINATE
         expected = WorkflowTerminatedError
     else:
-        target.side_effect = WorkflowSupersededError("replaced")
+        host.pi_agent.chat_without_history.side_effect = WorkflowSupersededError("replaced")
         expected = WorkflowSupersededError
 
     with pytest.raises(expected):

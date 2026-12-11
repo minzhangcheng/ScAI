@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ...services import plan_book
+
 
 @dataclass
 class RestoredExecutorState:
@@ -40,7 +42,7 @@ def restore_executor_state(
     tool_calls_are_paired = getattr(bindings, "tool_calls_are_paired")
     AnalysisStep = getattr(bindings, "AnalysisStep")
     CodeExecution = getattr(bindings, "CodeExecution")
-    build_approved_plan_context = getattr(bindings, "build_approved_plan_context")
+    build_plan_doc_context = getattr(bindings, "build_plan_doc_context")
     rebuilt = False
     if checkpoint and checkpoint_valid:
         messages = checkpoint.get("messages", [])
@@ -109,7 +111,8 @@ def restore_executor_state(
             dynamic_context_message,
             initial_instruction,
         )
-        if include_approved_plan and state.current_plan and state.current_plan.status == "approved":
+        plan_doc = plan_book.active_plan_doc(state) if include_approved_plan else None
+        if plan_doc is not None and plan_doc.status in {"approved", "executing"}:
             _source_context = dict(
                 (getattr(state, "sandbox_state", None) or {}).get(
                     "resolved_adata_source_context_v1"
@@ -118,8 +121,8 @@ def restore_executor_state(
             )
             messages.append({
                 "role": "user",
-                "content": build_approved_plan_context(
-                    state.current_plan,
+                "content": build_plan_doc_context(
+                    plan_doc,
                     source_context=_source_context or None,
                 ),
             })

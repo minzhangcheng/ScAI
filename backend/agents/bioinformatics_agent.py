@@ -99,6 +99,10 @@ from .bioinformatics.executor_registration import (
     mechanism_execution_id_error,
 )
 from .bioinformatics.executor_report import handle_report_findings, terminal_status
+from .bioinformatics.executor_plan import (
+    handle_propose_plan_change,
+    handle_update_plan,
+)
 from .bioinformatics.executor_report_gates import (
     evidence_gate_record as _evidence_gate_record,
     gate_samples_per_group_by_modality as _gate_samples_per_group_by_modality,
@@ -327,6 +331,8 @@ from .bioinformatics.shared import (  # noqa: F401
     _FAILED_EVIDENCE_OUTPUT_RE,
     build_approved_plan_context,
     inject_revised_plan_context,
+    build_plan_doc_context,
+    inject_plan_doc_revision,
     execution_supports_evidence,
     successful_evidence_executions,
     _STAGE1_GUIDANCE,
@@ -350,6 +356,7 @@ from .bioinformatics import (  # noqa: F401
     ProfilingMixin,
 )
 from .bioinformatics.executor_prompt import build_static_executor_prompt
+from .bioinformatics.text_planning import TextPlanningMixin
 from .bioinformatics import (
     executor_checkpoint,
     executor_context,
@@ -365,6 +372,7 @@ class BioinformaticsAgent(
     IntrospectionMixin,
     ValidationMixin,
     SupplementaryMixin,
+    TextPlanningMixin,
     PlanningMixin,
     FiguresMixin,
     DiagramsMixin,
@@ -400,6 +408,8 @@ class BioinformaticsAgent(
         sandbox: LocalJupyterSandbox,
         literature_callback: Optional[Callable[[str], Awaitable[str]]] = None,
         pi_callback: Optional[Callable[[str, str], Awaitable[str]]] = None,
+        plan_change_callback: Optional[Callable[[str, str], Awaitable[Dict[str, Any]]]] = None,
+        plan_published_callback: Optional[Callable[[str], Awaitable[None]]] = None,
         annotate_clusters_callback: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
         message_callback: Optional[Callable[[str, str], Awaitable[None]]] = None,
         figure_review_callback: Optional[Callable[[PublicationFigure], Awaitable[Dict[str, Any]]]] = None,
@@ -417,6 +427,8 @@ class BioinformaticsAgent(
         self.sandbox = sandbox
         self.literature_callback = literature_callback
         self.pi_callback = pi_callback
+        self.plan_change_callback = plan_change_callback
+        self.plan_published_callback = plan_published_callback
         self.annotate_clusters_callback = annotate_clusters_callback
         self.message_callback = message_callback
         self.figure_review_callback = figure_review_callback

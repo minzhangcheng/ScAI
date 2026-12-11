@@ -1,0 +1,76 @@
+import { fireEvent, render, screen } from '@testing-library/react'
+import { beforeEach, describe, expect, it } from 'vitest'
+
+import { PlanPanel } from '../PlanPanel'
+import type { PlanDocView, Session } from '../../../stores/appStore'
+import { useAppStore } from '../../../stores/appStore'
+
+function planDoc(overrides: Partial<PlanDocView> = {}): PlanDocView {
+  return {
+    key: 'r01-stage1',
+    round_number: 1,
+    stage: 'stage1',
+    direction: '',
+    status: 'approved',
+    markdown: '# Analysis plan\n\n- [x] 1. QC\n- [ ] 2. Cluster',
+    done: 1,
+    total: 2,
+    revision_count: 0,
+    created_at: '2026-12-11T09:00:00',
+    approved_at: '2026-12-11T09:05:00',
+    finished_at: null,
+    ...overrides,
+  }
+}
+
+function session(overrides: Partial<Session> = {}): Session {
+  return {
+    id: 'session-a',
+    name: 'session-a',
+    status: 'running',
+    currentRound: 1,
+    createdAt: '2026-12-11T09:00:00',
+    instruction: 'test',
+    treatmentGroups: [],
+    dataFiles: [],
+    biochemistryIndicators: [],
+    roundResults: [],
+    ...overrides,
+  }
+}
+
+describe('PlanPanel', () => {
+  beforeEach(() => {
+    useAppStore.setState({ language: 'en' })
+  })
+
+  it('renders the active plan markdown with checkbox progress', () => {
+    const plan = planDoc()
+    render(<PlanPanel session={session({ planDocs: [plan], activePlanKey: plan.key })} />)
+
+    expect(screen.getByText('Analysis Plan')).toBeInTheDocument()
+    expect(screen.getByText(/1\/2/)).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Analysis plan' })).toBeInTheDocument()
+
+    const checkboxes = screen.getAllByRole('checkbox')
+    expect(checkboxes).toHaveLength(2)
+    expect(checkboxes[0]).toBeChecked()
+    expect(checkboxes[1]).not.toBeChecked()
+  })
+
+  it('renders nothing when the session has no plan', () => {
+    const { container } = render(<PlanPanel session={session()} />)
+
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('collapses the plan body while keeping the title row', () => {
+    const plan = planDoc()
+    render(<PlanPanel session={session({ planDocs: [plan], activePlanKey: plan.key })} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Analysis Plan/ }))
+
+    expect(screen.getByText('Analysis Plan')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Analysis plan' })).not.toBeInTheDocument()
+  })
+})

@@ -634,6 +634,19 @@ class SystemConfig(BaseModel):
         description="Max code-generation iterations for the annotation validation executor (hard-capped at 8 in code).",
     )
 
+    plan_max_revisions: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Max accepted or edited revisions per living plan. Once reached, further change proposals are rejected instead of looping.",
+    )
+    plan_end_check_max_continues: int = Field(
+        default=1,
+        ge=0,
+        le=3,
+        description="Max consecutive end-of-run plan-check continues; 0 disables continuing and ends the run at the check.",
+    )
+
     enable_post_execution_review: bool = Field(
         default=True,
         description="Enable the gated post-execution review (plan-versus-evidence audit -> PI triage -> restricted supplementary execution -> PI re-assessment) at the end of a bioinformatics execution. The plan audit itself always runs; this flag only controls the supplementary pass.",

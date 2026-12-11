@@ -472,3 +472,35 @@ def test_empty_revision_reason_leaves_no_dangling_dash():
                               decided_by="pi", decision="rejected", at=T1)
     line = [l for l in doc.markdown.split("\n") if l.startswith("- Rev 1")][0]
     assert line.endswith("rejected by PI")
+
+
+def test_supersede_only_unexecuted_plans():
+    draft = PlanDoc(key="k", round_number=1, stage="stage1", markdown="## Steps\n")
+    pb.supersede(draft)
+    assert draft.status == "superseded"
+    doc = _approved_stage1()
+    pb.tick(doc, 1, "done", "ok", at=T1)
+    with pytest.raises(pb.PlanBookError):
+        pb.supersede(doc)
+
+
+def test_preview_with_pending_matches_replace_without_side_effects():
+    doc = _approved_stage1()
+    pb.tick(doc, 1, "done", "ok", at=T1)
+    before = doc.model_copy(deep=True)
+    preview = pb.preview_with_pending(doc, "1. X\n2. Y")
+    assert doc == before
+    assert [(s.number, s.checked, s.title) for s in pb.parse_steps(preview)] == [
+        (1, True, "A"), (2, False, "X"), (3, False, "Y")]
+    assert "## Revisions" not in preview
+
+
+def test_api_plan_docs_filters_lineage_and_omits_internal_fields():
+    state = AnalysisState(user_id="u")
+    pb.create_plan_doc(state, round_number=1, stage="stage1", markdown="1. A", at=T0)
+    state.plan_docs.append(PlanDoc(key="other", round_number=1, stage="stage1",
+                                   lineage_id="b2", markdown="## Steps\n"))
+    items = pb.api_plan_docs(state)
+    assert [i["key"] for i in items] == ["r01-stage1"]
+    assert (items[0]["done"], items[0]["total"]) == (0, 1)
+    assert "planning_notes" not in items[0] and "pending_proposal" not in items[0]

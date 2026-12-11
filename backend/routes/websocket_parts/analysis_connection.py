@@ -260,9 +260,11 @@ async def _run_owned_analysis_connection(
     from backend.workflow import SingleCellAnalysisWorkflow
     from backend.services.session_store import assert_recovery_clear
     from backend.services.legacy_state_sanitizer import RecoveryBlockedError
+    from backend.services.legacy_sessions import assert_session_runnable
 
     try:
         assert_recovery_clear(state, session_id=session_id)
+        assert_session_runnable(state)
     except RecoveryBlockedError as exc:
         logger.error("[%s] recovery blocked; refusing workflow construction: %s", session_id, exc)
         await _discard_captured_initializing()

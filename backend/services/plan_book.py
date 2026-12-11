@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from backend.config import get_session_plans
 from backend.models.schemas import AnalysisState, PlanDoc, PlanDocStage, PlanRevision
@@ -783,35 +783,33 @@ def finish(doc: PlanDoc, *, at: Optional[datetime] = None) -> None:
     doc.finished_at = at
 
 
-def replace_pending(
-    doc: PlanDoc,
-    new_pending_markdown: str,
-    *,
-    reason: str,
-    proposed_by: Literal["bioinformatics", "pi", "user"],
-    decided_by: Literal["pi", "user"],
-    decision: Literal["accepted", "edited"] = "accepted",
-    at: Optional[datetime] = None,
-) -> PlanRevision:
-    """Replace the unrun steps of an approved or executing plan.
+def supersede(doc: PlanDoc) -> None:
+    """Retire a plan that never executed.
 
-    Checked steps are frozen: their lines are kept verbatim and in document
-    order, never renumbered or rewritten. New steps are normalized starting
-    after the highest frozen step number, so they can never reuse a frozen
-    number. The steps section is rebuilt by splicing line ranges; the rest of
-    the document is untouched. A non-empty proposal that normalizes to no
-    steps is rejected before the document changes, while an empty proposal
-    removes every pending step. The revision is appended to ``doc.revisions``
-    and rendered in the revisions section.
+    Only draft and approved plans can be superseded; an executing plan must be
+    finished instead, and finished/superseded plans are already retired. The
+    plan text is not changed: the status alone records the retirement.
     """
-    if decision not in ("accepted", "edited"):
+    if doc.status not in ("draft", "approved"):
         raise PlanBookError(
-            f"Invalid decision {decision!r}; use 'accepted' or 'edited'."
+            f"Plan {doc.key} is {doc.status}; only draft or approved plans "
+            "can be superseded."
         )
-    _validate_revision_actors(proposed_by=proposed_by, decided_by=decided_by)
-    _require_revisable(doc)
+    doc.status = "superseded"
 
-    at = at or datetime.now()
+
+def _splice_pending(
+    doc: PlanDoc, new_pending_markdown: str
+) -> Tuple[List[str], List[PlanStepView], List[PlanStepView]]:
+    """Rebuild the steps section with frozen steps plus normalized new steps.
+
+    Returns ``(assembled lines, old pending steps, new steps)``; the document is
+    never mutated here. Checked steps are kept verbatim and in document order,
+    never renumbered or rewritten, and new steps are normalized starting after
+    the highest frozen step number so they can never reuse a frozen number. A
+    non-empty proposal that normalizes to no steps raises before anything is
+    assembled, while an empty proposal removes every pending step.
+    """
     lines = _as_lines(doc.markdown)
     section = _steps_section(lines)
     if section is None:
@@ -850,6 +848,52 @@ def replace_pending(
         rebuilt.extend(block)
     rebuilt.extend(between)
     rebuilt.extend(lines[section_end:])
+    return rebuilt, old_pending, new_steps
+
+
+def preview_with_pending(doc: PlanDoc, new_pending_markdown: str) -> str:
+    """Return the plan text with ``new_pending_markdown`` spliced into place.
+
+    Frozen steps are kept, the pending steps are replaced by the normalized new
+    steps, and the existing revisions section (if any) is left untouched. This
+    is a pure projection: no revision row is appended and ``doc`` is not
+    mutated. Proposals that parse to no steps are rejected exactly like
+    ``replace_pending``.
+    """
+    rebuilt, _old_pending, _new_steps = _splice_pending(doc, new_pending_markdown)
+    return _join_markdown(rebuilt)
+
+
+def replace_pending(
+    doc: PlanDoc,
+    new_pending_markdown: str,
+    *,
+    reason: str,
+    proposed_by: Literal["bioinformatics", "pi", "user"],
+    decided_by: Literal["pi", "user"],
+    decision: Literal["accepted", "edited"] = "accepted",
+    at: Optional[datetime] = None,
+) -> PlanRevision:
+    """Replace the unrun steps of an approved or executing plan.
+
+    Checked steps are frozen: their lines are kept verbatim and in document
+    order, never renumbered or rewritten. New steps are normalized starting
+    after the highest frozen step number, so they can never reuse a frozen
+    number. The steps section is rebuilt by splicing line ranges; the rest of
+    the document is untouched. A non-empty proposal that normalizes to no
+    steps is rejected before the document changes, while an empty proposal
+    removes every pending step. The revision is appended to ``doc.revisions``
+    and rendered in the revisions section.
+    """
+    if decision not in ("accepted", "edited"):
+        raise PlanBookError(
+            f"Invalid decision {decision!r}; use 'accepted' or 'edited'."
+        )
+    _validate_revision_actors(proposed_by=proposed_by, decided_by=decided_by)
+    _require_revisable(doc)
+
+    at = at or datetime.now()
+    rebuilt, old_pending, new_steps = _splice_pending(doc, new_pending_markdown)
 
     revision = PlanRevision(
         number=len(doc.revisions) + 1,
@@ -931,6 +975,57 @@ def progress(doc: PlanDoc) -> tuple[int, int]:
     """Return ``(checked steps, total steps)`` for ``doc``."""
     steps = parse_steps(doc.markdown)
     return sum(1 for view in steps if view.checked), len(steps)
+
+
+# ---------------------------------------------------------------------------
+# API payload projections (session payload and plan-update events)
+# ---------------------------------------------------------------------------
+
+def _plan_doc_payload(doc: PlanDoc) -> Dict[str, Any]:
+    """Return the public fields of one plan document as a JSON-safe dict.
+
+    Host-internal fields (planning notes, AnnData source, pending proposals)
+    stay out of the payload; timestamps are ISO strings so the dict can be
+    serialized directly.
+    """
+    done, total = progress(doc)
+    return {
+        "key": doc.key,
+        "round_number": doc.round_number,
+        "stage": doc.stage,
+        "direction": doc.direction,
+        "status": doc.status,
+        "markdown": doc.markdown,
+        "done": done,
+        "total": total,
+        "revision_count": len(doc.revisions),
+        "created_at": doc.created_at.isoformat(),
+        "approved_at": (
+            doc.approved_at.isoformat() if doc.approved_at is not None else None
+        ),
+        "finished_at": (
+            doc.finished_at.isoformat() if doc.finished_at is not None else None
+        ),
+    }
+
+
+def api_plan_docs(state: AnalysisState) -> List[Dict[str, Any]]:
+    """Return the public payload of the current lineage's plans, oldest first."""
+    lineage = state.restore_branch_id or "main"
+    docs = [doc for doc in state.plan_docs if doc.lineage_id == lineage]
+    docs.sort(key=lambda doc: doc.created_at)
+    return [_plan_doc_payload(doc) for doc in docs]
+
+
+def plan_doc_event(doc: PlanDoc, change: str) -> Dict[str, Any]:
+    """Return the payload of one plan-update event.
+
+    Fields match one ``api_plan_docs`` item; ``change`` names what happened
+    (``created``, ``approved``, ``finished``, ...) for the client.
+    """
+    payload = _plan_doc_payload(doc)
+    payload["change"] = change
+    return payload
 
 
 #: Entry tiers used by ``history_for_prompt`` and how each one downgrades.

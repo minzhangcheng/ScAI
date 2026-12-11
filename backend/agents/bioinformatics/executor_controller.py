@@ -7,6 +7,7 @@ from . import (
     executor_execute,
     executor_gene_sets,
     executor_loop,
+    executor_plan,
     executor_registration,
     executor_report,
     executor_report_gates,
@@ -51,6 +52,7 @@ async def run_autonomous_analysis(
     executor_registration.bind_facade(bindings.facade)
     executor_report.bind_facade(bindings.facade)
     executor_report_gates.bind_facade(bindings.facade)
+    executor_plan.reset_plan_run_state(agent)
     parent = {
         name: getattr(agent, name, None)
         for name in ("code_history", "analysis_context", "last_result")

@@ -271,8 +271,15 @@ def strip_realtime_media_blob_references(message: Any) -> Any:
         for key, value in message.items()
     }
 
+# Live projections rebuilt from api_plan_docs on load; persisting them would
+# leak raw JSON into the chat history on reconnect and duplicate the plan
+# markdown in session state, so they never enter the durable history.
+_DURABLE_REALTIME_EXCLUDED_TYPES = frozenset({"plan_updated"})
+
 def append_durable_realtime_message(target: Any, message: Any) -> None:
     """Append a detached binary-free message under the shared history cap."""
+    if getattr(message, "type", None) in _DURABLE_REALTIME_EXCLUDED_TYPES:
+        return
     durable_content = strip_nested_binary_payload(message.content)
     if hasattr(message, "model_copy"):
         durable_message = message.model_copy(

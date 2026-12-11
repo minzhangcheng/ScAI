@@ -215,3 +215,41 @@ def test_websocket_attach_does_not_push_bulk_message_history():
 
     source = inspect.getsource(websocket_endpoint)
     assert "message_history" not in source
+
+
+def test_plan_updated_is_not_persisted_into_durable_history():
+    """R-P2-28: ``plan_updated`` is a live projection that the client rebuilds
+    from ``api_plan_docs`` on load, so it must not enter the durable realtime
+    history. Otherwise a reconnect would merge it into the chat stream and
+    render raw JSON, and every copy would carry the whole plan markdown."""
+    from backend.utils.websocket_delivery import _DURABLE_REALTIME_MESSAGE_LIMIT
+
+    state = AnalysisState(id="durable-plan-updated", user_id="owner")
+    state.realtime_messages = [_message(1)]
+
+    plan_updated = WebSocketMessage(
+        type="plan_updated",
+        content={
+            "key": "r02-stage1",
+            "change": "approved",
+            "markdown": "# Round 2 plan\n\n" + ("- [ ] step line\n" * 200),
+        },
+    )
+    append_durable_realtime_message(state, plan_updated)
+    assert [message.id for message in state.realtime_messages] == ["m-01"]
+
+    # Ordinary events keep flowing through the same writer...
+    append_durable_realtime_message(state, _message(2))
+    assert [message.id for message in state.realtime_messages] == ["m-01", "m-02"]
+
+    # ...and the shared history cap still trims the ordinary stream.
+    for index in range(3, _DURABLE_REALTIME_MESSAGE_LIMIT + 3):
+        append_durable_realtime_message(
+            state, WebSocketMessage(type="message", content={"index": index})
+        )
+    assert len(state.realtime_messages) == _DURABLE_REALTIME_MESSAGE_LIMIT
+    assert state.realtime_messages[0].content["index"] == 3
+    assert (
+        state.realtime_messages[-1].content["index"]
+        == _DURABLE_REALTIME_MESSAGE_LIMIT + 2
+    )

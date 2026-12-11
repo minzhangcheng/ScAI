@@ -42,3 +42,6 @@ class PlanDoc(BaseModel):
     approved_at: Optional[datetime] = None
     approved_by: List[str] = Field(default_factory=list)
     finished_at: Optional[datetime] = None
+    #: Proposed replacement pending steps awaiting user review; host-internal.
+    pending_proposal: str = ""
+    pending_proposal_reason: str = ""

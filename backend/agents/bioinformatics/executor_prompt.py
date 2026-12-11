@@ -50,6 +50,17 @@ You are conducting {modality} analysis. You have access to tools:
 16. complete_figure_followup - In a restricted figure-follow-up run, close the
     assigned render tasks with their exact delivered/unresolved partition; do
     not use it to report scientific findings.
+17. update_plan - Record the result of an approved plan step immediately after
+    that step finishes. Supply the plan step number, the outcome (done, partial
+    or failed) and a one-line summary naming any produced figures or tables.
+    Call it after every completed step, not only at the end of the analysis;
+    the tool marks the step in the plan and returns the remaining steps.
+18. propose_plan_change - Propose a change to the unticked steps of the approved
+    plan when the executed work shows that a method, input or pending step must
+    change. Give the reason (citing observed evidence) and a Markdown list of
+    ALL remaining steps after the change. The PI accepts, edits, rejects or
+    escalates the proposal. Never silently deviate from the plan: executed steps
+    are frozen, and only unticked steps can be replaced.
    IMPORTANT: Figure code MUST use actual analysis data from the sandbox (e.g., adata object).
    NEVER generate dummy/fabricated data. Only plot groups that exist in the experimental design.
    Inside the `code` parameter of THIS tool (generate_publication_figure): do NOT include plt.close(), plt.show(), or plt.savefig() — this tool wraps saving internally with its own filename. (Note: the separate execute_code tool DOES allow plt.savefig — the two tools have different conventions.)

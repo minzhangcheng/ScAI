@@ -5,6 +5,7 @@ import ast
 import uuid
 
 from .executor_dispatch import ToolAction
+from .executor_plan import note_plan_cell
 
 
 MAX_IDENTICAL_SUCCESSFUL_EXECUTIONS = 3
@@ -694,6 +695,8 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
                 skip_safety_check=True,
             )
         dispatch_completed = True
+        if user_code_execution_started:
+            note_plan_cell(self, getattr(result, "execution_count", 0))
     except BaseException as exc:
         dispatch_error = exc
     finally:

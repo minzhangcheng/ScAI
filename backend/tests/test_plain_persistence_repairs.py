@@ -65,8 +65,10 @@ async def test_pair_start_restores_progress_before_publication_and_graph_resume(
         "session_id": sid, "runtime_persistence": _stale_persistence(44, 61),
     }))
     runtime_apply._live_pkl(sid).write_bytes(b"committed")
+    from backend.constants import VERSION
+
     old = AnalysisState(
-        id=sid, user_id="u1", current_round=1,
+        id=sid, user_id="u1", current_round=1, scai_version=VERSION,
         current_plan=AnalysisPlan(id="paired-plan", phase="exploration"),
         runtime_persistence=record,
     )
@@ -140,7 +142,9 @@ async def test_rerun_quiesces_existing_workflow_before_retiring_checkpoint(monke
     checkpoint = states / "checkpoints.sqlite"
     checkpoint.write_bytes(b"checkpoint owned by paused workflow")
     _live_pkl(sid).write_bytes(b"runtime")
-    state = AnalysisState(id=sid, user_id="u1", current_round=2,
+    from backend.constants import VERSION
+
+    state = AnalysisState(id=sid, user_id="u1", current_round=2, scai_version=VERSION,
                           status="completed" if completed else "paused",
                           runtime_restore_status="unavailable")
     async def close(**kwargs):
@@ -165,10 +169,12 @@ async def test_rerun_quiesces_existing_workflow_before_retiring_checkpoint(monke
 
 
 def _live_paused_owner(monkeypatch, status="paused"):
+    from backend.constants import VERSION
     from backend.models.schemas import AnalysisState
     from backend.state import sessions, workflows
     sid = str(uuid.uuid4())
     state = AnalysisState(id=sid, user_id="u1", current_round=2, status=status,
+                          scai_version=VERSION,
                           runtime_persistence={"current_revision": 2, "saved_revision": 1,
                                                "last_attempt_status": "failed",
                                                "committed_revision": 1,

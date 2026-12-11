@@ -494,6 +494,8 @@ class WebSocketMessage(BaseModel):
         "post_execution_review",
         # Collaborative planning
         "plan_review", "plan_approved",
+        # Living Markdown plan updates (one rendered plan change per event)
+        "plan_updated",
         # Exploration failure (likely a data problem) — prompt user to check data
         "exploration_failed",
         # Modality warning (e.g. imaging data uploaded but its agent is disabled)

@@ -1,7 +1,6 @@
-import {
-  CheckCircle2, ChevronDown, ChevronUp, Clock, Edit3, FileDown, Pause, Play,
-} from 'lucide-react'
+import { CheckCircle2, Clock, Edit3, FileDown, Pause, Play } from 'lucide-react'
 
+import { MarkdownContent } from '../MarkdownContent'
 import type { PlanReviewController } from './usePlanReviewController'
 
 interface PlanReviewViewProps {
@@ -10,9 +9,9 @@ interface PlanReviewViewProps {
 
 export function PlanReviewView({ controller }: PlanReviewViewProps) {
   const {
-    expandedSteps, handleApprove, handleDownloadDialogue, handleSkip, handleSubmitModify,
+    handleApprove, handleDownloadDialogue, handleSkip, handleSubmitModify,
     hasCountdown, isPaused, phaseLabel, plan, round, setShowModifyInput, setUserInput,
-    showModifyInput, stageLabel, submitting, t, timerDisplay, timerUrgent, toggleStep,
+    showModifyInput, stageLabel, submitting, t, timerDisplay, timerUrgent,
     toggleTimerPause, userInput,
   } = controller
   if (!plan) return null
@@ -59,121 +58,14 @@ export function PlanReviewView({ controller }: PlanReviewViewProps) {
           </div>
         </div>
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
-          {plan.overview && (
-            <div className="bg-blue-50 rounded-lg p-4">
-              <h3 className="text-sm font-medium text-blue-900 mb-1">{t('planReviewOverview')}</h3>
-              <p className="text-sm text-blue-800">{plan.overview}</p>
+          {plan.is_revision && (
+            <div className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+              {t('planReviewRevisionNotice')}
             </div>
           )}
-          <div>
-            <h3 className="text-sm font-medium text-gray-900 mb-2">
-              {t('planReviewSteps', { n: plan.steps.length })}
-            </h3>
-            <div className="space-y-2">
-              {plan.steps.map((step) => {
-                const isExpanded = expandedSteps.has(step.id)
-                const statusColors: Record<string, string> = {
-                  completed: 'bg-green-100 text-green-800',
-                  in_progress: 'bg-blue-100 text-blue-800',
-                  skipped: 'bg-gray-100 text-gray-600',
-                  pending: 'bg-gray-50 text-gray-700',
-                }
-                const statusBadge = statusColors[step.status] || statusColors.pending
-                return (
-                  <div key={step.id} className="border border-gray-200 rounded-lg overflow-hidden">
-                    <button
-                      onClick={() => toggleStep(step.id)}
-                      className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-gray-50 transition-colors"
-                    >
-                      <span className="flex items-center gap-2 flex-1 min-w-0">
-                        <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${statusBadge}`}>
-                          Step {step.id}
-                        </span>
-                        <span className="text-sm font-medium text-gray-900 truncate">
-                          {step.title}
-                        </span>
-                      </span>
-                      {isExpanded ? (
-                        <ChevronUp className="w-4 h-4 text-gray-400 shrink-0" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4 text-gray-400 shrink-0" />
-                      )}
-                    </button>
-                    {isExpanded && (
-                      <div className="px-4 pb-3 space-y-2 text-sm">
-                        <div>
-                          <span className="text-gray-500">{t('planReviewMethod')}</span>
-                          <span className="text-gray-900">{step.method}</span>
-                        </div>
-                        {step.input && (
-                          <div>
-                            <span className="text-gray-500">{t('planReviewInput')}</span>
-                            <span className="text-gray-900">{step.input}</span>
-                          </div>
-                        )}
-                        {step.expected_output && (
-                          <div>
-                            <span className="text-gray-500">{t('planReviewExpectedOutput')}</span>
-                            <span className="text-gray-900">{step.expected_output}</span>
-                          </div>
-                        )}
-                        {step.figure_requirements && step.figure_requirements.length > 0 && (
-                          <div>
-                            <span className="text-gray-500">{t('planReviewRequiredFigures')}</span>
-                            <span className="text-gray-900">
-                              {step.figure_requirements.map((requirement) => (
-                                `${requirement.figure_type} ×${requirement.minimum_count}` +
-                                (requirement.description ? ` — ${requirement.description}` : '') +
-                                (requirement.platform_baseline ? ` [platform: ${requirement.platform_baseline}]` : '')
-                              )).join('; ')}
-                            </span>
-                          </div>
-                        )}
-                        {step.allow_text_only && (
-                          <div>
-                            <span className="text-gray-500">{t('planReviewVisualPolicy')}</span>
-                            <span className="text-gray-900">
-                              {t('planReviewTextOnlyException')}
-                              {step.text_only_reason ? ` — ${step.text_only_reason}` : ''}
-                            </span>
-                          </div>
-                        )}
-                        {step.rationale && (
-                          <div>
-                            <span className="text-gray-500">{t('planReviewRationale')}</span>
-                            <span className="text-gray-900">{step.rationale}</span>
-                          </div>
-                        )}
-                        {step.depends_on.length > 0 && (
-                          <div>
-                            <span className="text-gray-500">{t('planReviewDependsOn')}</span>
-                            <span className="text-gray-900">{step.depends_on.join(', ')}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
+          <div className="rounded-lg border border-gray-200 bg-gray-50 px-4 py-3 dark:border-gray-700 dark:bg-gray-800/40">
+            <MarkdownContent content={plan.markdown} />
           </div>
-          {plan.key_decision_points.length > 0 && (
-            <div>
-              <h3 className="text-sm font-medium text-gray-900 mb-2">{t('planReviewKeyDecisions')}</h3>
-              <div className="flex flex-wrap gap-2">
-                {plan.key_decision_points.map((dp, i) => (
-                  <span key={i} className="inline-flex items-center px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-medium">
-                    {dp}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          {plan.expected_runtime && (
-            <div className="text-sm text-gray-500">
-              {t('planReviewEstimatedTime')} {plan.expected_runtime}
-            </div>
-          )}
           {showModifyInput && (
             <div className="space-y-3">
               <textarea

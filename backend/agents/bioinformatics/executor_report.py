@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .executor_dispatch import ToolAction
+from .executor_plan import pending_steps_reminder
 from ...utils.bioinformatics_evidence import attach_evidence_sources, record_evidence_context_failure
 from .executor_report_gates import (
     attach_report_observations,
@@ -33,6 +34,14 @@ def terminal_status(
 
 
 async def handle_report_findings(context, tool_call) -> ToolAction:
+    reminder = pending_steps_reminder(context)
+    if reminder is not None:
+        context.messages.append({
+            "role": "tool",
+            "tool_call_id": tool_call.id,
+            "content": reminder,
+        })
+        return ToolAction.CONTINUE
     attempt = await prepare_report_attempt(context, tool_call)
     if attempt is None:
         return ToolAction.CONTINUE

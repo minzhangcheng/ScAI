@@ -10,6 +10,7 @@ import hashlib
 import uuid
 
 from ...constants import NO_OUTPUT_TOKEN_CAP
+from ...services import plan_book
 from ...utils.llm_client_parts.retry import retry_replay_safe_llm_call
 from ...utils.llm_client_parts.prompt_cache import (
     PROMPT_CACHE_EPHEMERAL_TAIL_KEY,
@@ -53,6 +54,28 @@ def _record_text_only_response(context) -> bool:
     """Count one text-only turn; True when the threshold was reached."""
     context.text_response_count += 1
     return context.text_response_count >= context.max_text_responses
+
+
+def _plan_doc_for_run(context):
+    """Return the active plan document visible to this executor run."""
+    if getattr(context, "executor_run_kind", "ordinary") != "ordinary":
+        return None
+    return plan_book.active_plan_doc(getattr(context, "analysis_state", None))
+
+
+def _reattach_plan_doc(context) -> None:
+    """Re-attach the approved plan after context compaction dropped it."""
+    doc = _plan_doc_for_run(context)
+    if doc is None or doc.status not in {"approved", "executing"}:
+        return
+    context.messages.append({
+        "role": "user",
+        "content": build_plan_doc_context(
+            doc,
+            revision_note="Plan re-attached after context compaction.",
+            source_context=getattr(context, "resolved_adata_source_context", None),
+        ),
+    })
 
 
 async def _wait_for_pause_gate(context) -> None:
@@ -161,6 +184,7 @@ async def start_turn(context) -> TurnStart:
             f"[Bioinformatics] Context compacted: "
             f"estimated {context.agent._estimate_context_tokens(context.messages)} tokens"
         )
+        _reattach_plan_doc(context)
     if context.annotation_retry_required and context.annotation_retry_attempts <= 3:
         nudge = (
             f"[System] annotate_clusters has not completed (attempt "
@@ -353,6 +377,7 @@ async def start_turn(context) -> TurnStart:
                 "status",
                 f"Context compacted due to large outputs (≈{est:,} tokens), retrying…"
             )
+            _reattach_plan_doc(context)
         if context.empty_response_count >= context.max_empty_responses:
             try:
                 await context.save_checkpoint(
@@ -655,6 +680,10 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
             ),
             "validate_species_genes": functools.partial(
                 handle_validate_species, tool_runtime
+            ),
+            "update_plan": functools.partial(handle_update_plan, tool_runtime),
+            "propose_plan_change": functools.partial(
+                handle_propose_plan_change, tool_runtime
             ),
         },
         propagate_exceptions=(UpstreamExhaustedError,),
@@ -1469,6 +1498,11 @@ async def prepare_loop_context(
     def _active_plan_id() -> Optional[str]:
         return None if _run_kind == "chat" else executor_support.active_plan_id(state)
 
+    def _plan_doc_revision() -> Optional[int]:
+        """Revision count of the active plan document, for checkpoint restore."""
+        doc = _plan_doc_for_run(loop_context)
+        return len(doc.revisions) if doc is not None else None
+
     # A PI-approved replacement plan starts a new bounded analysis attempt.
     # Keep absolute step numbers monotonic for evidence identity, but reset
     # the per-attempt counter and grant the configured number of fresh steps.
@@ -1515,6 +1549,7 @@ async def prepare_loop_context(
             total_steps=loop_context.max_steps,
             attempt_start_step=loop_context.attempt_start_step,
             active_plan_id=_active_plan_id(),
+            plan_doc_revision=_plan_doc_revision(),
             messages=[*loop_context.messages, *(extra_messages or [])],
             findings=loop_context.findings,
             figures=loop_context.figures,
@@ -1654,40 +1689,74 @@ async def prepare_loop_context(
             f"step_{loop_context.step_count}_dispatch_unknown"
         )
 
-    # A resumed executor must keep its original tool transcript, but an
-    # approved replacement plan has to be made visible before the next LLM
-    # call. A plan ID in the checkpoint prevents duplicate injection on
-    # ordinary retries. Legacy/rebuilt checkpoints receive the plan once.
-    if checkpoint and checkpoint_valid and state.current_plan:
-        checkpoint_plan_id = checkpoint.get('active_plan_id')
-        if restored_messages_rebuilt:
-            checkpoint_plan_id = None
-        if inject_revised_plan_context(
-            messages,
-            state.current_plan,
-            checkpoint_plan_id,
-            source_context=dict(
-                (getattr(state, "sandbox_state", None) or {}).get(
-                    "resolved_adata_source_context_v1"
-                )
-                or {}
-            ),
-        ):
-            try:
-                await _save_executor_checkpoint(
-                    f"step_{step_count}_plan_{state.current_plan.id}",
-                )
-                logger.info(
-                    "[Bioinformatics] Injected approved plan %s into resumed "
-                    "executor checkpoint (previous plan=%s)",
-                    state.current_plan.id,
-                    checkpoint_plan_id,
-                )
-            except Exception as e:
-                logger.warning(
-                    "[Bioinformatics] Failed to persist resumed plan context: %s",
-                    e,
-                )
+    # A resumed executor must keep its original tool transcript, but a revised
+    # plan document has to be visible before the next LLM call. The checkpoint's
+    # revision count prevents duplicate injection on ordinary retries;
+    # legacy/rebuilt checkpoints receive the current plan once.
+    if checkpoint and checkpoint_valid:
+        plan_doc = _plan_doc_for_run(loop_context)
+        if plan_doc is not None:
+            checkpoint_plan_revision = checkpoint.get("plan_doc_revision")
+            if restored_messages_rebuilt:
+                checkpoint_plan_revision = None
+            if inject_plan_doc_revision(
+                messages,
+                plan_doc,
+                checkpoint_plan_revision,
+                source_context=dict(
+                    (getattr(state, "sandbox_state", None) or {}).get(
+                        "resolved_adata_source_context_v1"
+                    )
+                    or {}
+                ),
+            ):
+                try:
+                    await _save_executor_checkpoint(
+                        f"step_{step_count}_plan_{plan_doc.key}",
+                    )
+                    logger.info(
+                        "[Bioinformatics] Injected plan %s into resumed executor "
+                        "(previous revision=%s)",
+                        plan_doc.key,
+                        checkpoint_plan_revision,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[Bioinformatics] Failed to persist resumed plan context: %s",
+                        e,
+                    )
+        elif state.current_plan:
+            # Transitional compatibility: sessions resumed before the text plan
+            # book existed still carry a legacy approved AnalysisPlan.
+            checkpoint_plan_id = checkpoint.get("active_plan_id")
+            if restored_messages_rebuilt:
+                checkpoint_plan_id = None
+            if inject_revised_plan_context(
+                messages,
+                state.current_plan,
+                checkpoint_plan_id,
+                source_context=dict(
+                    (getattr(state, "sandbox_state", None) or {}).get(
+                        "resolved_adata_source_context_v1"
+                    )
+                    or {}
+                ),
+            ):
+                try:
+                    await _save_executor_checkpoint(
+                        f"step_{step_count}_plan_{state.current_plan.id}",
+                    )
+                    logger.info(
+                        "[Bioinformatics] Injected approved legacy plan %s into "
+                        "resumed executor checkpoint (previous plan=%s)",
+                        state.current_plan.id,
+                        checkpoint_plan_id,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[Bioinformatics] Failed to persist resumed plan context: %s",
+                        e,
+                    )
 
     return loop_context
 

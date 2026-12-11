@@ -4,7 +4,7 @@
  * across hooks, stores, and components.
  */
 
-import type { AgentType, TaskStatus, Session, TreatmentGroup, DataFile, BiochemistryIndicator, PublicationFigure, PublicationTable, RoundResult, GraphicAbstract, SpeciesInputInfo } from './stores/appStore'
+import type { AgentType, TaskStatus, Session, TreatmentGroup, DataFile, BiochemistryIndicator, PublicationFigure, PublicationTable, RoundResult, GraphicAbstract, SpeciesInputInfo, PlanDocView } from './stores/appStore'
 import type { TranslationKey } from './i18n/translations'
 
 // Re-export for convenience
@@ -144,6 +144,9 @@ export interface SessionLoadResponse {
   }
   runtime_restore_status?: 'complete' | 'unavailable' | 'intentionally_kept'
   runtime_restore_warning?: string | null
+  plan_docs?: PlanDocView[]
+  active_plan_key?: string | null
+  legacy_read_only?: boolean
 }
 
 /** Authoritative per-session configuration displayed by the Agents page. */

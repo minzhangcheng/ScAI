@@ -23,6 +23,7 @@ from backend.models.schemas import (
     AgentError,
     AgentType,
     MessageRole,
+    PlanDoc,
     RoundResult,
     WebSocketMessage,
     PublicationFigure,
@@ -73,6 +74,21 @@ class TestAnalysisStateApiDictRoundTrip:
         json.dumps(api)
         assert api["current_plan"]["status"] == "approved"
         assert "2026-05-15" in api["current_plan"]["approved_at"]
+
+    def test_api_dict_exposes_plan_docs_and_active_key(self):
+        """The public payload carries the lineage plan docs and the active key."""
+        state = AnalysisState(user_id="test")
+        state.plan_docs.append(PlanDoc(
+            key="r01-stage1", round_number=1, stage="stage1",
+            markdown="## Steps\n- [ ] 1. QC\n",
+        ))
+        state.active_plan_key = "r01-stage1"
+        api = state.to_api_dict()
+        json.dumps(api)
+        assert isinstance(api["plan_docs"], list)
+        assert [item["key"] for item in api["plan_docs"]] == ["r01-stage1"]
+        assert (api["plan_docs"][0]["done"], api["plan_docs"][0]["total"]) == (0, 1)
+        assert api["active_plan_key"] == "r01-stage1"
 
     def test_state_with_nested_lists_api_dict_is_json_serializable(self):
         """State with populated treatment_groups, data_files, etc. must round-trip."""

@@ -154,24 +154,6 @@ async def handle_consult_pi(context, tool_call) -> ToolAction:
     )
     context.analysis_log.append(consultation)
 
-    if PLAN_REVISION_NEEDED_TAG in pi_response:
-        clean_response = pi_response.replace(PLAN_REVISION_NEEDED_TAG, "").strip()
-        context.messages.append({
-            "role": "tool",
-            "tool_call_id": tool_call.id,
-            "content": (
-                f"PI Response: {clean_response}\n"
-                f"PI consultation receipt: {consultation.id}\n\n"
-                "[System: A plan revision has been triggered. Pause and wait for updated plan.]"
-            ),
-        })
-        context.plan_revision_needed = True
-        context.plan_revision_context = {
-            "question": question,
-            "context": pi_context,
-        }
-        return ToolAction.BREAK
-
     context.messages.append({
         "role": "tool",
         "tool_call_id": tool_call.id,

@@ -1,145 +1,106 @@
-"""Tests that _approve_plan transitions TaskStatus from WAITING_PLAN_REVIEW to RUNNING."""
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
+"""approve_text_plan: WAITING_PLAN_REVIEW -> RUNNING and the approval contract."""
 import pytest
 from unittest.mock import AsyncMock
 
 from backend.models.schemas import (
-    AcceptedFoundationInventory,
-    AcceptedFoundationStep,
     AnalysisPhase,
     AnalysisState,
-    AnalysisPlan,
-    PlanStep,
     TaskStatus,
 )
+from backend.services import plan_book
+from backend.workflow.planning import PlanningMixin
+from backend.workflow.planning_parts.text_review import approve_text_plan
+
+PLAN = "# Plan\n\n## Steps\n1. Load the data\n2. Run QC\n"
 
 
-def _make_workflow():
-    from backend.workflow import SingleCellAnalysisWorkflow
-    wf = object.__new__(SingleCellAnalysisWorkflow)
-    wf.session_id = "test-session"
-    wf._send_message = AsyncMock()
-    wf._send_state_sync = AsyncMock()
-    wf._settings_provider = None
-    return wf
+class _ApproveStub(PlanningMixin):
+    def __init__(self):
+        self.session_id = "test-session"
+        self._call_order = []
+        self._published = []
+        self._messages = []
+
+    async def _send_message(self, msg_type, content, agent=None):
+        self._call_order.append("_send_message")
+        self._messages.append({"type": msg_type, "content": content})
+
+    async def _send_state_sync(self, analysis_state, change_type, **kwargs):
+        self._call_order.append("_send_state_sync")
+
+    async def _publish_plan_update(self, analysis_state, doc, change):
+        self._published.append(change)
+
+    def _set_status(self, analysis_state, status):
+        analysis_state.status = status
 
 
-@pytest.fixture
-def wf():
-    return _make_workflow()
-
-
-@pytest.fixture
-def plan():
-    return AnalysisPlan(
-        phase="exploration",
-        stage="full",
-        overview="test",
-        steps=[PlanStep(id=1, title="QC", method="scanpy")],
-        status="user_reviewing",
+def _make_state():
+    analysis_state = AnalysisState(
+        user_id="u", current_round=1, analysis_phase=AnalysisPhase.EXPLORATION
     )
+    analysis_state.plan_review_wait_seconds = -1
+    analysis_state.auto_approve_plans = False
+    analysis_state.status = TaskStatus.WAITING_PLAN_REVIEW
+    doc = plan_book.create_plan_doc(
+        analysis_state, round_number=1, stage="stage1", markdown=PLAN
+    )
+    state = {
+        "analysis_state": analysis_state,
+        "planning_stage": "stage1",
+        "plan_approved": False,
+    }
+    return state, analysis_state, doc
 
 
-@pytest.fixture
-def analysis_state():
-    s = AnalysisState(user_id="test")
-    s.status = TaskStatus.WAITING_PLAN_REVIEW
-    return s
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action,expected_by",
+    [("approve", ["pi", "user"]), ("skip", ["pi"])],
+)
+async def test_approve_text_plan_transitions_to_running(action, expected_by):
+    state, analysis_state, doc = _make_state()
+    stub = _ApproveStub()
+
+    await approve_text_plan(stub, state, analysis_state, doc, action=action)
+
+    assert analysis_state.status == TaskStatus.RUNNING
+    assert state["plan_approved"] is True
+    assert doc.status == "approved"
+    assert doc.approved_by == expected_by
+    assert analysis_state.current_plan is not None
+    assert analysis_state.current_plan.id == doc.key
+    assert stub._published == ["approved"]
+    assert any(m["type"] == "plan_approved" for m in stub._messages)
 
 
-@pytest.fixture
-def state_dict():
-    return {"plan_approved": False}
+@pytest.mark.asyncio
+async def test_plan_approved_state_sync_before_message():
+    """The persisted carrier must be current before the dialog closes."""
+    state, analysis_state, doc = _make_state()
+    stub = _ApproveStub()
+
+    await approve_text_plan(stub, state, analysis_state, doc, action="approve")
+
+    assert stub._call_order == ["_send_state_sync", "_send_message"]
 
 
-class TestApprovePlanStatus:
-    """Verify _approve_plan transitions TaskStatus to RUNNING."""
+@pytest.mark.asyncio
+async def test_approve_text_plan_applies_pending_revision():
+    state, analysis_state, doc = _make_state()
+    plan_book.approve(doc, by=["pi"])
+    doc.pending_proposal = "1. Add the follow-up comparison\n"
+    doc.pending_proposal_reason = "User asked for an extra comparison"
+    state["plan_revision_needed"] = True
+    stub = _ApproveStub()
 
-    @pytest.mark.parametrize("action", ["approved", "skipped"])
-    @pytest.mark.asyncio
-    async def test_invalid_innovation_scope_cannot_transition_through_approval(
-        self, wf, state_dict, action
-    ):
-        analysis_state = AnalysisState(
-            user_id="test",
-            current_round=2,
-            analysis_phase=AnalysisPhase.INNOVATION,
-            status=TaskStatus.WAITING_PLAN_REVIEW,
-            accepted_foundation_inventories=[AcceptedFoundationInventory(
-                inventory_id="foundation-v1-r1",
-                round_number=1,
-                plan_id="round1-plan",
-                planning_stage="stage1",
-                steps=[AcceptedFoundationStep(
-                    plan_step_id=4,
-                    title="Accepted baseline",
-                    method="scanpy.tl.leiden",
-                    evidence_execution_ids=["receipt-r1-step4"],
-                )],
-            )],
-        )
-        plan = AnalysisPlan(
-            phase="innovation",
-            stage="full",
-            status="user_reviewing",
-            scope_contract_version=1,
-            foundation_inventory_id="foundation-v1-r1",
-            steps=[PlanStep(id=1, title="Missing scope", method="scanpy")],
-        )
+    await approve_text_plan(stub, state, analysis_state, doc, action="approve")
 
-        approved = await wf._approve_plan(
-            state_dict, plan, analysis_state, action
-        )
-
-        assert approved is False
-        assert state_dict["plan_approved"] is False
-        assert "corrected Innovation scope" in state_dict["user_plan_feedback"]
-        assert plan.status == "user_reviewing"
-        assert analysis_state.current_plan is None
-        assert analysis_state.bioinformatics_settlement_attempt_ids == {}
-        wf._send_state_sync.assert_awaited_once_with(
-            analysis_state, "plan_scope_validation_failed", raise_on_save_error=True
-        )
-
-    @pytest.mark.asyncio
-    async def test_save_failure_restores_the_plan_and_keeps_approval_closed(
-        self, wf, plan, analysis_state, state_dict,
-    ):
-        wf._send_state_sync.side_effect = OSError("synthetic storage failure")
-        approved = await wf._approve_plan(state_dict, plan, analysis_state, "approved")
-
-        assert approved is False
-        assert plan.status == "user_reviewing"
-        assert analysis_state.current_plan is None
-        assert analysis_state.status == TaskStatus.WAITING_PLAN_REVIEW
-        assert state_dict["plan_approved"] is False
-        assert state_dict["should_continue"] is False
-        assert not any(
-            call.args[0] == "plan_approved" for call in wf._send_message.await_args_list
-        )
-
-    @pytest.mark.asyncio
-    async def test_approve_plan_state_sync_before_plan_approved_message(self, wf, plan, analysis_state, state_dict):
-        """State sync should be sent before plan_approved message so the
-        frontend status badge updates before the dialog closes."""
-        # Use side_effect + shared list to track call order (wf is a real
-        # object, not a MagicMock, so wf.method_calls is unavailable).
-        call_order = []
-
-        async def record_state_sync(*args, **kwargs):
-            call_order.append("_send_state_sync")
-
-        async def record_send_message(*args, **kwargs):
-            call_order.append("_send_message")
-
-        wf._send_state_sync = AsyncMock(side_effect=record_state_sync)
-        wf._send_message = AsyncMock(side_effect=record_send_message)
-
-        await wf._approve_plan(state_dict, plan, analysis_state, "approved")
-
-        assert call_order == ["_send_state_sync", "_send_message"], \
-            f"Expected state_sync before plan_approved, got {call_order}"
+    assert len(doc.revisions) == 1
+    assert doc.revisions[0].decided_by == "user"
+    assert doc.pending_proposal == ""
+    assert doc.pending_proposal_reason == ""
+    assert state["plan_revision_resume"] is True
+    assert state["plan_revision_needed"] is False
+    assert stub._published == ["revised"]
+    assert analysis_state.current_plan.id == doc.key

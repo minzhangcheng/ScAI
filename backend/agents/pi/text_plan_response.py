@@ -1,0 +1,113 @@
+"""Typed normalization helpers for PI text-plan decisions.
+
+Every helper takes the raw JSON-shaped PI answer and returns the exact dict the
+workflow consumes. The helpers are pure: they never call the LLM and never
+touch workflow state, so the boundary rules (allowed decisions, empty edits,
+revision cap) are testable in isolation.
+"""
+from typing import Any, Dict
+
+from ...utils.formatting import coerce_json_text
+from .planning_response import normalize_adata_source_selection
+
+#: PI review decisions for a Markdown plan.
+_REVIEW_DECISIONS = frozenset({"approve", "edit", "return"})
+
+#: PI decisions for an in-flight plan change proposal.
+_CHANGE_DECISIONS = frozenset({"accept", "edit", "reject", "escalate"})
+
+_RETURN_BLOCKED_PREFIX = "[return not allowed; approved] "
+
+_REVISION_LIMIT_GUIDANCE = (
+    "Revision limit reached. Continue the current pending steps, mark steps "
+    "that cannot run as failed with update_plan, then call report_findings."
+)
+
+
+def _as_mapping(value: Any) -> Dict[str, Any]:
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def normalize_text_plan_review(
+    value: Any, *, allow_return: bool
+) -> Dict[str, Any]:
+    """Normalize one PI review of a Markdown plan.
+
+    Unknown decisions fall back to ``return``, an ``edit`` without Markdown
+    falls back to ``approve``, and when returns are no longer allowed a
+    ``return`` becomes an ``approve`` with the original comment kept and
+    prefixed. A PI-supplied ``adata_source`` is parsed only when the key was
+    present, so omission stays distinguishable from an explicit ``null``.
+    """
+    data = _as_mapping(value)
+    decision = coerce_json_text(data.get("decision")).casefold()
+    if decision not in _REVIEW_DECISIONS:
+        decision = "return"
+    markdown = coerce_json_text(data.get("markdown"))
+    comments = coerce_json_text(data.get("comments"))
+
+    if decision == "edit" and not markdown.strip():
+        decision = "approve"
+    if decision == "return" and not allow_return:
+        decision = "approve"
+        comments = f"{_RETURN_BLOCKED_PREFIX}{comments}".rstrip()
+
+    result: Dict[str, Any] = {
+        "decision": decision,
+        "markdown": markdown,
+        "comments": comments,
+    }
+    if "adata_source" in data:
+        result["adata_source"] = normalize_adata_source_selection(
+            data.get("adata_source")
+        )
+    return result
+
+
+def normalize_plan_change_decision(
+    value: Any, *, allow_change: bool
+) -> Dict[str, Any]:
+    """Normalize one PI decision on a proposed change to pending steps.
+
+    Unknown decisions fall back to ``reject``. An ``edit`` without new pending
+    steps falls back to ``accept``. Once the revision cap is reached, ``accept``
+    and ``edit`` become ``reject`` and the guidance tells the executor how to
+    finish the current pending steps without changing the plan.
+    """
+    data = _as_mapping(value)
+    decision = coerce_json_text(data.get("decision")).casefold()
+    if decision not in _CHANGE_DECISIONS:
+        decision = "reject"
+    pending_markdown = coerce_json_text(data.get("pending_markdown"))
+    guidance = coerce_json_text(data.get("guidance"))
+
+    if decision == "edit" and not pending_markdown.strip():
+        decision = "accept"
+    if not allow_change and decision in ("accept", "edit"):
+        decision = "reject"
+        guidance = f"{_REVISION_LIMIT_GUIDANCE} {guidance}".rstrip()
+
+    return {
+        "decision": decision,
+        "pending_markdown": pending_markdown,
+        "guidance": guidance,
+    }
+
+
+def normalize_end_check(value: Any) -> Dict[str, Any]:
+    """Normalize the PI end-of-run check, which only ever continues explicitly.
+
+    Every decision other than ``continue`` ends the plan, so an unreadable or
+    missing decision can never make the executor run again by accident.
+    """
+    data = _as_mapping(value)
+    decision = (
+        "continue"
+        if coerce_json_text(data.get("decision")).casefold() == "continue"
+        else "accept"
+    )
+    return {
+        "decision": decision,
+        "new_steps": coerce_json_text(data.get("new_steps")),
+        "note": coerce_json_text(data.get("note")),
+    }

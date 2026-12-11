@@ -277,3 +277,41 @@ describe('stage review report reload URLs', () => {
     expect(result.sessionUpdates).toHaveProperty('explorationReportUrl', '')
   })
 })
+
+describe('plan book projection', () => {
+  const planDoc = {
+    key: 'r01-stage1',
+    round_number: 1,
+    stage: 'stage1',
+    direction: '',
+    status: 'approved',
+    markdown: '# Plan',
+    done: 1,
+    total: 2,
+    revision_count: 0,
+    created_at: '2026-12-11T09:00:00',
+    approved_at: null,
+    finished_at: null,
+  }
+
+  it('maps plan docs, the active key and the legacy flag onto the session', () => {
+    const result = transformLoadResponse({
+      ...MINIMAL_RESPONSE,
+      plan_docs: [planDoc],
+      active_plan_key: 'r01-stage1',
+      legacy_read_only: true,
+    })
+
+    expect(result.sessionUpdates.planDocs).toEqual([planDoc])
+    expect(result.sessionUpdates.activePlanKey).toBe('r01-stage1')
+    expect(result.sessionUpdates.legacyReadOnly).toBe(true)
+  })
+
+  it('omits the plan keys when the payload predates the plan book', () => {
+    const result = transformLoadResponse(MINIMAL_RESPONSE)
+
+    expect(result.sessionUpdates).not.toHaveProperty('planDocs')
+    expect(result.sessionUpdates).not.toHaveProperty('activePlanKey')
+    expect(result.sessionUpdates).not.toHaveProperty('legacyReadOnly')
+  })
+})

@@ -393,6 +393,9 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
     ...opt('species', data.species),
     ...opt('speciesResolved', data.species_resolved),
     ...opt('speciesGenesValidated', data.species_genes_validated),
+    ...opt('planDocs', data.plan_docs),
+    ...opt('activePlanKey', data.active_plan_key ?? undefined),
+    ...opt('legacyReadOnly', data.legacy_read_only),
   }
 
   const storeUpdates: TransformedLoadResponse['storeUpdates'] = {

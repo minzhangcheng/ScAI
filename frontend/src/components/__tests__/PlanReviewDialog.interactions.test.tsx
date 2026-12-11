@@ -1,28 +1,17 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { PlanReviewDialog, type AnalysisPlan } from '../PlanReviewDialog'
+import { PlanReviewDialog, type PlanReviewPlan } from '../PlanReviewDialog'
 import { useAppStore } from '../../stores/appStore'
 
-function plan(status = 'pending', stepStatus = 'pending'): AnalysisPlan {
+function plan(status = 'pending', isRevision = false): PlanReviewPlan {
   return {
-    id: 'plan-1',
-    phase: 'exploration',
+    key: 'r01-stage1',
+    markdown: '# Quality control\n\n- [x] 1. QC\n- [ ] 2. Cluster',
     stage: 'stage1',
-    overview: 'Plan overview',
-    steps: [{
-      id: 1,
-      title: 'Quality control',
-      method: 'scanpy',
-      input: 'adata',
-      expected_output: 'QC metrics',
-      rationale: 'Establish data quality',
-      depends_on: [],
-      status: stepStatus,
-    }],
-    key_decision_points: [],
-    expected_runtime: '5 minutes',
+    round_number: 1,
     status,
+    is_revision: isRevision,
   }
 }
 
@@ -51,7 +40,7 @@ describe('PlanReviewDialog interactions', () => {
     const { rerender } = render(
       <PlanReviewDialog
         {...baseProps}
-        plan={plan('pending', 'pending')}
+        plan={plan('pending', false)}
         countdownSeconds={2}
         onSkip={onSkip}
       />,
@@ -63,7 +52,7 @@ describe('PlanReviewDialog interactions', () => {
     rerender(
       <PlanReviewDialog
         {...baseProps}
-        plan={plan('revised', 'completed')}
+        plan={plan('revised', true)}
         countdownSeconds={2}
         onSkip={onSkip}
       />,
@@ -91,5 +80,75 @@ describe('PlanReviewDialog interactions', () => {
       await Promise.resolve()
     })
     expect(onSkip).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders the plan markdown and the revision notice', () => {
+    useAppStore.setState({ language: 'en' })
+    render(
+      <PlanReviewDialog
+        {...baseProps}
+        plan={plan('pending', true)}
+        countdownSeconds={0}
+      />,
+    )
+
+    expect(screen.getByRole('heading', { name: 'Quality control' })).toBeInTheDocument()
+    expect(screen.getAllByRole('checkbox')).toHaveLength(2)
+    expect(screen.getByText('This plan was revised based on your feedback.')).toBeInTheDocument()
+  })
+
+  it('invokes onApprove', async () => {
+    useAppStore.setState({ language: 'en' })
+    const onApprove = vi.fn().mockResolvedValue(undefined)
+    render(
+      <PlanReviewDialog
+        {...baseProps}
+        plan={plan()}
+        countdownSeconds={0}
+        onApprove={onApprove}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve Plan' }))
+
+    await waitFor(() => expect(onApprove).toHaveBeenCalledTimes(1))
+  })
+
+  it('invokes onSkip', async () => {
+    useAppStore.setState({ language: 'en' })
+    const onSkip = vi.fn().mockResolvedValue(undefined)
+    render(
+      <PlanReviewDialog
+        {...baseProps}
+        plan={plan()}
+        countdownSeconds={0}
+        onSkip={onSkip}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Skip (let PI decide)' }))
+
+    await waitFor(() => expect(onSkip).toHaveBeenCalledTimes(1))
+  })
+
+  it('invokes onModify with the submitted feedback', async () => {
+    useAppStore.setState({ language: 'en' })
+    const onModify = vi.fn().mockResolvedValue(undefined)
+    render(
+      <PlanReviewDialog
+        {...baseProps}
+        plan={plan()}
+        countdownSeconds={0}
+        onModify={onModify}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Modify' }))
+    fireEvent.change(screen.getByRole('textbox'), {
+      target: { value: 'Add batch correction' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Feedback' }))
+
+    await waitFor(() => expect(onModify).toHaveBeenCalledWith('Add batch correction'))
   })
 })

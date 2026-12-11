@@ -29,7 +29,6 @@ from ...utils.sandbox import (
     LocalJupyterSandbox, CodeExecutionResult, _TPL_NOOP_INSTALL,
 )
 from ...utils.checkpoint import CheckpointManager
-from ...constants import PROFILED_OBJECTS_KEY
 import inspect
 import json as _json
 from backend.services import ora_kernel
@@ -176,6 +175,8 @@ from .shared import (  # noqa: F401
     _STAGE1_GUIDANCE,
     _STAGE2_GUIDANCE,
     _stage_guidance_text,
+    build_bulk_profile_block,
+    build_loaded_objects_block,
     _build_swallowed_error_feedback,
     _MARKER_DB,
     _get_marker_db,
@@ -639,26 +640,7 @@ You are REVISING the remaining steps based on new findings."""
                 "\n\n## Measured Sequencing-Design Facts\n"
                 + sample_design_facts
             )
-        bulk_profile_block = ""
-        if state.bulk_input_profiles:
-            profile_lines = [
-                (
-                    f"- {item.id}: shape={item.shape}; annotation_columns="
-                    f"{item.annotation_columns}; candidate_sample_columns="
-                    f"{item.candidate_sample_columns}; integer_like_fraction="
-                    f"{item.integer_like_fraction}; negative_values="
-                    f"{item.negative_value_count}; declared_scale="
-                    f"{item.declared_scale}; profile_status="
-                    f"{item.profile_status}; rows_scanned={item.rows_scanned}"
-                )
-                for item in state.bulk_input_profiles[:12]
-            ]
-            bulk_profile_block = (
-                "\n\n## Host-observed bulk input facts\n"
-                "These facts do not select a statistical method. Resolve material "
-                "claim-level ambiguity with the PI and let Bioinformatics select "
-                "and justify a compatible method.\n" + "\n".join(profile_lines)
-            )
+        bulk_profile_block = build_bulk_profile_block(state)
 
         # The pre-planning profiling pass already read these files and left the
         # objects in the kernel. Without this note the planner writes a load
@@ -670,32 +652,19 @@ You are REVISING the remaining steps based on new findings."""
         # Gated to a genuine first plan of round 1: this function also serves
         # round 2+ and mid-round revisions, and neither should see it. The
         # profiling pass runs once, in round 1, but its sandbox_state entry is
-        # never cleared, so `profiled` alone stays truthy in every later round
-        # too -- current_round has to gate it. And existing_plan is only ever
-        # None on the very first call for a round (see the three branches in
-        # _planning_dialogue); a revision already carries "Completed steps
+        # never cleared, so the profiled list alone stays truthy in every later
+        # round too -- current_round has to gate it. And existing_plan is only
+        # ever None on the very first call for a round (see the three branches
+        # in _planning_dialogue); a revision already carries "Completed steps
         # MUST NOT be changed" from revision_context, which this note's "the
         # first step should verify the loaded object" directly contradicts.
-        profiled = (getattr(state, "sandbox_state", None) or {}).get(
-            PROFILED_OBJECTS_KEY
-        ) or []
         is_first_plan_of_round_one = (
             existing_plan is None
             and int(getattr(state, "current_round", 0) or 0) == 1
         )
-        loaded_objects_block = ""
-        if profiled and is_first_plan_of_round_one:
-            loaded_objects_block = (
-                "\n\nThe sequencing data is ALREADY LOADED in the analysis "
-                f"kernel as: {', '.join(profiled)}. Replicate counts per group "
-                "and data type were established by reading it and appear above."
-                "\nDo NOT plan a step that re-reads these files from disk. Do "
-                "NOT plan a step whose acceptance condition restates how many "
-                "samples are expected -- the counts above are the measurement, "
-                "not a target. The first step should verify the loaded object: "
-                "its dimensions, its obs columns, and the group labels it "
-                "carries."
-            )
+        loaded_objects_block = build_loaded_objects_block(
+            state, first_plan=is_first_plan_of_round_one
+        )
 
         research_context = self._research_context_block(state)
         modality_line = _planner_modality_line(state)

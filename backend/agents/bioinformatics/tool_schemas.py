@@ -1020,6 +1020,78 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_plan",
+            "description": (
+                "Record the result of one approved plan step immediately after "
+                "it finishes. Marks the step as done, partial or failed, appends "
+                "a one-line summary and returns the remaining steps. Call it "
+                "every time a step completes, before starting the next step; "
+                "never batch step results until the end of the analysis."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "step": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Number of the plan step being recorded.",
+                    },
+                    "outcome": {
+                        "type": "string",
+                        "enum": ["done", "partial", "failed"],
+                        "description": (
+                            "How the step ended: done, partial or failed."
+                        ),
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": (
+                            "One line, at most 300 characters; name produced "
+                            "figures/tables and the key result."
+                        ),
+                    },
+                },
+                "required": ["step", "outcome", "summary"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_plan_change",
+            "description": (
+                "Propose a change to the remaining steps of the approved plan "
+                "when the executed work shows that a method, input or pending "
+                "step must change. The PI accepts, edits, rejects or escalates "
+                "the proposal. Use it instead of silently deviating from the "
+                "plan; executed steps are kept and only unticked steps can be "
+                "replaced."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": (
+                            "Why the remaining plan steps must change, citing "
+                            "the observed evidence."
+                        ),
+                    },
+                    "new_pending_steps": {
+                        "type": "string",
+                        "description": (
+                            "Markdown list of ALL remaining steps after the "
+                            "change; executed steps are kept automatically."
+                        ),
+                    },
+                },
+                "required": ["reason", "new_pending_steps"],
+            },
+        },
+    },
 ]
 
 # Derived from TOOLS to keep the dispatch chain in

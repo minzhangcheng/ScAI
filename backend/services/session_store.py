@@ -473,6 +473,18 @@ def load_session_from_disk(session_id: str) -> Optional[AnalysisState]:
                 logger.warning(f"Session {session_id} has empty user_id, refusing to load")
                 return None
             state = AnalysisState(**data)
+            if state.plan_docs:
+                # Rendered plan files are projections of the state, never its
+                # source; a failed projection must not fail the load.
+                try:
+                    from backend.services.plan_book import render_session_plan_files
+
+                    render_session_plan_files(session_id, state)
+                except Exception:
+                    logger.warning(
+                        f"Failed to render plan files for session {session_id}",
+                        exc_info=True,
+                    )
             refresh_runtime_persistence_projection(session_id, state)
             logger.info(f"Session {session_id} loaded from disk")
             return state

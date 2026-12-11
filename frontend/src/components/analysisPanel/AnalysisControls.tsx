@@ -31,6 +31,7 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
   const isRunning = currentSession.status === 'running'
   const isCompleted = currentSession.status === 'completed'
   const isFailed = currentSession.status === 'failed'
+  const legacyReadOnly = Boolean(currentSession.legacyReadOnly)
   const currentOwnerKey = chatOwnerKey(
     currentSession.id, currentSession.restoreBranchId,
   )
@@ -111,18 +112,20 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
           {currentSession.status === 'pending' && (
             <button
               onClick={handleStart}
-              disabled={readMode || isForwardResumeBlocked()}
+              disabled={legacyReadOnly || readMode || isForwardResumeBlocked()}
               className={`flex items-center gap-2 px-4 py-1.5 text-white rounded-lg font-medium transition-colors ${
-                readMode || isForwardResumeBlocked()
+                legacyReadOnly || readMode || isForwardResumeBlocked()
                   ? 'bg-slate-400 dark:bg-slate-600 cursor-not-allowed'
                   : 'bg-green-600 hover:bg-green-700'
               }`}
               title={
-                isForwardResumeBlocked()
-                  ? (language === 'zh' ? '运行时不可用，无法启动' : 'Blocked: the runtime is unavailable')
-                  : readMode
-                    ? t('readModeRestriction')
-                    : undefined
+                legacyReadOnly
+                  ? t('legacyReadOnlyBanner')
+                  : isForwardResumeBlocked()
+                    ? (language === 'zh' ? '运行时不可用，无法启动' : 'Blocked: the runtime is unavailable')
+                    : readMode
+                      ? t('readModeRestriction')
+                      : undefined
               }
             >
               <Play className="w-4 h-4" />
@@ -133,15 +136,17 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
           {isRerunEnabled() && !isRunning && (
             <button
               onClick={handleRerun}
-              disabled={readMode}
+              disabled={legacyReadOnly || readMode}
               className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
-                readMode
+                legacyReadOnly || readMode
                   ? 'bg-slate-200 dark:bg-slate-700 text-slate-400 cursor-not-allowed'
                   : 'bg-indigo-100 dark:bg-indigo-900/60 hover:bg-indigo-200 dark:hover:bg-indigo-800/70 text-indigo-800 dark:text-indigo-200'
               }`}
-              title={language === 'zh'
-                ? '回到最近一次保存的内核状态并继续；没有可用状态时才从原始数据重跑'
-                : 'Continue from the last saved runtime; re-runs from the raw inputs only if none can be used'}
+              title={legacyReadOnly
+                ? t('legacyReadOnlyBanner')
+                : language === 'zh'
+                  ? '回到最近一次保存的内核状态并继续；没有可用状态时才从原始数据重跑'
+                  : 'Continue from the last saved runtime; re-runs from the raw inputs only if none can be used'}
             >
               <Play className="w-3.5 h-3.5" />
               {language === 'zh' ? '恢复并继续' : 'Recover'}
@@ -190,16 +195,18 @@ export function AnalysisControls({ controller }: AnalysisControlsProps) {
                   </div>
                   <button
                     onClick={handleResume}
-                    disabled={isForwardResumeBlocked()}
+                    disabled={legacyReadOnly || isForwardResumeBlocked()}
                     className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-sm font-medium transition-colors ${
-                      isForwardResumeBlocked()
+                      legacyReadOnly || isForwardResumeBlocked()
                         ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
                         : 'bg-green-100 dark:bg-green-900/60 hover:bg-green-200 dark:hover:bg-green-800/70 text-green-700 dark:text-green-300'
                     }`}
                     title={
-                      isForwardResumeBlocked()
-                        ? (language === 'zh' ? '运行时不可用，无法继续' : 'Resume blocked — runtime unavailable')
-                        : undefined
+                      legacyReadOnly
+                        ? t('legacyReadOnlyBanner')
+                        : isForwardResumeBlocked()
+                          ? (language === 'zh' ? '运行时不可用，无法继续' : 'Resume blocked — runtime unavailable')
+                          : undefined
                     }
                   >
                     <Play className="w-3.5 h-3.5" />

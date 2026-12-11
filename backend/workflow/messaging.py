@@ -3,7 +3,14 @@ import logging
 from typing import Any, List, Optional, TYPE_CHECKING
 
 from ..agents.supervisor_agent import SupervisorEvalResult
-from ..models.schemas import AgentType, AnalysisStep, AnalysisState, WebSocketMessage
+from ..models.schemas import (
+    AgentType,
+    AnalysisStep,
+    AnalysisState,
+    PlanDoc,
+    WebSocketMessage,
+)
+from ..services.plan_book import plan_doc_event, render_session_plan_files
 
 if TYPE_CHECKING:
     pass
@@ -104,6 +111,33 @@ class MessagingMixin:
                 await self.message_callback(sync_msg)
             except Exception as e:
                 logger.exception(f"[{self.session_id}] Failed to send state sync")
+
+    async def _publish_plan_update(
+        self,
+        analysis_state: AnalysisState,
+        doc: PlanDoc,
+        change: str,
+    ) -> None:
+        """Render and broadcast one living-plan change.
+
+        Each step is isolated so that a projection or transport failure is
+        only logged: publishing an observer update must never fail the plan
+        mutation that triggered it.
+        """
+        try:
+            render_session_plan_files(self.session_id, analysis_state)
+        except Exception:
+            logger.exception(f"[{self.session_id}] Failed to render plan files")
+        try:
+            await self._send_message(
+                "plan_updated", plan_doc_event(doc, change), AgentType.PI
+            )
+        except Exception:
+            logger.exception(f"[{self.session_id}] Failed to send plan update")
+        try:
+            await self._send_state_sync(analysis_state, "plan_updated")
+        except Exception:
+            logger.exception(f"[{self.session_id}] Failed to sync plan state")
 
     async def _agent_message_callback(self, msg_type: str, content: str):
         """Callback for agent messages"""

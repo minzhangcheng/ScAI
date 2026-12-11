@@ -399,19 +399,8 @@ export const en = {
 
     // Plan Review Dialog
     planReviewTitle: 'Analysis Plan Review',
+    planReviewRevisionNotice: 'This plan was revised based on your feedback.',
     planReviewDownloadLog: 'Download Chat Log',
-    planReviewOverview: 'Overview',
-    planReviewSteps: 'Analysis Steps ({n} steps)',
-    planReviewMethod: 'Method:',
-    planReviewInput: 'Input:',
-    planReviewExpectedOutput: 'Expected Output:',
-    planReviewRequiredFigures: 'Required Figures:',
-    planReviewVisualPolicy: 'Visual Policy:',
-    planReviewTextOnlyException: 'Text-only exception',
-    planReviewRationale: 'Rationale:',
-    planReviewDependsOn: 'Depends On:',
-    planReviewKeyDecisions: 'Key Decisions',
-    planReviewEstimatedTime: 'Estimated Runtime:',
     planReviewPlaceholder: 'Enter modification suggestions...',
     planReviewCancel: 'Cancel',
     planReviewSubmitting: 'Submitting...',
@@ -424,6 +413,12 @@ export const en = {
     planReviewStage1: 'Stage 1: QC+Clustering+Annotation',
     planReviewStage2: 'Stage 2: Downstream Analysis',
     planReviewStageFull: 'Full Analysis',
+
+    // Plan book panel and legacy read-only sessions
+    planPanelTitle: 'Analysis Plan',
+    planPanelProgress: '{done}/{total} steps completed',
+    planPanelEmpty: 'No plan created yet.',
+    legacyReadOnlyBanner: 'This session was created by an older ScAI version. It is read-only: you can view, export or delete it, but cannot start or continue the analysis.',
 
     integrationGateTitle: 'Integration Analysis (Cycle {cycle}) — Select New Research Direction',
     integrationGateCountdown: 'Countdown:',

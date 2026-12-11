@@ -17,6 +17,7 @@ from backend.models.api_requests import (
     DirectionChoice, PlanReviewRequest, SpeciesInputRequest,
 )
 from backend.models.schemas import AnalysisPhase, APIResponse, TaskStatus
+from backend.services import plan_book
 from backend.services.session_store import (
     async_save_session, ensure_session_loaded,
     update_session_cache as _update_session_cache,
@@ -507,19 +508,35 @@ async def submit_plan_review(session_id: str, request: Request, body: PlanReview
             workflow = workflows.get(session_id)
         if not workflow:
             if state.status == TaskStatus.WAITING_PLAN_REVIEW:
+                doc = plan_book.active_plan_doc(state)
+                if doc is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="No plan available to approve. Resume the session first.",
+                    )
                 if action == "modify":
                     raise HTTPException(
                         status_code=409,
                         detail="Cannot modify plan without an active workflow. Resume the session first.",
                     )
-                if action in ("approve", "skip"):
-                    if state.current_plan is None:
-                        raise HTTPException(
-                            status_code=404,
-                            detail="No plan available to approve. Resume the session first.",
-                        )
-                    state.current_plan.status = "approved"
-                    state.current_plan.approved_at = datetime.now()
+                if action not in ("approve", "skip"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Unknown plan review action",
+                    )
+                if doc.pending_proposal:
+                    plan_book.replace_pending(
+                        doc,
+                        doc.pending_proposal,
+                        reason=doc.pending_proposal_reason or "Approved plan revision",
+                        proposed_by="bioinformatics",
+                        decided_by="user",
+                        decision="accepted",
+                    )
+                    doc.pending_proposal = ""
+                    doc.pending_proposal_reason = ""
+                elif doc.status == "draft":
+                    plan_book.approve(doc, by=["user"])
                 await async_save_session(session_id, state)
                 await _pause_and_restart_ws(session_id, state)
                 return APIResponse(success=True, message="Plan review recorded, restarting")

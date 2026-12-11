@@ -2,7 +2,7 @@
 
 ScAI is a general-purpose, multi-agent platform for biomedical analysis. It coordinates sequencing analysis, pathology imaging, biochemical indicators, literature research, and human review in one iterative workflow. Models can be configured per agent through OpenAI-compatible endpoints, Google APIs, or local deployments.
 
-**Version**: 0.69.1 | **License**: Apache 2.0
+**Version**: 0.69.2 | **License**: Apache 2.0
 
 ## Core Capabilities
 
@@ -14,7 +14,7 @@ ScAI is a general-purpose, multi-agent platform for biomedical analysis. It coor
 
 ## Workflow
 
-ScAI begins with broad exploration and annotation, continues with approved downstream analysis directions, integrates evidence across rounds and modalities, and produces final reports. Users remain in control at review gates and can pause, resume, or redirect the analysis.
+ScAI begins with broad exploration and annotation, continues with approved downstream analysis directions, integrates evidence across rounds and modalities, and produces final reports. Users remain in control at review gates and can pause, resume, or redirect the analysis. Analysis plans are now living Markdown checklists that the PI drafts and reviews, that users approve or edit as Markdown at the review gate, and that execution ticks off in real time; sessions created before 0.69.2 are read-only.
 
 ## Docker Quick Start
 

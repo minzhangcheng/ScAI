@@ -399,19 +399,8 @@ export const zh = {
 
     // Plan Review Dialog
     planReviewTitle: '分析计划审核',
+    planReviewRevisionNotice: '此计划已根据您的反馈修订。',
     planReviewDownloadLog: '下载对话记录',
-    planReviewOverview: '概述',
-    planReviewSteps: '分析步骤 ({n} 步)',
-    planReviewMethod: '方法：',
-    planReviewInput: '输入：',
-    planReviewExpectedOutput: '预期输出：',
-    planReviewRequiredFigures: '必需图表：',
-    planReviewVisualPolicy: '图表策略：',
-    planReviewTextOnlyException: '允许纯文本呈现',
-    planReviewRationale: '理由：',
-    planReviewDependsOn: '依赖步骤：',
-    planReviewKeyDecisions: '关键决策点',
-    planReviewEstimatedTime: '预计运行时间:',
     planReviewPlaceholder: '输入对计划的修改建议...',
     planReviewCancel: '取消',
     planReviewSubmitting: '提交中...',
@@ -424,6 +413,12 @@ export const zh = {
     planReviewStage1: '阶段 1: QC+聚类+注释',
     planReviewStage2: '阶段 2: 下游分析',
     planReviewStageFull: '全量分析',
+
+    // Plan book panel and legacy read-only sessions
+    planPanelTitle: '分析计划',
+    planPanelProgress: '已完成 {done}/{total} 步',
+    planPanelEmpty: '尚未生成分析计划。',
+    legacyReadOnlyBanner: '该会话由旧版 ScAI 创建，仅支持查看、导出或删除，无法开始或继续分析。',
 
     integrationGateTitle: '整合分析 (第 {cycle} 次) — 选择新的研究方向',
     integrationGateCountdown: '倒计时:',

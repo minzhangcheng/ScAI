@@ -20,9 +20,12 @@ async def test_running_report_publication_forces_persistence(monkeypatch, owner)
     from backend.routes import websockets as websocket_routes
     from backend.services import session_lifecycle, session_store, workflow_runner
 
+    from backend.constants import VERSION
+
     session_id = str(uuid4())
     state = AnalysisState(
         id=session_id, user_id="report-owner", status=TaskStatus.RUNNING,
+        scai_version=VERSION,
     )
     monkeypatch.setitem(state_mod.sessions, session_id, state)
     write = MagicMock()

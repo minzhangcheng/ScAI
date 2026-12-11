@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.1 · **Last updated**: 2026-12-11
+**Version**: 0.69.2 · **Last updated**: 2026-12-12
 
 ## Architecture and source map
 
@@ -45,6 +45,23 @@ research, PI synthesis, and user feedback. Conditional routes handle plan
 revision, further rounds, integration, and reporting. Stage 1 covers initial
 exploration and annotation; Stage 2 performs the approved downstream analyses.
 The final report sequence is summary, graphic abstract, then detailed report.
+
+Planning and execution use living Markdown checklist plans kept in
+`backend/services/plan_book.py`. The PI drafts the plan as Markdown and reviews
+it before the user gate; the user approves or edits the Markdown itself, and the
+approved plan is stored on `AnalysisState.plan_docs` and rendered to
+`<session>/plans/` (`<key>.md`, `index.md`, `analysis-record.md`). During an
+ordinary Bioinformatics run the executor ticks executed steps through
+`update_plan` and proposes pending-only revisions through `propose_plan_change`;
+the host records each decision, lets the PI decide in-loop, and escalates to the
+user when the revision cap (`plan_max_revisions`) is reached. The PI performs one
+end-of-run check (bounded by `plan_end_check_max_continues`), and finding-evidence
+links are attached mechanically when results are collected. Plan changes are
+published to the frontend plan panel. Sessions created before 0.69.2 (a current
+`scai_version` older than 0.69.2, or a restored snapshot whose source version is
+older) are read-only: they can be viewed, exported or deleted, but run/resume,
+chat delegation, headless start, partial-report approval and report generation
+are refused.
 
 `WORKFLOW_GRAPH_NODES` in `backend/constants.py` is authoritative and is checked
 against `backend/workflow/graph.py`. Adding or renaming a node also requires

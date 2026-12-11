@@ -98,11 +98,14 @@ async def test_partial_approval_save_failure_leaves_original_state_and_no_owner(
     monkeypatch,
 ):
     session_id = "test-partial-save-failure"
+    from backend.constants import VERSION
+
     state_obj = AnalysisState(
         id=session_id,
         user_id="owner",
         status=TaskStatus.COMPLETED,
         allow_partial_report=False,
+        scai_version=VERSION,
     )
     sessions[session_id] = state_obj
     monkeypatch.setattr(

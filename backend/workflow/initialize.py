@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from ..constants import PI_DECIDE_SIGNAL
 from ..models.schemas import AgentType, AnalysisPhase, BiochemistryIndicator, TaskStatus
+from ..services.plan_runtime import retire_active_plan
 from .retry import with_retry
 
 if TYPE_CHECKING:
@@ -197,6 +198,9 @@ class InitializeMixin:
             # Both are cleared together: the next round must plan anew and
             # must not replay a cached result from the round just completed.
             analysis_state.current_plan = None
+            # Retire the plan of the round that just ended so it can never be
+            # resumed or mistaken for the next round's active plan.
+            retire_active_plan(analysis_state)
             analysis_state.current_round_cache = None
 
         self._set_status(analysis_state, TaskStatus.RUNNING)

@@ -141,7 +141,7 @@ from ...utils.llm_client import (
     EMPTY_CONTENT_PLACEHOLDER,
 )
 from ...utils.tool_messages import tool_calls_are_paired, append_missing_tool_results
-from ...constants import PLAN_REVISION_NEEDED_TAG
+from ...constants import PLAN_REVISION_NEEDED_TAG, PROFILED_OBJECTS_KEY
 from ...utils.error_parsing import (
     compact_traceback,
     strip_ansi,
@@ -318,6 +318,73 @@ def inject_revised_plan_context(
         "content": build_approved_plan_context(
             plan,
             resumed_from_plan_id=checkpoint_plan_id or "legacy-checkpoint",
+            source_context=source_context,
+        ),
+    })
+    return True
+
+
+def build_plan_doc_context(
+    doc: Any,
+    *,
+    revision_note: str = "",
+    source_context: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Build the bounded text-plan message used by the autonomous executor.
+
+    The plan book is the single source of truth for the approved plan. The
+    executor receives the whole plan text plus the two mechanical tools that
+    keep it current: ``update_plan`` after every step and
+    ``propose_plan_change`` when the remaining steps must change.
+    """
+    plan_text = truncate_for_llm(str(getattr(doc, "markdown", "") or ""), max_chars=24_000)
+    note = str(revision_note or "").strip()
+    revision_block = f"\n\nRevision note: {note}" if note else ""
+    return (
+        f"{_APPROVED_PLAN_PREFIX}\n{plan_text}{revision_block}\n\n"
+        "Call update_plan right after each step finishes: record the step "
+        "number, its outcome and a one-line summary naming any produced "
+        "figures or tables. Ticked steps are frozen; only unticked steps can "
+        "change. Use propose_plan_change instead of silently deviating from "
+        "the plan, and never run work that is not part of the plan without "
+        "approval."
+        + format_adata_source_context(source_context)
+    )
+
+
+def inject_plan_doc_revision(
+    messages: List[Dict[str, Any]],
+    doc: Any,
+    checkpoint_revision: Optional[int],
+    source_context: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Append the current plan document when its revision count changed.
+
+    Returns True when a message was appended. A checkpoint without a recorded
+    revision count receives the current plan once during migration.
+    """
+    if doc is None:
+        return False
+    try:
+        current_revision = len(doc.revisions)
+    except TypeError:
+        return False
+    if checkpoint_revision == current_revision:
+        return False
+    revision_note = ""
+    if doc.revisions:
+        latest = doc.revisions[-1]
+        revision_note = (
+            f"Rev {latest.number} {latest.decision} by {latest.decided_by}"
+        )
+        reason = str(getattr(latest, "reason", "") or "").strip()
+        if reason:
+            revision_note += f" — {truncate_for_llm(reason, max_chars=600)}"
+    messages.append({
+        "role": "user",
+        "content": build_plan_doc_context(
+            doc,
+            revision_note=revision_note,
             source_context=source_context,
         ),
     })
@@ -543,6 +610,68 @@ def _stage_guidance_text(planning_stage: str) -> str:
     if planning_stage == "full":
         return _VELOCITY_INPUT_GUIDANCE
     return ""
+
+
+def build_bulk_profile_block(state: Any) -> str:
+    """Render host-observed bulk input facts for a planning prompt.
+
+    These facts are measurements, not a method choice; the block says so.
+    Empty when no bulk table was profiled. Shared by the JSON plan prompt
+    (``planning.py``) and the Markdown text-plan prompt
+    (``text_planning.py``) so the two renderings cannot drift apart.
+    """
+    profiles = list(getattr(state, "bulk_input_profiles", None) or [])
+    if not profiles:
+        return ""
+    profile_lines = [
+        (
+            f"- {item.id}: shape={item.shape}; annotation_columns="
+            f"{item.annotation_columns}; candidate_sample_columns="
+            f"{item.candidate_sample_columns}; integer_like_fraction="
+            f"{item.integer_like_fraction}; negative_values="
+            f"{item.negative_value_count}; declared_scale="
+            f"{item.declared_scale}; profile_status="
+            f"{item.profile_status}; rows_scanned={item.rows_scanned}"
+        )
+        for item in profiles[:12]
+    ]
+    return (
+        "\n\n## Host-observed bulk input facts\n"
+        "These facts do not select a statistical method. Resolve material "
+        "claim-level ambiguity with the PI and let Bioinformatics select "
+        "and justify a compatible method.\n" + "\n".join(profile_lines)
+    )
+
+
+def build_loaded_objects_block(state: Any, *, first_plan: bool) -> str:
+    """State that profiled sequencing data already sits in the analysis kernel.
+
+    ``first_plan`` is the caller's gate: only a genuine first plan of round 1
+    should carry this note, because later rounds and mid-round revisions must
+    not be told to re-verify an already-used object. Empty when nothing was
+    profiled or the gate is closed.
+
+    The acceptance-condition warning is load-bearing: without it the planner
+    writes a load step that re-reads the files and an acceptance condition that
+    restates the declared sample count, which is exactly the condition the data
+    cannot satisfy. Shared by both planning prompts so neither copy can drop it.
+    """
+    profiled = (getattr(state, "sandbox_state", None) or {}).get(
+        PROFILED_OBJECTS_KEY
+    ) or []
+    if not profiled or not first_plan:
+        return ""
+    return (
+        "\n\nThe sequencing data is ALREADY LOADED in the analysis "
+        f"kernel as: {', '.join(profiled)}. Replicate counts per group "
+        "and data type were established by reading it and appear above."
+        "\nDo NOT plan a step that re-reads these files from disk. Do "
+        "NOT plan a step whose acceptance condition restates how many "
+        "samples are expected -- the counts above are the measurement, "
+        "not a target. The first step should verify the loaded object: "
+        "its dimensions, its obs columns, and the group labels it "
+        "carries."
+    )
 
 
 def _build_swallowed_error_feedback(error_type: str, doc_hint: str) -> str:

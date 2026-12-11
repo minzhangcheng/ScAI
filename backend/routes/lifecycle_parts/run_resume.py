@@ -43,8 +43,11 @@ async def _run_analysis_locked(session_id: str, user_id: str):
     if state.status == TaskStatus.RUNNING:
         raise HTTPException(status_code=400, detail="Analysis already running")
 
+    from backend.services.legacy_sessions import assert_session_runnable
+
     try:
         bindings.assert_recovery_clear(state, session_id=session_id)
+        assert_session_runnable(state)
     except RecoveryBlockedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -412,8 +415,11 @@ async def _resume_analysis_locked(session_id: str, user_id: str):
         workflow_active=session_id in bindings.workflows,
     )
 
+    from backend.services.legacy_sessions import assert_session_runnable
+
     try:
         bindings.assert_recovery_clear(state, session_id=session_id)
+        assert_session_runnable(state)
     except RecoveryBlockedError as exc:
         return APIResponse(
             success=False,

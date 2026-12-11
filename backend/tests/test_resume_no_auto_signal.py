@@ -18,9 +18,10 @@ from backend.models.schemas import AnalysisState, TaskStatus
     TaskStatus.WAITING_INPUT, TaskStatus.WAITING_ANNOTATION, TaskStatus.WAITING_PLAN_REVIEW,
 ])
 async def test_resume_from_pause_preserves_gate_without_auto_signals(monkeypatch, waiting_status):
+    from backend.constants import VERSION
     from backend.routes import lifecycle
 
-    state = AnalysisState(user_id="u", initial_instruction="x")
+    state = AnalysisState(user_id="u", initial_instruction="x", scai_version=VERSION)
     state.status = TaskStatus.PAUSED
     state.pre_pause_status = waiting_status
     state.user_chosen_direction = None

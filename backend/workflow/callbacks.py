@@ -2,10 +2,17 @@
 import logging
 from typing import Any, Dict, List, Optional
 
-from ..constants import PLAN_REVISION_NEEDED_TAG, NO_OUTPUT_TOKEN_CAP, StateSyncChangeType, WaitInputReason
+from ..constants import NO_OUTPUT_TOKEN_CAP, StateSyncChangeType, WaitInputReason
 from ..models.schemas import AgentType, AnalysisState, ClusterAnnotation, PublicationFigure, TaskStatus
-from ..utils.formatting import safe_parse_json
+from ..utils.formatting import truncate_for_llm
 from ..agents.pi.figure_text import parse_figure_review_response
+from ..services.plan_book import (
+    active_plan_doc,
+    pending_markdown,
+    record_change_decision,
+    replace_pending,
+)
+from ..services.plan_runtime import change_revision_count
 from ..services.report.artifacts import has_blocking_layout_defects
 from .helpers import (
     wait_with_skip_time, reset_unattended_gate_budget,
@@ -29,16 +36,6 @@ def _unavailable_figure_review(reason: str) -> Dict[str, Any]:
         "must_fix": [],
         "requires_reanalysis": False,
     }
-
-
-def parse_plan_revision_signal(response_text: str) -> bool:
-    text = response_text or ""
-    if PLAN_REVISION_NEEDED_TAG in text:
-        return True
-    parsed = safe_parse_json(text)
-    if isinstance(parsed, dict):
-        return parsed.get("plan_revision_needed") is True
-    return False
 
 
 def compact_figure_event_payload(
@@ -218,29 +215,16 @@ class CallbacksMixin:
         await self._send_message("status", "Bioinformatics consulting PI...", AgentType.BIOINFORMATICS)
         await self._send_message("pi_question", f"Question: {question}\nContext: {context}", AgentType.BIOINFORMATICS)
 
-        # Build plan context if an approved plan exists
+        # Build plan context from the living plan document when one is active
         plan_context = ""
         plan_progress = ""
         analysis_state = getattr(self, '_current_analysis_state', None)
-        if analysis_state and analysis_state.current_plan and analysis_state.current_plan.status == "approved":
-            plan = analysis_state.current_plan
-            steps_summary = "\n".join(
-                f"  Step {s.id}: {s.title}"
-                for s in plan.steps
-            )
-            plan_progress = "\n\n## Current Plan Progress\n" + "\n".join(
-                f"  [{s.status}] Step {s.id}" for s in plan.steps
-            )
+        plan_doc = active_plan_doc(analysis_state) if analysis_state is not None else None
+        if plan_doc is not None:
             plan_context = f"""
 
-If the question reveals that the current plan cannot be executed as-is, you should:
-1. First, determine if this is a MINOR adjustment (method switch, parameter change, skip step)
-   or MAJOR revision (hypothesis change, new analysis branch, core objective removed)
-2. For MINOR: Provide direct actionable guidance
-3. For MAJOR: State clearly that a plan revision is needed and explain why
-
 ## Current Analysis Plan (for reference)
-{steps_summary}
+{truncate_for_llm(plan_doc.markdown, max_chars=16_000)}
 """
         # Build stage context so PI knows the agent's current constraints
         stage_context = ""
@@ -316,48 +300,6 @@ QUESTION: {question}"""
             )
             await self._send_message("pi_response", response, AgentType.PI)
 
-            # Check if plan revision is needed based on PI's response
-            if analysis_state and analysis_state.current_plan and analysis_state.current_plan.status == "approved":
-                if parse_plan_revision_signal(response):
-                    # PI hints plan has issues — further judge severity
-                    plan = analysis_state.current_plan
-                    affected_ids = []
-                    for step in plan.steps:
-                        if step.status != "completed":
-                            step_keywords = [step.title.lower(), step.method.lower()]
-                            if any(kw in question.lower() or kw in context.lower() for kw in step_keywords if len(kw) > 3):
-                                affected_ids.append(step.id)
-                    if not affected_ids:
-                        pending = [s.id for s in plan.steps if s.status != "completed"]
-                        if pending:
-                            affected_ids = [pending[0]]
-
-                    try:
-                        judgment = await call_with_intervention(lambda: self.pi_agent.judge_plan_deviation(
-                            deviation_description=f"QUESTION: {question}\nCONTEXT: {context}",
-                            current_plan=plan,
-                            affected_step_ids=affected_ids,
-                        ), None)
-
-                        if judgment is None:
-                            response += (
-                                "\n\nPlan deviation assessment was skipped after an upstream failure; "
-                                "the PI's explicit revision request remains unresolved."
-                            )
-                        if judgment is None or judgment.get("needs_user_popup"):
-                            response += "\n\n" + PLAN_REVISION_NEEDED_TAG
-                            # Pre-major-revision snapshot is handled by the
-                            # post-PI-synthesis snapshot in core.py. No need
-                            # for a dedicated snapshot here.
-                    except (UpstreamExhaustedError, WorkflowTerminatedError, WorkflowSupersededError):
-                        raise
-                    except Exception as e:
-                        logger.warning(f"[{self.session_id}] Plan deviation judgment failed: {e}")
-                        response += (
-                            "\n\nPlan deviation assessment failed technically; the PI's "
-                            "explicit revision request remains unresolved.\n" + PLAN_REVISION_NEEDED_TAG
-                        )
-
             if analysis_state is not None:
                 from ..models.schemas import PIDecisionRecord
 
@@ -384,6 +326,142 @@ QUESTION: {question}"""
                 "the question remains unresolved. This is not approval to change "
                 "the plan or proceed with a proposed decision."
             )
+
+    async def _plan_change_callback(self, reason: str, proposal: str) -> Dict[str, str]:
+        """Ask the PI to decide one proposed change to the pending plan steps.
+
+        Returns ``{"decision", "message", "pending"}`` where ``decision`` is
+        ``accept``, ``edit``, ``reject`` or ``escalate``. Accepted and edited
+        proposals are written to the plan book here; escalated ones are held in
+        the document for the user review gate.
+        """
+        analysis_state = getattr(self, "_current_analysis_state", None)
+        doc = active_plan_doc(analysis_state) if analysis_state is not None else None
+        if doc is None:
+            return {
+                "decision": "reject",
+                "message": "No approved plan is active; continue with the current plan.",
+                "pending": "",
+            }
+        reason = str(reason or "")
+        proposal = str(proposal or "")
+        config = getattr(self, "config", None)
+        revision_limit = int(getattr(config, "plan_max_revisions", 5) or 5)
+        allow_change = change_revision_count(doc) < revision_limit
+
+        async def call_with_intervention(call, skipped):
+            while True:
+                try:
+                    return await call()
+                except UpstreamExhaustedError as error:
+                    if analysis_state is None:
+                        raise
+                    action = await self._wait_for_llm_intervention(
+                        error, "bioinformatics_analysis", analysis_state,
+                    )
+                    if action == LlmFailureAction.RETRY:
+                        continue
+                    if action == LlmFailureAction.TERMINATE:
+                        raise WorkflowTerminatedError(
+                            "User terminated plan change decision"
+                        ) from error
+                    return skipped
+
+        skipped: Dict[str, Any] = {
+            "decision": "reject",
+            "pending_markdown": "",
+            "guidance": "PI decision unavailable; continue with the current plan.",
+        }
+        reset_unattended_gate_budget(self, "bioinformatics_analysis")
+        try:
+            decision = await call_with_intervention(
+                lambda: self.pi_agent.decide_plan_change(
+                    analysis_state,
+                    plan_markdown=doc.markdown,
+                    reason=reason,
+                    proposal=proposal,
+                    allow_change=allow_change,
+                ),
+                skipped,
+            )
+        except (UpstreamExhaustedError, WorkflowTerminatedError, WorkflowSupersededError):
+            raise
+        except Exception as exc:
+            logger.warning(
+                "[%s] Plan change decision failed: %s", self.session_id, exc,
+            )
+            decision = skipped
+        decision = decision if isinstance(decision, dict) else skipped
+        decision_name = str(decision.get("decision") or "reject")
+        guidance = str(decision.get("guidance") or "").strip()
+        if decision_name in {"accept", "edit"} and not allow_change:
+            # The revision budget is host-owned: a model that ignores the limit
+            # still cannot change the plan.
+            decision_name = "reject"
+            guidance = guidance or (
+                "The plan revision limit is already reached; continue with the "
+                "current pending steps."
+            )
+
+        if decision_name in {"accept", "edit"}:
+            new_pending = (
+                str(decision.get("pending_markdown") or "").strip() or proposal
+            )
+            replace_pending(
+                doc,
+                new_pending,
+                reason=reason,
+                proposed_by="bioinformatics",
+                decided_by="pi",
+                decision="accepted" if decision_name == "accept" else "edited",
+            )
+            await self._publish_plan_update(analysis_state, doc, "revised")
+            message = guidance or (
+                "Plan change accepted."
+                if decision_name == "accept"
+                else "Plan change edited and accepted."
+            )
+        elif decision_name == "escalate":
+            record_change_decision(
+                doc,
+                reason=reason,
+                proposed_by="bioinformatics",
+                decided_by="pi",
+                decision="escalated",
+                proposal=proposal,
+            )
+            doc.pending_proposal = proposal
+            doc.pending_proposal_reason = reason
+            await self._publish_plan_update(analysis_state, doc, "change_escalated")
+            message = guidance or "The PI escalated this change to the user."
+        else:
+            record_change_decision(
+                doc,
+                reason=reason,
+                proposed_by="bioinformatics",
+                decided_by="pi",
+                decision="rejected",
+                proposal=proposal,
+            )
+            await self._publish_plan_update(analysis_state, doc, "change_rejected")
+            message = guidance or (
+                "The PI rejected this change; continue with the current plan."
+            )
+        return {
+            "decision": decision_name,
+            "message": message,
+            "pending": pending_markdown(doc),
+        }
+
+    async def _plan_published_callback(self, change: str) -> None:
+        """Publish the current active plan document after an executor mutation."""
+        analysis_state = getattr(self, "_current_analysis_state", None)
+        if analysis_state is None:
+            return
+        doc = active_plan_doc(analysis_state)
+        if doc is None:
+            return
+        await self._publish_plan_update(analysis_state, doc, str(change or "tick"))
 
     async def _figure_review_callback(self, figure: PublicationFigure) -> Dict[str, Any]:
         """

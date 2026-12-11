@@ -222,6 +222,15 @@ async def start_analysis(session_id: str, request: Request):
 
     user_id = getattr(request.state, "user_id", "")
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
+    from backend.services.legacy_sessions import assert_session_runnable
+    from backend.services.legacy_state_sanitizer import RecoveryBlockedError
+
+    # Fail closed before any lifecycle mutation: sessions created before the
+    # text-plan contract are read-only and must not be started or left RUNNING.
+    try:
+        assert_session_runnable(state)
+    except RecoveryBlockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     config = await resolve_config_for_user(user_id)
 
     if state.status in {TaskStatus.RUNNING, TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.GENERATING_REPORT}:

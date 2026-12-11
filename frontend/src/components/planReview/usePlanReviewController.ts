@@ -4,41 +4,20 @@ import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 import { useTranslation } from '../../i18n/translations'
 import { useAppStore } from '../../stores/appStore'
 
-interface FigureRequirement {
-  figure_type: string
-  description: string
-  minimum_count: number
-  platform_baseline?: '' | 'annotation' | 'batch' | 'cluster' | 'markers'
-}
-
-interface PlanStep {
-  id: number
-  title: string
-  method: string
-  input: string
-  expected_output: string
-  rationale: string
-  figure_requirements?: FigureRequirement[]
-  allow_text_only?: boolean
-  text_only_reason?: string
-  depends_on: number[]
-  status: string
-}
-
-export interface AnalysisPlan {
-  id: string
-  phase: string
+/** Markdown plan sent by the backend for human review. */
+export interface PlanReviewPlan {
+  key: string
+  markdown: string
   stage: string
-  overview: string
-  steps: PlanStep[]
-  key_decision_points: string[]
-  expected_runtime: string
+  round_number: number
   status: string
+  /** True when the markdown already contains a pending revision proposal. */
+  is_revision: boolean
 }
 
 export interface PlanReviewDialogProps {
   open: boolean
-  plan: AnalysisPlan | null
+  plan: PlanReviewPlan | null
   dialogueHtml: string
   phase: string
   round: number
@@ -64,7 +43,6 @@ export function usePlanReviewController({
   const [userInput, setUserInput] = useState('')
   const language = useAppStore(s => s.language)
   const { t } = useTranslation(language)
-  const [expandedSteps, setExpandedSteps] = useState<Set<number>>(new Set())
   const [submitting, setSubmitting] = useState(false)
   const [showModifyInput, setShowModifyInput] = useState(false)
   const expiredRef = useRef(false)
@@ -80,7 +58,7 @@ export function usePlanReviewController({
     }
   }, [onSkip, submitting])
   const planFingerprint = plan
-    ? `${plan.id}|${plan.status}|${plan.stage}|${plan.steps.map(s => `${s.id}:${s.status}`).join(',')}`
+    ? `${plan.key}|${plan.status}|${plan.stage}|${plan.round_number}|${plan.is_revision ? 'revision' : 'base'}`
     : 'no-plan'
   const { timeRemaining: countdown, isPaused, pause, resume, hasCountdown } = useCountdownTimer({
     countdownSeconds,
@@ -98,17 +76,6 @@ export function usePlanReviewController({
   const phaseLabel = phase === 'exploration' ? t('planReviewStageExplore') : t('planReviewStageInnovate')
   const stageLabel = stage === 'stage1' ? t('planReviewStage1')
                      : stage === 'stage2' ? t('planReviewStage2') : t('planReviewStageFull')
-  const toggleStep = (stepId: number) => {
-    setExpandedSteps(prev => {
-      const next = new Set(prev)
-      if (next.has(stepId)) {
-        next.delete(stepId)
-      } else {
-        next.add(stepId)
-      }
-      return next
-    })
-  }
   const handleDownloadDialogue = () => {
     if (!dialogueHtml) return
     const blob = new Blob([dialogueHtml], { type: 'text/html' })
@@ -154,10 +121,10 @@ export function usePlanReviewController({
     }
   }
   return {
-    dialogueHtml, expandedSteps, handleApprove, handleDownloadDialogue, handleSkip,
+    dialogueHtml, handleApprove, handleDownloadDialogue, handleSkip,
     handleSubmitModify, hasCountdown, isPaused, phaseLabel, plan, round,
     setShowModifyInput, setUserInput, showModifyInput, stageLabel, submitting, t,
-    timerDisplay, timerUrgent, toggleStep, toggleTimerPause, userInput,
+    timerDisplay, timerUrgent, toggleTimerPause, userInput,
   }
 }
 

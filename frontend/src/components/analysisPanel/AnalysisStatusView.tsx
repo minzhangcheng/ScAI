@@ -2,6 +2,7 @@ import { AlertCircle, CheckCircle2, Loader2, Pause } from 'lucide-react'
 import { MarkdownContent } from '../MarkdownContent'
 
 import { RoundSummaries } from '../analysis/RoundSummaries'
+import { PlanPanel } from '../plan/PlanPanel'
 import type { AnalysisPanelController } from './useAnalysisPanelController'
 
 interface AnalysisStatusViewProps {
@@ -53,6 +54,15 @@ export function AnalysisStatusView({ controller }: AnalysisStatusViewProps) {
           })}
         </div>
       </div>
+
+      {/* Legacy sessions can only be inspected, not executed */}
+      {currentSession.legacyReadOnly && (
+        <div className="py-2 px-3 m-3 rounded-lg border border-amber-200 bg-amber-50 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
+          {t('legacyReadOnlyBanner')}
+        </div>
+      )}
+
+      <PlanPanel session={currentSession} />
 
       {/* Agent Errors Display */}
       {(() => {

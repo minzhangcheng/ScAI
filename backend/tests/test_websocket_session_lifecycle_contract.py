@@ -188,11 +188,14 @@ async def test_force_delete_cancellation_never_restarts_report_producer(
     from backend.routes import websockets as websocket_routes
     from backend.services.session_lifecycle import get_lifecycle_lock
 
+    from backend.constants import VERSION
+
     session_id = str(uuid4())
     state = AnalysisState(
         id=session_id,
         user_id="request-owner",
         status=TaskStatus.PENDING,
+        scai_version=VERSION,
     )
     state_mod.sessions[session_id] = state
     run_started = asyncio.Event()

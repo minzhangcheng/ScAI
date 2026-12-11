@@ -23,11 +23,12 @@ class _FakeWorkflow:
 async def test_resume_from_paused_restores_waiting_species_input(monkeypatch):
     """Resume from PAUSED whose pre_pause_status was WAITING_SPECIES_INPUT must restore that
     status (not become RUNNING)."""
+    from backend.constants import VERSION
     from backend.routes.lifecycle import _resume_analysis_locked
     from backend.state import workflows
 
     sid = "sess-species-paused"
-    st = AnalysisState(user_id="u1", session_id=sid)
+    st = AnalysisState(user_id="u1", session_id=sid, scai_version=VERSION)
     st.status = TaskStatus.PAUSED
     st.pre_pause_status = TaskStatus.WAITING_SPECIES_INPUT
 

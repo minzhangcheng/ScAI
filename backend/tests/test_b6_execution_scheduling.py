@@ -1,9 +1,9 @@
-"""Synthetic scheduling checks for the execution-revision decision boundary.
+"""Synthetic scheduling checks for the execution-request boundary (0.69.x).
 
 These tests use a fake agent/state callback and never call a model or kernel.
 They cover the real node entry: identity persistence before the request,
-ambiguous-request recovery, duplicate failure delivery, and the next real
-failure.
+ambiguous-request recovery, explicit retry, the bounded PI end-of-run
+continuation, and the frozen route keys a restored workflow must still carry.
 """
 from __future__ import annotations
 
@@ -16,14 +16,13 @@ import pytest
 
 from backend.models.schemas import (
     AgentType,
-    AnalysisPlan,
     AnalysisState,
     MessageRole,
     TaskStatus,
 )
+from backend.services.plan_book import approve, create_plan_doc
 from backend.workflow.agent_nodes import bioinformatics_node as node
 from backend.workflow.helpers import (
-    consume_execution_revision_attempt,
     execution_revision_budget,
     execution_revision_budget_key,
 )
@@ -40,15 +39,22 @@ def _state(**updates) -> AnalysisState:
 def _workflow(*, sync=None, intervention=None, run=None):
     return SimpleNamespace(
         session_id="b6-scheduling",
+        config=SimpleNamespace(
+            plan_max_revisions=5,
+            plan_end_check_max_continues=1,
+            bioinfo_max_steps=5,
+        ),
         _send_state_sync=sync or AsyncMock(),
         _wait_for_llm_intervention=intervention,
         _send_message=AsyncMock(),
+        _publish_plan_update=AsyncMock(),
         _figure_review_callback=None,
         _supervisor_callback=None,
         _current_graph_state=None,
         _collect_agent_suggestions=lambda _result: [],
         bioinformatics_agent=SimpleNamespace(
-            run_autonomous_analysis=run or AsyncMock(return_value={"status": "completed"})
+            run_autonomous_analysis=run
+            or AsyncMock(return_value={"status": "completed"})
         ),
         pi_agent=SimpleNamespace(
             summarize_bioinformatics_analysis=AsyncMock(return_value="summary")
@@ -65,12 +71,6 @@ def _ctx(state, **updates):
         "max_steps": 5,
         "all_findings": [],
         "all_figures": [],
-        "audit_summary": {},
-        "review_meta": {},
-        "figure_contract": SimpleNamespace(
-            passed=True, summary=lambda: {"missing": []}
-        ),
-        "figure_followup": {},
     }
     payload.update(updates)
     return payload
@@ -211,164 +211,72 @@ async def test_explicit_retry_reuses_the_same_identity():
 
 
 @pytest.mark.asyncio
-async def test_replayed_failure_does_not_charge_or_reenter_the_success_summary():
+async def test_end_check_continuation_runs_once_and_merges_results(monkeypatch):
     state = _state()
-    key = execution_revision_budget_key(state, "full")
-    attempt = "exec_attempt_consumed"
-    state.execution_revision_attempts = {key: 1}
-    state.execution_attempt_last = {key: attempt}
-    state.execution_attempt_ledger = {
-        attempt: {
-            "attempt_id": attempt,
-            "status": "failed",
-            "revision_consumed": True,
-            "failure_category": "error",
-            "sources": ["stdout:partial"],
-        }
-    }
-    workflow = _workflow()
-
-    result_state = await node.finalize_bioinformatics_analysis(
-        workflow,
-        _ctx(state),
-        {
-            "status": "error",
-            "error": "same failure",
-            "findings": [],
-            "figures": [],
-            "steps_executed": 0,
-        },
+    doc = create_plan_doc(
+        state, round_number=2, stage="full", markdown="- [ ] Step A\n"
     )
+    approve(doc, by=["pi"])
+    continuation = {"status": "completed", "steps_executed": 2, "findings": ["b"]}
+    run = AsyncMock(return_value=continuation)
+    workflow = _workflow(run=run)
+    collected = []
 
-    assert result_state["should_continue"] is False
-    assert result_state["failed_node"] == "bioinformatics_execution_replay"
-    assert result_state["plan_revision_needed"] is False
-    assert execution_revision_budget(state, "full").attempts == 1
-    workflow.pi_agent.summarize_bioinformatics_analysis.assert_not_awaited()
-    workflow._send_state_sync.assert_awaited_once()
+    async def collect(_self, _ctx, result):
+        collected.append(result)
+        return None
+
+    async def check(_self, _analysis_state, _doc, _result):
+        return "Continue the approved plan."
+
+    monkeypatch.setattr(node, "collect_bioinformatics_results", collect)
+    monkeypatch.setattr(node, "run_end_of_run_check", check)
+    first = {"status": "completed", "steps_executed": 1, "findings": ["a"]}
+    ctx = _ctx(state)
+
+    merged = await node._collect_with_end_check(workflow, ctx, first)
+
+    assert [item["findings"] for item in collected] == [["a"], ["b"]]
+    run.assert_awaited_once()
+    kwargs = run.await_args.kwargs
+    assert kwargs["resume_from_checkpoint"] is False
+    assert kwargs["planning_stage"] == "full"
+    assert merged["steps_executed"] == 3
+    assert merged["findings"] == ["a", "b"]
 
 
 @pytest.mark.asyncio
-async def test_next_real_failure_spends_the_second_credit_and_schedules_revision():
+async def test_end_check_continuation_is_bounded_by_config(monkeypatch):
     state = _state()
-    key = execution_revision_budget_key(state, "full")
-    attempt = "exec_attempt_real_second"
-    state.execution_revision_attempts = {key: 1}
-    state.execution_attempt_active = {key: attempt}
-    state.execution_attempt_ledger = {
-        attempt: {
-            "attempt_id": attempt,
-            "status": "in_flight",
-            "request_status": "in_flight",
-            "sources": [],
-        }
-    }
-    workflow = _workflow()
-
-    result_state = await node.finalize_bioinformatics_analysis(
-        workflow,
-        _ctx(state),
-        {
-            "status": "error",
-            "error": "new failure",
-            "execution_attempt_id": attempt,
-            "findings": [],
-            "figures": [],
-            "steps_executed": 0,
-        },
+    create_plan_doc(
+        state, round_number=2, stage="full", markdown="- [ ] Step A\n"
+    )
+    run = AsyncMock(
+        return_value={"status": "completed", "steps_executed": 1, "findings": []}
+    )
+    workflow = _workflow(run=run)
+    workflow.config = SimpleNamespace(
+        plan_max_revisions=5,
+        plan_end_check_max_continues=2,
+        bioinfo_max_steps=5,
     )
 
-    assert result_state["plan_revision_needed"] is True
-    assert result_state["execution_revision_budget"]["attempts"] == 2
-    assert execution_revision_budget(state, "full").attempts == 2
-    assert state.execution_attempt_active == {}
-    workflow.pi_agent.summarize_bioinformatics_analysis.assert_not_awaited()
+    async def collect(_self, _ctx, _result):
+        return None
 
+    async def check(_self, _analysis_state, _doc, _result):
+        return "Continue the approved plan."
 
-@pytest.mark.asyncio
-async def test_success_decision_is_durable_before_the_pi_summary_request():
-    state = _state()
-    key = execution_revision_budget_key(state, "full")
-    attempt = "exec_attempt_success"
-    state.execution_attempt_active = {key: attempt}
-    state.execution_attempt_ledger = {
-        attempt: {
-            "attempt_id": attempt,
-            "status": "in_flight",
-            "request_status": "in_flight",
-            "sources": [],
-        }
-    }
-    order = []
+    monkeypatch.setattr(node, "collect_bioinformatics_results", collect)
+    monkeypatch.setattr(node, "run_end_of_run_check", check)
+    ctx = _ctx(state)
 
-    async def sync(_analysis_state, _change_type, **_kwargs):
-        order.append("save")
-
-    async def summarize(*_args, **_kwargs):
-        order.append("summary")
-        return "summary"
-
-    workflow = _workflow(sync=sync)
-    workflow.pi_agent.summarize_bioinformatics_analysis = AsyncMock(
-        side_effect=summarize
+    merged = await node._collect_with_end_check(
+        workflow, ctx, {"status": "completed", "steps_executed": 0, "findings": []}
     )
 
-    result_state = await node.finalize_bioinformatics_analysis(
-        workflow,
-        _ctx(state),
-        {
-            "status": "completed",
-            "execution_attempt_id": attempt,
-            "findings": [],
-            "figures": [],
-            "steps_executed": 1,
-        },
-    )
-
-    assert order[0] == "save"
-    assert order[1] == "summary"
-    assert state.execution_attempt_active == {}
-    assert result_state["execution_revision_save_failed"] is False
-
-
-@pytest.mark.asyncio
-async def test_decision_save_failure_rolls_back_and_stops_before_the_pi_call():
-    state = _state()
-    key = execution_revision_budget_key(state, "full")
-    attempt = "exec_attempt_save_failure"
-    state.execution_attempt_active = {key: attempt}
-    state.execution_attempt_ledger = {
-        attempt: {
-            "attempt_id": attempt,
-            "status": "in_flight",
-            "request_status": "in_flight",
-            "sources": [],
-        }
-    }
-
-    async def failing_sync(*_args, **_kwargs):
-        raise OSError("synthetic storage failure")
-
-    workflow = _workflow(sync=failing_sync)
-    result_state = await node.finalize_bioinformatics_analysis(
-        workflow,
-        _ctx(state),
-        {
-            "status": "error",
-            "error": "boom",
-            "execution_attempt_id": attempt,
-            "findings": [],
-            "figures": [],
-            "steps_executed": 0,
-        },
-    )
-
-    assert result_state["execution_revision_save_failed"] is True
-    assert result_state["should_continue"] is False
-    assert execution_revision_budget(state, "full").attempts == 0
-    assert state.execution_attempt_active.get(key) == attempt
-    assert state.execution_attempt_ledger[attempt]["status"] == "in_flight"
-    workflow.pi_agent.summarize_bioinformatics_analysis.assert_not_awaited()
+    assert run.await_count == 2
+    assert merged["steps_executed"] == 2
 
 
 def test_execution_revision_route_fields_survive_a_cold_workflow_state():
@@ -384,22 +292,3 @@ def test_execution_revision_route_fields_survive_a_cold_workflow_state():
     cold["execution_revision_save_failed"] = True
     cold["failed_node"] = "bioinformatics_attempt_persistence"
     assert cold["execution_revision_save_failed"] is True
-
-
-def test_stage_task_and_replacement_plan_contexts_are_separate_or_stable():
-    state = _state()
-    consume_execution_revision_attempt(
-        state, "stage1", attempt_id="exec_stage1", failure_category="error"
-    )
-
-    assert execution_revision_budget(state, "stage1").attempts == 1
-    assert execution_revision_budget(state, "stage2").attempts == 0
-
-    planned = AnalysisPlan(phase="innovation", stage="full", id="plan-a")
-    state.current_plan = planned
-    first_key = execution_revision_budget_key(state, "full")
-    planned.id = "plan-b"
-    assert execution_revision_budget_key(state, "full") == first_key
-
-    state.restore_branch_id = "branch-b"
-    assert execution_revision_budget_key(state, "full") != first_key
