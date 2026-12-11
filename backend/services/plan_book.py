@@ -26,15 +26,18 @@ PLAN_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 _TRUNCATION_NOTE = "_(Plan text truncated by host at 40000 characters.)_"
 
-#: Steps section header written and parsed by the host (``## Steps``).
-STEPS_HEADER_RE = re.compile(r"^##\s+steps\s*:?\s*$", re.IGNORECASE)
+#: Steps headers accepted from the LLM: ATX levels 1-3 or bold text. The
+#: matched line is rewritten to the canonical ``## Steps`` header.
+STEPS_HEADER_RE = re.compile(
+    r"^(?:#{1,3}\s+steps|\*\*steps:?\*\*)\s*:?\s*$", re.IGNORECASE
+)
 #: LLM-authored revision log header that the host always strips.
 REVISIONS_HEADER_RE = re.compile(r"^##\s+revisions\s*:?\s*$", re.IGNORECASE)
 
 # A revisions section ends at the next level-1 or level-2 heading (or EOF).
 _SECTION_HEADING_RE = re.compile(r"^#{1,2}\s")
-# A steps section ends at the next heading of any level (or EOF).
-_ANY_HEADING_RE = re.compile(r"^#{1,6}\s")
+# Any ATX heading; the captured hashes give its level for section boundaries.
+_ANY_HEADING_RE = re.compile(r"^(?P<hashes>#{1,6})\s")
 # Any top-level list item (used to decide where the steps section starts).
 _TOP_LEVEL_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 # Top-level list item, optionally carrying a checkbox and/or a step number.
@@ -69,54 +72,113 @@ def _as_lines(text: str) -> List[str]:
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
-def _unwrap_code_fence(text: str) -> Optional[str]:
-    """Return the content of a whole-document fence, or ``None`` when absent."""
-    stripped = text.strip()
-    if not (stripped.startswith("```") and stripped.endswith("```")):
-        return None
-    lines = stripped.split("\n")
-    if len(lines) < 2:
-        return None
-    return "\n".join(lines[1:-1])
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
 
 
-def _fence_flags(lines: Sequence[str]) -> List[bool]:
-    """Return a flag per line: ``True`` for fence delimiters and fenced content.
+@dataclass(frozen=True)
+class _FenceBlock:
+    """One paired code-fence block, with the indexes of its delimiter lines."""
 
-    Fenced code is opaque to plan parsing: it is never scanned as a heading,
-    list item or revision marker and it must keep its bytes intact. An
-    unterminated fence is treated as covering every remaining line.
+    open: int
+    close: int
+    info: str
+
+
+@dataclass(frozen=True)
+class _FenceScan:
+    """Fence structure of a line sequence.
+
+    ``fenced`` flags every delimiter and content line, ``blocks`` lists the
+    paired blocks, and ``dangling`` holds the indexes of opening delimiters
+    that never close.
     """
-    flags: List[bool] = []
-    marker: Optional[str] = None
-    for line in lines:
-        stripped = line.lstrip()
-        if marker is None:
-            if stripped.startswith("```"):
-                marker = "```"
-            elif stripped.startswith("~~~"):
-                marker = "~~~"
-            flags.append(marker is not None)
-        else:
-            flags.append(True)
-            if stripped.startswith(marker):
-                marker = None
-    return flags
+
+    fenced: List[bool]
+    blocks: List[_FenceBlock]
+    dangling: List[int]
 
 
-def _unclosed_fence_marker(lines: Sequence[str]) -> Optional[str]:
-    """Return the delimiter of a fence left open at EOF, or ``None``."""
-    marker: Optional[str] = None
-    for line in lines:
-        stripped = line.lstrip()
-        if marker is None:
-            if stripped.startswith("```"):
-                marker = "```"
-            elif stripped.startswith("~~~"):
-                marker = "~~~"
-        elif stripped.startswith(marker):
-            marker = None
-    return marker
+def _is_fence_close(line: str, marker: str) -> bool:
+    """Whether ``line`` closes a fence opened with ``marker``."""
+    match = _FENCE_CLOSE_RE.match(line)
+    return (
+        match is not None
+        and match.group("fence")[0] == marker[0]
+        and len(match.group("fence")) >= len(marker)
+    )
+
+
+def _find_fence_close(lines: Sequence[str], start: int, marker: str) -> Optional[int]:
+    """Index of the first line at or after ``start`` that closes ``marker``."""
+    for index in range(start, len(lines)):
+        if _is_fence_close(lines[index], marker):
+            return index
+    return None
+
+
+def _scan_fences(lines: Sequence[str]) -> _FenceScan:
+    """Scan ``lines`` for code fences, pairing openers with their first closer.
+
+    A delimiter has at most three leading spaces followed by at least three
+    backticks or tildes. An opening fence may carry an info string; a backtick
+    opener's info string must not contain a backtick. A closing line must use
+    the same delimiter character, be no shorter than the opener, and hold only
+    whitespace after the delimiter. An opener with no closer is reported as
+    dangling and is not treated as fenced; scanning resumes on the next line.
+    """
+    fenced = [False] * len(lines)
+    blocks: List[_FenceBlock] = []
+    dangling: List[int] = []
+    index = 0
+    while index < len(lines):
+        match = _FENCE_OPEN_RE.match(lines[index])
+        if match is None or (
+            match.group("fence")[0] == "`" and "`" in match.group("info")
+        ):
+            index += 1
+            continue
+        marker = match.group("fence")
+        close = _find_fence_close(lines, index + 1, marker)
+        if close is None:
+            dangling.append(index)
+            index += 1
+            continue
+        for fenced_index in range(index, close + 1):
+            fenced[fenced_index] = True
+        blocks.append(
+            _FenceBlock(open=index, close=close, info=match.group("info").strip())
+        )
+        index = close + 1
+    return _FenceScan(fenced=fenced, blocks=blocks, dangling=dangling)
+
+
+def _unwrap_plan_fence(lines: List[str]) -> List[str]:
+    """Unwrap a code fence that wraps a whole plan proposal.
+
+    Plan prose may arrive enclosed in one outer fence (optionally tagged
+    ``markdown``/``md``). A fence is only unwrapped when no unfenced line looks
+    like plan structure (a steps header or a top-level list item), so example
+    blocks embedded in a real plan are kept as-is. The first eligible block
+    whose content holds plan structure is unwrapped; text after it (typically
+    chatter) is dropped and text before it is kept.
+    """
+    scan = _scan_fences(lines)
+    for index, line in enumerate(lines):
+        if scan.fenced[index]:
+            continue
+        if STEPS_HEADER_RE.match(line) or _TOP_LEVEL_ITEM_RE.match(line):
+            return lines
+    for block in scan.blocks:
+        if block.info.strip().lower() not in ("", "markdown", "md"):
+            continue
+        content = lines[block.open + 1:block.close]
+        if any(
+            STEPS_HEADER_RE.match(line) or _TOP_LEVEL_ITEM_RE.match(line)
+            for line in content
+        ):
+            return lines[:block.open] + content
+    return lines
 
 
 def _drop_revisions_sections(text: str) -> str:
@@ -126,7 +188,7 @@ def _drop_revisions_sections(text: str) -> str:
     to strip, so fence delimiters and their content are skipped.
     """
     lines = text.split("\n")
-    fenced = _fence_flags(lines)
+    fenced = _scan_fences(lines).fenced
     kept: List[str] = []
     index = 0
     while index < len(lines):
@@ -143,19 +205,39 @@ def _drop_revisions_sections(text: str) -> str:
 
 
 def _find_steps_header(lines: List[str]) -> Optional[int]:
-    """Index of the first unfenced ``## Steps`` line, if any."""
-    fenced = _fence_flags(lines)
+    """Index of the first unfenced steps header of any supported variant."""
+    fenced = _scan_fences(lines).fenced
     for index, line in enumerate(lines):
         if not fenced[index] and STEPS_HEADER_RE.match(line):
             return index
     return None
 
 
-def _section_end(lines: List[str], start: int) -> int:
-    """Index of the first unfenced heading at or after ``start`` (or EOF)."""
-    fenced = _fence_flags(lines)
+def _steps_header_level(line: str) -> int:
+    """Level of a matched steps header; the bold form counts as level 2.
+
+    ``line`` must already match ``STEPS_HEADER_RE``. ATX headers report their
+    ``#`` count; a bold header has no hashes and behaves like ``## Steps``.
+    """
+    hashes = len(line) - len(line.lstrip("#"))
+    return hashes if hashes else 2
+
+
+def _steps_section_end(lines: List[str], start: int, level: int) -> int:
+    """Index of the first unfenced heading that ends the steps section.
+
+    The steps section runs until the next unfenced heading whose level is at
+    most ``max(2, level)`` (or EOF), so subheadings deeper than the section
+    header stay inside it. The canonical header is ``## Steps``, hence
+    canonical documents only end at level-1 or level-2 headings.
+    """
+    fenced = _scan_fences(lines).fenced
+    limit = max(2, level)
     for index in range(start, len(lines)):
-        if not fenced[index] and _ANY_HEADING_RE.match(lines[index]):
+        if fenced[index]:
+            continue
+        heading = _ANY_HEADING_RE.match(lines[index])
+        if heading is not None and len(heading.group("hashes")) <= limit:
             return index
     return len(lines)
 
@@ -167,7 +249,7 @@ def _rewrite_step_lines(body: List[str], *, start: int) -> List[str]:
     promoted to steps, so an example block inside a plan cannot change the
     canonical step list or lose its fence indentation.
     """
-    fenced = _fence_flags(body)
+    fenced = _scan_fences(body).fenced
     rewritten: List[str] = []
     number = start
     seen_item = False
@@ -207,8 +289,26 @@ def _strip_truncation_note(text: str) -> Tuple[str, bool]:
     return text[len(_TRUNCATION_NOTE):].strip("\n"), True
 
 
+def _drop_dangling_fence_lines(text: str) -> str:
+    """Remove opening fence delimiters that never close.
+
+    A dangling opener is usually an artifact: an LLM opened a fence it never
+    closed, or the host truncated the document mid-block. Dropping just the
+    delimiter leaves its content readable as plan prose and stops it from
+    swallowing the host-appended steps header on re-normalization.
+    """
+    lines = text.split("\n")
+    scan = _scan_fences(lines)
+    if not scan.dangling:
+        return text
+    dangling = set(scan.dangling)
+    return "\n".join(
+        line for index, line in enumerate(lines) if index not in dangling
+    )
+
+
 def _strip_host_wrappers(text: str) -> Tuple[str, bool]:
-    """Remove an outer code fence and a leading truncation note, in any order.
+    """Remove an outer plan fence and a leading truncation note, in any order.
 
     A fenced echo of a previously truncated plan carries the note *inside* the
     fence, so a single note-then-fence pass would add a second note on
@@ -217,15 +317,19 @@ def _strip_host_wrappers(text: str) -> Tuple[str, bool]:
     """
     note_was_present = False
     for _ in range(3):
-        unwrapped = _unwrap_code_fence(text)
-        if unwrapped is not None:
-            text = unwrapped
-            continue
+        changed = False
         stripped, found = _strip_truncation_note(text)
-        if not found:
+        if found:
+            text = stripped
+            note_was_present = True
+            changed = True
+        lines = text.split("\n")
+        unwrapped = _unwrap_plan_fence(lines)
+        if unwrapped is not lines:
+            text = "\n".join(unwrapped)
+            changed = True
+        if not changed:
             break
-        text = stripped
-        note_was_present = True
     return text, note_was_present
 
 
@@ -253,8 +357,9 @@ def normalize_plan_markdown(text: str, *, start: int = 1) -> str:
 
     The operation is purely mechanical: newlines are normalized, an outer code
     fence, a previous truncation note and any ``## Revisions`` section are
-    removed, oversized text is truncated (never rejected), the ``## Steps``
-    section is located or inserted, and every top-level list item becomes
+    removed, oversized text is truncated (never rejected), a recognised
+    ``## Steps`` header variant is rewritten to that canonical line (or the
+    section is inserted), and every top-level list item becomes
     ``- [ ] {n}. {title}`` starting at ``start``. Fenced code blocks are
     opaque: their bytes are preserved and they are never parsed as plan
     structure. The assembled output is re-checked against ``MAX_PLAN_CHARS``
@@ -265,6 +370,7 @@ def normalize_plan_markdown(text: str, *, start: int = 1) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     text, note_was_present = _strip_host_wrappers(text)
+    text = _drop_dangling_fence_lines(text)
 
     truncated = note_was_present or len(text) > MAX_PLAN_CHARS
     if len(text) > MAX_PLAN_CHARS:
@@ -273,13 +379,15 @@ def normalize_plan_markdown(text: str, *, start: int = 1) -> str:
 
     text = _drop_revisions_sections(text)
     lines = text.split("\n")
-    fenced = _fence_flags(lines)
+    fenced = _scan_fences(lines).fenced
 
     header = _find_steps_header(lines)
     if header is not None:
         body_start = header + 1
-        body_end = _section_end(lines, body_start)
-        prefix = lines[:body_start]
+        header_level = _steps_header_level(lines[header])
+        body_end = _steps_section_end(lines, body_start, header_level)
+        # Rewrite the matched variant (``# Steps``/``**Steps:**``/...) in place.
+        prefix = lines[:header] + ["## Steps"]
         body = lines[body_start:body_end]
         suffix = lines[body_end:]
     else:
@@ -293,12 +401,9 @@ def normalize_plan_markdown(text: str, *, start: int = 1) -> str:
         )
         if first_item is None:
             # The host appends the steps header itself: budget the body cap for
-            # that suffix (and for closing an unterminated fence) so truncation
-            # can never clip the header into a dangling fragment.
+            # that suffix so truncation can never clip the header into a
+            # dangling fragment.
             appended = "\n\n## Steps"
-            open_fence = _unclosed_fence_marker(lines)
-            if open_fence is not None:
-                appended = "\n" + open_fence + appended
             budget = MAX_PLAN_CHARS - len(appended)
             if len(text) > budget:
                 logger.warning(
@@ -310,7 +415,9 @@ def normalize_plan_markdown(text: str, *, start: int = 1) -> str:
             result = text.rstrip() + appended + "\n"
             return _finalize_plan_markdown(result, truncated=truncated)
         body_start = first_item
-        body_end = _section_end(lines, body_start)
+        # The host inserts ``## Steps``, so the implicit section ends exactly
+        # where a canonical level-2 section would.
+        body_end = _steps_section_end(lines, body_start, 2)
         insertion = ["## Steps"]
         if first_item > 0 and lines[first_item - 1].strip():
             insertion = ["", "## Steps"]
@@ -328,7 +435,8 @@ def _steps_section(lines: List[str]) -> Optional[Tuple[int, int]]:
     header = _find_steps_header(lines)
     if header is None:
         return None
-    return header, _section_end(lines, header + 1)
+    end = _steps_section_end(lines, header + 1, _steps_header_level(lines[header]))
+    return header, end
 
 
 def _step_line_ranges_in(lines: List[str]) -> List[Tuple[int, int]]:
@@ -337,7 +445,7 @@ def _step_line_ranges_in(lines: List[str]) -> List[Tuple[int, int]]:
     if section is None:
         return []
     header, end = section
-    fenced = _fence_flags(lines)
+    fenced = _scan_fences(lines).fenced
     starts = [
         index
         for index in range(header + 1, end)
@@ -445,12 +553,19 @@ def _require_revisable(doc: PlanDoc) -> None:
 
 
 def _revision_line(revision: PlanRevision) -> str:
-    """Render one revision as the canonical revisions-section line."""
-    return (
+    """Render one revision as the canonical revisions-section line.
+
+    An empty reason leaves no dangling `` — `` separator: the line then ends
+    with the decision and actor text.
+    """
+    line = (
         f"- Rev {revision.number} · {revision.at:%H:%M} · proposed by "
         f"{_ACTOR_LABELS[revision.proposed_by]}, {revision.decision} by "
-        f"{_ACTOR_LABELS[revision.decided_by]} — {revision.reason}"
+        f"{_ACTOR_LABELS[revision.decided_by]}"
     )
+    if revision.reason:
+        line += f" — {revision.reason}"
+    return line
 
 
 def _with_revision_lines(lines: List[str], new_lines: List[str]) -> List[str]:
@@ -460,7 +575,7 @@ def _with_revision_lines(lines: List[str], new_lines: List[str]) -> List[str]:
     EOF); a fenced example of a revisions section is never used or edited. A
     document without a revisions section gets one appended before ``new_lines``.
     """
-    fenced = _fence_flags(lines)
+    fenced = _scan_fences(lines).fenced
     header = next(
         (
             index
@@ -642,12 +757,17 @@ def tick(
 
 
 def finish(doc: PlanDoc, *, at: Optional[datetime] = None) -> None:
-    """Mark every unrun step as skipped and finish the plan (idempotent)."""
+    """Mark every unrun step as skipped and finish the plan (idempotent).
+
+    Only approved or executing plans can be finished; a draft was never
+    approved and a superseded plan is already retired.
+    """
     if doc.status == "finished":
         return
-    if doc.status == "draft":
+    if doc.status not in ("approved", "executing"):
         raise PlanBookError(
-            f"Plan {doc.key} is a draft; approve it before finishing."
+            f"Plan {doc.key} is {doc.status}; only approved or executing plans "
+            "can be finished."
         )
 
     at = at or datetime.now()
@@ -679,7 +799,9 @@ def replace_pending(
     order, never renumbered or rewritten. New steps are normalized starting
     after the highest frozen step number, so they can never reuse a frozen
     number. The steps section is rebuilt by splicing line ranges; the rest of
-    the document is untouched. The revision is appended to ``doc.revisions``
+    the document is untouched. A non-empty proposal that normalizes to no
+    steps is rejected before the document changes, while an empty proposal
+    removes every pending step. The revision is appended to ``doc.revisions``
     and rendered in the revisions section.
     """
     if decision not in ("accepted", "edited"):
@@ -705,6 +827,14 @@ def replace_pending(
     start = max((view.number for view in old_steps if view.checked), default=0) + 1
     new_markdown = normalize_plan_markdown(new_pending_markdown, start=start)
     new_steps = parse_steps(new_markdown)
+    if new_pending_markdown.strip() and not new_steps:
+        # A non-empty proposal that normalizes to zero steps would silently
+        # wipe the pending steps; refuse it before mutating the document.
+        raise PlanBookError(
+            "The proposal contains no checklist steps. Send the new pending "
+            "steps as a Markdown list (for example '1. Run DE'), or an empty "
+            "string to remove all pending steps."
+        )
 
     if ranges:
         prefix = lines[: ranges[0][0]]
@@ -995,7 +1125,7 @@ def render_plan_files(plans_dir: Path, state: AnalysisState) -> None:
         written: Set[str] = set()
         index_lines: List[str] = []
         for doc in state.plan_docs:
-            if not PLAN_KEY_RE.match(doc.key):
+            if not PLAN_KEY_RE.fullmatch(doc.key):
                 logger.warning("Skipping plan with unsafe key %r", doc.key)
                 continue
             atomic_write_text(plans_dir / f"{doc.key}.md", render_plan_file(doc))

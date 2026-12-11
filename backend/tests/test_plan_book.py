@@ -380,3 +380,95 @@ def test_normalize_does_not_promote_fenced_bullets_inside_steps():
 
     assert md == "## Steps\n- [ ] 1. real\n```\n- a\n- b\n```\n"
     assert _steps(md) == [(1, False, "real")]
+
+
+@pytest.mark.parametrize("source,kept,dropped", [
+    ("Here is the plan:\n```markdown\n# T\n## Steps\n1. A\n2. B\n```\nLet me know.",
+     "Here is the plan:", "Let me know"),
+    ("```markdown\n## Steps\n1. A\n2. B\n", "## Steps", "```"),
+    ("Plan:\n```markdown\n## Steps\n1. A\n2. B\n", "Plan:", "```"),
+    ("1. A\n```\n2. B\n", "- [ ] 2. B", "```"),
+    ("```md\n## Steps\n- A\n- B\n```", "## Steps", "```"),
+])
+def test_normalize_unwraps_plan_fence_variants(source, kept, dropped):
+    md = pb.normalize_plan_markdown(source)
+    assert _steps(md) == [(1, False, "A"), (2, False, "B")]
+    assert kept in md
+    assert dropped not in md
+
+
+def test_normalize_keeps_code_blocks_around_real_steps():
+    source = "```python\nx = 1\n```\n## Steps\n1. A\n2. B\n```python\ny = 2\n```\n"
+    md = pb.normalize_plan_markdown(source)
+    assert _steps(md) == [(1, False, "A"), (2, False, "B")]
+    assert "```python\nx = 1\n```" in md and "```python\ny = 2\n```" in md
+
+
+def test_fence_delimiters_need_at_most_three_spaces():
+    md = pb.normalize_plan_markdown("## Steps\n1. A\n    ```\n    code\n2. B\n")
+    assert _steps(md) == [(1, False, "A"), (2, False, "B")]
+
+
+def test_cap_boundary_with_dangling_fence_keeps_a_usable_steps_section():
+    md = pb.normalize_plan_markdown("p" * 39986 + "\n```")
+    assert md.rstrip().endswith("## Steps")
+    doc = PlanDoc(key="r01-stage1", round_number=1, stage="stage1", markdown=md)
+    pb.approve(doc, by=["pi"], at=T0)
+    pb.replace_pending(doc, "1. New", reason="r", proposed_by="pi",
+                       decided_by="pi", at=T1)
+    assert [s.title for s in pb.parse_steps(doc.markdown)] == ["New"]
+
+
+def test_subheadings_inside_steps_do_not_end_the_section():
+    md = pb.normalize_plan_markdown(
+        "## Steps\n### QC\n1. A\n2. B\n### Clustering\n3. C\n## Notes\nx\n")
+    assert [s.title for s in pb.parse_steps(md)] == ["A", "B", "C"]
+    assert md.endswith("## Notes\nx\n")
+
+
+@pytest.mark.parametrize("header", ["### Steps", "**Steps**", "**Steps:**", "# Steps"])
+def test_steps_header_variants_win_over_earlier_lists(header):
+    md = pb.normalize_plan_markdown(f"# T\nGoals:\n- g1\n- g2\n{header}\n1. A\n2. B\n")
+    assert [s.title for s in pb.parse_steps(md)] == ["A", "B"]
+    assert "- g1\n- g2" in md and md.count("## Steps") == 1
+
+
+def _approved_stage1(md="## Steps\n- [ ] 1. A\n- [ ] 2. B\n"):
+    doc = PlanDoc(key="r01-stage1", round_number=1, stage="stage1", markdown=md)
+    pb.approve(doc, by=["pi"], at=T0)
+    return doc
+
+
+def test_prose_proposal_is_rejected_without_touching_the_plan():
+    doc = _approved_stage1()
+    before = doc.model_copy(deep=True)
+    with pytest.raises(pb.PlanBookError, match="no checklist steps"):
+        pb.replace_pending(doc, "Sure, I will keep going as planned.", reason="r",
+                           proposed_by="bioinformatics", decided_by="pi", at=T1)
+    assert doc == before
+    pb.replace_pending(doc, "", reason="drop", proposed_by="pi", decided_by="pi", at=T1)
+    assert pb.parse_steps(doc.markdown) == [] and len(doc.revisions) == 1
+
+
+def test_key_with_trailing_newline_is_not_rendered(tmp_path):
+    state = AnalysisState(user_id="u")
+    state.plan_docs.append(PlanDoc(key="r01-stage1\n", round_number=1,
+                                   stage="stage1", markdown="## Steps\n"))
+    pb.render_plan_files(tmp_path, state)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["analysis-record.md", "index.md"]
+
+
+def test_finish_refuses_superseded_plans():
+    doc = _approved_stage1()
+    doc.status = "superseded"
+    with pytest.raises(pb.PlanBookError, match="only approved or executing"):
+        pb.finish(doc, at=T1)
+    assert doc.status == "superseded"
+
+
+def test_empty_revision_reason_leaves_no_dangling_dash():
+    doc = _approved_stage1()
+    pb.record_change_decision(doc, reason="", proposed_by="bioinformatics",
+                              decided_by="pi", decision="rejected", at=T1)
+    line = [l for l in doc.markdown.split("\n") if l.startswith("- Rev 1")][0]
+    assert line.endswith("rejected by PI")

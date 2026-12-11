@@ -11,6 +11,7 @@ some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
 
+- `0.69.1` — Harden plan-book normalization: unwrap fenced plans with surrounding text or a missing closing fence, accept heading variants and sub-headings in the steps section, reject prose-only revision proposals, and tighten key, finish and revision-line handling.
 - `0.69.0` — Start the simplify-plan-execute line from 0.66.19. Add the Markdown plan document model (`PlanDoc`, `PlanRevision`; `AnalysisState.plan_docs` and `active_plan_key`) and the host-side `plan_book` service: checklist normalization, ticking with result lines, pending-only revision that keeps executed steps verbatim, end-of-run marking, budgeted plan history and rendering to `<session>/plans/`. Nothing calls it yet; workflow behavior is unchanged.
 
 ## 0.66.x — (2026-11-28 onward)
