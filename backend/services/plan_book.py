@@ -22,6 +22,16 @@ logger = logging.getLogger(__name__)
 MAX_PLAN_CHARS = 40_000
 MAX_SUMMARY_CHARS = 300
 HISTORY_RESULT_CHARS = 120
+#: Character budget for the recorded-plan history injected into PI prompts.
+PROMPT_HISTORY_BUDGET_CHARS = 6_000
+#: Character budget for the recorded-plan history injected into chat context.
+CHAT_HISTORY_BUDGET_CHARS = 4_000
+#: One-paragraph note explaining how to read the recorded-plan history.
+PLAN_HISTORY_NOTE = (
+    "Plans recorded in this session, oldest first. Ticked steps were executed "
+    "and carry the executor's result line; unticked steps were not run. Treat "
+    "this as read-only context."
+)
 PLAN_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 _TRUNCATION_NOTE = "_(Plan text truncated by host at 40000 characters.)_"
@@ -1108,15 +1118,19 @@ def _plan_text_for_tier(doc: PlanDoc, tier: str) -> str:
 
 
 def _visible_plans(
-    state: AnalysisState, *, exclude_key: Optional[str] = None
+    state: AnalysisState,
+    *,
+    exclude_key: Optional[str] = None,
+    lineage_id: Optional[str] = None,
 ) -> List[PlanDoc]:
     """Return the plans a prompt may see, oldest first.
 
-    Only non-draft plans on the current lineage are visible; ``exclude_key``
-    drops the plan an operation is currently working on. The stable sort by
-    ``created_at`` keeps the recorded order of plans created at the same time.
+    Only non-draft plans on ``lineage_id`` are visible (the state's own lineage
+    when it is None); ``exclude_key`` drops the plan an operation is currently
+    working on. The stable sort by ``created_at`` keeps the recorded order of
+    plans created at the same time.
     """
-    lineage = state.restore_branch_id or "main"
+    lineage = lineage_id if lineage_id is not None else (state.restore_branch_id or "main")
     visible = [
         doc
         for doc in state.plan_docs
@@ -1176,6 +1190,27 @@ def history_for_prompt(
     return _HISTORY_SEPARATOR.join(selected)
 
 
+def history_prompt_section(
+    state: AnalysisState,
+    *,
+    budget_chars: int,
+    exclude_key: Optional[str] = None,
+    heading: str = "## Recorded analysis plans",
+) -> str:
+    """Return the recorded-plan history as a ready-to-inject prompt section.
+
+    The section carries its own heading and read-only note so every injection
+    point renders identically; it is empty exactly when the history is empty,
+    which lets callers concatenate it unconditionally.
+    """
+    history = history_for_prompt(
+        state, budget_chars=budget_chars, exclude_key=exclude_key
+    )
+    if not history:
+        return ""
+    return f"\n{heading}\n{PLAN_HISTORY_NOTE}\n\n{history}\n"
+
+
 # ---------------------------------------------------------------------------
 # Rendering to <session>/plans/ (write-only projections, never read back)
 # ---------------------------------------------------------------------------
@@ -1201,14 +1236,16 @@ def render_plan_file(doc: PlanDoc) -> str:
     return header + stamps + "\n\n" + doc.markdown
 
 
-def analysis_record_markdown(state: AnalysisState) -> str:
+def analysis_record_markdown(
+    state: AnalysisState, *, lineage_id: Optional[str] = None
+) -> str:
     """Render the merged, chronological record of every visible plan.
 
     The record uses the same plan selection as the prompt history (same
     lineage, no drafts) but includes the full rendered file for each plan,
     oldest first; it is the human-readable running log of the session.
     """
-    docs = _visible_plans(state)
+    docs = _visible_plans(state, lineage_id=lineage_id)
     if not docs:
         return "# Analysis record\n\nNo approved plans yet.\n"
     entries = "\n\n---\n\n".join(render_plan_file(doc).strip() for doc in docs)
@@ -1265,3 +1302,58 @@ def render_plan_files(plans_dir: Path, state: AnalysisState) -> None:
 def render_session_plan_files(session_id: str, state: AnalysisState) -> None:
     """Render the plan projections of ``state`` into ``session_id``'s plans dir."""
     render_plan_files(get_session_plans(session_id), state)
+
+
+# ---------------------------------------------------------------------------
+# Report/package projections (read-only file list for downloads and zips)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PlanFile:
+    """One rendered Markdown member of a session's plan document set."""
+
+    name: str
+    label: str
+    text: str
+    plan_key: Optional[str]
+
+
+def plan_files(state: AnalysisState, *, lineage_id: str) -> List[PlanFile]:
+    """Return the downloadable plan files of ``lineage_id``.
+
+    Only non-draft plans whose key fully matches ``PLAN_KEY_RE`` are projected,
+    oldest first, each rendered like ``<session>/plans/<key>.md``; a trailing
+    ``analysis-record.md`` combines every visible plan into one running record.
+    The list is empty when the lineage has no qualifying plan, so callers serve
+    no plan items instead of an empty bundle. The projection is pure: no state
+    is mutated and nothing is written to disk.
+    """
+    docs = [
+        doc
+        for doc in _visible_plans(state, lineage_id=lineage_id)
+        if PLAN_KEY_RE.fullmatch(doc.key)
+    ]
+    if not docs:
+        return []
+    files = [
+        PlanFile(
+            name=f"{doc.key}.md",
+            label=(
+                f"Analysis Plan — Round {doc.round_number} · {doc.key} "
+                f"({doc.status})"
+            ),
+            text=render_plan_file(doc),
+            plan_key=doc.key,
+        )
+        for doc in docs
+    ]
+    files.append(
+        PlanFile(
+            name="analysis-record.md",
+            label="Analysis Record — all plans",
+            text=analysis_record_markdown(state, lineage_id=lineage_id),
+            plan_key=None,
+        )
+    )
+    return files

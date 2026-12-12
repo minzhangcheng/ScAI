@@ -8,10 +8,11 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from backend.models.schema_parts.session import AnalysisPlan
 from backend.models.schema_parts.round_report import (
     RoundReportArtifact, RoundReportBlock, RoundReportChapter,
 )
+from backend.utils.formatting import truncate_for_llm
+
 from .artifacts import archival_path_matches_record, artifact_stems, eligible_artifacts
 from .report_outline import report_result_identity
 
@@ -76,90 +77,45 @@ def round_artifact_catalog(state):
     return catalog
 
 
-def _chapter_plan_context(plan):
-    return plan.model_dump(mode="json", include={
-        "id": True, "round_number": True, "stage": True, "overview": True,
-        "steps": {"__all__": {
-            "id", "title", "method", "input", "expected_output",
-            "rationale", "depends_on", "status",
-        }},
-    })
-
-
 def _chapter_analysis_context(state, catalog):
-    """Project recorded step and follow-up links without assigning narrative order."""
+    """Project recorded plans and artifact links without assigning narrative order."""
     artifact_ids = {item.artifact_id for item in catalog}
     records = [record for record in [*state.publication_figures, *state.publication_tables]
                if record.id in artifact_ids]
-    tasks = {task.id: task for task in state.figure_revision_tasks}
-    artifacts = []
-    for record in records:
-        item = record.model_dump(mode="json", include={
-            "id", "plan_id", "plan_step_id", "plan_step_ids", "purpose", "report_role",
-            "source_execution_id", "producer_run_kind", "source_execution_run_kind",
-            "logical_figure_id", "revision_of_id", "supersedes_id",
-            "figure_followup_task_id", "round_number",
-            "analysis_metadata",
-        })
-        task = tasks.get(getattr(record, "figure_followup_task_id", None))
-        if task is not None:
-            item["followup_task"] = task.model_dump(mode="json", include={
-                "id", "plan_id", "plan_step_id", "reason", "pi_instruction",
-                "pi_rationale", "pi_report_note", "status",
-            })
-        artifacts.append(item)
+    lineage = state.restore_branch_id or "main"
+    planned_ids = {record.plan_id for record in records if record.plan_id}
+    plans = [
+        doc for doc in state.plan_docs
+        if doc.lineage_id == lineage and doc.status != "draft"
+        and (doc.round_number == state.current_round or doc.key in planned_ids)
+    ]
+    plans.sort(key=lambda doc: doc.created_at)
+    plan_context = [{
+        "plan_id": doc.key,
+        "round_number": doc.round_number,
+        "stage": doc.stage,
+        "status": doc.status,
+        "markdown": truncate_for_llm(doc.markdown, max_chars=12_000),
+    } for doc in plans]
+    known_plan_ids = {doc.key for doc in plans}
+    artifacts = [record.model_dump(mode="json", include={
+        "id", "plan_id", "purpose", "report_role",
+        "source_execution_id", "producer_run_kind", "source_execution_run_kind",
+        "logical_figure_id", "revision_of_id", "supersedes_id",
+        "round_number", "analysis_metadata",
+    }) for record in records]
+    missing_plan_ids = sorted({
+        record.plan_id for record in records
+        if record.plan_id and record.plan_id not in known_plan_ids
+    })
     execution_ids = {record.source_execution_id for record in records
                      if record.source_execution_id}
-    executions = [execution.model_dump(mode="json", include={
-        "id", "plan_id", "plan_step_ids", "plan_binding_status",
-        "execution_purpose", "execution_status", "round_number",
+    source_executions = [execution.model_dump(mode="json", include={
+        "id", "plan_id", "execution_status", "round_number",
     }) for execution in state.code_history if execution.id in execution_ids]
-    plan = state.current_plan
-    plan_context = None
-    if plan is not None and plan.round_number in (0, state.current_round):
-        plan_context = _chapter_plan_context(plan)
-    missing_plan_ids = {record.plan_id for record in records if record.plan_id}
-    if plan_context:
-        missing_plan_ids.discard(plan_context["id"])
-    historical_plans = []
-    # The dialogue counter is not an analysis round. Match the stored plan ID
-    # and the plan's own round, never step numbers or the dialogue counter.
-    for entry in reversed(state.plan_dialogue_history):
-        raw = entry.get("plan")
-        if not isinstance(raw, dict) or raw.get("id") not in missing_plan_ids:
-            continue
-        try:
-            historical = AnalysisPlan.model_validate(raw)
-        except ValidationError:
-            continue
-        if historical.round_number not in (0, state.current_round):
-            continue
-        historical_plans.append({
-            **_chapter_plan_context(historical), "context_source": "plan_dialogue_history",
-        })
-        missing_plan_ids.remove(historical.id)
-    # Accepted foundations survive later planning dialogues. They retain only
-    # completed steps, not the full plan or its dependency graph.
-    for inventory in reversed(state.accepted_foundation_inventories):
-        if (inventory.plan_id not in missing_plan_ids
-                or inventory.round_number != state.current_round):
-            continue
-        historical_plans.append({
-            "id": inventory.plan_id, "round_number": inventory.round_number,
-            "stage": inventory.planning_stage,
-            "context_source": "accepted_foundation_inventory",
-            "inventory_id": inventory.inventory_id,
-            "context_limitations": "Only retained completed steps are available; the full "
-                                    "plan, inputs, and dependency graph are unavailable.",
-            "steps": [{"id": step.plan_step_id, **step.model_dump(
-                mode="json", exclude={"plan_step_id"},
-            )} for step in inventory.steps],
-        })
-        missing_plan_ids.remove(inventory.plan_id)
-    return {"current_plan": plan_context, "artifacts": artifacts,
-            "historical_plans": historical_plans,
-            "missing_plan_ids": sorted(missing_plan_ids),
-            "source_executions": executions}
+    return {"plans": plan_context, "artifacts": artifacts,
+            "missing_plan_ids": missing_plan_ids,
+            "source_executions": source_executions}
 
 
 def chapter_prompt(catalog, *, state=None):
@@ -186,10 +142,11 @@ use the existing analysis context and disclose uncertainty.
 Use execution records and reported findings to distinguish performed, partial, and unperformed
 work; disclose missing methods or parameters instead of inventing them. Refer to
 retained execution records for reproducibility without dumping code or tool logs.
-Plan step IDs are local to their plan_id; never equate steps across different plans.
-Match each artifact to current_plan or historical_plans by exact plan_id. Historical
-contexts may be partial; respect their context_limitations. For missing_plan_ids,
-state that step details are unavailable rather than borrowing another plan's steps.
+Plans are Markdown checklists. A ticked step and its result line record what the
+executor reported doing; unticked steps were not run, and a step marked Not run
+ended unexecuted. Match each artifact to a plan by exact plan_id. For
+missing_plan_ids, state that the plan text is unavailable rather than borrowing
+another plan.
 
 Late-generated figures belong at the analysis step they support, not at the end:
 - Insert supplementary validation and diagnostic plots beside the original result.
@@ -220,8 +177,8 @@ The host validates references only; you own scientific interpretation and order.
 
 Artifact catalog (not ordered for presentation):
 """ + json.dumps([item.model_dump() for item in catalog], ensure_ascii=False) + (
-        "\n\nRecorded analysis and supplementary-figure context "
-        "(plans are intentions; execution links are not scientific acceptance):\n"
+        "\n\nRecorded plans and artifact links (plan result lines are executor "
+        "reports; execution links are not scientific acceptance):\n"
         + json.dumps(_chapter_analysis_context(state, catalog), ensure_ascii=False)
         if state is not None else ""
     )

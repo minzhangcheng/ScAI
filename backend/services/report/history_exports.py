@@ -2,7 +2,11 @@
 import json
 from pathlib import Path
 
+from ..plan_book import plan_files
 from .variants_parts.detailed import render_detailed_report_document
+
+#: Directories in a published report whose members are rebuilt live on download.
+LIVE_REPORT_MEMBER_DIRS: frozenset[str] = frozenset({"history", "plans"})
 
 
 def render_round_report(state, result, *, segments_by_id=None):
@@ -27,7 +31,7 @@ def snapshot_report_history(state):
     return state.model_copy(update={
         field: [item.model_copy(deep=True) for item in getattr(state, field)]
         for field in ("round_results", "detailed_report_segments", "stage_review_reports",
-                      "publication_figures", "publication_tables")
+                      "publication_figures", "publication_tables", "plan_docs")
     })
 
 
@@ -66,6 +70,17 @@ def iter_report_history_members(state, lineage):
         })
         if available:
             yield Path(path), report.html.encode("utf-8")
+
+    for plan_file in plan_files(state, lineage_id=lineage):
+        path = f"plans/{plan_file.name}"
+        entries.append({
+            "kind": "plan" if plan_file.plan_key else "analysis_record",
+            "plan_key": plan_file.plan_key,
+            "label": plan_file.label,
+            "status": "available",
+            "path": path,
+        })
+        yield Path(path), plan_file.text.encode("utf-8")
 
     if entries:
         yield Path("history/index.json"), json.dumps({

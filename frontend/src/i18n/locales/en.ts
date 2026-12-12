@@ -422,6 +422,9 @@ export const en = {
     planStatusExecuting: 'Executing',
     planStatusFinished: 'Finished',
     planStatusSuperseded: 'Superseded',
+    planDownload: 'Download plan (.md)',
+    planDownloadAll: 'Download all plans (.zip)',
+    planDownloadFailed: 'Plan download failed. Please try again.',
     legacyReadOnlyBanner: 'This session was created by an older ScAI version. It is read-only: you can view, export or delete it, but cannot start or continue the analysis.',
     legacyReportReadOnly: 'This session was created by an older ScAI version and is read-only; the report cannot be regenerated.',
 

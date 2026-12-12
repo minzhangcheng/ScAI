@@ -10,6 +10,7 @@ from datetime import datetime
 from backend.agents.supervisor_agent import SupervisorAgent, SupervisorEvalResult
 from backend.agents.supervisor.shared import _serialize_record
 from backend.models.schemas import AgentType
+from backend.services import plan_book
 from backend.models.schema_parts.analysis import AnalysisStep, CodeExecution
 from backend.workflow.callbacks import CallbacksMixin
 
@@ -159,6 +160,13 @@ async def run_reviewed_analysis(
         "Chat answer. Raw execute_code autosaves are diagnostic artifacts, not "
         "reviewed final figures. Supervisor advice is available during execution; "
         "the PI will review the executed evidence before the final answer."
+    ) + plan_book.history_prompt_section(
+        state,
+        budget_chars=plan_book.CHAT_HISTORY_BUDGET_CHARS,
+        heading=(
+            "## Recorded analysis plans (background only; "
+            "do not execute their unticked steps)"
+        ),
     )
     scopes = []
     try:

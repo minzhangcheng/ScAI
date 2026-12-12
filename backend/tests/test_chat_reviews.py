@@ -12,6 +12,7 @@ from backend.models.schemas import AnalysisState, PublicationFigure
 from backend.routes.chat_parts import delegation, reviews
 from backend.routes.chat_parts.delegation import _build_execution_context, _build_synthesis_prompt
 from backend.routes.chat_parts.reviews import ChatReviewCallbacks, run_reviewed_analysis
+from backend.services import plan_book
 
 
 def _execution(number, used):
@@ -44,6 +45,25 @@ def chat_run():
         )
 
     return state, pi, agent, saved, run
+
+
+@pytest.mark.asyncio
+async def test_chat_delegation_first_instruction_carries_plan_history(chat_run):
+    state, pi, agent, saved, run = chat_run
+    doc = plan_book.create_plan_doc(
+        state, round_number=1, stage="full",
+        markdown="# Earlier plan\n\n## Steps\n1. QC", direction="earlier",
+    )
+    plan_book.approve(doc, by=["pi"])
+    agent.run_autonomous_analysis.return_value = _execution(1, 1)
+    pi.review_chat_execution.return_value = {"decision": "accept"}
+
+    await run()
+
+    instruction = agent.run_autonomous_analysis.await_args_list[0].args[1]
+    assert instruction.startswith("Compare observed programs")
+    assert "do not execute their unticked steps" in instruction
+    assert "### r01-earlier" in instruction
 
 
 @pytest.mark.asyncio

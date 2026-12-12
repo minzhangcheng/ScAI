@@ -524,6 +524,18 @@
     ]
   ],
   [
+    "/api/session/{session_id}/plans/download",
+    [
+      "POST"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/plans/{filename}",
+    [
+      "GET"
+    ]
+  ],
+  [
     "/api/session/{session_id}/prompts",
     [
       "GET"

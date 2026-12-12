@@ -87,6 +87,10 @@ from .reports_parts.assets import (  # noqa: F401
     _resolve_report_file,
     get_report_file,
 )
+from .reports_parts.plan_downloads import (  # noqa: F401
+    download_plan_file,
+    download_all_plans,
+)
 from .reports_parts.publication import (  # noqa: F401
     get_graphic_abstract,
     get_publication_figures,

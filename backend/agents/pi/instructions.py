@@ -8,6 +8,7 @@ import logging
 
 from ...utils.mechanism_policy import MECHANISM_EVIDENCE_POLICY
 from ...utils.formatting import as_list, coerce_json_text
+from ...services import plan_book
 from ...services.sample_design import sequencing_design_instruction
 from ...utils.direction_payload import (
     build_direction_projection,
@@ -336,6 +337,11 @@ PI Direction Assessment: {state.exploration_report.pi_direction_assessment[:500]
         # Preserve earlier reasons without promoting deferrals to method bans.
         out_of_scope_section = build_out_of_scope_context(state)
 
+        # Recorded plans are read-only background for the next round.
+        plan_history_section = plan_book.history_prompt_section(
+            state, budget_chars=plan_book.PROMPT_HISTORY_BUDGET_CHARS
+        )
+
         # Detect data types for conditional toolkit inclusion
         has_bulk_data = state.has_bulk_rnaseq()
         scoring_entry = (
@@ -396,7 +402,7 @@ PI Direction Assessment: {state.exploration_report.pi_direction_assessment[:500]
 ## Research Objective: {state.initial_instruction}
 ## User's Chosen Research Direction: {user_direction}
 {exploration_context}
-{notes_section}{out_of_scope_section}
+{notes_section}{out_of_scope_section}{plan_history_section}
 {direction_context_block}
 ## Available Data
 {state.build_experimental_design_summary()}
@@ -506,10 +512,14 @@ Strongest Heterogeneity: {json.dumps(state.exploration_report.strongest_heteroge
 Data Quality Warnings: {json.dumps(state.exploration_report.data_quality_warnings[:3], ensure_ascii=False)}
 """
 
+        plan_history_section = plan_book.history_prompt_section(
+            state, budget_chars=plan_book.PROMPT_HISTORY_BUDGET_CHARS
+        )
+
         prompt = f"""Evaluate the following research direction candidates for the innovation phase.
 
 ## Exploration Report
-{exploration_context}
+{exploration_context}{plan_history_section}
 
 ## Candidates
 {json.dumps(candidates, ensure_ascii=False, indent=2)}

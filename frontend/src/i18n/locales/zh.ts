@@ -422,6 +422,9 @@ export const zh = {
     planStatusExecuting: '执行中',
     planStatusFinished: '已完成',
     planStatusSuperseded: '已作废',
+    planDownload: '下载计划（.md）',
+    planDownloadAll: '下载全部计划（.zip）',
+    planDownloadFailed: '计划下载失败，请重试。',
     legacyReadOnlyBanner: '该会话由旧版 ScAI 创建，仅支持查看、导出或删除，无法开始或继续分析。',
     legacyReportReadOnly: '旧版本会话为只读，不能重新生成报告',
 

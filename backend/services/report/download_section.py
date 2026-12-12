@@ -35,10 +35,11 @@ def _stage_report_history(
                 history_index = json.loads(content.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
         logger.exception("Failed to stage retained stage/round reports")
-        return {"stage_reports": [], "round_reports": []}
+        return {"stage_reports": [], "round_reports": [], "plan_files": []}
 
     stage_reports = []
     round_reports = []
+    plan_files = []
     for entry in history_index.get("reports", []):
         filename = entry.get("path")
         if not filename:
@@ -63,7 +64,13 @@ def _stage_report_history(
                     + (f" — {suffix}" if suffix else "")
                 ),
             })
-    return {"stage_reports": stage_reports, "round_reports": round_reports}
+        elif entry.get("kind") in ("plan", "analysis_record"):
+            plan_files.append({
+                "filename": filename,
+                "label": str(entry.get("label") or "Analysis Plan"),
+            })
+    return {"stage_reports": stage_reports, "round_reports": round_reports,
+            "plan_files": plan_files}
 
 
 def build_related_reports_metadata(
@@ -80,6 +87,7 @@ def build_related_reports_metadata(
         "direction_records": record_files.get("direction_records", []),
         "stage_reports": [],
         "round_reports": [],
+        "plan_files": [],
     }
 
     if reports_dir is not None:
@@ -142,6 +150,11 @@ def render_related_reports_downloads_html(
         items.append(
             f'<li><a href="{esc(round_report.get("filename", ""))}" download '
             f'style="color:#4f46e5;">{esc(round_report.get("label", "Round Report"))}</a></li>'
+        )
+    for plan_file in related.get("plan_files", []):
+        items.append(
+            f'<li><a href="{esc(plan_file.get("filename", ""))}" download '
+            f'style="color:#4f46e5;">{esc(plan_file.get("label", "Analysis Plan"))}</a></li>'
         )
     if related.get("integration_report"):
         items.append(f'<li><a href="{esc(related["integration_report"])}" download style="color:#4f46e5;">'

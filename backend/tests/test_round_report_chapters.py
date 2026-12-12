@@ -10,9 +10,10 @@ from backend.models.schemas import (
     AnalysisState, FigureReviewStatus,
     PublicationFigure,
 )
+from backend.services import plan_book
 from backend.services.report.round_chapters import (
-    assemble_round_chapter, report_artifact_names,
-    round_artifact_catalog,
+    _chapter_analysis_context, assemble_round_chapter, chapter_prompt,
+    report_artifact_names, round_artifact_catalog,
 )
 from backend.tests.figure_image_helpers import write_valid_image
 from backend.utils.llm_client import UpstreamExhaustedError
@@ -165,3 +166,26 @@ def test_saved_reference_cannot_borrow_a_same_named_replacement(tmp_path):
     write_valid_image(replacement, color=(220, 10, 10), min_bytes=2200)
     names = report_artifact_names(state, {"baseline.jpg": replacement}, [])
     assert original.id not in names
+
+
+def test_chapter_context_reads_plan_documents(tmp_path):
+    state = _state(tmp_path)
+    doc = plan_book.create_plan_doc(state, round_number=1, stage="full",
+                                    markdown="# Round plan\n\n## Steps\n1. DE", direction="round")
+    plan_book.approve(doc, by=["pi"])
+    plan_book.tick(doc, 1, "done", "12 genes")
+    other = plan_book.create_plan_doc(state, round_number=1, stage="full",
+                                      markdown="# Other\n\n## Steps\n1. X", direction="other")
+    plan_book.approve(other, by=["pi"])
+    other.lineage_id = "branch-b"
+    state.publication_figures[0].plan_id = doc.key
+    state.publication_figures[1].plan_id = "r00-gone"
+    context = _chapter_analysis_context(state, round_artifact_catalog(state))
+    assert set(context) == {"plans", "artifacts", "missing_plan_ids", "source_executions"}
+    assert [p["plan_id"] for p in context["plans"]] == [doc.key]
+    assert "12 genes" in context["plans"][0]["markdown"]
+    assert context["missing_plan_ids"] == ["r00-gone"]
+    assert all("plan_step_id" not in a and "followup_task" not in a for a in context["artifacts"])
+    prompt = chapter_prompt(round_artifact_catalog(state), state=state)
+    assert "Plan step IDs are local" not in prompt
+    assert "Plans are Markdown checklists." in prompt

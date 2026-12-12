@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 PLANNING_NODE = "planning_dialogue"
 MAX_PLAN_REVIEW_ATTEMPTS = 3
-HISTORY_BUDGET_CHARS = 6_000
+HISTORY_BUDGET_CHARS = plan_book.PROMPT_HISTORY_BUDGET_CHARS
 NOTE_TEXT_CHARS = 2_000
 
 

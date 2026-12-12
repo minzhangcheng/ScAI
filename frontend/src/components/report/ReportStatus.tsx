@@ -3,10 +3,24 @@ import { AlertCircle, FileText, Loader2, RefreshCw } from 'lucide-react'
 import { LegacyReportFrame } from './LegacyReportFrame'
 import { legacyReportResources } from '../../utils/reportPreview'
 import { StructuredReport } from './StructuredReport'
-import type { ReportController } from './useReportController'
+import type { ReportAppendix, ReportController } from './useReportController'
 
 interface ReportStatusProps {
   controller: ReportController
+}
+
+export function reportAppendixResources(appendix: ReportAppendix | undefined): string[] {
+  const related = appendix?.related_reports
+  return [
+    ...(related?.annotation_record ? [related.annotation_record] : []),
+    ...(related?.direction_records ?? []).map(entry => entry.filename),
+    ...(related?.stage_reports ?? []).map(entry => entry.filename),
+    ...(related?.round_reports ?? []).map(entry => entry.filename),
+    ...(related?.plan_files ?? []).map(entry => entry.filename),
+    ...(related?.integration_report ? [related.integration_report] : []),
+    ...(appendix?.notebook_filename ? [appendix.notebook_filename] : []),
+    ...(appendix?.literature_report ? [appendix.literature_report] : []),
+  ].filter((value): value is string => Boolean(value))
 }
 export function ReportStatus({ controller }: ReportStatusProps) {
   const {
@@ -49,17 +63,10 @@ export function ReportStatus({ controller }: ReportStatusProps) {
   const structuredReport = reportedStructured
     ?? (!activePreview?.has_html ? structuredFallback : null)
   const appendix = previewReport?.appendix
-  const related = appendix?.related_reports
   const allowedResources = [
     ...legacyReportResources(activePreview?.session_id, currentSession?.restoreBranchId, activePreview?.figures ?? [], activePreview?.tables ?? []),
-    ...(related?.annotation_record ? [related.annotation_record] : []),
-    ...(related?.direction_records ?? []).map(entry => entry.filename),
-    ...(related?.stage_reports ?? []).map(entry => entry.filename),
-    ...(related?.round_reports ?? []).map(entry => entry.filename),
-    ...(related?.integration_report ? [related.integration_report] : []),
-    ...(appendix?.notebook_filename ? [appendix.notebook_filename] : []),
-    ...(appendix?.literature_report ? [appendix.literature_report] : []),
-  ].filter((value): value is string => Boolean(value))
+    ...reportAppendixResources(appendix),
+  ]
   return (
       <div className="flex-1 flex flex-col min-h-0">
         {loading ? (

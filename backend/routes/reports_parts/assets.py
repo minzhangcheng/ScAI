@@ -308,6 +308,7 @@ async def get_report_file(
     media_types = {
         '.html': 'text/html', '.ipynb': 'application/json',
         '.json': 'application/json', '.pdf': 'application/pdf',
+        '.md': 'text/markdown; charset=utf-8',
         '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
         '.csv': 'text/csv',
     }

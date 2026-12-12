@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.6 · **Last updated**: 2026-12-12
+**Version**: 0.69.7 · **Last updated**: 2026-12-12
 
 ## Architecture and source map
 
@@ -65,6 +65,21 @@ published to the frontend plan panel. Sessions created before 0.69.2 (a current
 older) are read-only: they can be viewed, exported or deleted, but run/resume,
 chat delegation, headless start, partial-report approval and report generation
 are refused.
+
+Recorded plans are read-only context for later work. PI next-round
+instructions, round synthesis, `consult_pi`, and Chat context receive the
+session's plan history through `plan_book.history_prompt_section` — 6,000
+characters for PI prompts and 4,000 for Chat; `consult_pi` excludes the plan it
+is currently discussing so the newest plan text is not duplicated. Round report
+chapters read the plan documents (Markdown truncated for the prompt) instead of
+the retired JSON plan fields. Reports include `plans/<key>.md` and
+`plans/analysis-record.md` for the session lineage and list them under Related
+Reports & Downloads; `GET /api/session/{session_id}/plans/{filename}` and
+`POST /api/session/{session_id}/plans/download` serve one plan or a zip bundle.
+The full-report download rebuilds `history/` and `plans/` from the current
+session state instead of reusing files staged in the report directory, so a plan
+changed after report staging is still exported and the zip never contains
+duplicate members.
 
 `WORKFLOW_GRAPH_NODES` in `backend/constants.py` is authoritative and is checked
 against `backend/workflow/graph.py`. Adding or renaming a node also requires

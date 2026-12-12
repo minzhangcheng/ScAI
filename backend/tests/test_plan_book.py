@@ -299,6 +299,31 @@ def test_history_skips_drafts_other_lineages_and_excluded_key():
     assert "Draft only" not in text and "Other branch" not in text and "Current" not in text
 
 
+def test_history_prompt_section_wraps_history_or_is_empty():
+    state = AnalysisState(user_id="u")
+    assert pb.history_prompt_section(state, budget_chars=6_000) == ""
+    doc = _finished(state, 1, "Plan 1")
+    text = pb.history_prompt_section(state, budget_chars=6_000, heading="## Earlier plans")
+    assert text.startswith("\n## Earlier plans\n" + pb.PLAN_HISTORY_NOTE)
+    assert "### r01-plan-1" in text
+    assert pb.history_prompt_section(state, budget_chars=6_000, exclude_key=doc.key) == ""
+
+
+def test_plan_files_follow_lineage_and_skip_drafts():
+    state = AnalysisState(user_id="u")
+    assert pb.plan_files(state, lineage_id="main") == []
+    _finished(state, 1, "Main one")
+    _finished(state, 2, "Branch one").lineage_id = "branch-b"
+    pb.create_plan_doc(state, round_number=3, stage="full", markdown="1. a", direction="Draft", at=T0)
+    files = pb.plan_files(state, lineage_id="main")
+    assert [f.name for f in files] == ["r01-main-one.md", "analysis-record.md"]
+    assert files[0].plan_key == "r01-main-one" and files[-1].plan_key is None
+    assert files[0].label == "Analysis Plan — Round 1 · r01-main-one (finished)"
+    assert "Branch one" not in files[-1].text and "Main one" in files[-1].text
+    branch = pb.plan_files(state, lineage_id="branch-b")
+    assert [f.name for f in branch] == ["r02-branch-one.md", "analysis-record.md"]
+
+
 def test_render_plan_files_writes_index_record_and_prunes(tmp_path):
     state, doc = _approved()
     pb.tick(doc, 1, "done", "ok", at=T1)

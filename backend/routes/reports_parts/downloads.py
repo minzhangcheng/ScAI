@@ -98,10 +98,13 @@ def _build_disk_zip(
     recursive: bool,
     csv_only: bool = False,
     skip_report_artifacts: bool = False,
+    skip_dirs: frozenset[str] = frozenset(),
     extra_members: Iterable[tuple[Path, bytes]] = (),
 ) -> None:
     """Build a bounded ZIP without retaining inputs or output in memory."""
     def include(relative: Path) -> bool:
+        if relative.parts and relative.parts[0] in skip_dirs:
+            return False
         file_path = source_dir / relative
         if csv_only and file_path.suffix.lower() != ".csv":
             return False
@@ -133,6 +136,7 @@ async def _disk_zip_response(
     recursive: bool,
     csv_only: bool = False,
     skip_report_artifacts: bool = False,
+    skip_dirs: frozenset[str] = frozenset(),
     extra_members: Iterable[tuple[Path, bytes]] = (),
 ) -> OwnedArchiveFileResponse:
     """Stage a bounded ZIP on disk and retire it after the response completes."""
@@ -154,6 +158,7 @@ async def _disk_zip_response(
                 recursive=recursive,
                 csv_only=csv_only,
                 skip_report_artifacts=skip_report_artifacts,
+                skip_dirs=skip_dirs,
                 extra_members=extra_members,
             )
         except _BulkZipRejected as exc:
@@ -256,7 +261,7 @@ async def download_full_report(
 ):
     """Download published files and retained round/stage reports for one lineage."""
     from backend.services.report.history_exports import (
-        iter_report_history_members, snapshot_report_history,
+        LIVE_REPORT_MEMBER_DIRS, iter_report_history_members, snapshot_report_history,
     )
 
     validate_session_id(session_id)
@@ -273,6 +278,7 @@ async def download_full_report(
         filename=f"{safe_name}_full_report.zip",
         recursive=True,
         skip_report_artifacts=True,
+        skip_dirs=LIVE_REPORT_MEMBER_DIRS,
         extra_members=iter_report_history_members(
             snapshot_report_history(state), target_lineage_id,
         ),

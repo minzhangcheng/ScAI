@@ -12,6 +12,7 @@ from ...utils.mechanism_policy import MECHANISM_EVIDENCE_POLICY
 from ...utils.bioinformatics_evidence import EVIDENCE_REVIEW_GUIDANCE, render_evidence_briefs
 from ...utils.formatting import loads_llm_json
 from ...utils.llm_client import UpstreamExhaustedError
+from ...services import plan_book
 from ...services.report.round_chapters import (
     assemble_round_chapter, chapter_prompt, round_artifact_catalog,
 )
@@ -126,6 +127,14 @@ class SynthesisMixin:
                 )
             previous_context = "\n\n## Previous Rounds Summary\n" + "\n\n".join(prev_parts)
 
+        plan_history_section = plan_book.history_prompt_section(
+            state,
+            budget_chars=plan_book.PROMPT_HISTORY_BUDGET_CHARS,
+            heading=(
+                "## Recorded analysis plans (the newest is this round's execution record)"
+            ),
+        )
+
         cross_modal_section = ""
         if cross_modal_context and cross_modal_context.strip():
             cross_modal_section = (
@@ -139,7 +148,7 @@ class SynthesisMixin:
 ## Project Information
 Project Name: {state.name}
 Research Objective: {state.initial_instruction}
-{previous_context}
+{previous_context}{plan_history_section}
 {cross_modal_section}
 This is the results summary for Round {state.current_round}. Please synthesize:
 

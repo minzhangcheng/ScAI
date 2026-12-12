@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from backend.routes.reports_parts import downloads
 from backend.models.schemas import AnalysisState, DetailedReportSegment, RoundResult
 from backend.models.schema_parts.round_report import StageReviewReport
+from backend.services import plan_book
 from backend.services.report.download_section import (
     build_related_reports_metadata,
     render_related_reports_downloads_html,
@@ -357,3 +358,45 @@ async def test_extra_report_member_rejection_cleans_up_archive(tmp_path, monkeyp
         )
     assert error.value.status_code == 409
     assert not list(staging.iterdir())
+
+
+def _plan_state(lineage="main"):
+    state = AnalysisState(user_id="test-owner", restore_branch_id=None if lineage == "main" else lineage)
+    doc = plan_book.create_plan_doc(state, round_number=1, stage="stage1",
+                                    markdown="# Stage 1\n\n## Steps\n1. QC")
+    plan_book.approve(doc, by=["pi"])
+    return state, doc
+
+
+@pytest.mark.parametrize("case", ["plans", "no_plans"])
+def test_related_downloads_list_plan_files(tmp_path, case):
+    state, _doc = _plan_state()
+    if case == "no_plans":
+        state.plan_docs = []
+    related = build_related_reports_metadata(state, {}, reports_dir=tmp_path, lineage_id="main")
+    html = render_related_reports_downloads_html(related)
+    if case == "plans":
+        assert [f["filename"] for f in related["plan_files"]] == [
+            "plans/r01-stage1.md", "plans/analysis-record.md"]
+        assert "- [ ] 1. QC" in (tmp_path / "plans/r01-stage1.md").read_text()
+        assert 'href="plans/r01-stage1.md"' in html and "Analysis Record — all plans" in html
+    else:
+        assert related["plan_files"] == [] and "plans/" not in html
+
+
+@pytest.mark.asyncio
+async def test_full_download_after_staging_uses_live_history_and_plans(tmp_path, monkeypatch):
+    state, doc = _plan_state()
+    report_dir = tmp_path / "main"; report_dir.mkdir()
+    (report_dir / "report.html").write_text("Published")
+    build_related_reports_metadata(state, {}, reports_dir=report_dir, lineage_id="main")
+    plan_book.tick(doc, 1, "done", "QC passed after report")      # 报告生成后的变化
+    monkeypatch.setattr(downloads, "UPLOAD_TEMP_DIR", tmp_path / "staging")
+    monkeypatch.setattr(downloads, "resolve_published_report_dir", lambda _id, branch: report_dir)
+    response = await downloads.download_full_report(state.id, state=state, branch_id=None)
+    with zipfile.ZipFile(response.path) as archive:
+        assert "QC passed after report" in archive.read("plans/r01-stage1.md").decode()
+        assert "QC passed after report" in archive.read("plans/analysis-record.md").decode()
+        entries = json.loads(archive.read("history/index.json"))["reports"]
+        assert [e["kind"] for e in entries] == ["plan", "analysis_record"]
+    await _consume_response(response)

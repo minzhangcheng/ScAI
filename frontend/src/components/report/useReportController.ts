@@ -102,7 +102,7 @@ export interface ReportFollowup {
   execution_reference?: string
 }
 
-interface ReportAppendix {
+export interface ReportAppendix {
   project_name?: string
   project_description?: string
   created_at?: string
@@ -117,6 +117,7 @@ interface ReportAppendix {
     direction_records?: Array<{ filename?: string; label?: string }>
     stage_reports?: Array<{ filename?: string; label?: string }>
     round_reports?: Array<{ filename?: string; label?: string }>
+    plan_files?: Array<{ filename?: string; label?: string }>
     integration_report?: string | null
   }
   notebook_filename?: string

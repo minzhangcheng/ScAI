@@ -1,9 +1,12 @@
-import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PlanPanel } from '../PlanPanel'
 import type { PlanDocView, Session } from '../../../stores/appStore'
 import { useAppStore } from '../../../stores/appStore'
+import { fetchAndDownload } from '../../../utils/download'
+
+vi.mock('../../../utils/download', () => ({ fetchAndDownload: vi.fn() }))
 
 function planDoc(overrides: Partial<PlanDocView> = {}): PlanDocView {
   return {
@@ -42,6 +45,7 @@ function session(overrides: Partial<Session> = {}): Session {
 describe('PlanPanel', () => {
   beforeEach(() => {
     useAppStore.setState({ language: 'en' })
+    vi.mocked(fetchAndDownload).mockReset().mockResolvedValue(undefined)
   })
 
   it('renders the active plan markdown with checkbox progress', () => {
@@ -88,5 +92,39 @@ describe('PlanPanel', () => {
 
     expect(screen.getByText('Analysis Plan')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Analysis plan' })).not.toBeInTheDocument()
+  })
+
+  it('downloads the active plan and all plans for the branch', async () => {
+    const plan = planDoc()
+    render(<PlanPanel session={session({
+      planDocs: [plan], activePlanKey: plan.key, restoreBranchId: 'b-1',
+    })} />)
+
+    fireEvent.click(screen.getByTestId('plan-download'))
+    await waitFor(() => expect(fetchAndDownload).toHaveBeenNthCalledWith(
+      1, '/api/session/session-a/plans/r01-stage1.md?branch_id=b-1', 'r01-stage1.md'))
+
+    fireEvent.click(screen.getByTestId('plan-download-all'))
+    await waitFor(() => expect(fetchAndDownload).toHaveBeenNthCalledWith(
+      2, '/api/session/session-a/plans/download?branch_id=b-1', 'session-a_plans.zip',
+      { method: 'POST' }))
+  })
+
+  it('hides plan downloads while the plan is a draft', () => {
+    const plan = planDoc({ status: 'draft' })
+    render(<PlanPanel session={session({ planDocs: [plan], activePlanKey: plan.key })} />)
+
+    expect(screen.queryByTestId('plan-download')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('plan-download-all')).not.toBeInTheDocument()
+  })
+
+  it('reports a failed plan download', async () => {
+    const plan = planDoc()
+    vi.mocked(fetchAndDownload).mockRejectedValueOnce(new Error('boom'))
+    render(<PlanPanel session={session({ planDocs: [plan], activePlanKey: plan.key })} />)
+
+    fireEvent.click(screen.getByTestId('plan-download'))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Plan download failed')
   })
 })

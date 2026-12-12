@@ -7,7 +7,9 @@ from ..models.schemas import AgentType, AnalysisState, ClusterAnnotation, Public
 from ..utils.formatting import truncate_for_llm
 from ..agents.pi.figure_text import parse_figure_review_response
 from ..services.plan_book import (
+    PROMPT_HISTORY_BUDGET_CHARS,
     active_plan_doc,
+    history_prompt_section,
     markdown_has_steps,
     pending_markdown,
     record_change_decision,
@@ -227,6 +229,15 @@ class CallbacksMixin:
 ## Current Analysis Plan (for reference)
 {truncate_for_llm(plan_doc.markdown, max_chars=16_000)}
 """
+        # Earlier plans give the PI history; the active plan is already above.
+        plan_history = ""
+        if analysis_state is not None:
+            plan_history = history_prompt_section(
+                analysis_state,
+                budget_chars=PROMPT_HISTORY_BUDGET_CHARS,
+                exclude_key=plan_doc.key if plan_doc is not None else None,
+                heading="## Earlier analysis plans",
+            )
         # Build stage context so PI knows the agent's current constraints
         stage_context = ""
         graph_state = self._current_graph_state
@@ -261,7 +272,7 @@ Be specific and actionable in your response.
 
 IMPORTANT: Respond in English only. Do not use any other language.
 {stage_context}
-{plan_context}
+{plan_context}{plan_history}
 """
         prompt = f"""{cache_prefix}{plan_progress}
 

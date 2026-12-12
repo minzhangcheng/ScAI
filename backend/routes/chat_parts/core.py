@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from backend.config import get_session_workspace, get_session_uploads, get_session_states, PI_AGENT_NAME
 from backend.models.schemas import WebSocketMessage, AgentType, DataFile, AnalysisState
+from backend.services import plan_book
 from backend.services.session_store import ensure_session_loaded, async_save_session, update_session_cache
 from backend.state import (
     chat_tasks, chat_task_lock, chat_sandboxes,
@@ -76,6 +77,13 @@ def _build_chat_context(
         if rr.pi_summary:
             round_parts.append(f"PI Summary: {rr.pi_summary[:500]}")
         parts.extend(round_parts)
+
+    # Recorded plans are read-only background for a fresh Chat request.
+    plan_history_section = plan_book.history_prompt_section(
+        state, budget_chars=plan_book.CHAT_HISTORY_BUDGET_CHARS
+    )
+    if plan_history_section:
+        parts.append(plan_history_section)
 
     # Final summary
     if state.final_summary:
