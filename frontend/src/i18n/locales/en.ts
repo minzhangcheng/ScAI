@@ -417,8 +417,13 @@ export const en = {
     // Plan book panel and legacy read-only sessions
     planPanelTitle: 'Analysis Plan',
     planPanelProgress: '{done}/{total} steps completed',
-    planPanelEmpty: 'No plan created yet.',
+    planStatusDraft: 'Draft',
+    planStatusApproved: 'Approved',
+    planStatusExecuting: 'Executing',
+    planStatusFinished: 'Finished',
+    planStatusSuperseded: 'Superseded',
     legacyReadOnlyBanner: 'This session was created by an older ScAI version. It is read-only: you can view, export or delete it, but cannot start or continue the analysis.',
+    legacyReportReadOnly: 'This session was created by an older ScAI version and is read-only; the report cannot be regenerated.',
 
     integrationGateTitle: 'Integration Analysis (Cycle {cycle}) — Select New Research Direction',
     integrationGateCountdown: 'Countdown:',

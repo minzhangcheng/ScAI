@@ -19,6 +19,8 @@ def _report_state(session_id: str):
     state.id = session_id
     state.user_id = "user-1"
     state.lifecycle_generation = 1
+    state.scai_version = "0.69.4"
+    state.restore_source_scai_version = None
     state.get_files_by_section.return_value = []
     state.status = MagicMock()
     state.status.value = "completed"

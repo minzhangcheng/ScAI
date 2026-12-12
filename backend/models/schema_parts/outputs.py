@@ -490,7 +490,8 @@ class WebSocketMessage(BaseModel):
         "chat_delegation", "chat_result", "chat_error",
         # Supervisor monitoring
         "supervisor_feedback", "supervisor_checkpoint", "supervisor_summary",
-        # Plan-vs-evidence audit and the bounded supplementary pass that follows it
+        # Retired post-execution review (pre-0.69.2); kept so older sessions'
+        # message history still loads
         "post_execution_review",
         # Collaborative planning
         "plan_review", "plan_approved",

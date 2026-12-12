@@ -14,6 +14,7 @@ real workflow provides (message/state-sync/publish projections, core-agent
 guard, planning context). No LLM or session persistence is involved.
 """
 import asyncio
+import pickle
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -23,6 +24,7 @@ import pytest
 from backend.models.api_requests import PlanReviewRequest
 from backend.models.schemas import AnalysisPhase, AnalysisState, TaskStatus
 from backend.services import plan_book
+from backend.services.plan_book import parse_steps
 
 PLAN_A = (
     "# Plan A\n\nGoal: QC the data.\n\n## Steps\n"
@@ -31,6 +33,7 @@ PLAN_A = (
 )
 PLAN_B = "# Plan B\n\nGoal: QC.\n\n## Steps\n1. Revised step\n"
 PLAN_REVISION = "1. Add a follow-up comparison\n"
+REVISION_BASE = "# R\n\n## Steps\n1. Done step\n2. Pending step\n"
 
 
 class _PoisonPlanScope(ModuleType):
@@ -137,6 +140,15 @@ def _make_state(*, markdown="", status="draft", stage="stage1", round_number=1, 
     return state, analysis_state
 
 
+def _revision_state():
+    state, analysis_state = _make_state(markdown=REVISION_BASE, status="approved")
+    doc = plan_book.active_plan_doc(analysis_state)
+    plan_book.tick(doc, 1, "done", "ok")
+    doc.pending_proposal = PLAN_REVISION
+    doc.pending_proposal_reason = "executor wants a comparison"
+    return state, analysis_state, doc
+
+
 @pytest.fixture
 def no_plan_scope(monkeypatch):
     poison = _PoisonPlanScope("backend.services.plan_scope")
@@ -149,7 +161,10 @@ def no_plan_scope(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("case", ["new", "user_feedback", "revision", "stale_round", "stale_stage"])
+@pytest.mark.parametrize(
+    "case",
+    ["new", "user_feedback", "revision", "revision_from_doc", "stale_round", "stale_stage"],
+)
 def test_planning_mode_selection(case):
     from backend.workflow.planning_parts.text_dialogue import planning_mode
 
@@ -163,6 +178,10 @@ def test_planning_mode_selection(case):
     elif case == "revision":
         state, analysis_state = _make_state(markdown=PLAN_A, status="executing")
         state["plan_revision_needed"] = True
+        assert planning_mode(state, analysis_state) == "revision"
+    elif case == "revision_from_doc":
+        state, analysis_state = _make_state(markdown=PLAN_A, status="executing")
+        plan_book.active_plan_doc(analysis_state).pending_proposal = PLAN_REVISION
         assert planning_mode(state, analysis_state) == "revision"
     elif case == "stale_round":
         state, analysis_state = _make_state(markdown=PLAN_A, round_number=2)
@@ -364,6 +383,114 @@ async def test_review_gate_applies_revision_proposal_once(no_plan_scope):
 
 
 @pytest.mark.asyncio
+async def test_revision_modify_round_trip_reaches_bioinformatics(no_plan_scope):
+    stub = _planning_stub()
+    stub.pi_agent.interpret_user_plan_feedback.return_value = {
+        "intent": "modify", "action": "revise_with_bioinfo",
+        "guidance_for_bioinfo": "Use pseudobulk DE instead",
+        "clarification_question": "",
+    }
+    stub.bioinformatics_agent.draft_text_plan.return_value = "1. Pseudobulk DE per donor\n"
+    state, analysis_state, doc = _revision_state()
+    state["plan_revision_needed"] = True
+
+    await _open_gate(stub, state, "modify", "no, use pseudobulk")
+    interpret_kwargs = stub.pi_agent.interpret_user_plan_feedback.await_args.kwargs
+    assert "Add a follow-up comparison" in interpret_kwargs["plan_markdown"]  # 修订预览，不是旧计划
+    assert state["plan_revision_needed"] is True
+    assert state["user_plan_feedback"] == "Use pseudobulk DE instead"
+
+    await stub._planning_dialogue(state)
+    draft_kwargs = stub.bioinformatics_agent.draft_text_plan.await_args.kwargs
+    assert "executor wants a comparison" in draft_kwargs["feedback"]
+    assert "Use pseudobulk DE instead" in draft_kwargs["feedback"]
+    assert draft_kwargs["current_markdown"] == PLAN_REVISION
+    assert "Pseudobulk DE per donor" in doc.pending_proposal
+    assert state["user_plan_feedback"] is None
+    review_kwargs = stub.pi_agent.review_text_plan.await_args.kwargs
+    assert "Use pseudobulk DE instead" in review_kwargs["revision_reason"]
+    assert any(n["actor"] == "user" and "pseudobulk" in n["text"] for n in doc.planning_notes)
+
+    # 第二次修改：重写时只带最新的意见（Review Focus 2）
+    stub.pi_agent.interpret_user_plan_feedback.return_value = {
+        **stub.pi_agent.interpret_user_plan_feedback.return_value,
+        "guidance_for_bioinfo": "Group by donor and condition",
+    }
+    await _open_gate(stub, state, "modify", "group by condition too")
+    await stub._planning_dialogue(state)
+    second = stub.bioinformatics_agent.draft_text_plan.await_args.kwargs
+    assert "Group by donor and condition" in second["feedback"]
+    assert "Use pseudobulk DE instead" not in second["feedback"]
+    assert "Pseudobulk DE per donor" in second["current_markdown"]  # 在上一版提议的基础上重写
+    assert state["user_plan_feedback"] is None
+
+
+@pytest.mark.parametrize(
+    "judgment",
+    [
+        None,
+        {"action": "clarify_with_user", "clarification_question": "Which donor?"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_clarify_or_skip_then_approve_does_not_leak_feedback(
+    no_plan_scope, judgment
+):
+    stub = _planning_stub()
+    stub.pi_agent.interpret_user_plan_feedback.return_value = judgment
+    state, analysis_state, doc = _revision_state()
+    state["plan_revision_needed"] = True
+
+    task = asyncio.create_task(stub._user_review_gate(state))
+    await asyncio.sleep(0.05)
+    stub.signal_plan_review("modify", "split by donor")
+    await asyncio.sleep(0.05)
+    assert not task.done(), "clarify/None keeps the review loop alive"
+    stub.signal_plan_review("approve")
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert state["user_plan_feedback"] is None
+    assert doc.pending_proposal == ""
+    assert doc.revisions[-1].decided_by == "user"
+
+    # A later revision draft must not inherit the pre-approval feedback.
+    doc.pending_proposal = PLAN_REVISION
+    doc.pending_proposal_reason = "executor wants another comparison"
+    stub.bioinformatics_agent.draft_text_plan.return_value = "1. Later step\n"
+    await stub._planning_dialogue(state)
+
+    draft_kwargs = stub.bioinformatics_agent.draft_text_plan.await_args.kwargs
+    assert "split by donor" not in draft_kwargs["feedback"]
+    assert not any(
+        note["actor"] == "user" and "split by donor" in note["text"]
+        for note in doc.planning_notes
+    )
+
+
+@pytest.mark.asyncio
+async def test_revision_gate_survives_restart_without_graph_flag(no_plan_scope):
+    stub = _planning_stub()
+    _state, analysis_state, _doc = _revision_state()
+    restored = pickle.loads(pickle.dumps(analysis_state))
+    fresh_state = {"analysis_state": restored, "planning_stage": "stage1"}  # 没有 plan_revision_needed
+
+    await _open_gate(stub, fresh_state, "approve")
+
+    payload = next(c for k, c in stub._sent if k == "plan_review")
+    assert payload["plan"]["is_revision"] is True
+    assert "- [x] 1. Done step" in payload["plan"]["markdown"]
+    assert "Add a follow-up comparison" in payload["plan"]["markdown"]
+    doc = plan_book.active_plan_doc(restored)
+    assert [(v.number, v.title, v.checked) for v in parse_steps(doc.markdown)] == [
+        (1, "Done step", True), (2, "Add a follow-up comparison", False),
+    ]
+    assert len(doc.revisions) == 1 and doc.revisions[0].decided_by == "user"
+    assert doc.pending_proposal == ""
+    assert fresh_state["plan_revision_resume"] is True
+    assert fresh_state["plan_approved"] is True
+
+
+@pytest.mark.asyncio
 async def test_review_gate_fails_without_draftable_plan(no_plan_scope):
     stub = _planning_stub()
     state, analysis_state = _make_state()
@@ -376,6 +503,48 @@ async def test_review_gate_fails_without_draftable_plan(no_plan_scope):
     assert analysis_state.status == TaskStatus.FAILED
     assert ("planning_aborted") in [change for _, change in stub._syncs]
     assert any(kind == "error" for kind, _ in stub._sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revision", [False, True])
+async def test_pi_edit_without_steps_is_ignored(no_plan_scope, revision):
+    stub = _planning_stub()
+    stub.pi_agent.review_text_plan.return_value = {
+        "decision": "edit", "markdown": "Looks fine, but use pseudobulk.", "comments": "c"
+    }
+    if revision:
+        stub.bioinformatics_agent.draft_text_plan.return_value = PLAN_REVISION
+        state, analysis_state, doc = _revision_state()
+        state["plan_revision_needed"] = True
+    else:
+        state, analysis_state = _make_state()
+    await stub._planning_dialogue(state)
+    doc = plan_book.active_plan_doc(analysis_state)
+    if revision:
+        assert plan_book.markdown_has_steps(doc.pending_proposal)
+        plan_book.preview_with_pending(doc, doc.pending_proposal)  # 不抛异常
+    else:
+        assert len(parse_steps(doc.markdown)) == 2
+    assert state.get("failed_node") is None
+    assert any(n["decision"] == "edit_ignored" for n in doc.planning_notes)
+
+
+@pytest.mark.asyncio
+async def test_gate_heals_invalid_pending_proposal(no_plan_scope):
+    stub = _planning_stub()
+    state, analysis_state, doc = _revision_state()
+    doc.pending_proposal = "prose with no checklist"
+    before = doc.markdown
+
+    result = await stub._user_review_gate(state)  # 立即返回，不等待用户
+
+    assert result is state
+    assert doc.pending_proposal == ""
+    assert doc.markdown == before
+    assert state["plan_revision_needed"] is True
+    assert state["plan_approved"] is False
+    assert any(kind == "error" for kind, _ in stub._sent)
+    assert not any(kind == "plan_review" for kind, _ in stub._sent)
 
 
 # ---------------------------------------------------------------------------

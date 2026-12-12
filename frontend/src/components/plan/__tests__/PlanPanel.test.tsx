@@ -58,6 +58,22 @@ describe('PlanPanel', () => {
     expect(checkboxes[1]).not.toBeChecked()
   })
 
+  it('shows the plan status label', () => {
+    const plan = planDoc({ status: 'executing' })
+    render(<PlanPanel session={session({ planDocs: [plan], activePlanKey: plan.key })} />)
+
+    expect(screen.getByText('Executing')).toBeInTheDocument()
+    expect(screen.getByTestId('plan-status')).toHaveTextContent('Executing')
+  })
+
+  it('falls back to the raw status for unknown values', () => {
+    const plan = planDoc({ status: 'paused' })
+    render(<PlanPanel session={session({ planDocs: [plan], activePlanKey: plan.key })} />)
+
+    expect(screen.getByText('paused')).toBeInTheDocument()
+    expect(screen.getByTestId('plan-status')).toHaveTextContent('paused')
+  })
+
   it('renders nothing when the session has no plan', () => {
     const { container } = render(<PlanPanel session={session()} />)
 

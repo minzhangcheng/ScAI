@@ -1,6 +1,8 @@
 """Shared response helpers for collaboration and lookup tools."""
 from __future__ import annotations
 
+from typing import Optional
+
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
 from ...services.execution_evidence import (
@@ -597,6 +599,35 @@ def _publication_figure_plan_credit(
     )
 
 
+def _supplementary_binding_reason(
+    *,
+    source_execution_id: str,
+    plan_step_id: Optional[int],
+    source_error: Optional[str],
+    nomination_note: str,
+) -> str:
+    """Explain why a publication figure is supplementary and gets no plan credit."""
+    if source_error:
+        return source_error
+    if nomination_note:
+        return nomination_note
+    if not source_execution_id:
+        return (
+            "No source execution receipt was provided; figure is supplementary "
+            "and receives no plan credit."
+        )
+    if plan_step_id is None:
+        return (
+            f"Source execution receipt {source_execution_id} was provided without "
+            "a plan step; figure is supplementary and receives no plan credit."
+        )
+    return (
+        f"Source execution receipt {source_execution_id} is not linked to plan "
+        f"step {plan_step_id} of the active plan; figure is supplementary and "
+        "receives no plan credit."
+    )
+
+
 async def handle_publication_figure(context, tool_call) -> ToolAction:
     args = tool_call.arguments
     state = context.state
@@ -670,13 +701,13 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
         binding_reason = "Bound to a current plan-linked source execution receipt."
     else:
         purpose = "supplementary"
-        plan_step_id = None
-        binding_reason = (
-            source_error
-            or nomination_note
-            or "No current plan-linked source execution receipt was provided; "
-            "figure is supplementary and receives no plan credit."
+        binding_reason = _supplementary_binding_reason(
+            source_execution_id=source_execution_id,
+            plan_step_id=plan_step_id,
+            source_error=source_error,
+            nomination_note=nomination_note,
         )
+        plan_step_id = None
 
     revision_task = None
     if plan_credit:

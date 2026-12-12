@@ -17,7 +17,7 @@ from ...services import plan_book, plan_runtime
 from ...utils.llm_client import UpstreamExhaustedError
 from ..helpers import WorkflowTerminatedError, wait_with_skip_time
 from .shared import resolve_plan_review_wait
-from .text_dialogue import planning_mode
+from .text_dialogue import has_pending_revision
 
 logger = logging.getLogger(__name__)
 
@@ -58,13 +58,33 @@ async def run_text_review_gate(self, state):
     """Show the text plan, wait for the user, and apply the chosen action."""
     analysis_state = state["analysis_state"]
     doc = plan_book.active_plan_doc(analysis_state)
-    mode = planning_mode(state, analysis_state)
 
-    if doc is None or (not plan_book.parse_steps(doc.markdown) and mode != "revision"):
+    if doc is None or (
+        not plan_book.parse_steps(doc.markdown) and not has_pending_revision(doc)
+    ):
         await _abort_review_gate(self, state, analysis_state)
         return state
 
-    if doc.status in ("approved", "executing") and not doc.pending_proposal:
+    if doc.pending_proposal.strip() and not plan_book.markdown_has_steps(
+        doc.pending_proposal
+    ):
+        # A proposal without steps cannot be shown or applied: drop it and ask
+        # for a redraft instead of failing the run in replace_pending.
+        logger.warning(
+            "Dropped pending plan revision without checklist steps."
+        )
+        doc.pending_proposal = ""
+        await self._send_message(
+            "error",
+            "The pending plan revision had no checklist steps; asking "
+            "Bioinformatics to redraft it.",
+            AgentType.PI,
+        )
+        state["plan_revision_needed"] = True
+        state["plan_approved"] = False
+        return state
+
+    if doc.status in ("approved", "executing") and not has_pending_revision(doc):
         # The review action was already applied (offline approval, restore, or an
         # applied revision): sync the carrier and re-enter execution.
         plan_runtime.sync_carrier_plan(
@@ -158,11 +178,22 @@ async def _wait_for_review_action(self, state, analysis_state, doc) -> str:
         state["user_plan_feedback"] = user_input
         self._set_status(analysis_state, TaskStatus.RUNNING)
         await self._send_state_sync(analysis_state, "plan_feedback_processing")
+        plan_markdown = (
+            plan_book.preview_with_pending(doc, doc.pending_proposal)
+            if has_pending_revision(doc)
+            else doc.markdown
+        )
         judgment = await _interpret_feedback(
-            self, state, analysis_state, doc, user_input
+            self,
+            state,
+            analysis_state,
+            doc,
+            user_input,
+            plan_markdown=plan_markdown,
         )
         if judgment is None:
             # The user skipped the failure dialog: keep the change and re-show.
+            state["user_plan_feedback"] = None
             continue
 
         judgment_action = judgment.get("action")
@@ -177,6 +208,7 @@ async def _wait_for_review_action(self, state, analysis_state, doc) -> str:
             )
             return "approved"
         if judgment_action == "clarify_with_user":
+            state["user_plan_feedback"] = None
             await self._send_message(
                 "status",
                 judgment.get("clarification_question") or "Could you clarify?",
@@ -188,17 +220,19 @@ async def _wait_for_review_action(self, state, analysis_state, doc) -> str:
         guidance = judgment.get("guidance_for_bioinfo") or user_input
         state["user_plan_feedback"] = guidance
         state["plan_approved"] = False
-        if planning_mode(state, analysis_state) == "revision":
+        if has_pending_revision(doc):
             state["plan_revision_needed"] = True
         return "revise"
 
 
-async def _interpret_feedback(self, state, analysis_state, doc, user_input):
+async def _interpret_feedback(
+    self, state, analysis_state, doc, user_input, *, plan_markdown
+):
     while True:
         try:
             return await self.pi_agent.interpret_user_plan_feedback(
                 user_input=user_input,
-                plan_markdown=doc.markdown,
+                plan_markdown=plan_markdown,
             )
         except UpstreamExhaustedError as exc:
             resolution = await self._wait_for_llm_intervention(
@@ -215,7 +249,10 @@ async def _interpret_feedback(self, state, analysis_state, doc, user_input):
 
 async def approve_text_plan(self, state, analysis_state, doc, *, action: str) -> None:
     """Apply the user's approval to the plan book and publish the result."""
-    if planning_mode(state, analysis_state) == "revision" and doc.pending_proposal:
+    # An approval supersedes any feedback from an earlier modify turn: feedback
+    # that was never handed to a redraft must not guide a later revision.
+    state["user_plan_feedback"] = None
+    if has_pending_revision(doc):
         plan_book.replace_pending(
             doc,
             doc.pending_proposal,
@@ -229,11 +266,13 @@ async def approve_text_plan(self, state, analysis_state, doc, *, action: str) ->
         await self._publish_plan_update(analysis_state, doc, "revised")
         state["plan_revision_resume"] = True
         state["plan_revision_needed"] = False
-    else:
+    elif doc.status == "draft":
         plan_book.approve(
             doc, by=["pi", "user"] if action == "approve" else ["pi"]
         )
         await self._publish_plan_update(analysis_state, doc, "approved")
+    # An already approved/executing plan without a proposal has nothing left to
+    # apply: only the carrier and route flags below are synced.
 
     self._set_status(analysis_state, TaskStatus.RUNNING)
     plan_runtime.sync_carrier_plan(

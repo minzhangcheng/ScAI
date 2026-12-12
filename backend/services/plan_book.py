@@ -488,6 +488,18 @@ def parse_steps(markdown: str) -> List[PlanStepView]:
     return steps
 
 
+def markdown_has_steps(text: str) -> bool:
+    """Return whether ``text`` normalizes to at least one checklist step.
+
+    Every write path validates a plan/revision proposal with this single
+    predicate: prose, a JSON list held as text, and an empty string all
+    normalize to zero steps, while any recognized list becomes steps.
+    """
+    if not str(text or "").strip():
+        return False
+    return bool(parse_steps(normalize_plan_markdown(text)))
+
+
 #: Human-readable outcome labels used by result lines.
 _OUTCOME_LABELS = {"done": "Done", "partial": "Partial", "failed": "Failed"}
 

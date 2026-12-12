@@ -12,7 +12,7 @@ interface ReportViewProps {
 export function ReportView({ controller }: ReportViewProps) {
   const {
     archiveWarning, currentSession, doGenerateReport, downloadError, downloadReportArtifact,
-    generating, language, openHtmlInNewTab, preview, report, reportArchives, safeDownload,
+    generating, language, legacyReadOnly, openHtmlInNewTab, preview, report, reportArchives, safeDownload,
     setDownloadError, setShowValidationDialog, showConfigPanel, showValidationDialog, t,
     validating, validationMessage, validationUncertain, generateReport, continueFollowupInChat,
   } = controller
@@ -120,8 +120,9 @@ export function ReportView({ controller }: ReportViewProps) {
             {/* Only show regenerate button when report exists */}
             {report && (report.status === 'completed' || report.status === 'partial') && (
               <button
+                data-testid="report-generate"
                 onClick={generateReport}
-                disabled={generating}
+                disabled={generating || legacyReadOnly}
                 className="flex items-center gap-1.5 px-4 py-2 text-sm bg-slate-100 text-slate-700 rounded-lg hover:bg-slate-200 disabled:opacity-50"
               >
                 {generating ? (

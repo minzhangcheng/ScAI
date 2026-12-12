@@ -141,7 +141,9 @@ async def test_interpret_skip_reshows_review_until_user_approves():
 
     assert not task.done(), "SKIP must re-show the review dialog, not finish"
     assert doc.status == "draft"
-    assert state["user_plan_feedback"] == "please change the plan"
+    # SKIP discards the failed feedback attempt, so its text must not survive
+    # into a later draft.
+    assert state["user_plan_feedback"] is None
     assert _approved_messages(stub) == []
 
     stub.signal_plan_review("approve")

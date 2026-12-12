@@ -337,6 +337,15 @@ async def generate_detailed_report(session_id: str, background_tasks: Background
             user_id=user_id,
         )
 
+        from backend.services.legacy_sessions import assert_session_runnable
+        from backend.services.legacy_state_sanitizer import RecoveryBlockedError
+
+        # Fail closed before starting generation: legacy sessions are read-only.
+        try:
+            assert_session_runnable(state)
+        except RecoveryBlockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
         if state.status.value != "completed":
             raise HTTPException(
                 status_code=400,

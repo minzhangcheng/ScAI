@@ -103,6 +103,14 @@ def test_parse_steps_reads_canonical_checkboxes():
     assert steps[1].lines == ("- [ ] 2. B",)
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("1. QC", True), ("- [ ] 1. QC", True), ("# T\n\n## Steps\n- Cluster", True),
+    ("Looks fine, swap DE to pseudobulk.", False), ("", False), ('["GSEA"]', False),
+])
+def test_markdown_has_steps(text, expected):
+    assert pb.markdown_has_steps(text) is expected
+
+
 def test_normalize_output_respects_body_cap_after_step_rewriting():
     # An input just under the cap expands past it once list items are rewritten.
     source = "## Steps\n" + "- a\n" * 7_700

@@ -176,6 +176,45 @@ async def test_continue_without_pending_or_new_steps_is_accept():
     workflow._publish_plan_update.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_continue_with_unparseable_new_steps_and_nothing_pending_accepts():
+    state = _state()
+    doc = _approved_doc(state, "- [ ] Step A\n")
+    tick(doc, 1, "done", "ok")
+    workflow = _workflow(
+        end_check={
+            "decision": "continue",
+            "new_steps": "Please also run GSEA.",
+            "note": "n",
+        }
+    )
+
+    assert (
+        await run_end_of_run_check(workflow, state, doc, {"findings": []})
+        is None
+    )
+    assert doc.revisions == []
+
+
+@pytest.mark.asyncio
+async def test_continue_with_unparseable_new_steps_still_runs_pending():
+    state = _state()
+    doc = _approved_doc(state, "- [ ] Step A\n- [ ] Step B\n")
+    tick(doc, 1, "done", "ok")
+    workflow = _workflow(
+        end_check={
+            "decision": "continue",
+            "new_steps": "Please also run GSEA.",
+            "note": "n",
+        }
+    )
+
+    instruction = await run_end_of_run_check(workflow, state, doc, {"findings": []})
+
+    assert instruction is not None and "n" in instruction
+    assert doc.revisions == []
+
+
 def test_merge_executor_results_dedups_and_sums():
     first = {
         "findings": ["finding a", "finding b"],
@@ -224,6 +263,59 @@ def test_merge_executor_results_dedups_and_sums():
     assert merged["status"] == "partial"
     assert merged["plan_revision_needed"] is False
     assert merged["executor_checkpoint_names"] == ["cp-1", "cp-2"]
+
+
+def test_merge_keeps_gate_findings_from_both_passes():
+    a = {"gate": "statistical-gate", "detail": "first"}
+    b = {"gate": "statistical-gate", "detail": "second"}
+    merged = merge_executor_results(
+        {"evidence_gate_findings": [a], "evidence_gate_degraded": True},
+        {"evidence_gate_findings": [dict(a), b], "evidence_gate_degraded": False},
+    )
+    assert merged["evidence_gate_findings"] == [a, b]
+    assert merged["evidence_gate_degraded"] is True
+
+
+def test_merge_unions_gate_findings_in_order():
+    first_gate = {"gate": "statistical-gate", "detail": "first"}
+    second_gate = {"gate": "statistical-gate", "detail": "second"}
+    merged = merge_executor_results(
+        {"evidence_gate_findings": [first_gate, "legacy-observation"]},
+        {"evidence_gate_findings": [dict(first_gate), "fresh-observation", second_gate]},
+    )
+
+    # Both passes' gates survive in order; the repeated dict is de-duplicated
+    # while non-dict entries are appended verbatim.
+    assert merged["evidence_gate_findings"] == [
+        first_gate,
+        "legacy-observation",
+        "fresh-observation",
+        second_gate,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_continuation_relinks_evidence_over_merged_result(monkeypatch):
+    state = _state()
+    doc = _approved_doc(state, "- [ ] Step A\n- [ ] Step B\n")
+    linked = []
+    monkeypatch.setattr(node, "collect_bioinformatics_results", AsyncMock())
+    monkeypatch.setattr(node, "run_end_of_run_check", AsyncMock(return_value="continue"))
+    monkeypatch.setattr(node, "link_finding_evidence",
+                        lambda st, res, *, plan_key: linked.append((list(res["findings"]), plan_key)))
+    workflow = _workflow()
+    workflow.bioinformatics_agent = SimpleNamespace(run_autonomous_analysis=AsyncMock(
+        return_value={"findings": ["F2"], "finding_records": [{"text": "F2"}], "evidence_verified": True}))
+    workflow._figure_review_callback = None
+    workflow._supervisor_callback = None
+    ctx = {"analysis_state": state, "planning_stage": "full"}
+    first = {"findings": ["F1"], "finding_records": [{"text": "F1"}], "evidence_verified": False}
+
+    result = await node._collect_with_end_check(workflow, ctx, first)
+
+    assert linked == [(["F1", "F2"], doc.key)]
+    assert ctx["all_findings"] == ["F1", "F2"]
+    assert result["findings"] == ["F1", "F2"]
 
 
 @pytest.mark.asyncio

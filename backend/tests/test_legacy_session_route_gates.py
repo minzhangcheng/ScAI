@@ -91,6 +91,27 @@ async def test_partial_report_approval_refuses_legacy_session(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_detailed_report_generation_refuses_legacy_session(monkeypatch):
+    from fastapi import BackgroundTasks
+    from backend.routes.reports_parts import html_views
+
+    state = _legacy_state(status=TaskStatus.COMPLETED)
+
+    async def _ownership(**_kwargs):
+        return state
+
+    monkeypatch.setattr(html_views, "require_session_ownership", _ownership)
+    with pytest.raises(HTTPException) as excinfo:
+        await html_views.generate_detailed_report("legacy-session", BackgroundTasks(), _request())
+    assert excinfo.value.status_code == 409
+    assert LEGACY_READ_ONLY_MESSAGE in str(excinfo.value.detail)
+    assert html_views.detailed_report_tasks.get("legacy-session") is None
+    token = await html_views._try_begin_generation("legacy-session")  # 生成中标记已释放
+    assert token is not None
+    html_views.clear_generation_pending("legacy-session", token)
+
+
+@pytest.mark.asyncio
 async def test_chat_delegation_legacy_branch_sends_error_and_persists_terminal(
     monkeypatch,
 ):

@@ -135,6 +135,22 @@ def test_normalize_end_check_accepts_only_continue(value, expected):
     assert isinstance(result.get("note", ""), str)
 
 
+def test_normalize_end_check_numbers_list_steps():
+    result = normalize_end_check(
+        {"decision": "continue", "new_steps": ["GSEA", " ", "Trajectory"]}
+    )
+    assert result["new_steps"] == "1. GSEA\n2. Trajectory"
+
+
+def test_normalize_plan_change_decision_numbers_list_steps():
+    result = normalize_plan_change_decision(
+        {"decision": "edit", "pending_markdown": ["Run DE", "Run GSEA"]},
+        allow_change=True,
+    )
+    assert result["decision"] == "edit"
+    assert result["pending_markdown"] == "1. Run DE\n2. Run GSEA"
+
+
 @pytest.mark.asyncio
 async def test_draft_text_plan_retries_once_then_raises():
     agent = _make_bio_agent()

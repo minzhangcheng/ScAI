@@ -15,7 +15,7 @@ import logging
 from typing import Any, Dict, Literal, Optional
 
 from ...constants import LlmFailureAction
-from ...models.schemas import AnalysisState, TaskStatus
+from ...models.schemas import AnalysisState, PlanDoc, TaskStatus
 from ...services import plan_book, plan_runtime
 from ...utils.llm_client import UpstreamExhaustedError
 from ..helpers import WorkflowTerminatedError
@@ -34,15 +34,25 @@ def bind_facade(facade) -> None:
     )
 
 
+def has_pending_revision(doc: Optional[PlanDoc]) -> bool:
+    """Return True when an approved/executing plan carries a staged revision."""
+    if doc is None:
+        return False
+    return (
+        bool(str(doc.pending_proposal or "").strip())
+        and doc.status in ("approved", "executing")
+    )
+
+
 def planning_mode(
     state: Dict[str, Any], analysis_state: AnalysisState
 ) -> Literal["new", "user_feedback", "revision"]:
     """Return which text-planning draft the dialogue should produce."""
     doc = plan_book.active_plan_doc(analysis_state)
     if (
-        bool(state.get("plan_revision_needed"))
-        and doc is not None
+        doc is not None
         and doc.status in ("approved", "executing")
+        and (bool(state.get("plan_revision_needed")) or has_pending_revision(doc))
     ):
         return "revision"
     feedback = str(state.get("user_plan_feedback") or "").strip()
@@ -84,17 +94,25 @@ async def run_text_planning_dialogue(self, state):
     analysis_state = state["analysis_state"]
     mode = planning_mode(state, analysis_state)
     doc = plan_book.active_plan_doc(analysis_state)
+    revision_reason = ""
     if mode == "new":
         doc = await _draft_new_plan(self, state, analysis_state)
     elif mode == "user_feedback":
         doc = await _redraft_with_user_feedback(self, state, analysis_state, doc)
     else:
-        doc = await _draft_revision_proposal(self, state, analysis_state, doc)
+        doc, revision_reason = await _draft_revision_proposal(
+            self, state, analysis_state, doc
+        )
 
     if doc is None:
         return state
     await _review_until_accepted(
-        self, state, analysis_state, doc, revision=(mode == "revision")
+        self,
+        state,
+        analysis_state,
+        doc,
+        revision=(mode == "revision"),
+        revision_reason=revision_reason,
     )
     if state.get("failed_node") == PLANNING_NODE:
         return state
@@ -144,8 +162,13 @@ async def _redraft_with_user_feedback(self, state, analysis_state, doc):
 
 
 async def _draft_revision_proposal(self, state, analysis_state, doc):
+    """Rewrite the pending revision; user review feedback takes precedence.
+
+    Returns ``(doc, feedback)`` so the caller can pass the exact feedback that
+    shaped the proposal to the PI review as ``revision_reason``.
+    """
     if doc is None:
-        return None
+        return None, ""
     stage = state.get("planning_stage", "full")
     reason = str(doc.pending_proposal_reason or "").strip()
     if not reason:
@@ -153,22 +176,32 @@ async def _draft_revision_proposal(self, state, analysis_state, doc):
         reason = str(revision_context.get("reason") or "").strip()
     if not reason:
         reason = "Execution requires a plan revision."
+    user_feedback = str(state.get("user_plan_feedback") or "").strip()
+    feedback = reason
+    if user_feedback:
+        feedback = (
+            f"{reason}\n\nUser review feedback (takes precedence):\n"
+            f"{user_feedback}"
+        )
+        _append_note(doc, analysis_state, "user", "feedback", user_feedback)
     current = doc.pending_proposal or plan_book.pending_markdown(doc)
     markdown = await _draft_markdown(
         self,
         state,
         analysis_state,
         stage=stage,
-        feedback=reason,
+        feedback=feedback,
         current_markdown=current,
         frozen_markdown=_frozen_steps_markdown(doc),
         exclude_key=doc.key,
     )
     if markdown is None:
-        return None
+        return None, ""
     doc.pending_proposal = markdown
     _append_note(doc, analysis_state, "bioinformatics", "revision", markdown)
-    return doc
+    # Only a successful redraft consumes the user's feedback.
+    state["user_plan_feedback"] = None
+    return doc, feedback
 
 
 async def _draft_markdown(
@@ -218,10 +251,13 @@ async def _draft_markdown(
             return None
 
 
-async def _review_until_accepted(self, state, analysis_state, doc, *, revision: bool):
+async def _review_until_accepted(
+    self, state, analysis_state, doc, *, revision: bool, revision_reason: str = ""
+):
     """PI review loop: approve/edit finish it, return sends comments back."""
     stage = state.get("planning_stage", "full")
-    revision_reason = doc.pending_proposal_reason or ""
+    if not revision_reason:
+        revision_reason = doc.pending_proposal_reason or ""
     for attempt in range(1, MAX_PLAN_REVIEW_ATTEMPTS + 1):
         decision = await _review_once(
             self,
@@ -247,6 +283,18 @@ async def _review_until_accepted(self, state, analysis_state, doc, *, revision: 
             doc.adata_source = adata_source
         kind = decision.get("decision")
         if kind == "edit" and str(decision.get("markdown") or "").strip():
+            if not plan_book.markdown_has_steps(decision["markdown"]):
+                logger.warning(
+                    "PI edit contained no checklist steps; kept the drafted plan."
+                )
+                _append_note(
+                    doc,
+                    analysis_state,
+                    "pi",
+                    "edit_ignored",
+                    "PI edit contained no checklist steps; kept the drafted plan.",
+                )
+                return True
             if revision:
                 doc.pending_proposal = plan_book.normalize_plan_markdown(
                     decision["markdown"]

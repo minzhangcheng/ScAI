@@ -12,13 +12,16 @@ from backend.agents.bioinformatics import (
     executor_report,
 )
 from backend.agents.bioinformatics.executor_dispatch import ToolAction, ToolRuntime
+from backend.agents.bioinformatics.executor_loop import _plan_change_revision
 from backend.agents.bioinformatics.shared import (
     build_plan_doc_context,
     inject_plan_doc_revision,
 )
+from backend.agents.bioinformatics_agent import _resume_budget_after_plan_revision
 from backend.constants import LlmFailureAction
 from backend.models.schemas import AnalysisState
 from backend.services import plan_book
+from backend.services.plan_runtime import change_revision_count
 from backend.workflow.callbacks import CallbacksMixin
 from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
 
@@ -305,6 +308,40 @@ def test_inject_plan_doc_revision_only_when_revision_count_changes():
     assert inject_plan_doc_revision(messages, doc, len(doc.revisions)) is False
 
 
+def test_inject_plan_doc_revision_ignores_rejected_change():
+    _state, doc = _state_with_plan()
+    baseline = change_revision_count(doc)
+    plan_book.record_change_decision(
+        doc,
+        reason="no",
+        proposed_by="bioinformatics",
+        decided_by="pi",
+        decision="rejected",
+        proposal="- [ ] 2. X",
+    )
+
+    assert len(doc.revisions) == baseline + 1
+    assert change_revision_count(doc) == baseline
+    assert inject_plan_doc_revision([], doc, baseline) is False
+
+
+def test_plan_change_revision_ignores_rejected_rows():
+    _state, doc = _state_with_plan()
+    baseline = change_revision_count(doc)
+    plan_book.record_change_decision(
+        doc,
+        reason="no",
+        proposed_by="bioinformatics",
+        decided_by="pi",
+        decision="rejected",
+        proposal="- [ ] 2. X",
+    )
+
+    assert len(doc.revisions) == baseline + 1
+    assert _plan_change_revision(doc) == baseline
+    assert _plan_change_revision(None) is None
+
+
 @pytest.mark.asyncio
 async def test_plan_change_callback_respects_revision_cap():
     state, doc = _state_with_plan()
@@ -367,3 +404,49 @@ async def test_consult_pi_no_longer_triggers_revision():
     assert context.plan_revision_context == {}
     assert "PI Response" in context.messages[-1]["content"]
     assert context.analysis_log[-1].step_type == "consult_pi"
+
+
+def _resume_budget(checkpoint, revision):
+    return _resume_budget_after_plan_revision(
+        checkpoint,
+        checkpoint_valid=True,
+        step_count=45,
+        current_max_steps=50,
+        per_attempt_max_steps=50,
+        active_plan_id="r01-full",
+        active_plan_revision=revision,
+    )
+
+
+def test_resume_budget_resets_after_user_approved_revision():
+    cp = {"active_plan_id": "r01-full", "plan_doc_revision": 1, "attempt_start_step": 0}
+    assert _resume_budget(cp, 2) == (95, 45, True)
+
+
+def test_resume_budget_kept_when_revision_unchanged():
+    cp = {"active_plan_id": "r01-full", "plan_doc_revision": 2, "attempt_start_step": 0}
+    assert _resume_budget(cp, 2) == (50, 0, False)
+
+
+def test_resume_budget_kept_for_checkpoint_without_revision():
+    cp = {"active_plan_id": "r01-full", "attempt_start_step": 0}
+    assert _resume_budget(cp, 2) == (50, 0, False)
+
+
+def test_resume_budget_does_not_reset_after_rejected_change():
+    _state, doc = _state_with_plan()
+    baseline = change_revision_count(doc)
+    plan_book.record_change_decision(
+        doc,
+        reason="no",
+        proposed_by="bioinformatics",
+        decided_by="pi",
+        decision="rejected",
+        proposal="- [ ] 2. X",
+    )
+    cp = {
+        "active_plan_id": "r01-full",
+        "plan_doc_revision": baseline,
+        "attempt_start_step": 0,
+    }
+    assert _resume_budget(cp, change_revision_count(doc)) == (50, 0, False)

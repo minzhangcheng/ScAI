@@ -10,7 +10,12 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from ...services.plan_book import pending_markdown, replace_pending
+from ...services.plan_book import (
+    PlanBookError,
+    markdown_has_steps,
+    pending_markdown,
+    replace_pending,
+)
 from ...utils.formatting import truncate_for_llm
 
 logger = logging.getLogger(__name__)
@@ -29,6 +34,7 @@ _MERGED_LISTS = frozenset({
     "code_history",
     "analysis_log",
     "agent_suggestions",
+    "evidence_gate_findings",
 })
 
 _CONTINUATION_INSTRUCTION = (
@@ -81,6 +87,36 @@ def _append_code_history(
     return merged
 
 
+def _gate_finding_key(item: Dict[str, Any]) -> tuple:
+    """Identity of a gate finding: the gate, its detail and its subject."""
+    return (
+        str(item.get("gate") or ""),
+        str(item.get("detail") or ""),
+        str(item.get("subject") or ""),
+    )
+
+
+def _append_gate_findings(
+    first: Optional[List[Any]],
+    second: Optional[List[Any]],
+) -> List[Any]:
+    """Append gate findings, de-duplicating dicts by their gate identity.
+
+    Non-dict entries are kept verbatim: older results may carry prose
+    observations that have no identity keys to compare.
+    """
+    merged: List[Any] = []
+    seen: set = set()
+    for item in _append_in_order(first, second):
+        if isinstance(item, dict):
+            key = _gate_finding_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+        merged.append(item)
+    return merged
+
+
 def _checkpoint_names(result: Dict[str, Any]) -> List[str]:
     names = [
         str(name)
@@ -100,9 +136,12 @@ def merge_executor_results(
     """Merge a continuation execution pass into the first pass's result.
 
     Execution identity keys are merged by ``id``; findings by report text;
-    everything else is appended in order. ``steps_executed`` sums because both
-    passes executed work, while the remaining scalar keys describe the state
-    the run ended in and therefore take the continuation pass's value.
+    gate findings by their ``(gate, detail, subject)`` identity; everything
+    else is appended in order. ``steps_executed`` sums because both passes
+    executed work, and ``evidence_gate_degraded`` is the logical OR of the two
+    passes because a degradation in either one still taints the run. The
+    remaining scalar keys describe the state the run ended in and therefore
+    take the continuation pass's value.
     """
     merged = dict(first)
     merged["findings"] = _append_findings(
@@ -126,6 +165,10 @@ def merge_executor_results(
     merged["analysis_log"] = _append_in_order(
         first.get("analysis_log"), second.get("analysis_log")
     )
+    merged["evidence_gate_findings"] = _append_gate_findings(
+        first.get("evidence_gate_findings"),
+        second.get("evidence_gate_findings"),
+    )
     merged["steps_executed"] = int(first.get("steps_executed") or 0) + int(
         second.get("steps_executed") or 0
     )
@@ -136,6 +179,17 @@ def merge_executor_results(
         if key == "executor_checkpoint_names":
             continue
         merged[key] = value
+
+    # A degraded pass is a property of the whole run, not of the pass that
+    # ended last: either pass's degradation must survive the merge.
+    if (
+        "evidence_gate_degraded" in first
+        or "evidence_gate_degraded" in second
+    ):
+        merged["evidence_gate_degraded"] = bool(
+            first.get("evidence_gate_degraded")
+            or second.get("evidence_gate_degraded")
+        )
 
     checkpoint_names = _checkpoint_names(first)
     for name in _checkpoint_names(second):
@@ -185,14 +239,31 @@ async def run_end_of_run_check(
 
     note = str(decision.get("note") or "").strip()
     new_steps = str(decision.get("new_steps") or "").strip()
-    if new_steps:
-        replace_pending(
-            doc,
-            pending_markdown(doc) + "\n" + new_steps,
-            reason="End-of-run check: " + note,
-            proposed_by="pi",
-            decided_by="pi",
+    if new_steps and not markdown_has_steps(new_steps):
+        # The PI answered in prose (or with a JSON list held as text): appending
+        # it verbatim would write step-less pending work, so drop the proposal
+        # and let the existing pending steps decide whether to continue.
+        logger.warning(
+            "[%s] End-of-run check new_steps had no checklist steps; ignoring.",
+            self.session_id,
         )
+        new_steps = ""
+    if new_steps:
+        try:
+            replace_pending(
+                doc,
+                pending_markdown(doc) + "\n" + new_steps,
+                reason="End-of-run check: " + note,
+                proposed_by="pi",
+                decided_by="pi",
+            )
+        except PlanBookError as exc:
+            logger.warning(
+                "[%s] End-of-run check proposal rejected: %s",
+                self.session_id,
+                exc,
+            )
+            return None
         await self._publish_plan_update(analysis_state, doc, "revised")
 
     # A "continue" with nothing pending (no new steps and no unchecked step)

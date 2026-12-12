@@ -11,6 +11,7 @@ import uuid
 
 from ...constants import NO_OUTPUT_TOKEN_CAP
 from ...services import plan_book
+from ...services.plan_runtime import change_revision_count
 from ...utils.llm_client_parts.retry import retry_replay_safe_llm_call
 from ...utils.llm_client_parts.prompt_cache import (
     PROMPT_CACHE_EPHEMERAL_TAIL_KEY,
@@ -61,6 +62,11 @@ def _plan_doc_for_run(context):
     if getattr(context, "executor_run_kind", "ordinary") != "ordinary":
         return None
     return plan_book.active_plan_doc(getattr(context, "analysis_state", None))
+
+
+def _plan_change_revision(doc) -> Optional[int]:
+    """Counted change revisions of a plan doc (rejections excluded)."""
+    return change_revision_count(doc) if doc is not None else None
 
 
 def _reattach_plan_doc(context) -> None:
@@ -1447,15 +1453,26 @@ async def prepare_loop_context(
         return None if _run_kind == "chat" else executor_support.active_plan_id(state)
 
     def _plan_doc_revision() -> Optional[int]:
-        """Revision count of the active plan document, for checkpoint restore."""
+        """Change-revision count of the active plan document, for checkpoint restore.
+
+        Rejected proposals do not change the plan and are excluded, matching the
+        host revision budget.
+        """
         doc = _plan_doc_for_run(loop_context)
-        return len(doc.revisions) if doc is not None else None
+        return _plan_change_revision(doc)
 
     # A PI-approved replacement plan starts a new bounded analysis attempt.
     # Keep absolute step numbers monotonic for evidence identity, but reset
     # the per-attempt counter and grant the configured number of fresh steps.
-    # The next checkpoint carries the new plan id and attempt offset, so an
-    # ordinary retry or reconnect resumes the same budget instead of resetting.
+    # The next checkpoint carries the new plan id, revision and attempt offset,
+    # so an ordinary retry or reconnect resumes the same budget instead of
+    # resetting. A same-id plan whose counted change revisions increased after
+    # the checkpoint must reset too: ``loop_context`` does not exist yet, so
+    # resolve the document directly.
+    _resume_doc = (
+        plan_book.active_plan_doc(state) if _run_kind == "ordinary" else None
+    )
+    active_plan_revision = _plan_change_revision(_resume_doc)
     max_steps, attempt_start_step, attempt_reset = _resume_budget_after_plan_revision(
         checkpoint,
         checkpoint_valid=checkpoint_valid,
@@ -1463,10 +1480,11 @@ async def prepare_loop_context(
         current_max_steps=max_steps,
         per_attempt_max_steps=per_attempt_max_steps,
         active_plan_id=_active_plan_id(),
+        active_plan_revision=active_plan_revision,
     )
     if attempt_reset:
         logger.info(
-            "[Bioinformatics] PI-approved plan changed; resetting the "
+            "[Bioinformatics] PI-approved plan changed (id or revision); resetting the "
             "analysis-attempt counter and granting %s fresh steps "
             "(absolute cap=%s)",
             per_attempt_max_steps,

@@ -15,6 +15,7 @@ from backend.agents import bioinformatics_agent as bioinformatics_facade
 from backend.agents.bioinformatics import executor_collaboration
 from backend.agents.bioinformatics.executor_collaboration import (
     _publication_figure_plan_credit,
+    _supplementary_binding_reason,
     handle_publication_figure,
 )
 from backend.models.schemas import (
@@ -179,3 +180,17 @@ def test_plan_credit_helper_rejects_unlinked_and_stale_receipts():
     assert credit(_receipt(plan_id="other-plan")) is False
     assert credit(_receipt(), source_error="execution_id is unknown") is False
     assert credit(None) is False
+
+
+@pytest.mark.parametrize("kwargs, expected", [
+    (dict(source_execution_id="", plan_step_id=None, source_error=None, nomination_note=""),
+     "No source execution receipt was provided"),
+    (dict(source_execution_id="e1", plan_step_id=None, source_error=None, nomination_note=""),
+     "e1 was provided without a plan step"),
+    (dict(source_execution_id="e1", plan_step_id=2, source_error=None, nomination_note=""),
+     "e1 is not linked to plan step 2"),
+    (dict(source_execution_id="e1", plan_step_id=2, source_error="stale receipt", nomination_note="n"),
+     "stale receipt"),
+])
+def test_supplementary_binding_reason_distinguishes_causes(kwargs, expected):
+    assert expected in _supplementary_binding_reason(**kwargs)

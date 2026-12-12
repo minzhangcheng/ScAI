@@ -84,9 +84,6 @@ class GraphMixin:
             self._after_planning_dialogue,
             {
                 "review": "user_review_gate",
-                # A missing Round 1 evidence item parks at the durable input
-                # boundary; it does not spend a planner/model call.
-                "wait_input": "wait_for_user_input",
                 "failed": END,
             },
         )
@@ -102,10 +99,6 @@ class GraphMixin:
                 # (e.g., skipping upstream agents after mid-execution revision).
                 "approved_revision": "bioinformatics_analysis",
                 "revise": "planning_dialogue",
-                # A missing Round 1 evidence item is a real-input gate, not a
-                # model retry. The wait node is the existing durable parking
-                # boundary; no planner request is scheduled from here.
-                "wait_input": "wait_for_user_input",
                 "abort": "generate_final_report",
                 "failed": END,
             }
@@ -146,7 +139,6 @@ class GraphMixin:
             self._after_input_wait,
             {
                 "continue": "check_convergence",
-                "resume_planning": "planning_dialogue",
                 "stop": "generate_final_report"
             }
         )

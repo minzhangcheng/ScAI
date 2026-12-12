@@ -1129,7 +1129,8 @@ async def _collect_with_end_check(self, ctx, result):
     The first collect settles execution identity and evidence linkage. Only
     then may the PI inspect the plan and ask for the remaining pending steps to
     run; each continuation is a fresh autonomous pass that must not resume the
-    finished checkpoint.
+    finished checkpoint. Evidence statistics describe the merged result, so the
+    linkage is recomputed once both passes' findings are in.
     """
     analysis_state = ctx["analysis_state"]
     planning_stage = ctx["planning_stage"]
@@ -1161,6 +1162,15 @@ async def _collect_with_end_check(self, ctx, result):
         )
         await collect_bioinformatics_results(self, ctx, continuation)
         result = merge_executor_results(result, continuation)
+        # Each pass linked its own findings, so the merged result still carries
+        # the linkage of the last pass only. Re-link it as a whole to make the
+        # receipt statistics and linkage gate findings describe every finding
+        # the run reported.
+        link_finding_evidence(
+            analysis_state,
+            result,
+            plan_key=plan_doc.key,
+        )
         # Re-collecting the continuation replaced the ctx view with that
         # pass's findings/figures; keep the merged view for the PI summary.
         ctx["all_findings"] = list(result.get("findings") or [])

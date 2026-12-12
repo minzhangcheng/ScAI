@@ -11,6 +11,7 @@ some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
 
+- `0.69.4` — Fix P2 review findings: user feedback on a plan revision now reaches the redraft; revision review keys off the plan document so it survives restarts; every plan writer requires checklist steps (PI review edits, end-of-run new steps, executor proposals, stale pending revisions) instead of crashing; an approved revision resets the executor step budget; evidence linkage is recomputed over merged continuation results; detailed-report generation is refused for legacy sessions; the plan panel shows plan status; remove dead routing branches and stale references.
 - `0.69.3` — Remove the retired JSON-plan path: plan scope and foundation gating, post-execution reconciliation/audit/review, figure contracts and follow-up, supervisor figure-plan binding, plan-deviation heuristics and the execution revision budget, with their tests.
 - `0.69.2` — Switch planning and execution to living Markdown checklist plans: text drafting and PI review, user review of Markdown, update_plan/propose_plan_change executor tools with in-loop PI decisions and user escalation, one PI end-of-run check, mechanical finding-evidence linkage, live plan panel, and read-only legacy sessions (created before 0.69.2).
 - `0.69.1` — Harden plan-book normalization: unwrap fenced plans with surrounding text or a missing closing fence, accept heading variants and sub-headings in the steps section, reject prose-only revision proposals, and tighten key, finish and revision-line handling.

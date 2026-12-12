@@ -10,7 +10,7 @@ interface ReportStatusProps {
 }
 export function ReportStatus({ controller }: ReportStatusProps) {
   const {
-    currentSession, error, generateReport, generating, language, loading, preview, report,
+    currentSession, error, generateReport, generating, language, legacyReadOnly, loading, preview, report,
   } = controller
   const currentBranch = currentSession?.restoreBranchId || 'main'
   const branchMatches = (value: string | null | undefined) => (
@@ -90,8 +90,9 @@ export function ReportStatus({ controller }: ReportStatusProps) {
                 : 'Report may be generating, or there was an issue during generation'}
             </p>
             <button
+              data-testid="report-generate"
               onClick={generateReport}
-              disabled={generating}
+              disabled={generating || legacyReadOnly}
               className="flex items-center gap-1.5 px-4 py-2 text-sm bg-accent-600 text-white rounded-lg hover:bg-accent-700 disabled:opacity-50"
             >
               {generating ? (
@@ -159,8 +160,9 @@ export function ReportStatus({ controller }: ReportStatusProps) {
                 : 'A report record exists, but the rendered HTML file is missing. Try regenerating.'}
             </p>
             <button
+              data-testid="report-generate"
               onClick={generateReport}
-              disabled={generating}
+              disabled={generating || legacyReadOnly}
               className="flex items-center gap-1.5 px-4 py-2 text-sm bg-accent-600 text-white rounded-lg hover:bg-accent-700 disabled:opacity-50"
             >
               {generating ? (

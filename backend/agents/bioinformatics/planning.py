@@ -55,18 +55,9 @@ from ...utils.direction_payload import (
 # Configure logger
 logger = logging.getLogger(__name__)
 
-# Prompt budgets for rendered plan steps. Generous on purpose: a revision that
-# cannot see what a step consumed and why will regenerate those fields from the
-# title alone, which is how a plan's biology decays into pure methodology over
-# successive PI review rounds.
-_COMPLETED_STEPS_BUDGET = 16_000
-_AFFECTED_STEPS_BUDGET = 28_000
-
-
 from .planning_support import (
     render_pi_modifications,
     _normalize_plan_boundary,
-    REJECTED_PLAN_POLICY,
     _planner_modality_line,
 )
 

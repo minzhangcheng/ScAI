@@ -262,6 +262,7 @@ export function useReportController() {
   const wsRef = useRef<WebSocket | null>(null)
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const branchQuery = reportBranchQuery(currentSession?.restoreBranchId)
+  const legacyReadOnly = Boolean(currentSession?.legacyReadOnly)
   const [validating, setValidating] = useState(false)
   const [showValidationDialog, setShowValidationDialog] = useState(false)
   const [validationMessage, setValidationMessage] = useState('')
@@ -473,6 +474,11 @@ export function useReportController() {
       })
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e)
+      if (msg.includes('LEGACY_READ_ONLY')) {
+        setError(t('legacyReportReadOnly'))
+        setGenerating(false)
+        return
+      }
       if (msg.includes('already in progress') || msg.includes('409')) {
         setError(language === 'zh' ? '报告生成已在进行中' : 'Report generation already in progress')
         setGenerating(false)
@@ -484,6 +490,10 @@ export function useReportController() {
   }
   const generateReport = async () => {
     if (!currentSession?.id) return
+    if (legacyReadOnly) {
+      setError(t('legacyReportReadOnly'))
+      return
+    }
     setValidating(true)
     try {
       const isAdmin = authUser?.role === 'admin'
@@ -547,7 +557,7 @@ export function useReportController() {
   )
   return {
     archiveWarning, currentSession, doGenerateReport, downloadError, downloadReportArtifact,
-    error, generating, language, loading, openHtmlInNewTab, preview, report, reportArchives,
+    error, generating, language, legacyReadOnly, loading, openHtmlInNewTab, preview, report, reportArchives,
     safeDownload, setDownloadError, setShowValidationDialog, showConfigPanel,
     showValidationDialog, t, validating, validationMessage, validationUncertain, generateReport,
     continueFollowupInChat,

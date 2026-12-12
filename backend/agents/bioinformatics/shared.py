@@ -31,6 +31,7 @@ import inspect
 import json as _json
 from backend.services import ora_kernel
 from backend.services.marker_priors import MarkerDB, summarize_database_priors
+from backend.services.plan_runtime import change_revision_count
 from backend.services.execution_evidence import (
     _FAILED_EVIDENCE_OUTPUT_RE,
     execution_supports_evidence as _execution_supports_evidence,
@@ -356,15 +357,17 @@ def inject_plan_doc_revision(
     checkpoint_revision: Optional[int],
     source_context: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Append the current plan document when its revision count changed.
+    """Append the current plan document when its change-revision count changed.
 
-    Returns True when a message was appended. A checkpoint without a recorded
-    revision count receives the current plan once during migration.
+    The change-revision count (rejected proposals do not count) keeps checkpoint
+    writes, resume injection and the budget reset on one definition. Returns
+    True when a message was appended. A checkpoint without a recorded revision
+    count receives the current plan once during migration.
     """
     if doc is None:
         return False
     try:
-        current_revision = len(doc.revisions)
+        current_revision = change_revision_count(doc)
     except TypeError:
         return False
     if checkpoint_revision == current_revision:

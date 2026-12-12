@@ -212,6 +212,7 @@ def _resume_budget_after_plan_revision(
     current_max_steps: int,
     per_attempt_max_steps: int,
     active_plan_id: Optional[str],
+    active_plan_revision: Optional[int] = None,
 ) -> tuple[int, int, bool]:
     """Reset one executor attempt when the PI approves a replacement plan."""
     attempt_start_step = 0
@@ -221,7 +222,16 @@ def _resume_budget_after_plan_revision(
             attempt_start_step = min(max(0, raw_attempt_start), step_count)
     if not checkpoint or not checkpoint_valid:
         return current_max_steps, attempt_start_step, False
-    if not active_plan_id or active_plan_id == checkpoint.get("active_plan_id"):
+    plan_id_changed = bool(active_plan_id) and active_plan_id != checkpoint.get(
+        "active_plan_id"
+    )
+    checkpoint_revision = checkpoint.get("plan_doc_revision")
+    revision_changed = (
+        isinstance(checkpoint_revision, int)
+        and isinstance(active_plan_revision, int)
+        and checkpoint_revision != active_plan_revision
+    )
+    if not plan_id_changed and not revision_changed:
         return current_max_steps, attempt_start_step, False
     return step_count + per_attempt_max_steps, step_count, True
 

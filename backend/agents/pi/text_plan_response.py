@@ -28,6 +28,22 @@ def _as_mapping(value: Any) -> Dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _steps_text(value: Any) -> str:
+    """Render a PI step field as a numbered Markdown list.
+
+    The PI may answer either with a Markdown string or with a JSON list of step
+    strings; a list is numbered ``1. a``/``2. b`` (blank entries skipped) so it
+    normalizes to checklist steps instead of being read as prose. Every other
+    value takes the generic text coercion.
+    """
+    if isinstance(value, (list, tuple)) and all(
+        isinstance(item, str) for item in value
+    ):
+        steps = [item.strip() for item in value if item.strip()]
+        return "\n".join(f"{index}. {step}" for index, step in enumerate(steps, 1))
+    return coerce_json_text(value)
+
+
 def normalize_text_plan_review(
     value: Any, *, allow_return: bool
 ) -> Dict[str, Any]:
@@ -78,7 +94,7 @@ def normalize_plan_change_decision(
     decision = coerce_json_text(data.get("decision")).casefold()
     if decision not in _CHANGE_DECISIONS:
         decision = "reject"
-    pending_markdown = coerce_json_text(data.get("pending_markdown"))
+    pending_markdown = _steps_text(data.get("pending_markdown"))
     guidance = coerce_json_text(data.get("guidance"))
 
     if decision == "edit" and not pending_markdown.strip():
@@ -108,6 +124,6 @@ def normalize_end_check(value: Any) -> Dict[str, Any]:
     )
     return {
         "decision": decision,
-        "new_steps": coerce_json_text(data.get("new_steps")),
+        "new_steps": _steps_text(data.get("new_steps")),
         "note": coerce_json_text(data.get("note")),
     }

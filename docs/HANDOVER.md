@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.3 · **Last updated**: 2026-12-12
+**Version**: 0.69.4 · **Last updated**: 2026-12-12
 
 ## Architecture and source map
 
@@ -53,8 +53,11 @@ approved plan is stored on `AnalysisState.plan_docs` and rendered to
 `<session>/plans/` (`<key>.md`, `index.md`, `analysis-record.md`). During an
 ordinary Bioinformatics run the executor ticks executed steps through
 `update_plan` and proposes pending-only revisions through `propose_plan_change`;
-the host records each decision, lets the PI decide in-loop, and escalates to the
-user when the revision cap (`plan_max_revisions`) is reached. The PI performs one
+the host records each decision and lets the PI decide in-loop (accept, edit,
+reject, or escalate to the user for review). Once `plan_max_revisions` accepted,
+edited or escalated revisions are recorded, further change proposals are
+rejected, and an execution that escalates past the limit stops for a person to
+review. The PI performs one
 end-of-run check (bounded by `plan_end_check_max_continues`), and finding-evidence
 links are attached mechanically when results are collected. Plan changes are
 published to the frontend plan panel. Sessions created before 0.69.2 (a current

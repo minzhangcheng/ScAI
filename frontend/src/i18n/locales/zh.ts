@@ -417,8 +417,13 @@ export const zh = {
     // Plan book panel and legacy read-only sessions
     planPanelTitle: '分析计划',
     planPanelProgress: '已完成 {done}/{total} 步',
-    planPanelEmpty: '尚未生成分析计划。',
+    planStatusDraft: '草稿',
+    planStatusApproved: '已批准',
+    planStatusExecuting: '执行中',
+    planStatusFinished: '已完成',
+    planStatusSuperseded: '已作废',
     legacyReadOnlyBanner: '该会话由旧版 ScAI 创建，仅支持查看、导出或删除，无法开始或继续分析。',
+    legacyReportReadOnly: '旧版本会话为只读，不能重新生成报告',
 
     integrationGateTitle: '整合分析 (第 {cycle} 次) — 选择新的研究方向',
     integrationGateCountdown: '倒计时:',

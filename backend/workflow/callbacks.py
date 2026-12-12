@@ -8,6 +8,7 @@ from ..utils.formatting import truncate_for_llm
 from ..agents.pi.figure_text import parse_figure_review_response
 from ..services.plan_book import (
     active_plan_doc,
+    markdown_has_steps,
     pending_markdown,
     record_change_decision,
     replace_pending,
@@ -345,6 +346,18 @@ QUESTION: {question}"""
             }
         reason = str(reason or "")
         proposal = str(proposal or "")
+        if proposal.strip() and not markdown_has_steps(proposal):
+            # Never ask the PI about, or write, a proposal with no steps: the
+            # plan book would reject it after the model call.
+            return {
+                "decision": "reject",
+                "message": (
+                    "The proposal contains no checklist steps. Send the new "
+                    "pending steps as a Markdown list (for example '1. Run DE'); "
+                    "the current plan is unchanged."
+                ),
+                "pending": pending_markdown(doc),
+            }
         config = getattr(self, "config", None)
         revision_limit = int(getattr(config, "plan_max_revisions", 5) or 5)
         allow_change = change_revision_count(doc) < revision_limit
@@ -404,8 +417,15 @@ QUESTION: {question}"""
             )
 
         if decision_name in {"accept", "edit"}:
-            new_pending = (
-                str(decision.get("pending_markdown") or "").strip() or proposal
+            pi_pending = str(decision.get("pending_markdown") or "").strip()
+            use_pi_pending = bool(pi_pending) and markdown_has_steps(pi_pending)
+            # An edit without usable steps falls back to the validated proposal
+            # and is recorded as accepted; the proposal itself was checked above.
+            new_pending = pi_pending if use_pi_pending else proposal
+            recorded = (
+                "edited"
+                if decision_name == "edit" and use_pi_pending
+                else "accepted"
             )
             replace_pending(
                 doc,
@@ -413,7 +433,7 @@ QUESTION: {question}"""
                 reason=reason,
                 proposed_by="bioinformatics",
                 decided_by="pi",
-                decision="accepted" if decision_name == "accept" else "edited",
+                decision=recorded,
             )
             await self._publish_plan_update(analysis_state, doc, "revised")
             message = guidance or (
