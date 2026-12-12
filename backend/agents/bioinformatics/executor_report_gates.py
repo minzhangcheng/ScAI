@@ -250,7 +250,6 @@ async def record_report_evidence_candidates(context, tool_call, attempt) -> None
         if str(value).strip()
     }
     eligible_evidence_ids = {execution.id for execution in evidence_executions}
-    evidence_by_id = {execution.id: execution for execution in evidence_executions}
     valid_requested_ids = requested_evidence_ids & eligible_evidence_ids
     attempt.requested_evidence_ids = set(valid_requested_ids)
     for record in attempt.finding_records:

@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.5 · **Last updated**: 2026-12-12
+**Version**: 0.69.6 · **Last updated**: 2026-12-12
 
 ## Architecture and source map
 
@@ -212,7 +212,9 @@ label.
 Publication identity follows registered artifacts, logical figure IDs, and
 revision lineage. Keep reports and galleries linked to the materialized output
 of the recorded execution. Files remaining on disk do not automatically make
-an earlier revision eligible for publication.
+an earlier revision eligible for publication. Revision tasks are matched by the
+figure's logical id (the `logical_figure_id` argument, else the figure name); a
+figure never joins another figure's task.
 
 A publication figure records provenance schema v3 when it cites a current ordinary
 execution receipt; v3 binds the figure to that receipt (round, lineage, preparation,

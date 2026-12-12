@@ -332,15 +332,15 @@ class ContextMixin:
             for task in pending_repairs[:12]:
                 repair_lines.append(
                     f"- task {task.id}: logical figure {task.logical_figure_id}; "
-                    f"requirement {task.plan_requirement_key or 'supplementary'}; "
                     f"reason {task.reason}; must fix: "
                     f"{'; '.join(task.must_fix[:5]) or 'see prior PI feedback'}"
                 )
             parts.append(
                 "## Pending figure repair tasks\n"
-                "Resolve these durable tasks before claiming the corresponding "
-                "plan requirement complete. Reuse the same logical_figure_id and "
-                "cite a plan-bound repair execution when reanalysis is required.\n"
+                "Resolve these durable tasks before reporting the corresponding "
+                "figures as done. Redraw each figure with the same "
+                "logical_figure_id; when reanalysis is required, run it first and "
+                "cite the new execute_code receipt as evidence_execution_id.\n"
                 + "\n".join(repair_lines)
             )
         return "\n\n".join(p for p in parts if p)

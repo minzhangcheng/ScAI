@@ -1,8 +1,38 @@
 """Invariant helpers for score and mechanism registration."""
 from __future__ import annotations
 
+from typing import Any
+
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
+
+
+def _testing_family_terms(value: Any) -> list[str]:
+    """Normalize a declared multiple-testing family into an ordered term list.
+
+    Accepts a list/tuple of terms or one comma/newline separated string. The
+    same value reaches this tool as JSON (list) or as a model-formatted string,
+    so both must mean the same family; empty and non-text values mean none.
+    """
+    if isinstance(value, str):
+        parts = [
+            piece
+            for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for piece in line.split(",")
+        ]
+    elif isinstance(value, (list, tuple)):
+        parts = [str(item) for item in value]
+    else:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        term = str(part).strip()
+        if not term or term in seen:
+            continue
+        seen.add(term)
+        terms.append(term)
+    return terms
 
 
 def bind_facade(facade) -> None:
@@ -107,7 +137,6 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         current_receipts=getattr(context.agent, "code_history", None) or [],
     )
     source_error = current_execution_identity_error(state, source, executor_context=context)
-    source_current = source_error is None
     _provenance, _provenance_error = artifact_provenance(
         state,
         source_id or None,
@@ -370,11 +399,7 @@ async def handle_register_score(context, tool_call) -> ToolAction:
     # where the panel and testing family are stated before computing; this
     # record only says what was actually computed.
     panel_members = list(gene_list)
-    testing_family = [
-        str(term).strip()
-        for term in (args.get("testing_family") or [])
-        if str(term).strip()
-    ]
+    testing_family = _testing_family_terms(args.get("testing_family"))
 
     n_matched = args.get("n_genes_matched")
     if definition_kind != "gene_panel":

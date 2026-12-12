@@ -602,7 +602,9 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
     figure_name = args.get(
         "figure_name", f"figure_{len(state.publication_figures) + 1}"
     )
-    logical_figure_id = str(args.get("logical_figure_id") or figure_name).strip()
+    logical_figure_id = str(
+        args.get("logical_figure_id") or figure_name
+    ).strip()[:240]
     description = args.get("description", "")
     figure_type = args.get("figure_type", "other")
     source_execution_id = str(args.get("evidence_execution_id") or "").strip()
@@ -636,21 +638,22 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
     )
 
     revision_task = None
-    if purpose == "result":
+    if purpose == "result" and logical_figure_id:
         revision_task = find_figure_revision_task(
             state,
             plan_id=str(getattr(plan, "id", "") or "") or None,
             plan_requirement_key=None,
-            logical_figure_id=str(args.get("logical_figure_id") or "") or None,
+            logical_figure_id=logical_figure_id,
         )
         if revision_task is not None:
             logical_figure_id = revision_task.logical_figure_id
 
     if revision_task is not None and revision_task.status == "exhausted_excluded":
         tool_result = (
-            "Figure redraw budget already exhausted for this plan requirement. "
-            "The unresolved figure remains excluded from reports; continue the "
-            "analysis without another automatic redraw."
+            "Figure redraw budget already exhausted for logical figure "
+            f"{logical_figure_id!r}. The unresolved figure remains excluded "
+            "from reports; continue the analysis without another automatic "
+            "redraw."
         )
     else:
         await context.agent._notify(

@@ -273,11 +273,9 @@ TOOLS = [
                     "figure_type": {
                         "type": "string",
                         "description": (
-                            "Type of figure being generated. Use the exact figure_type "
-                            "declared by the approved plan requirement (for example umap, "
-                            "heatmap, violin, dotplot, barplot, trajectory, volcano, "
-                            "network, venn, scatter, qc, or another accurate open-vocabulary "
-                            "label)."
+                            "Type of figure being generated (for example umap, heatmap, "
+                            "violin, dotplot, barplot, trajectory, volcano, network, venn, "
+                            "scatter, qc, or another accurate open-vocabulary label)."
                         )
                     },
                     "evidence_execution_id": {
