@@ -18,7 +18,7 @@ from backend.services.plan_book import (
     approve,
     create_plan_doc,
     parse_steps,
-    record_change_decision,
+    replace_pending,
     tick,
 )
 from backend.workflow.agent_nodes import bioinformatics_node as node
@@ -218,7 +218,7 @@ async def test_continue_with_unparseable_new_steps_still_runs_pending():
 def test_merge_executor_results_dedups_and_sums():
     first = {
         "findings": ["finding a", "finding b"],
-        "finding_records": [{"id": "f1"}],
+        "finding_records": [{"id": "f1", "text": "finding a"}],
         "figures": ["figure a"],
         "mechanism_programs": [{"id": "m1"}],
         "analysis_log": [{"step": 1}],
@@ -231,7 +231,7 @@ def test_merge_executor_results_dedups_and_sums():
     }
     second = {
         "findings": ["finding b", "finding c"],
-        "finding_records": [{"id": "f2"}],
+        "finding_records": [{"id": "f2", "text": "finding c"}],
         "figures": ["figure b"],
         "mechanism_programs": [],
         "analysis_log": [{"step": 2}],
@@ -263,6 +263,33 @@ def test_merge_executor_results_dedups_and_sums():
     assert merged["status"] == "partial"
     assert merged["plan_revision_needed"] is False
     assert merged["executor_checkpoint_names"] == ["cp-1", "cp-2"]
+
+
+def test_merge_replaces_restated_finding_records():
+    first = {
+        "finding_records": [
+            {"text": "A", "modality": "single_cell", "evidence_execution_ids": ["x"]},
+            {"text": "B"},
+        ]
+    }
+    second = {
+        "finding_records": [
+            {"text": " A ", "modality": "single_cell", "evidence_execution_ids": ["y"]},
+            {"text": "C"},
+        ]
+    }
+    merged = merge_executor_results(first, second)
+    assert [
+        (r["text"].strip(), r.get("evidence_execution_ids"))
+        for r in merged["finding_records"]
+    ] == [("A", ["y"]), ("B", None), ("C", None)]
+
+
+def test_merge_keeps_same_text_with_different_modality():
+    first = {"finding_records": [{"text": "A", "modality": "single_cell"}]}
+    second = {"finding_records": [{"text": "A", "modality": "bulk_rna_seq"}]}
+    merged = merge_executor_results(first, second)
+    assert len(merged["finding_records"]) == 2
 
 
 def test_merge_keeps_gate_findings_from_both_passes():
@@ -319,16 +346,16 @@ async def test_continuation_relinks_evidence_over_merged_result(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_escalations_stop_at_revision_cap():
+async def test_applied_revisions_at_cap_stop_further_escalations():
     state = _state()
     doc = _approved_doc(state, "- [ ] Step A\n")
     for index in range(2):
-        record_change_decision(
+        replace_pending(
             doc,
-            reason=f"earlier escalation {index}",
+            f"- [ ] Adjusted step {index}\n",
+            reason=f"earlier applied change {index}",
             proposed_by="bioinformatics",
             decided_by="pi",
-            decision="escalated",
         )
     workflow = _workflow(
         config=SimpleNamespace(
@@ -366,7 +393,8 @@ async def test_escalations_stop_at_revision_cap():
     assert result_state["failed_node"] == "bioinformatics_analysis"
     assert result_state["plan_revision_needed"] is False
     assert result_state["bioinformatics_result"]["status"] == "failed"
-    # The third escalation was recorded and published before the cap stopped it.
+    # The escalation was recorded and published before the applied-change
+    # budget stopped the run.
     assert doc.revisions[-1].decision == "escalated"
     workflow._publish_plan_update.assert_awaited()
     workflow.pi_agent.summarize_bioinformatics_analysis.assert_not_awaited()

@@ -427,7 +427,6 @@ def successful_evidence_executions(
     cohort_generation: Optional[int] = None,
     analysis_generation: Optional[int] = None,
     adata_source_preparation_id: Optional[str] = None,
-    require_plan_binding: bool = False,
 ) -> List[CodeExecution]:
     """Filter code history to successful, non-contradictory executions."""
     return [
@@ -462,15 +461,6 @@ def successful_evidence_executions(
             adata_source_preparation_id is None
             or str(getattr(execution, "adata_source_preparation_id", "") or "")
             == str(adata_source_preparation_id)
-        )
-        and (
-            not require_plan_binding
-            or (
-                getattr(execution, "evidence_schema_version", None) == 2
-                and getattr(execution, "plan_binding_status", None)
-                in {"confirmed", "bound"}
-                and bool(getattr(execution, "plan_step_ids", None))
-            )
         )
     ]
 
@@ -588,7 +578,7 @@ gene fits or phase portraits, and comparing local directions with the sampled
 manifold. These are scientific responsibilities for Bioinformatics and PI, not
 host pass/fail thresholds. When a kinetic result is selected, not selected, or
 remains inconclusive, recommend recording the decision and the observed
-diagnostics with register_method_decision. If a visual result would communicate
+diagnostics in the update_plan summary for that step. If a visual result would communicate
 the outcome, recommend an appropriate velocity or diagnostic figure; do not
 manufacture a positive velocity result or require a figure when the analysis is
 genuinely infeasible."""

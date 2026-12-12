@@ -21,15 +21,9 @@ def build_execution_tool_result(code_execution, result) -> str:
     content = (
         f"Execution {'successful' if not result.error else 'failed'}.\n"
         f"Evidence execution ID: {code_execution.id}\n"
-        f"Plan binding: {code_execution.plan_binding_status}"
-        + (
-            f" (plan {code_execution.plan_id}, steps {code_execution.plan_step_ids})\n"
-            if code_execution.plan_binding_status in {"candidate", "confirmed", "bound"}
-            else "\n"
-        )
     )
     if code_execution.plan_binding_reason:
-        content += f"Plan-link note: {code_execution.plan_binding_reason}\n"
+        content += f"Note: {code_execution.plan_binding_reason}\n"
     if code_execution.cohort_digest:
         content += (
             "Cohort identity: generation "
@@ -166,94 +160,20 @@ async def _reject_execution_request(context, tool_call, code: str, error: str) -
     context.total_errors += 1
 
 
-def execution_plan_binding(
-    state, args,
-) -> tuple[str, list[int], str, str | None]:
-    """Normalize an agent nomination without blocking scientific execution.
-
-    The nomination is retained as execution context for the PI's completion
-    decision. Invalid or missing IDs do not receive a technical plan link.
-    """
-    raw_purpose = str(args.get("execution_purpose") or "").strip().lower()
-    purpose = raw_purpose or "unspecified"
-    warnings: list[str] = []
-    if purpose not in {"planned", "supplementary", "repair", "unspecified"}:
-        warnings.append(
-            "execution_purpose was not recognized and was recorded as unspecified"
-        )
-        purpose = "unspecified"
-    raw_ids = args.get("plan_step_ids")
-    if raw_ids is None:
-        raw_ids = []
-    elif not isinstance(raw_ids, list):
-        warnings.append("plan_step_ids was not an array and was ignored")
-        raw_ids = []
-    step_ids: list[int] = []
-    for value in raw_ids:
-        if isinstance(value, bool):
-            warnings.append("a non-integer plan_step_id was ignored")
-            continue
-        try:
-            step_id = int(value)
-        except (TypeError, ValueError):
-            warnings.append("a non-integer plan_step_id was ignored")
-            continue
-        if step_id <= 0:
-            warnings.append("a non-positive plan_step_id was ignored")
-            continue
-        if step_id not in step_ids:
-            step_ids.append(step_id)
-
-    plan = getattr(state, "current_plan", None)
-    approved_ids = {
-        int(step.id) for step in (getattr(plan, "steps", None) or [])
-    }
-    invalid = sorted(set(step_ids) - approved_ids)
-    if invalid:
-        warnings.append(
-            f"unknown plan_step_ids {invalid} were ignored"
-        )
-        step_ids = [step_id for step_id in step_ids if step_id in approved_ids]
-    has_plan = bool(str(getattr(plan, "id", "") or "").strip())
-    if purpose in {"planned", "repair"}:
-        if has_plan and step_ids:
-            status = "candidate"
-        else:
-            status = "unverified"
-            warnings.append(
-                "planned work had no valid current-plan step nomination; PI review "
-                "will determine its scientific relationship to the plan"
-            )
-    elif purpose == "supplementary":
-        status = "supplementary"
-        if step_ids:
-            warnings.append(
-                "supplementary execution cannot claim plan credit; nominated "
-                "step IDs remain audit context only"
-            )
-    else:
-        status = "candidate" if has_plan and step_ids else "unverified"
-        warnings.append(
-            "execution_purpose was omitted; valid current-plan step nominations "
-            "were preserved as candidates for PI review"
-            if status == "candidate"
-            else "execution_purpose was omitted and no valid current-plan step "
-                 "nomination was available"
-        )
-    return purpose, step_ids, status, "; ".join(dict.fromkeys(warnings)) or None
-
-
 def execution_input_binding(state, args):
-    """Normalize plan/profile candidates without refusing executable code."""
-    purpose, step_ids, binding_status, warning = execution_plan_binding(
-        state, args
-    )
+    """Normalize Host input-profile references without refusing executable code.
+
+    Execution receipts no longer record plan steps or producer intent: the host
+    binds each receipt to the current plan key and the PI decides which steps the
+    execution scientifically supports. Only input profiles are validated here.
+    """
     raw_profile_ids = args.get("input_profile_ids")
     profile_ids = []
+    warning = None
     if raw_profile_ids is None:
         raw_profile_ids = []
     elif not isinstance(raw_profile_ids, list):
-        warning = warning or "input_profile_ids was not an array and was ignored"
+        warning = "input_profile_ids was not an array and was ignored"
         raw_profile_ids = []
     if isinstance(raw_profile_ids, list):
         proposed_ids = list(dict.fromkeys(
@@ -265,7 +185,7 @@ def execution_input_binding(state, args):
         if invalid_ids:
             note = f"unknown input_profile_ids {invalid_ids} were ignored"
             warning = f"{warning}; {note}" if warning else note
-    return purpose, step_ids, profile_ids, binding_status, warning
+    return profile_ids, warning
 
 
 def _adata_source_provenance(state, executor_context=None):
@@ -398,14 +318,35 @@ async def record_active_adata_var(agent, state, context, name) -> bool:
 
 
 def build_code_execution_receipt(
-    state, code, result, execution_time, purpose, step_ids, cohort, profile_ids,
-    binding_status, binding_reason, persistent_outputs, executor_context=None,
-    input_cohort=None, execution_id=None,
+    state, code, result, execution_time, cohort, profile_ids, input_warning,
+    persistent_outputs, executor_context=None, input_cohort=None,
+    execution_id=None,
 ):
-    """Build the schema-v2 receipt from host-observed execution facts."""
+    """Build the schema-v2 receipt from host-observed execution facts.
+
+    A receipt records the Host-owned identity of one execution. It does not
+    record plan-step nominations or producer-declared intent: plan cards are
+    text, and which step an execution supports is a PI decision.
+    """
     source = _adata_source_provenance(state, executor_context)
     run_kind = getattr(executor_context, "executor_run_kind", None)
     supplementary = run_kind in {"supplementary", "chat"}
+    plan_id = (
+        None
+        if supplementary
+        else str(getattr(state.current_plan, "id", "") or "").strip() or None
+    )
+    execution_purpose = "supplementary" if supplementary else "planned"
+    if supplementary:
+        plan_binding_status = "supplementary"
+        plan_binding_reason = (
+            "Owned by the Chat request scope."
+            if run_kind == "chat"
+            else "Owned by the durable supplementary request."
+        )
+    else:
+        plan_binding_status = "bound" if plan_id else "unverified"
+        plan_binding_reason = input_warning
     code_execution = CodeExecution(
         code=code,
         output=result.output,
@@ -415,20 +356,11 @@ def build_code_execution_receipt(
         round_number=state.current_round,
         analysis_modalities=infer_execution_modalities(code),
         evidence_schema_version=2,
-        plan_id=(
-            None
-            if supplementary
-            else str(getattr(state.current_plan, "id", "") or "").strip() or None
-        ),
-        plan_step_ids=[] if supplementary else step_ids,
-        execution_purpose="supplementary" if supplementary else purpose,
-        plan_binding_status="supplementary" if supplementary else binding_status,
-        plan_binding_reason=(
-            ("Owned by the Chat request scope." if run_kind == "chat"
-             else "Owned by the durable supplementary request.")
-            if supplementary
-            else binding_reason
-        ),
+        plan_id=plan_id,
+        plan_step_ids=[],
+        execution_purpose=execution_purpose,
+        plan_binding_status=plan_binding_status,
+        plan_binding_reason=plan_binding_reason,
         execution_status="failed" if result.error else "succeeded",
         lineage_id=getattr(state, "restore_branch_id", None) or "main",
         analysis_generation=int(
@@ -478,7 +410,7 @@ def build_code_execution_receipt(
 
 
 async def record_execution_result(
-    context, code_exec, result, code, description, step_type, purpose, step_ids,
+    context, code_exec, result, code, description, step_type,
     figure_analysis_metadata=None,
 ):
     """Publish one execution receipt, log entry, result, and exploratory figures."""
@@ -540,15 +472,7 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
     description = args.get("description", "")
     step_type = args.get("step_type", "technical")
     persistent_outputs = args.get("persistent_outputs", [])
-    (
-        execution_purpose,
-        plan_step_ids,
-        input_profile_ids,
-        plan_binding_status,
-        binding_warning,
-    ) = (
-        execution_input_binding(state, args)
-    )
+    input_profile_ids, binding_warning = execution_input_binding(state, args)
     is_safe, security_error = self._validate_code(code)
     if not is_safe:
         error_msg = f"Code validation failed: {security_error}"
@@ -846,15 +770,13 @@ async def handle_execute_code(context, tool_call) -> ToolAction:
         else:
             result.output = f"{result.output or ''}\n{staleness_note}".strip()
     code_exec = build_code_execution_receipt(
-        state, code, result, execution_time, execution_purpose, plan_step_ids,
-        cohort_identity, input_profile_ids, plan_binding_status,
+        state, code, result, execution_time, cohort_identity, input_profile_ids,
         binding_warning, persistent_outputs, executor_context=context,
         input_cohort=binding_cohort_after or binding_cohort_before,
         execution_id=execution_id,
     )
     await record_execution_result(
         context, code_exec, result, code, description, step_type,
-        execution_purpose, plan_step_ids,
         figure_analysis_metadata=args.get("figure_analysis_metadata"),
     )
     # Construct the result before appending declaration diagnostics. The code

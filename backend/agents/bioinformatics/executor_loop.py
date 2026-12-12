@@ -619,12 +619,6 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
             "fetch_gene_set": functools.partial(
                 handle_fetch_gene_set, tool_runtime
             ),
-            "register_analysis_plan": functools.partial(
-                handle_register_analysis_plan, tool_runtime
-            ),
-            "register_method_decision": functools.partial(
-                handle_register_method_decision, tool_runtime
-            ),
             "register_publication_table": functools.partial(
                 handle_register_publication_table, tool_runtime
             ),

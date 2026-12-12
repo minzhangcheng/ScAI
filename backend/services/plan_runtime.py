@@ -19,9 +19,10 @@ from backend.services.plan_book import (
     supersede,
 )
 
-#: Revision decisions that count against the per-plan revision budget. A
-#: rejected proposal never changed the plan, so it does not consume the budget.
-_COUNTED_DECISIONS = frozenset({"accepted", "edited", "escalated"})
+#: Revision decisions that count against the per-plan revision budget. The
+#: budget bounds changes actually applied to the plan: a rejected or escalated
+#: proposal never changed it, so neither consumes the budget.
+_COUNTED_DECISIONS = frozenset({"accepted", "edited"})
 
 _STAGES = ("stage1", "stage2")
 

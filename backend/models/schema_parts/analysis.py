@@ -300,9 +300,12 @@ class ScoreDefinition(BaseModel):
     n_genes_matched: Optional[int] = None
     # Result of services.gene_set_provenance.assess_panel_power.
     power: Dict[str, Any] = Field(default_factory=dict)
-    # Plan this score was registered against, and whether the scored panel
-    # still matched the frozen one. Empty plan_id means the score predates
-    # plan enforcement or carries no gene panel.
+    # Every gene set that went into the same multiple-testing correction as
+    # this score. The adjusted p-value depends on the other sets in the call,
+    # so a family that is not declared cannot be interpreted.
+    testing_family: List[str] = Field(default_factory=list)
+    # Legacy plan link from before testing families were recorded on the score.
+    # Kept so old sessions still load; new scores leave plan_id empty.
     plan_id: str = ""
     panel_hash: str = ""
     plan_drift: Dict[str, Any] = Field(default_factory=dict)

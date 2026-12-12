@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from backend.models.schemas import AnalysisState
-from backend.services import plan_book
+from backend.services import plan_book, plan_runtime
 from backend.workflow.callbacks import CallbacksMixin
 
 
@@ -115,6 +115,14 @@ async def test_escalate_holds_proposal_for_user():
     assert stub.doc.pending_proposal == "1. New step"
     assert stub.doc.revisions[-1].decision == "escalated"
     assert stub._publish_plan_update.await_args.args[2] == "change_escalated"
+
+
+@pytest.mark.asyncio
+async def test_escalation_alone_does_not_spend_revision_budget():
+    stub, result = await _run({"decision": "escalate", "guidance": ""})
+
+    assert result["decision"] == "escalate"
+    assert plan_runtime.change_revision_count(stub.doc) == 0
 
 
 @pytest.mark.asyncio

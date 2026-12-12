@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from backend.models.schemas import AgentType, AnalysisState, MessageRole
-from backend.services.plan_book import approve, create_plan_doc, record_change_decision
+from backend.services.plan_book import approve, create_plan_doc, replace_pending
 from backend.workflow.agent_nodes import bioinformatics_node as node
 
 
@@ -165,19 +165,19 @@ async def test_in_execution_revision_returns_context_without_settling_plan():
 
 
 @pytest.mark.asyncio
-async def test_in_execution_revision_over_the_plan_cap_stops_for_a_person():
+async def test_in_execution_revision_at_the_plan_cap_stops_for_a_person():
     state = _state()
     doc = _approved_doc(state)
     # The mid-execution branch records no new revision row here: the plan-change
-    # callback already did. The cap stops the run once the plan holds more
-    # recorded revisions than the configured maximum.
-    for index in range(3):
-        record_change_decision(
+    # callback already did. The cap stops the run once the applied changes have
+    # used the configured revision budget.
+    for index in range(2):
+        replace_pending(
             doc,
-            reason=f"earlier escalation {index}",
+            f"- [ ] Adjusted step {index}\n",
+            reason=f"earlier applied change {index}",
             proposed_by="bioinformatics",
             decided_by="pi",
-            decision="escalated",
         )
     workflow = _workflow(plan_max_revisions=2)
 

@@ -62,28 +62,6 @@ TOOLS = [
                             "switching to a subset. Other objects remain available."
                         ),
                     },
-                    "plan_step_ids": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": (
-                            "Current-plan step IDs this cell may support. The host records "
-                            "these as technical candidate links; the PI decides whether "
-                            "the step is scientifically complete. Omit when uncertain."
-                        ),
-                        "default": [],
-                    },
-                    "execution_purpose": {
-                        "type": "string",
-                        "enum": [
-                            "planned", "supplementary", "repair", "unspecified"
-                        ],
-                        "description": (
-                            "Producer intent only: planned for approved work, repair for a "
-                            "correction, supplementary for out-of-plan exploration, or "
-                            "unspecified when the producer does not nominate an intent."
-                        ),
-                        "default": "unspecified",
-                    },
                     "input_profile_ids": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -302,35 +280,14 @@ TOOLS = [
                             "label)."
                         )
                     },
-                    "plan_step_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": (
-                            "ID of the approved analysis-plan step whose visual "
-                            "deliverable this figure satisfies. This is required when "
-                            "fulfilling a planned figure requirement; omit it only for "
-                            "a genuinely out-of-plan, user-requested supplementary "
-                            "figure. Use the most directly related approved step for an "
-                            "additional supporting figure."
-                        )
-                    },
                     "evidence_execution_id": {
                         "type": "string",
                         "description": (
-                            "Candidate current-run execute_code receipt that produced "
-                            "or directly supports the data shown. If omitted or invalid, "
-                            "the figure can still be reviewed as supplementary but cannot "
-                            "receive plan credit."
+                            "Current execute_code receipt that produced the data "
+                            "shown. Without a valid current receipt the figure is "
+                            "reviewed as supplementary."
                         ),
-                    }
-                    ,
-                    "figure_task_id": {
-                        "type": "string",
-                        "description": (
-                            "Host-owned figure follow-up task ID. Required only in the "
-                            "restricted figure-follow-up pass; omit during ordinary analysis."
-                        ),
-                    }
+                    },
                 },
                 "required": [
                     "code",
@@ -401,7 +358,7 @@ TOOLS = [
                 "set_id so the projection and mapping rate are recorded. Note that a curated set is not automatically "
                 "the right panel: many are broad and mix genes that drive a process with "
                 "genes that suppress it. Read the genes before scoring them, and use "
-                "register_analysis_plan's partition operation when a set needs splitting."
+                "partition_by_direction=true when a set needs splitting."
             ),
             "parameters": {
                 "type": "object",
@@ -476,98 +433,6 @@ TOOLS = [
                     }
                 },
                 "required": ["version"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "register_analysis_plan",
-            "description": (
-                "Freeze a scoring plan BEFORE computing it. Call this first for any "
-                "gene-panel score, then compute, then call register_score citing the "
-                "returned plan_id. Freezing the panel in advance is what separates a "
-                "curation judgement from selecting the panel that gave the answer you "
-                "wanted -- once a result is visible, any change to the panel is "
-                "recorded as a departure from the plan."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "score_name": {
-                        "type": "string",
-                        "description": "Name of the score this plan governs; must match the later register_score call."
-                    },
-                    "method": {
-                        "type": "string",
-                        "description": "Computation you intend to use (e.g. 'sc.tl.score_genes', 'gseapy.prerank')."
-                    },
-                    "hypothesis": {
-                        "type": "string",
-                        "description": "What this score is meant to test, in one sentence."
-                    },
-                    "falsifier": {
-                        "type": "string",
-                        "description": (
-                            "What result would argue AGAINST the hypothesis. Stating this "
-                            "before seeing the result is what makes the test falsifiable."
-                        )
-                    },
-                    "panel_genes": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "The exact gene panel you will score. This is what gets frozen."
-                    },
-                    "panel_source": {
-                        "type": "string",
-                        "description": "Provenance of the panel, same controlled vocabulary as register_score.gene_list_source."
-                    },
-                    "baseline_genes": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "The unedited set from the versioned resource, when the panel was "
-                            "derived from one. Supplying it lets the report show curated and "
-                            "original side by side rather than only the edited version."
-                        )
-                    },
-                    "baseline_source": {
-                        "type": "string",
-                        "description": "Provenance of baseline_genes, same controlled vocabulary."
-                    },
-                    "edit_operations": {
-                        "type": "array",
-                        "description": (
-                            "Typed edits applied to the baseline. Each is "
-                            "{operation, genes, rationale}. Allowed operations: partition "
-                            "(split a mixed-direction set into direction-coherent subsets), "
-                            "union, intersect, restrict_to_measured, remove, add_bespoke. "
-                            "remove and add_bespoke are high-risk and require a rationale of "
-                            "at least 20 characters."
-                        ),
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "operation": {"type": "string"},
-                                "genes": {"type": "array", "items": {"type": "string"}},
-                                "rationale": {"type": "string"}
-                            },
-                            "required": ["operation"]
-                        }
-                    },
-                    "testing_family": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "Names of ALL gene sets you intend to pass to the same enrichment "
-                            "call / multiple-testing correction as this one. A GSEA q-value is "
-                            "computed across every set in the call, so the same panel with the "
-                            "same score can come out significant or not depending only on what "
-                            "else was in the family. Declare it so the result can be read."
-                        )
-                    }
-                },
-                "required": ["score_name", "method", "panel_genes", "panel_source"]
             }
         }
     },
@@ -677,14 +542,14 @@ TOOLS = [
                             "as a non-blocking PI review observation."
                         )
                     },
-                    "plan_id": {
-                        "type": "string",
+                    "testing_family": {
+                        "type": "array",
+                        "items": {"type": "string"},
                         "description": (
-                            "When a gene panel is used, cite the plan_id returned by "
-                            "register_analysis_plan before this score was computed. The panel "
-                            "you register here is re-hashed against the frozen one; if it has "
-                            "changed, the difference is recorded on the score. A missing or "
-                            "unknown plan is recorded for PI review and does not reject the call."
+                            "Every gene set that went into the same enrichment call as "
+                            "this score (the multiple-testing family). Required for "
+                            "ranked enrichment and over-representation scores; the "
+                            "q-value cannot be interpreted without it."
                         )
                     },
                     "n_genes_matched": {
@@ -778,76 +643,6 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "register_method_decision",
-            "description": (
-                "Record a PI/Bioinformatics scientific method choice, non-selection, "
-                "or inconclusive decision against a successful execution. This is "
-                "provenance for PI/report review and never controls workflow progress "
-                "or selects a method. For host-profiled bulk input, input_profile_id "
-                "is required; other analyses may omit it."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "modality": {
-                        "type": "string",
-                        "description": (
-                            "Analysis modality or method family, for example "
-                            "'bulk_rna_seq' or 'single_cell_trajectory'."
-                        ),
-                    },
-                    "input_profile_id": {
-                        "type": "string",
-                        "description": (
-                            "Required only for a host-profiled bulk input."
-                        ),
-                    },
-                    "plan_step_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Approved plan step associated with the choice.",
-                    },
-                    "claim_level": {
-                        "type": "string",
-                        "enum": ["inferential", "descriptive", "not_feasible"],
-                    },
-                    "decision_status": {
-                        "type": "string",
-                        "enum": ["selected", "not_selected", "inconclusive"],
-                    },
-                    "method": {"type": "string"},
-                    "rationale": {"type": "string"},
-                    "diagnostics": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "Observed diagnostics considered by Bioinformatics/PI. "
-                            "No host-defined checklist or threshold is implied."
-                        ),
-                    },
-                    "limitations": {
-                        "type": "string",
-                        "description": "Known limitations or unresolved uncertainty.",
-                    },
-                    "execution_id": {"type": "string"},
-                    "pi_consultation_id": {
-                        "type": "string",
-                        "description": (
-                            "Optional receipt returned by consult_pi when that "
-                            "consultation informed the decision."
-                        ),
-                    },
-                },
-                "required": [
-                    "modality", "claim_level", "decision_status", "method",
-                    "rationale", "execution_id",
-                ],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "register_publication_table",
             "description": (
                 "Register an existing workspace CSV as a publication table. The "
@@ -871,15 +666,6 @@ TOOLS = [
                             "invalid or missing value leaves the table without a valid "
                             "producer receipt."
                         ),
-                    },
-                    "plan_step_ids": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": (
-                            "Candidate approved-plan steps supported by the table. The PI "
-                            "decides whether those steps are scientifically complete."
-                        ),
-                        "default": [],
                     },
                 },
                 "required": ["name", "description", "csv_path"],

@@ -308,15 +308,15 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         if request.diagnostic or request.purpose in {"baseline", "diagnostic"}
         else request.producer_run_kind
     )
-    plan_bound_result = bool(
+    receipt_bound_result = bool(
         attempt.current_plan_id
-        and request.plan_step_id is not None
+        and request.source_execution_id
         and (request.purpose or "result") == "result"
         and not request.diagnostic
     )
-    if plan_bound_result and source_receipt is None:
+    if receipt_bound_result and source_receipt is None:
         _discard_attempt_staging(attempt)
-        return "Figure generation failed: the plan-bound figure source receipt is unavailable."
+        return "Figure generation failed: the receipt-bound figure source receipt is unavailable."
     figure = PublicationFigure(
         id=str(uuid.uuid4()),
         name=attempt.safe_name,
@@ -350,7 +350,7 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         cohort_generation=provenance["cohort_generation"],
         cohort_digest=provenance["cohort_digest"],
         source_execution_id=request.source_execution_id,
-        provenance_schema_version=2 if plan_bound_result else None,
+        provenance_schema_version=3 if receipt_bound_result else None,
         producer_run_kind=producer_run_kind,
         producer_run_scope_id=(
             str(request.producer_run_scope_id or "") or None
@@ -358,7 +358,7 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         source_execution_run_kind=(
             str(getattr(source_receipt, "executor_run_kind", "") or "") or None
         ),
-        source_execution_validated=True if plan_bound_result else None,
+        source_execution_validated=True if receipt_bound_result else None,
         source_preparation_id=(
             str(getattr(source_receipt, "adata_source_preparation_id", "") or "")
             or None
@@ -371,7 +371,7 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         ),
     )
     agent._refresh_figure_integrity_hashes(figure)
-    if plan_bound_result:
+    if receipt_bound_result:
         from ...services.figure_followup import validate_publication_figure_provenance
 
         reason = validate_publication_figure_provenance(

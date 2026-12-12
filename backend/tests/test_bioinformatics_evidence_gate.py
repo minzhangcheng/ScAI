@@ -175,7 +175,6 @@ async def test_register_score_limitations_remain_advisory_inside_real_tool_loop(
         "parameters": {},
         "gene_list": ["GENE1", "GENE2"],
         "gene_list_source": "",
-        "plan_id": "missing-plan",
     }
     responses = []
     for index in range(4):
@@ -287,7 +286,9 @@ async def test_register_score_limitations_remain_advisory_inside_real_tool_loop(
     assert len(state.score_definitions) == 1
     assert "pi_review_observations" in state.score_definitions[0].plan_drift
     gates = {item["gate"] for item in result["evidence_gate_findings"]}
-    assert gates == {"register-score-provenance", "register-score-plan"}
+    # Only provenance remains observable; frozen-plan linkage is no longer part
+    # of register_score, so no plan observation can be produced here.
+    assert gates == {"register-score-provenance"}
     for item in result["evidence_gate_findings"]:
         assert item["severity"] == "advise"
         assert item["forced_release"] is False

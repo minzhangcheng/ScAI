@@ -183,7 +183,6 @@ async def _draft_revision_proposal(self, state, analysis_state, doc):
             f"{reason}\n\nUser review feedback (takes precedence):\n"
             f"{user_feedback}"
         )
-        _append_note(doc, analysis_state, "user", "feedback", user_feedback)
     current = doc.pending_proposal or plan_book.pending_markdown(doc)
     markdown = await _draft_markdown(
         self,
@@ -197,6 +196,10 @@ async def _draft_revision_proposal(self, state, analysis_state, doc):
     )
     if markdown is None:
         return None, ""
+    # A failed redraft keeps the feedback for the next attempt: recording the
+    # note only on success keeps a recovered run from listing it twice.
+    if user_feedback:
+        _append_note(doc, analysis_state, "user", "feedback", user_feedback)
     doc.pending_proposal = markdown
     _append_note(doc, analysis_state, "bioinformatics", "revision", markdown)
     # Only a successful redraft consumes the user's feedback.

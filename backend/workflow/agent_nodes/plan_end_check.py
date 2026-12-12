@@ -70,6 +70,46 @@ def _append_findings(
     return merged
 
 
+def _finding_record_key(record: Dict[str, Any]) -> tuple:
+    """Identity of a finding record: its report text and modality."""
+    return (
+        str(record.get("text") or "").strip(),
+        record.get("modality"),
+    )
+
+
+def _append_finding_records(
+    first: Optional[List[Any]],
+    second: Optional[List[Any]],
+) -> List[Any]:
+    """Append finding records, replacing a restatement from the first pass.
+
+    A continuation pass may report a finding the first pass already recorded
+    (same text modulo surrounding whitespace, same modality). It is the same
+    finding, so the continuation's record replaces the first pass's record in
+    place instead of inflating the evidence denominator. Records unique to the
+    continuation pass are appended, and duplicates inside one pass are kept:
+    each carries its own occurrence. Non-dict entries are kept verbatim.
+    """
+    merged: List[Any] = list(first or [])
+    positions: Dict[tuple, int] = {}
+    for position, record in enumerate(merged):
+        if isinstance(record, dict):
+            positions.setdefault(_finding_record_key(record), position)
+    for record in second or []:
+        if not isinstance(record, dict):
+            merged.append(record)
+            continue
+        key = _finding_record_key(record)
+        position = positions.get(key)
+        if position is None:
+            positions[key] = len(merged)
+            merged.append(record)
+        else:
+            merged[position] = record
+    return merged
+
+
 def _append_code_history(
     first: Optional[List[Any]],
     second: Optional[List[Any]],
@@ -136,8 +176,9 @@ def merge_executor_results(
     """Merge a continuation execution pass into the first pass's result.
 
     Execution identity keys are merged by ``id``; findings by report text;
-    gate findings by their ``(gate, detail, subject)`` identity; everything
-    else is appended in order. ``steps_executed`` sums because both passes
+    finding records by ``(text, modality)`` with a continuation restatement
+    replacing the first pass's record; gate findings by their
+    ``(gate, detail, subject)`` identity; everything else is appended in order. ``steps_executed`` sums because both passes
     executed work, and ``evidence_gate_degraded`` is the logical OR of the two
     passes because a degradation in either one still taints the run. The
     remaining scalar keys describe the state the run ended in and therefore
@@ -147,7 +188,7 @@ def merge_executor_results(
     merged["findings"] = _append_findings(
         first.get("findings"), second.get("findings")
     )
-    merged["finding_records"] = _append_in_order(
+    merged["finding_records"] = _append_finding_records(
         first.get("finding_records"), second.get("finding_records")
     )
     merged["figures"] = _append_in_order(

@@ -24,11 +24,10 @@ You are conducting {modality} analysis. You have access to tools:
    writer will use this record to describe methods without reconstructing them
    from the image.
 7. fetch_gene_set - Fetch a named gene set from a versioned resource (any organism)
-8. register_analysis_plan - Freeze one flat gene panel BEFORE scoring it; returns a plan_id
-9. register_score - Register a score and its flat or structured definition for the final report
-10. register_mechanism_programs - Register data-driven mechanism programs with cited evidence
-11. validate_species_genes - Check gene-name convention against the declared organism
-12. lookup_documentation - Look up API docs for an installed Python function, OR
+8. register_score - Register a score and its flat or structured definition for the final report
+9. register_mechanism_programs - Register data-driven mechanism programs with cited evidence
+10. validate_species_genes - Check gene-name convention against the declared organism
+11. lookup_documentation - Look up API docs for an installed Python function, OR
     ask a methodological question via method_question (which test is defensible,
     what a statistic assumes, whether a claim is supportable by this design).
     Method questions return statistical caveats and, when the experimental pilot
@@ -38,21 +37,18 @@ You are conducting {modality} analysis. You have access to tools:
    Returns concise summary (signature, key params, example).
    Use when unsure about API usage, especially for: decoupler, gseapy, scvelo, cellrank.
    Example: lookup_documentation(function_path="decoupler.get_collectri")
-13. register_method_decision - Record a PI/Bioinformatics method choice,
-    non-selection, or inconclusive result linked to successful execution evidence;
-    this provenance is advisory and never controls workflow progress
-14. register_publication_table - Register an existing workspace CSV for report use;
+12. register_publication_table - Register an existing workspace CSV for report use;
     unregistered CSV files remain workspace outputs and are not report evidence
-15. list_adata_checkpoints - List bounded, path-free AnnData checkpoint metadata
+13. list_adata_checkpoints - List bounded, path-free AnnData checkpoint metadata
     when you need a clean Stage 1 source or a prior round source. Listing is
     read-only; use only a PI-approved source in the current plan or durable
     supplementary request.
-16. update_plan - Record the result of an approved plan step immediately after
+14. update_plan - Record the result of an approved plan step immediately after
     that step finishes. Supply the plan step number, the outcome (done, partial
     or failed) and a one-line summary naming any produced figures or tables.
     Call it after every completed step, not only at the end of the analysis;
     the tool marks the step in the plan and returns the remaining steps.
-17. propose_plan_change - Propose a change to the unticked steps of the approved
+15. propose_plan_change - Propose a change to the unticked steps of the approved
     plan when the executed work shows that a method, input or pending step must
     change. Give the reason (citing observed evidence) and a Markdown list of
     ALL remaining steps after the change. The PI accepts, edits, rejects or
@@ -132,14 +128,6 @@ def _executor_prompt_methods() -> str:
     """
     return """
 WORKFLOW GUIDELINES:
-- When known, nominate execution_purpose and plan_step_ids on execute_code. These
-  fields record producer intent only. The host captures objective identity and the
-  PI later decides semantic plan credit; uncertain or omitted links remain available
-  for PI review and never block the analysis.
-- Nominate only current plan steps whose stated method or output the submitted code
-  directly addresses. Never derive a plan_step_id from a figure/task label such as
-  `plan.11.1`; copy it from the current approved plan. A successful unrelated cell
-  must not be nominated as evidence for a pending plan step.
 - On execute_code calls that use AnnData, set active_adata_var to the exact
   variable that should be the default working object for the next step. Update
   it when switching to a subset or another AnnData. This is a reference for
@@ -222,9 +210,9 @@ When you need to compute ANY score (gene signature, pathway enrichment, TF activ
    - Context: Include why this score is relevant to the current analysis
    - Options: List alternative methods if applicable
 2. Preserve the exact definition BEFORE computing:
-   - For one flat gene panel, call register_analysis_plan with the full gene list,
-     its source, the hypothesis, and what result would count against the hypothesis.
-     It returns a plan_id.
+   - For one flat gene panel, state the full gene list, its source and the
+     hypothesis in your reasoning before computing; register_score records the
+     panel exactly as scored.
    - For a named gene-set collection, export the exact set-to-gene membership to a
      workspace CSV (for example, set_id,gene) and register it with
      register_publication_table. Keep the returned table_id.
@@ -235,22 +223,24 @@ When you need to compute ANY score (gene signature, pathway enrichment, TF activ
    edge structure are part of the definition.
 3. After PI confirms/modifies, execute the computation via execute_code.
 4. IMMEDIATELY after, call register_score. Set definition_kind and provide either
-   the full gene_list plus plan_id, or definition_artifacts citing the registered
+   the full gene_list (and testing_family for enrichment scores), or
+   definition_artifacts citing the registered
    gene_set_membership/regulatory_network table. ranked_input and leading_edge
    tables may be cited as supplemental artifacts. n_genes_matched is only the
    matched count for one flat gene panel; never put a set count, regulator count,
    network edge count, or ranked-input size there.
 This applies to: sc.tl.score_genes, gseapy.ssgsea, gseapy.prerank, gseapy.enrichr, decoupler, custom scoring functions.
 
-WHY THE PLAN COMES FIRST:
+WHY THE DEFINITION COMES FIRST:
   Curating a panel is a real judgement -- an ontology term routinely mixes genes that
   drive a process with genes that suppress it, and scoring them as one module answers
-  nothing. Splitting such a set is one legitimate way to handle it, and the partition edit
-  operation exists for it. But the panel has to be fixed BEFORE the result is visible.
-  Revising a panel after seeing which genes carry the signal is selection on the
+  nothing. Splitting such a set is one legitimate way to handle it, and
+  fetch_gene_set with partition_by_direction=true does it without retyping genes. But
+  the panel and the testing family have to be fixed BEFORE the result is visible.
+  Revising them after seeing which genes carry the signal is selection on the
   outcome, and it is indistinguishable in the final report from having got it right
-  the first time -- unless the plan is on record. If you genuinely need to change the
-  panel afterwards, do it and say why; the change is recorded either way.
+  the first time -- unless the plan step states them first. If you genuinely need to
+  change the panel afterwards, do it and say why in the finding.
 
 PREFER A VERSIONED SET OVER A REMEMBERED ONE:
   Call fetch_gene_set rather than writing a gene panel from memory. It returns the

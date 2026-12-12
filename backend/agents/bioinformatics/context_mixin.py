@@ -316,8 +316,9 @@ class ContextMixin:
                 "## Host-observed bulk input profiles\n"
                 "These are input facts, not a method choice. PI determines claim "
                 "level and Bioinformatics selects and justifies a compatible method. "
-                "When bulk findings depend on a method choice, record that choice with "
-                "register_method_decision. Register CSV outputs intended for reports "
+                "When bulk findings depend on a method choice, record the selected, "
+                "not-selected, or inconclusive method and its diagnostics in the "
+                "update_plan summary of the step. Register CSV outputs intended for reports "
                 "with register_publication_table. Missing registrations remain visible "
                 "for PI review and do not block the workflow.\n"
                 + "\n".join(profile_lines)

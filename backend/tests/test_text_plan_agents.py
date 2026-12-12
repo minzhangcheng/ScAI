@@ -142,6 +142,16 @@ def test_normalize_end_check_numbers_list_steps():
     assert result["new_steps"] == "1. GSEA\n2. Trajectory"
 
 
+def test_steps_text_strips_list_markers():
+    result = normalize_end_check(
+        {
+            "decision": "continue",
+            "new_steps": ["- [ ] QC", "- [x] DE", "* GSEA", "2) Trajectory", "3. Velocity"],
+        }
+    )
+    assert result["new_steps"] == "1. QC\n2. DE\n3. GSEA\n4. Trajectory\n5. Velocity"
+
+
 def test_normalize_plan_change_decision_numbers_list_steps():
     result = normalize_plan_change_decision(
         {"decision": "edit", "pending_markdown": ["Run DE", "Run GSEA"]},

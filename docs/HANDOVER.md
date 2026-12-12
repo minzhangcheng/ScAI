@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.4 · **Last updated**: 2026-12-12
+**Version**: 0.69.5 · **Last updated**: 2026-12-12
 
 ## Architecture and source map
 
@@ -54,10 +54,10 @@ approved plan is stored on `AnalysisState.plan_docs` and rendered to
 ordinary Bioinformatics run the executor ticks executed steps through
 `update_plan` and proposes pending-only revisions through `propose_plan_change`;
 the host records each decision and lets the PI decide in-loop (accept, edit,
-reject, or escalate to the user for review). Once `plan_max_revisions` accepted,
-edited or escalated revisions are recorded, further change proposals are
-rejected, and an execution that escalates past the limit stops for a person to
-review. The PI performs one
+reject, or escalate to the user for review). Once `plan_max_revisions` changes
+have been applied to the plan (accepted or edited, including user-approved
+escalations), further change proposals are rejected, and an execution that
+escalates past the limit stops for a person to review. The PI performs one
 end-of-run check (bounded by `plan_end_check_max_continues`), and finding-evidence
 links are attached mechanically when results are collected. Plan changes are
 published to the frontend plan panel. Sessions created before 0.69.2 (a current
@@ -111,11 +111,14 @@ through `backend/services/method_rules.py`. Its enforcement values are
 findings as advisories, and `passed is True`. Scientific acceptance belongs to
 the PI, including when provenance is incomplete or methods are debatable.
 
-Bioinformatics tools register plans, scores, methods, sample counts, findings,
-tables, and figures alongside their execution identities. Preserve that linkage
-through persistence and report assembly. A completed execution proves that code
-ran; scientific sufficiency requires separate review. Retain older registered
-plans and scores so the PI can assess the full record.
+Bioinformatics tools register scores, sample counts, findings, tables, and figures
+alongside their execution identities; plans are written and ticked in the plan
+document, not registered as evidence records. Execution receipts, tables, and
+findings keep no plan-step references: their scientific meaning is read from the
+plan document, and finding-evidence linkage is mechanical. Preserve the execution
+identity through persistence and report assembly. A completed execution proves
+that code ran; scientific sufficiency requires separate review. Retain older
+scores and plan documents so the PI can assess the full record.
 
 The analysis environment is Python-only. There is no R runtime or R service;
 method guidance records relevant limitations of the Python alternatives.
@@ -210,6 +213,15 @@ Publication identity follows registered artifacts, logical figure IDs, and
 revision lineage. Keep reports and galleries linked to the materialized output
 of the recorded execution. Files remaining on disk do not automatically make
 an earlier revision eligible for publication.
+
+A publication figure records provenance schema v3 when it cites a current ordinary
+execution receipt; v3 binds the figure to that receipt (round, lineage, preparation,
+generation) and takes its purpose from the receipt, so plan-step linkage is no
+longer part of the figure contract. Schema v2, which encoded plan-step binding, is
+revalidated only for figure records written before 0.69.5. Offline re-rendering of
+an existing report (`backend/regenerate_report_html.py`) no longer shows
+post-execution review entries; the technical-review notice keeps figure-layout and
+report observations.
 
 New analyses save PI-authored round chapters for reuse in final reports, with
 global methods and synthesis sections. Captions and artifact references remain

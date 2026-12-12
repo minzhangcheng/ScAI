@@ -339,7 +339,7 @@ def validate_publication_figure_provenance(
     followup_scope: dict[str, Any] | None = None,
     current_receipts: Iterable[Any] = (),
 ) -> str | None:
-    """Revalidate plan-bound figure provenance against durable receipts."""
+    """Revalidate receipt-bound (v3) and legacy plan-bound (v2) figure provenance."""
     version = _value(figure, "provenance_schema_version")
     plan_id = str(_value(figure, "plan_id", "") or "").strip()
     purpose = str(_value(figure, "purpose", "result") or "result")
@@ -364,10 +364,10 @@ def validate_publication_figure_provenance(
                 "result figure."
             )
         return str(_value(figure, "provenance_validation_reason", "") or "") or None
-    if int(version or 0) != 2:
+    if int(version or 0) not in (2, 3):
         return "Figure provenance schema version is not supported."
     if not source_id:
-        return "Schema-v2 plan-bound figure has no source execution ID."
+        return "Receipt-bound figure has no source execution ID."
     source = _receipt_map(state, current_receipts).get(source_id)
     if source is None:
         return f"Figure source execution {source_id} is missing from durable code history."
@@ -395,22 +395,24 @@ def validate_publication_figure_provenance(
         return "Persisted source run kind disagrees with the durable execution receipt."
     if _value(figure, "source_execution_validated") is not True:
         return "Figure source execution was not validated at creation."
-    if (
-        str(_value(source, "plan_binding_status", "") or "")
-        not in PLAN_LINKED_RECEIPT_STATUSES
-    ):
-        return "Figure source receipt is not bound to the approved plan."
-    try:
-        plan_step_id = int(_value(figure, "plan_step_id", 0) or 0)
-    except (TypeError, ValueError):
-        plan_step_id = 0
-    source_steps = {
-        int(raw)
-        for raw in (_value(source, "plan_step_ids", None) or [])
-        if str(raw).isdigit() and int(raw) > 0
-    }
-    if plan_step_id <= 0 or plan_step_id not in source_steps:
-        return "Figure plan step is not linked to its source execution receipt."
+    if int(version or 0) == 2:
+        # v2 figures are legacy plan-bound records: keep their plan checks.
+        if (
+            str(_value(source, "plan_binding_status", "") or "")
+            not in PLAN_LINKED_RECEIPT_STATUSES
+        ):
+            return "Figure source receipt is not bound to the approved plan."
+        try:
+            plan_step_id = int(_value(figure, "plan_step_id", 0) or 0)
+        except (TypeError, ValueError):
+            plan_step_id = 0
+        source_steps = {
+            int(raw)
+            for raw in (_value(source, "plan_step_ids", None) or [])
+            if str(raw).isdigit() and int(raw) > 0
+        }
+        if plan_step_id <= 0 or plan_step_id not in source_steps:
+            return "Figure plan step is not linked to its source execution receipt."
     source_preparation = str(_value(source, "adata_source_preparation_id", "") or "") or None
     figure_preparation = str(_value(figure, "source_preparation_id", "") or "") or None
     if figure_preparation != source_preparation:

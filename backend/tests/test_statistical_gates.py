@@ -37,6 +37,37 @@ def _plan(plan_id, *, family=()):
     return SimpleNamespace(id=plan_id, testing_family=list(family))
 
 
+def test_testing_family_declared_on_score_satisfies_gate():
+    from backend.models.schemas import ScoreDefinition
+
+    score = ScoreDefinition(
+        score_name="s",
+        method="gseapy.prerank",
+        description="ranked enrichment",
+        testing_family=["HALLMARK_A", "HALLMARK_B"],
+    )
+
+    assert check_declared_testing_family([score], []) == []
+
+
+def test_testing_family_falls_back_to_legacy_scoring_plan():
+    from backend.models.schemas import ScoreDefinition, ScoringPlan
+
+    plan = ScoringPlan(
+        score_name="s",
+        method="gseapy.prerank",
+        testing_family=["A"],
+    )
+    score = ScoreDefinition(
+        score_name="s",
+        method="gseapy.prerank",
+        description="ranked enrichment",
+        plan_id=plan.id,
+    )
+
+    assert check_declared_testing_family([score], [plan]) == []
+
+
 def test_underpowered_negative_claim_is_observed():
     """The real failure: 'not significant' from a five-gene panel."""
     scores = [_score("panel_x", underpowered=True, effective_n=5)]

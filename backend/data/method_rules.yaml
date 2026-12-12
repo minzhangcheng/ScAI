@@ -79,11 +79,10 @@ rules:
   why: 'Choosing what to correct over after seeing the p-values is part of the garden of forking
     paths. Correcting within one contrast, across all contrasts, or across a whole study are
     different budgets, and picking whichever gives the wanted answer is unfalsifiable from
-    the output alone. In code this reaches the model as a note on plan drift rather than as
-    a refusal: register_score accepts a panel that departs from its frozen plan and records
-    the difference, because refusing would leave no way to record a deliberate change.'
-  python: register_analysis_plan freezes the panel and the intended family and returns a plan_id;
-    register_score cites it and the panel is re-hashed.
+    the output alone. In code this is guidance rather than a refusal: register_score records
+    the panel and testing family as scored.'
+  python: register_score records the gene panel as scored and the testing_family of the
+    enrichment call; state both in the plan step before computing.
   citations:
   - Benjamini & Hochberg 1995 J R Stat Soc B 57:289-300
   - Wijesooriya et al. 2022 PLoS Comput Biol 18(3):e1009935 -- unreported analytic choices
@@ -405,8 +404,7 @@ rules:
     and core panels, each with its own provenance. Genes annotated to both directions are
     separated rather than counted toward both arms. Only the biological-process branch carries
     those terms, so elsewhere the split is refused and the mixing has to be stated in the
-    finding instead. register_analysis_plan''s partition operation remains available for splits
-    the ontology cannot make.'
+    finding instead.'
   citations:
   - 'No upstream citation: this is ScAI''s own guidance, added because a direction-mixed set
     scores identically whether a process is active or suppressed. Not claimed as a bioSkills

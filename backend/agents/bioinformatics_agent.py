@@ -90,8 +90,6 @@ from .bioinformatics.executor_gene_sets import (
 )
 from .bioinformatics.executor_registration import (
     eligible_execution_ids,
-    handle_register_analysis_plan,
-    handle_register_method_decision,
     handle_register_mechanisms,
     handle_register_publication_table,
     handle_register_score,

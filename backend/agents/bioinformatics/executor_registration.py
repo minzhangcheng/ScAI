@@ -37,122 +37,6 @@ def mechanism_execution_id_error(programs, eligible_ids: set[str]) -> str | None
     )
 
 
-async def handle_register_method_decision(context, tool_call) -> ToolAction:
-    """Persist an agent method decision without prescribing or judging it."""
-    from ...models.schemas import MethodDecision
-
-    state = context.state
-    args = tool_call.arguments
-    modality = str(args.get("modality") or "bulk_rna_seq").strip()
-    profile_id = str(args.get("input_profile_id") or "").strip()
-    profile = next((
-        item for item in state.bulk_input_profiles if item.id == profile_id
-    ), None)
-    execution_id = str(args.get("execution_id") or "").strip()
-    execution = next((
-        item for item in context.agent.code_history if item.id == execution_id
-    ), None)
-    error = current_execution_identity_error(state, execution, executor_context=context)
-    if not modality:
-        error = error or "modality is required"
-    elif modality == "bulk_rna_seq":
-        if profile is None:
-            error = "input_profile_id does not identify a current host profile"
-        elif error is None and profile.id not in (execution.input_profile_ids or []):
-            error = "execution_id is not bound to the selected host input profile"
-    elif profile_id and profile is None:
-        error = "input_profile_id does not identify a current host profile"
-
-    raw_step_id = args.get("plan_step_id")
-    plan_step_id = None
-    if raw_step_id is not None:
-        try:
-            plan_step_id = int(raw_step_id)
-        except (TypeError, ValueError):
-            error = error or "plan_step_id must be a positive integer"
-        else:
-            if plan_step_id < 1:
-                error = error or "plan_step_id must be a positive integer"
-            elif state.current_plan is not None and not any(
-                int(step.id) == plan_step_id for step in state.current_plan.steps
-            ):
-                error = error or "plan_step_id does not identify a current plan step"
-
-    pi_consultation_id = str(args.get("pi_consultation_id") or "").strip() or None
-    if pi_consultation_id is not None and not any(
-        item.id == pi_consultation_id and item.step_type == "consult_pi"
-        for item in context.analysis_log
-    ):
-        error = error or "pi_consultation_id does not identify a current PI consultation"
-
-    rationale = str(args.get("rationale") or "").strip()
-    method = str(args.get("method") or "").strip()
-    claim_level = str(args.get("claim_level") or "").strip()
-    decision_status = str(args.get("decision_status") or "selected").strip()
-    diagnostics = [
-        str(item).strip()[:1000]
-        for item in (args.get("diagnostics") or [])
-        if str(item).strip()
-    ][:20]
-    limitations = str(args.get("limitations") or "").strip()[:4000]
-    if not method:
-        error = error or "method is required"
-    elif claim_level not in {"inferential", "descriptive", "not_feasible"}:
-        error = error or "claim_level is outside the closed vocabulary"
-    elif decision_status not in {"selected", "not_selected", "inconclusive"}:
-        error = error or "decision_status is outside the closed vocabulary"
-    elif len(rationale) < 20:
-        error = error or "rationale must explain the scientific choice"
-    if error:
-        context.messages.append({
-            "role": "tool",
-            "tool_call_id": tool_call.id,
-            "content": f"register_method_decision rejected: {error}.",
-        })
-        return ToolAction.CONTINUE
-
-    decision = MethodDecision(
-        modality=modality,
-        input_profile_id=profile.id if profile is not None else None,
-        plan_step_id=plan_step_id,
-        claim_level=claim_level,
-        decision_status=decision_status,
-        method=method,
-        rationale=rationale[:4000],
-        diagnostics=diagnostics,
-        limitations=limitations,
-        execution_id=execution.id,
-        decision_source=(
-            "bioinformatics_with_pi_consultation"
-            if pi_consultation_id is not None
-            else "approved_plan_and_bioinformatics"
-        ),
-        pi_consultation_id=pi_consultation_id,
-        round_number=state.current_round,
-    )
-    state.method_decisions.append(decision)
-    context.messages.append({
-        "role": "tool",
-        "tool_call_id": tool_call.id,
-        "content": (
-            f"Method decision recorded: {decision.id}. Status: "
-            f"{decision.decision_status}; claim level: {decision.claim_level}; "
-            f"method: {decision.method}. This record is advisory provenance and "
-            "does not control workflow progress."
-        ),
-    })
-    context.analysis_log.append(AnalysisStep(
-        step_number=context.step_count,
-        step_type="register_method_decision",
-        agent_reasoning=context.agent_reasoning,
-        code_description=(
-            f"Method decision {decision.id} ({decision.modality}, "
-            f"{decision.decision_status}): {decision.method}"
-        ),
-    ))
-    return ToolAction.CONTINUE
-
-
 async def handle_register_publication_table(context, tool_call) -> ToolAction:
     """Register a CSV through host-owned path, digest, and lifecycle checks."""
     import csv
@@ -224,17 +108,6 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
     )
     source_error = current_execution_identity_error(state, source, executor_context=context)
     source_current = source_error is None
-    approved_steps = {
-        int(step.id) for step in (getattr(state.current_plan, "steps", None) or [])
-    }
-    candidate_steps = sorted({
-        int(value) for value in (args.get("plan_step_ids") or [])
-        if isinstance(value, int)
-        and not isinstance(value, bool)
-        and value in approved_steps
-    })
-    if not source_current or getattr(context, "executor_run_kind", None) == "chat":
-        candidate_steps = []
     _provenance, _provenance_error = artifact_provenance(
         state,
         source_id or None,
@@ -265,16 +138,11 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         review_status=FigureReviewStatus.APPROVED,
         lineage_id=_provenance["lineage_id"],
         plan_id=_provenance["plan_id"],
-        plan_step_ids=candidate_steps,
-        plan_binding_status="candidate" if candidate_steps else "unverified",
+        plan_step_ids=[],
+        plan_binding_status="unverified",
         plan_binding_reason=(
-            "Current producer receipt and nominated plan step recorded for PI review."
-            if candidate_steps else
-            (
-                f"No current eligible producer receipt was available: {source_error}."
-                if source_error else
-                "No candidate current-plan step was supplied."
-            )
+            f"No current eligible producer receipt was available: {source_error}."
+            if source_error else None
         ),
         round_number=_provenance["round_number"],
         analysis_generation=_provenance["analysis_generation"],
@@ -290,7 +158,11 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         "tool_call_id": tool_call.id,
         "content": (
             f"Publication table registered: {table.id} ({relative.as_posix()}, "
-            f"{table.total_rows} rows). Plan binding: {table.plan_binding_status}."
+            f"{table.total_rows} rows)."
+            + (
+                f" Producer receipt: {source_error}."
+                if source_error else ""
+            )
         ),
     })
     context.analysis_log.append(AnalysisStep(
@@ -299,107 +171,6 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         agent_reasoning=context.agent_reasoning,
         code_description=f"Publication table {table.id}: {table.name}",
     ))
-    return ToolAction.CONTINUE
-
-
-async def handle_register_analysis_plan(context, tool_call) -> ToolAction:
-    state = context.state
-    messages = context.messages
-    analysis_log = context.analysis_log
-    step_count = context.step_count
-    agent_reasoning = context.agent_reasoning
-    args = tool_call.arguments
-    from ...models.schemas import ScoringPlan
-    from ...services.analysis_plan import (
-        canonical_panel, panel_hash, summarize_edits,
-        validate_edit_operations,
-    )
-    from ...services.gene_set_provenance import parse_provenance
-
-    panel = canonical_panel(args.get("panel_genes"))
-    if not panel:
-        messages.append({
-            "role": "tool",
-            "tool_call_id": tool_call.id,
-            "content": (
-                "register_analysis_plan rejected: panel_genes is empty. "
-                "Freeze the exact panel you intend to score."
-            ),
-        })
-        return ToolAction.CONTINUE
-
-    _prov, prov_error = parse_provenance(args.get("panel_source"))
-    if prov_error:
-        messages.append({
-            "role": "tool",
-            "tool_call_id": tool_call.id,
-            "content": f"register_analysis_plan rejected: {prov_error}",
-        })
-        return ToolAction.CONTINUE
-
-    edits, edit_error = validate_edit_operations(
-        args.get("edit_operations")
-    )
-    if edit_error:
-        messages.append({
-            "role": "tool",
-            "tool_call_id": tool_call.id,
-            "content": f"register_analysis_plan rejected: {edit_error}",
-        })
-        return ToolAction.CONTINUE
-
-    plan = ScoringPlan(
-        score_name=args.get("score_name", ""),
-        method=args.get("method", ""),
-        hypothesis=args.get("hypothesis", ""),
-        falsifier=args.get("falsifier", ""),
-        panel_genes=panel,
-        panel_hash=panel_hash(panel),
-        panel_source=args.get("panel_source", ""),
-        baseline_genes=canonical_panel(args.get("baseline_genes")),
-        baseline_source=args.get("baseline_source", ""),
-        edit_operations=edits,
-        testing_family=[str(t) for t in (args.get("testing_family") or [])],
-        registered_at_step=step_count,
-        round_number=state.current_round,
-    )
-    state.scoring_plans.append(plan)
-
-    plan_lines = [
-        f"Plan frozen. plan_id={plan.id}. "
-        f"Panel: {len(panel)} gene(s), hash {plan.panel_hash}. "
-        f"Cite this plan_id when you call register_score."
-    ]
-    edit_summary = summarize_edits(edits)
-    if edit_summary:
-        plan_lines.append(edit_summary + ".")
-    if not plan.falsifier:
-        plan_lines.append(
-            "No falsifier was stated. A score with no result that "
-            "would count against it cannot support a conclusion "
-            "either way."
-        )
-    if not plan.testing_family:
-        plan_lines.append(
-            "No testing_family was declared. If this panel goes into a "
-            "shared enrichment call, its q-value depends on the other "
-            "sets in that call and cannot be interpreted alone."
-        )
-    messages.append({
-        "role": "tool",
-        "tool_call_id": tool_call.id,
-        "content": " ".join(plan_lines),
-    })
-
-    analysis_log.append(AnalysisStep(
-        step_number=step_count, step_type="register_analysis_plan",
-        agent_reasoning=agent_reasoning,
-        code_description=(
-            f"Plan {plan.id} for {plan.score_name}: "
-            f"{len(panel)} genes via {plan.method}"
-        ),
-    ))
-
     return ToolAction.CONTINUE
 
 
@@ -412,8 +183,9 @@ async def handle_register_score(context, tool_call) -> ToolAction:
     agent_reasoning = context.agent_reasoning
     args = tool_call.arguments
     from ...models.schemas import ScoreDefinition, ScoreDefinitionArtifactRef
-    from ...services.analysis_plan import (
-        describe_drift, diff_panels, panel_hash,
+    from ...services.analysis_plan import panel_hash
+    from ...services.statistical_gate_vocabulary import (
+        FAMILY_REQUIRED_KINDS, score_kind,
     )
     from ...services.gene_set_provenance import (
         assess_panel_power, parse_provenance, power_caveat,
@@ -594,48 +366,15 @@ async def handle_register_score(context, tool_call) -> ToolAction:
             detail=str(prov_error),
         )
 
-    # Link a flat panel to its frozen plan; structured definitions preserve
-    # their membership or edge identity through registered table references.
-    plan_id = str(args.get("plan_id", "") or "").strip()
-    plan = next(
-        (pl for pl in state.scoring_plans if pl.id == plan_id),
-        None,
-    )
-    drift = {}
+    # Record the panel as scored. The plan step this analysis belongs to is
+    # where the panel and testing family are stated before computing; this
+    # record only says what was actually computed.
     panel_members = list(gene_list)
-    if definition_kind == "gene_panel" and gene_list:
-        if not plan_id or plan is None:
-            known = ", ".join(
-                pl.id for pl in state.scoring_plans[-5:]
-            )
-            detail = (
-                "this score uses a gene panel, but no frozen plan_id was "
-                "supplied. The record cannot establish that the panel was "
-                "pre-specified before its result was visible."
-                if not plan_id else
-                f"no frozen plan with plan_id={plan_id!r}. "
-                f"Recent plan_ids: {known or 'none'}."
-            )
-            logger.warning(
-                "[Bioinformatics] register_score has no frozen plan; "
-                "recording a PI review observation"
-            )
-            review_notes.append(
-                "Recorded without a frozen plan; the panel was not pre-specified, "
-                "so the PI must decide how this affects interpretation."
-            )
-            record_review_observation(
-                gate="register-score-plan",
-                rule_id="prespecify-the-family-before-results",
-                detail=detail,
-            )
-            plan_id = ""
-        else:
-            drift = diff_panels(plan.panel_genes, gene_list)
-            if plan.panel_genes:
-                panel_members = list(plan.panel_genes)
-    else:
-        plan_id = ""
+    testing_family = [
+        str(term).strip()
+        for term in (args.get("testing_family") or [])
+        if str(term).strip()
+    ]
 
     n_matched = args.get("n_genes_matched")
     if definition_kind != "gene_panel":
@@ -678,9 +417,10 @@ async def handle_register_score(context, tool_call) -> ToolAction:
         n_genes=len(panel_members),
         n_genes_matched=n_matched,
         power=power,
-        plan_id=plan_id,
+        testing_family=testing_family,
+        plan_id="",
         panel_hash=(panel_hash(panel_members) if definition_kind == "gene_panel" else ""),
-        plan_drift=drift,
+        plan_drift={},
         round_number=state.current_round,
     )
     # Deduplicate: update existing score with same name, or append new
@@ -720,14 +460,15 @@ async def handle_register_score(context, tool_call) -> ToolAction:
         # The observations must reach the report, not just the log.
         score_def.plan_drift = dict(score_def.plan_drift or {})
         score_def.plan_drift["pi_review_observations"] = list(review_notes)
-    drift_text = describe_drift(drift) if drift else ""
-    if drift_text:
+    if testing_family:
         result_lines.append(
-            f"NOTE: the scored panel departs from plan {plan_id}: "
-            f"{drift_text}. This is recorded on the score and will "
-            f"appear in the report. If the change was deliberate, say "
-            f"why in the findings; if not, re-score the frozen panel. "
-            + _method_rule_text("prespecify-the-family-before-results")
+            "Recorded testing family: " + ", ".join(testing_family) + "."
+        )
+    elif score_kind(score_def) in FAMILY_REQUIRED_KINDS:
+        result_lines.append(
+            "No testing_family was declared. If this score came from a shared "
+            "enrichment call, its q-value depends on the other sets in that call "
+            "and cannot be interpreted alone."
         )
     result_lines.extend(review_notes)
     caveat = power_caveat(power)

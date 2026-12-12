@@ -90,3 +90,86 @@ def test_followup_provenance_without_scope_fails_closed_with_reason():
 
     assert isinstance(reason, str)
     assert "follow-up scope is missing from durable state" in reason
+
+
+def _provenance_receipt(**overrides) -> CodeExecution:
+    values = dict(
+        id="exec-1",
+        code="compute_qc()",
+        output="qc computed",
+        round_number=1,
+        plan_id="r01-plan",
+        plan_step_ids=[],
+        plan_binding_status="bound",
+        evidence_schema_version=2,
+        executor_run_kind="ordinary",
+        execution_status="succeeded",
+    )
+    values.update(overrides)
+    return CodeExecution(**values)
+
+
+def _provenance_figure(**overrides) -> PublicationFigure:
+    values = dict(
+        name="receipt-bound-figure",
+        description="Receipt-bound result figure",
+        figure_type="other",
+        png_path="receipt-bound.jpg",
+        pdf_path="receipt-bound.pdf",
+        review_status=FigureReviewStatus.APPROVED,
+        plan_id="r01-plan",
+        plan_step_id=None,
+        purpose="result",
+        round_number=1,
+        lineage_id="main",
+        provenance_schema_version=3,
+        producer_run_kind="ordinary",
+        source_execution_id="exec-1",
+        source_execution_run_kind="ordinary",
+        source_execution_validated=True,
+        render_sha256="1" * 64,
+        pdf_sha256="2" * 64,
+    )
+    values.update(overrides)
+    return PublicationFigure(**values)
+
+
+def _provenance_state() -> AnalysisState:
+    return AnalysisState(
+        id="receipt-bound-provenance",
+        user_id="user",
+        current_round=1,
+        code_history=[_provenance_receipt()],
+    )
+
+
+def test_v3_figure_passes_provenance_without_plan_step():
+    reason = validate_publication_figure_provenance(
+        _provenance_state(), _provenance_figure()
+    )
+
+    assert reason is None
+
+
+def test_v3_figure_still_rejects_stale_receipt():
+    state = AnalysisState(
+        id="stale-receipt-provenance",
+        user_id="user",
+        current_round=1,
+        code_history=[_provenance_receipt(round_number=2)],
+    )
+
+    reason = validate_publication_figure_provenance(state, _provenance_figure())
+
+    assert isinstance(reason, str)
+    assert "no longer current" in reason
+
+
+def test_v2_figure_keeps_plan_step_rules():
+    reason = validate_publication_figure_provenance(
+        _provenance_state(),
+        _provenance_figure(provenance_schema_version=2, plan_step_id=4),
+    )
+
+    assert isinstance(reason, str)
+    assert "plan step is not linked" in reason

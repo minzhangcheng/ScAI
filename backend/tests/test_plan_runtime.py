@@ -132,7 +132,7 @@ def test_carrier_fresh_scopes_for_new_key():
             assert carrier.bioinformatics_settlement_scope_id != "settle_scope_old"
 
 
-def test_change_revision_count_ignores_rejections():
+def test_change_revision_count_counts_only_applied_changes():
     from backend.services import plan_runtime
 
     doc = _doc(
@@ -180,7 +180,8 @@ def test_change_revision_count_ignores_rejections():
         ]
     )
 
-    assert plan_runtime.change_revision_count(doc) == 3
+    # Only accepted + edited changed the plan; rejected and escalated did not.
+    assert plan_runtime.change_revision_count(doc) == 2
     assert plan_runtime.change_revision_count(_doc()) == 0
 
 

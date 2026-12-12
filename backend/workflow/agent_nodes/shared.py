@@ -196,9 +196,9 @@ moments, gene fits or phase portraits, and agreement of local directions with th
 sampled manifold. Do not apply a host-prescribed threshold. An unexpected or inverted
 scalar pseudotime is a reason to inspect roots, terminal states, the vector field, and
 model diagnostics and to consult the PI; it is not by itself proof that every velocity
-result is invalid. Record selected, not-selected, or inconclusive methods with
-register_method_decision, citing the successful execution and the consult_pi receipt
-when one informed the choice.
+result is invalid. Record the selected, not-selected, or inconclusive method and its
+diagnostics in the update_plan summary of the step, citing the consult_pi receipt when
+one informed the choice.
 
 When the kinetic result is scientifically interpretable, normally generate a velocity
 or diagnostic visualization chosen by Bioinformatics and PI. When it is not selected
@@ -289,7 +289,7 @@ ANALYSIS REQUIREMENTS:
 4. After completing PI's tasks, if you identify an additional analysis worth running, propose it
    to the PI with what prompted it — do not run unplanned analyses and report them as findings.
    Analyses chosen after seeing the data are exploratory by construction; that has to be on the
-   record, and register_analysis_plan is how
+   record, and the plan's step record is where that is stated
 5. When performing DEG, include a volcano plot (or equivalent effect-size vs significance view).
    A heatmap of the top DE genes across the same samples that selected them is circular — the block structure is guaranteed by the selection and is not evidence. Include one only as an illustration, label it as descriptive, and never cite it as support for the difference it was selected to show
 6. When performing pathway analysis, a bar plot of top enriched terms is usually the

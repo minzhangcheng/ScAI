@@ -9,7 +9,6 @@ from backend.agents.bioinformatics.shared import (
     _build_swallowed_error_feedback,
     _stage_guidance_text,
 )
-from backend.agents.bioinformatics.tool_schemas import TOOLS
 from backend.agents.pi_agent import PIAgent
 from backend.models.schemas import AnalysisPlan, AnalysisState, PlanStep
 from backend.workflow.agent_nodes.shared import build_phase_instruction
@@ -41,7 +40,7 @@ def test_stage_guidance_defers_loom_without_forcing_residency_or_method():
     assert "must not require scVelo or any other specific algorithm" in normalized_stage2
     assert "different analysis" in stage2
     assert "not host pass/fail thresholds" in normalized_stage2
-    assert "register_method_decision" in stage2
+    assert "update_plan summary" in stage2
     assert "velocity or diagnostic figure" in stage2
     assert "original registered Loom inputs be opened read-only" in later_round
     assert "must not require scVelo or any other specific algorithm" in normalized_later_round
@@ -65,9 +64,11 @@ def test_post_stage1_executor_inspects_original_loom_without_mandating_scvelo(
     assert "not an automatic replacement for RNA velocity" in normalized_instruction
     assert "phase portraits" in instruction
     assert "it is not by itself proof" in normalized_instruction
-    assert "register_method_decision" in instruction
+    assert "update_plan summary" in instruction
     assert "backend='threading'" in instruction
     assert "Do not apply a host-prescribed threshold" in instruction
+
+
 def test_velocity_error_feedback_does_not_call_dpt_an_equivalent_fallback():
     feedback = _build_swallowed_error_feedback("PermissionError", "")
 
@@ -75,18 +76,3 @@ def test_velocity_error_feedback_does_not_call_dpt_an_equivalent_fallback():
     assert "record the observed diagnostics and method decision" in feedback
     assert "must never be presented as equivalent fallbacks" in feedback
     assert "fall back to an equivalent method" not in feedback
-
-
-def test_method_decision_tool_is_generic_advisory_provenance():
-    tool = next(
-        item["function"]
-        for item in TOOLS
-        if item["function"]["name"] == "register_method_decision"
-    )
-    required = tool["parameters"]["required"]
-
-    assert "never controls workflow progress" in tool["description"]
-    assert "modality" in required
-    assert "decision_status" in required
-    assert "input_profile_id" not in required
-    assert "diagnostics" not in required

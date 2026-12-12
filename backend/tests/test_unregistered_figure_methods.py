@@ -26,7 +26,7 @@ async def test_execute_notes_are_version_bound_and_do_not_register_an_image(tmp_
     result = SimpleNamespace(output=f"[Auto-saved] JPG: {path}", error=None, figures=[])
     executor_execute.bind_facade(facade)
     await executor_execute.record_execution_result(
-        context, execution, result, execution.code, "Plot", "technical", "planned", [],
+        context, execution, result, execution.code, "Plot", "technical",
         figure_analysis_metadata=[{"filename": path.name, "analysis_metadata": {"methods": "~condition"}}],
     )
     state = AnalysisState(user_id="u", code_history=agent.code_history, artifact_registry_version=ARTIFACT_REGISTRY_VERSION)

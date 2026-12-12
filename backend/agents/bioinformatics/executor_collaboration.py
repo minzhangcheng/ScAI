@@ -5,10 +5,6 @@ from typing import Optional
 
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
-from ...services.execution_evidence import (
-    PLAN_LINKED_RECEIPT_STATUSES,
-    execution_is_current_receipt,
-)
 from ...services.figure_revision_tasks import find_figure_revision_task
 
 
@@ -563,68 +559,39 @@ async def handle_lookup_documentation(context, tool_call) -> ToolAction:
     return ToolAction.CONTINUE
 
 
-def _publication_figure_plan_credit(
-    state,
-    plan,
+def _figure_purpose(
+    context,
     source_execution,
     *,
-    plan_step_id,
-    source_error,
-    lineage_id: str,
-) -> bool:
-    """Whether a proposed figure may carry plan credit.
-
-    Supervisor semantic binding was retired together with the figure-contract
-    machinery (C1/P2b). Plan credit now requires an approved plan step plus a
-    current, plan-linked source execution receipt covering that step.
-    """
-    if plan_step_id is None or plan is None or source_error is not None:
-        return False
-    source_steps = {
-        int(step)
-        for step in (getattr(source_execution, "plan_step_ids", None) or [])
-        if str(step).isdigit() and int(step) > 0
-    }
-    if plan_step_id not in source_steps:
-        return False
-    if str(getattr(source_execution, "plan_binding_status", "") or "") not in (
-        PLAN_LINKED_RECEIPT_STATUSES
-    ):
-        return False
-    return execution_is_current_receipt(
-        source_execution,
-        round_number=int(getattr(state, "current_round", 0) or 0),
-        plan_id=str(getattr(plan, "id", "") or ""),
-        lineage_id=lineage_id,
-    )
-
-
-def _supplementary_binding_reason(
-    *,
     source_execution_id: str,
-    plan_step_id: Optional[int],
     source_error: Optional[str],
-    nomination_note: str,
-) -> str:
-    """Explain why a publication figure is supplementary and gets no plan credit."""
-    if source_error:
-        return source_error
-    if nomination_note:
-        return nomination_note
+) -> tuple[str, str]:
+    """Return ``(purpose, binding_reason)`` for a proposed publication figure.
+
+    Purpose comes only from the cited source receipt: a figure is a result
+    figure when that receipt is a current, ordinary analysis execution. Text
+    plans carry no per-figure step credit, so no plan step is considered here.
+    """
+    if getattr(context, "executor_run_kind", None) == "chat":
+        return "supplementary", "Chat figures are supplementary."
     if not source_execution_id:
         return (
-            "No source execution receipt was provided; figure is supplementary "
-            "and receives no plan credit."
+            "supplementary",
+            "No source execution receipt was provided; figure is supplementary.",
         )
-    if plan_step_id is None:
+    if source_error:
+        return "supplementary", source_error
+    if getattr(context, "executor_run_kind", None) != "ordinary" or (
+        str(getattr(source_execution, "executor_run_kind", "") or "")
+    ) != "ordinary":
         return (
-            f"Source execution receipt {source_execution_id} was provided without "
-            "a plan step; figure is supplementary and receives no plan credit."
+            "supplementary",
+            f"Source execution {source_execution_id} is not an ordinary analysis "
+            "execution; figure is supplementary.",
         )
     return (
-        f"Source execution receipt {source_execution_id} is not linked to plan "
-        f"step {plan_step_id} of the active plan; figure is supplementary and "
-        "receives no plan credit."
+        "result",
+        f"Bound to current source execution receipt {source_execution_id}.",
     )
 
 
@@ -639,34 +606,6 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
     description = args.get("description", "")
     figure_type = args.get("figure_type", "other")
     source_execution_id = str(args.get("evidence_execution_id") or "").strip()
-    raw_plan_step_id = args.get("plan_step_id")
-    malformed_plan_step = False
-    try:
-        plan_step_id = (
-            int(raw_plan_step_id)
-            if raw_plan_step_id is not None and str(raw_plan_step_id).strip()
-            else None
-        )
-    except (TypeError, ValueError):
-        plan_step_id = None
-        malformed_plan_step = True
-    plan = (
-        None if getattr(context, "executor_run_kind", None) == "chat"
-        else getattr(state, "current_plan", None)
-    )
-    approved_step_ids = {
-        int(step.id) for step in (getattr(plan, "steps", None) or [])
-    }
-    invalid_plan_step = malformed_plan_step or (
-        plan_step_id is not None and plan_step_id not in approved_step_ids
-    )
-    nomination_note = ""
-    if invalid_plan_step:
-        nomination_note = (
-            f"Submitted plan_step_id {raw_plan_step_id!r} was not current and was "
-            "ignored."
-        )
-        plan_step_id = None
     rendered = False
     current_figure = None
     safe_fig_name = "".join(
@@ -684,33 +623,20 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
     source_error = current_execution_identity_error(
         state, source_execution, executor_context=context
     )
-    # A figure without a current plan-linked source receipt is rendered as a
-    # supplementary figure and receives no plan credit.
-    plan_credit = _publication_figure_plan_credit(
-        state,
-        plan,
+    purpose, binding_reason = _figure_purpose(
+        context,
         source_execution,
-        plan_step_id=plan_step_id,
+        source_execution_id=source_execution_id,
         source_error=source_error,
-        lineage_id=active_lineage,
     )
-    binding_decision = "supplementary"
-    if plan_credit:
-        purpose = "result"
-        binding_decision = "accept"
-        binding_reason = "Bound to a current plan-linked source execution receipt."
-    else:
-        purpose = "supplementary"
-        binding_reason = _supplementary_binding_reason(
-            source_execution_id=source_execution_id,
-            plan_step_id=plan_step_id,
-            source_error=source_error,
-            nomination_note=nomination_note,
-        )
-        plan_step_id = None
+    binding_decision = "accept" if purpose == "result" else "supplementary"
+    plan = (
+        None if getattr(context, "executor_run_kind", None) == "chat"
+        else getattr(state, "current_plan", None)
+    )
 
     revision_task = None
-    if plan_credit:
+    if purpose == "result":
         revision_task = find_figure_revision_task(
             state,
             plan_id=str(getattr(plan, "id", "") or "") or None,
@@ -743,16 +669,12 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
             figure_type=figure_type,
             state=state,
             review_callback=context.review_callback,
-            plan_step_id=plan_step_id,
+            plan_step_id=None,
             plan_requirement_key=None,
             logical_figure_id=logical_figure_id,
             purpose=purpose,
             source_execution_id=(source_execution_id if source_error is None else None),
-            submitted_plan_step_id=(
-                int(raw_plan_step_id)
-                if raw_plan_step_id is not None and not malformed_plan_step
-                else None
-            ),
+            submitted_plan_step_id=None,
             supervisor_binding_decision=binding_decision,
             supervisor_binding_reason=binding_reason,
             producer_run_kind=str(
@@ -782,7 +704,7 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
         pub_figure_name=figure_name,
         pub_figure_description=description,
         pub_figure_type=figure_type,
-        pub_figure_plan_step_id=plan_step_id,
+        pub_figure_plan_step_id=None,
         pub_figure_code=code,
         pub_figure_result=(tool_result or "")[:2000],
     ))

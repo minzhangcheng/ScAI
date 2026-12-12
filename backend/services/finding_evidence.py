@@ -384,9 +384,6 @@ def apply_execution_links(
             ],
             "evidence_execution_ids": linked_ids,
             "evidence_status": "verified" if linked_ids else "unverified",
-            # Execution identity is objective. Whether the execution
-            # scientifically completes a plan step remains a PI decision.
-            "confirmed_plan_step_ids": [],
             "semantic_status": "unverified",
         })
         if reasons and not linked_ids:

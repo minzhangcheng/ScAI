@@ -60,9 +60,7 @@ Declare every object later steps should reuse in persistent_outputs, so the \
 analysis that follows does not have to read these files again.
 
 Every execute_code call in this profiling pass must set \
-execution_purpose to 'supplementary', plan_step_ids to an empty list, and \
-input_profile_ids to an empty list. This \
-pass runs before plan approval and cannot satisfy a plan requirement.
+input_profile_ids to an empty list. This pass runs before plan approval.
 
 When you have inspected everything, call register_sample_counts once with one \
 record per (group, data type) pair. Report what the data shows, not what the \

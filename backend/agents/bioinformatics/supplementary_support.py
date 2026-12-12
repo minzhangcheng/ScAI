@@ -60,11 +60,6 @@ def _validated_supplementary_findings(
     plan_id = str(getattr(plan, "id", "") or "") or None
     lineage_id = getattr(state, "restore_branch_id", None) or "main"
     cohort = active_cohort_identity(state)
-    candidate_steps = sorted({
-        int(step_id)
-        for execution in evidence_by_id.values()
-        for step_id in (getattr(execution, "plan_step_ids", None) or [])
-    })
     for index, value in enumerate(findings or [], start=1):
         text = str(value or "").strip()
         if not text:
@@ -76,8 +71,6 @@ def _validated_supplementary_findings(
             "evidence_execution_ids": [],
             "candidate_evidence_execution_ids": candidate_ids,
             "claimed_evidence_execution_ids": [],
-            "candidate_plan_step_ids": candidate_steps,
-            "confirmed_plan_step_ids": [],
             "evidence_status": "unverified",
             "semantic_status": "unverified",
             "round_number": int(getattr(state, "current_round", 0) or 0),

@@ -451,6 +451,10 @@ def check_declared_testing_family(score_definitions, scoring_plans):
         kind = score_kind(score)
         if kind not in FAMILY_REQUIRED_KINDS:
             continue
+        # The family is recorded on the score. Fall back to a frozen scoring
+        # plan only for scores registered before workflows recorded it there.
+        if getattr(score, "testing_family", None):
+            continue
         plan = plans.get(getattr(score, "plan_id", ""))
         if plan is not None and getattr(plan, "testing_family", None):
             continue
@@ -462,7 +466,7 @@ def check_declared_testing_family(score_definitions, scoring_plans):
                 "this score is registered as %s, whose adjusted p-value is computed "
                 "jointly across every set in the call, but the testing family was "
                 "never declared, so the q-value cannot be interpreted. Record every "
-                "gene set that went into the same call in the plan's testing_family."
+                "gene set that went into the same call in testing_family."
                 % kind)))
     return out
 

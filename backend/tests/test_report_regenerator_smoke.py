@@ -110,3 +110,85 @@ def test_report_regenerator_smoke(tmp_path):
     assert '<details class="appendix report-collapsible" open' not in html_content
     retained = json.loads(report_json_path.read_text(encoding="utf-8"))
     assert retained["quality_disclosures"]["cautions"] == ["Evidence is qualified."]
+
+
+def test_legacy_post_execution_reviews_do_not_appear_in_regenerated_html(tmp_path):
+    """A pre-0.69.5 report.json may still carry post-execution review entries.
+
+    The offline regenerator must accept that legacy payload and re-render the
+    ordinary report - keeping figure reservation notices - without resurrecting
+    the removed "Post-execution technical review" block.
+    """
+    from backend.services.report.regenerator import generate_html_report
+
+    legacy_review = {
+        "round_number": 1,
+        "review_status": "failed",
+        "review_reason": "legacy review reason",
+        "review_plan": {
+            "verdict": "revise",
+            "step_decisions": [{"plan_step_id": 1, "status": "completed"}],
+        },
+        "plan_audit": {"n_steps": 1, "n_unmet": 0},
+        "assessment": {"remaining_gaps": []},
+    }
+    report_data = {
+        "title": "Legacy Review Report",
+        "abstract": "Legacy abstract.",
+        "conclusions": "Legacy conclusions.",
+        "generated_at": "2024-01-01T00:00:00",
+        "status": "qualified",
+        "partial_reason": "",
+        "partial_reasons": [],
+        "figureless_sections": [],
+        "quality_disclosures": {
+            "schema_version": 1,
+            "status": "qualified",
+            "rounds": [],
+            "post_execution_reviews": [legacy_review],
+            "annotation": {
+                "confirmation": {"status": "not_applicable"},
+                "validation": {"status": "not_run"},
+                "cell_counts": {"known_clusters": 0, "unknown_clusters": 0},
+            },
+            "blocking_issues": [],
+            "cautions": [],
+        },
+        "score_definitions": [],
+        "appendix": {
+            "project_name": "Legacy Project",
+            "related_reports": {},
+        },
+        "sections": [
+            {
+                "id": "overview",
+                "title": "Overview",
+                "analysis_type": "general",
+                "content": "Legacy overview section.",
+                "figures": [
+                    {
+                        "id": "f1",
+                        "name": "Reserved Figure",
+                        "filename": "f1.png",
+                        "png_path": "",
+                        "caption": "",
+                        "reservation_notice": {"summary": "axis labels small"},
+                    }
+                ],
+                "tables": [],
+            }
+        ],
+    }
+
+    report_json_path = tmp_path / "report.json"
+    with open(report_json_path, "w", encoding="utf-8") as f:
+        json.dump(report_data, f)
+    (tmp_path / "figures").mkdir()
+
+    html_path = generate_html_report(tmp_path)
+
+    assert html_path.exists(), f"Expected {html_path} to exist"
+    html_content = html_path.read_text(encoding="utf-8")
+    assert "axis labels small" in html_content, "figure reservation notice was lost"
+    assert "figure-reservation-notice" in html_content
+    assert "Post-execution technical review" not in html_content

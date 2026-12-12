@@ -21,10 +21,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from backend.constants import LlmFailureAction
 from backend.models.api_requests import PlanReviewRequest
 from backend.models.schemas import AnalysisPhase, AnalysisState, TaskStatus
 from backend.services import plan_book
 from backend.services.plan_book import parse_steps
+from backend.utils.llm_client import UpstreamExhaustedError
 
 PLAN_A = (
     "# Plan A\n\nGoal: QC the data.\n\n## Steps\n"
@@ -422,6 +424,27 @@ async def test_revision_modify_round_trip_reaches_bioinformatics(no_plan_scope):
     assert "Group by donor and condition" in second["feedback"]
     assert "Use pseudobulk DE instead" not in second["feedback"]
     assert "Pseudobulk DE per donor" in second["current_markdown"]  # 在上一版提议的基础上重写
+    assert state["user_plan_feedback"] is None
+
+
+@pytest.mark.asyncio
+async def test_failed_revision_redraft_does_not_duplicate_user_note(no_plan_scope):
+    stub = _planning_stub()
+    state, analysis_state, doc = _revision_state()
+    state["plan_revision_needed"] = True
+    state["user_plan_feedback"] = "use pseudobulk"
+    stub._wait_for_llm_intervention = AsyncMock(return_value=LlmFailureAction.SKIP)
+    stub.bioinformatics_agent.draft_text_plan.side_effect = [
+        UpstreamExhaustedError("upstream down"),
+        "1. Pseudobulk DE\n",
+    ]
+
+    await stub._planning_dialogue(state)
+    state.pop("failed_node", None)  # 模拟恢复后再次进入规划节点
+    await stub._planning_dialogue(state)
+
+    user_notes = [n for n in doc.planning_notes if n["actor"] == "user"]
+    assert [n["text"] for n in user_notes] == ["use pseudobulk"]
     assert state["user_plan_feedback"] is None
 
 

@@ -184,7 +184,7 @@ async def test_chat_execution_and_report_preserve_links_without_old_plan_credit(
     )
     receipt = executor_execute.build_code_execution_receipt(
         state, "print('new result')", SimpleNamespace(output="new result", error=None, figures=[]),
-        0.1, "planned", [1], {}, [], "candidate", None, [], executor_context=context,
+        0.1, {}, [], None, [], executor_context=context,
     )
     assert receipt.executor_run_kind == "chat"
     assert receipt.executor_run_scope_id == "chat-request"
@@ -203,6 +203,10 @@ async def test_chat_execution_and_report_preserve_links_without_old_plan_credit(
     finding = context.accepted_finding_records[0]
     assert finding["plan_id"] is None
     assert finding["candidate_evidence_execution_ids"] == [receipt.id]
+    # Execution receipts no longer nominate plan steps, so finding records carry
+    # no plan-step candidates or confirmations.
+    assert "candidate_plan_step_ids" not in finding
+    assert "confirmed_plan_step_ids" not in finding
 
     # Figure dispatch and preflight must retain the Chat source and must not
     # claim completion of an unrelated ordinary-plan figure requirement.

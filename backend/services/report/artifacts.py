@@ -385,7 +385,7 @@ def publication_figure_provenance_error(state: Any, figure: Any) -> str | None:
             return str(
                 _artifact_value(figure, "provenance_validation_reason", None) or ""
             ) or None
-        reason = "Analysis state is required to revalidate schema-v2 figure provenance."
+        reason = "Analysis state is required to revalidate figure provenance."
     else:
         from backend.services.figure_followup import (
             validate_publication_figure_provenance as _validate,

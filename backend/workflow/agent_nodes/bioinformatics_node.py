@@ -779,10 +779,11 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
             )
             if (
                 change_revision_count(plan_doc)
-                > self.config.plan_max_revisions
+                >= self.config.plan_max_revisions
             ):
-                # Another revision would repeat the same failure. A person has
-                # to choose the source before any model request is scheduled.
+                # The applied changes already used the whole budget: another
+                # revision would repeat the same failure. A person has to
+                # choose the source before any model request is scheduled.
                 await self._send_message(
                     "error",
                     "AnnData source preparation failed and the plan revision "
@@ -846,7 +847,7 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
         if (
             plan_doc is not None
             and change_revision_count(plan_doc)
-            > self.config.plan_max_revisions
+            >= self.config.plan_max_revisions
         ):
             await self._send_message(
                 "error",

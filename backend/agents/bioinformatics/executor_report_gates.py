@@ -137,7 +137,6 @@ async def prepare_report_attempt(context, tool_call) -> ReportAttempt | None:
         plan_id=active_plan_id,
         lineage_id=active_lineage,
         adata_source_preparation_id=active_preparation_id,
-        require_plan_binding=False,
     )
     for record in finding_records:
         record.update({
@@ -152,8 +151,6 @@ async def prepare_report_attempt(context, tool_call) -> ReportAttempt | None:
                 cohort_identity.get("cohort_generation", 0) or 0
             ),
             "cohort_digest": active_cohort_digest,
-            "candidate_plan_step_ids": [],
-            "confirmed_plan_step_ids": [],
             "evidence_status": "unverified",
             "semantic_status": "unverified",
         })
@@ -218,7 +215,6 @@ async def prepare_report_attempt(context, tool_call) -> ReportAttempt | None:
 
 async def attach_report_observations(context, attempt) -> None:
     state = context.state
-    has_bulk_data = attempt.has_bulk_data
     _escaped_notes = attempt.escaped_notes
     _attempt_gate_findings = attempt.gate_findings
     if (state.analysis_phase == AnalysisPhase.EXPLORATION
@@ -242,26 +238,6 @@ async def attach_report_observations(context, attempt) -> None:
             detail=detail,
             severity="advise",
         ))
-    if has_bulk_data and context.planning_stage != "stage1":
-        eligible_ids = {item.id for item in attempt.evidence_executions}
-        current_decisions = [
-            item for item in state.method_decisions
-            if item.round_number == state.current_round
-            and item.execution_id in eligible_ids
-            and any(profile.id == item.input_profile_id
-                    for profile in state.bulk_input_profiles)
-        ]
-        if not current_decisions:
-            _attempt_gate_findings.append(_evidence_gate_record(
-                gate="bulk-method-decision",
-                rule_id="scai-native/bulk-method-decision",
-                detail=(
-                    "No current bulk method decision was linked to eligible evidence. "
-                    "The findings remain available for PI review; the workflow was "
-                    "not blocked."
-                ),
-                severity="advise",
-            ))
     attempt.gate_findings = _attempt_gate_findings
 
 
@@ -286,17 +262,11 @@ async def record_report_evidence_candidates(context, tool_call, attempt) -> None
         if not claimed_ids:
             claimed_ids = set(requested_evidence_ids)
         record_ids = claimed_ids & eligible_evidence_ids
-        record_executions = [evidence_by_id[value] for value in record_ids]
         record["claimed_evidence_execution_ids"] = sorted(claimed_ids)[:40]
         record["candidate_evidence_execution_ids"] = sorted(record_ids)[:40]
         # Producer citations nominate evidence. They do not prove the semantic
         # relation between an execution and a scientific finding.
         record["evidence_execution_ids"] = []
-        record["candidate_plan_step_ids"] = sorted({
-            int(step_id)
-            for execution in record_executions
-            for step_id in getattr(execution, "plan_step_ids", [])
-        })
         record["evidence_status"] = "unverified"
         record["semantic_status"] = "unverified"
         attempt.requested_evidence_ids.update(record_ids)

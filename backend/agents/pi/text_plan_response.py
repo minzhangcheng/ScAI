@@ -5,10 +5,17 @@ workflow consumes. The helpers are pure: they never call the LLM and never
 touch workflow state, so the boundary rules (allowed decisions, empty edits,
 revision cap) are testable in isolation.
 """
+import re
 from typing import Any, Dict
 
 from ...utils.formatting import coerce_json_text
 from .planning_response import normalize_adata_source_selection
+
+#: Leading list marker or numbering a PI step string may carry (``- [ ] QC``,
+#: ``* GSEA``, ``2) Trajectory``); the host renumbers every list entry itself.
+_STEP_LIST_MARKER = re.compile(
+    r"^\s*(?:[-*+]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s*)"
+)
 
 #: PI review decisions for a Markdown plan.
 _REVIEW_DECISIONS = frozenset({"approve", "edit", "return"})
@@ -39,7 +46,11 @@ def _steps_text(value: Any) -> str:
     if isinstance(value, (list, tuple)) and all(
         isinstance(item, str) for item in value
     ):
-        steps = [item.strip() for item in value if item.strip()]
+        steps = []
+        for item in value:
+            step = _STEP_LIST_MARKER.sub("", item).strip()
+            if step:
+                steps.append(step)
         return "\n".join(f"{index}. {step}" for index, step in enumerate(steps, 1))
     return coerce_json_text(value)
 
