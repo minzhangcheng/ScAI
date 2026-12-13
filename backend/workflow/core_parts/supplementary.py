@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from backend.constants import LlmFailureAction
 from backend.agents.literature.research import (
     literature_provenance_disclosure,
     literature_technical_failure,
 )
+from backend.models.schemas import AgentType
+from backend.services import supp_plans
 from backend.services.adata_checkpoints.selection import selection_signature
 from backend.utils.llm_client import UpstreamExhaustedError
 from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
 
 import uuid
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 
 def bind_facade(facade) -> None:
@@ -81,7 +86,16 @@ async def _mark_request_interrupted(
     record["error_summary"] = str(message)[:500]
     record["updated_at"] = datetime.now().isoformat()
     request_map[str(request_id)] = record
+    finished_plan = supp_plans.finish_supp_plan(state, record.get("plan_key"))
     await asyncio.shield(_persist_request_map(state, request_map))
+    if finished_plan is not None:
+        try:
+            await workflow._publish_plan_update(state, finished_plan, "finished")
+        except Exception:
+            logger.exception(
+                "[%s] Failed to publish interrupted supplementary plan %s",
+                getattr(state, "id", "?"), finished_plan.key,
+            )
 
 
 def _compact_terminal_requests(state, request_map) -> bool:
@@ -385,7 +399,21 @@ async def _run_supplementary_analysis(
     # Execute bioinformatics tasks if planned
     bio_tasks = supp_plan.get("bioinformatics_tasks", [])
     supp_result = None
+    plan_doc = None
     if bio_tasks and self.bioinformatics_agent:
+        # A previous process may have died between opening its plan and
+        # finishing it; retire that stale document before opening a new one.
+        supp_plans.finish_supp_plan(state, _durable.get("plan_key"))
+        plan_markdown = supp_plans.supp_plan_markdown(
+            bio_tasks, request=request_text,
+        )
+        if plan_markdown:
+            plan_doc = supp_plans.open_supp_plan(state, plan_markdown)
+            _durable["plan_key"] = plan_doc.key
+            _durable["updated_at"] = datetime.now().isoformat()
+            _request_map[request_id] = _durable
+            await _persist_request_map(state, _request_map)
+            await self._publish_plan_update(state, plan_doc, "created")
         await self._send_message("status", "Running supplementary bioinformatics analysis...", AgentType.BIOINFORMATICS)
         _sandbox = getattr(self.bioinformatics_agent, "sandbox", None)
         _had_checkpoint_owner = hasattr(
@@ -396,6 +424,9 @@ async def _run_supplementary_analysis(
         )
         try:
             combined_instruction = "Supplementary analysis tasks:\n" + "\n".join(f"- {t}" for t in bio_tasks)
+            run_kwargs = {}
+            if plan_doc is not None:
+                run_kwargs["plan_doc_key"] = plan_doc.key
             supp_result = await self.bioinformatics_agent.run_autonomous_analysis(
                 state,
                 combined_instruction,
@@ -406,6 +437,7 @@ async def _run_supplementary_analysis(
                 settlement_scope_id=request_scope_id,
                 run_kind="supplementary",
                 supplementary_request_id=request_id,
+                **run_kwargs,
             )
             if supp_result:
                 self._merge_supplementary_findings(
@@ -441,6 +473,12 @@ async def _run_supplementary_analysis(
                     delattr(_sandbox, "active_executor_checkpoint_name")
                 except AttributeError:
                     pass
+
+        finished_plan = supp_plans.finish_supp_plan(
+            state, plan_doc.key if plan_doc is not None else None
+        )
+        if finished_plan is not None:
+            await self._publish_plan_update(state, finished_plan, "finished")
 
     # Execute literature tasks if planned
     lit_tasks = supp_plan.get("literature_topics", [])

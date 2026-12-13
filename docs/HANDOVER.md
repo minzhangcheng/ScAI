@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.12 · **Last updated**: 2026-12-13
+**Version**: 0.69.13 · **Last updated**: 2026-12-13
 
 ## Architecture and source map
 
@@ -67,6 +67,9 @@ PI corrections remove the pending steps the PI marks as no longer needed
 (recorded in the plan's revisions) and append a correction step, and the plan
 is finished when the Chat run ends. Chat plans are part of the plan history,
 plan files and analysis record, but round report chapters exclude them.
+User-requested supplementary analyses get the same treatment (`supp-NNN`): their plan is
+opened right before the request's executor run and finished when that run ends or is
+interrupted.
 Sessions created before 0.69.2 (a current
 `scai_version` older than 0.69.2, or a restored snapshot whose source version is
 older) are read-only: they can be viewed, exported or deleted, but run/resume,

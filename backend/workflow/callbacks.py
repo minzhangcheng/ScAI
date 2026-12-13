@@ -9,6 +9,7 @@ from ..agents.pi.figure_text import parse_figure_review_response
 from ..services.plan_book import (
     PROMPT_HISTORY_BUDGET_CHARS,
     active_plan_doc,
+    get_plan_doc,
     history_prompt_section,
     markdown_has_steps,
     pending_markdown,
@@ -484,12 +485,21 @@ QUESTION: {question}"""
             "pending": pending_markdown(doc),
         }
 
-    async def _plan_published_callback(self, change: str) -> None:
-        """Publish the current active plan document after an executor mutation."""
+    async def _plan_published_callback(
+        self, change: str, plan_key: str | None = None
+    ) -> None:
+        """Publish the plan an executor mutation wrote to.
+
+        Side runs (Chat, supplementary analysis) pass their own key so their
+        document is published instead of the workflow's active plan.
+        """
         analysis_state = getattr(self, "_current_analysis_state", None)
         if analysis_state is None:
             return
-        doc = active_plan_doc(analysis_state)
+        if plan_key:
+            doc = get_plan_doc(analysis_state, plan_key)
+        else:
+            doc = active_plan_doc(analysis_state)
         if doc is None:
             return
         await self._publish_plan_update(analysis_state, doc, str(change or "tick"))

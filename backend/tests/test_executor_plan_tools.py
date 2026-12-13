@@ -119,7 +119,7 @@ async def test_update_plan_ticks_with_cells_and_returns_pending():
     assert "Step 1 recorded." in context.messages[-1]["content"]
     assert "Remaining steps:" in context.messages[-1]["content"]
     assert "- [ ] 2. Cluster the cells" in context.messages[-1]["content"]
-    agent.plan_published_callback.assert_awaited_once_with("tick")
+    agent.plan_published_callback.assert_awaited_once_with("tick", plan_key=doc.key)
 
 
 @pytest.mark.asyncio
@@ -455,23 +455,27 @@ def test_resume_budget_does_not_reset_after_rejected_change():
 
 
 @pytest.mark.asyncio
-async def test_chat_run_ticks_only_its_chat_plan():
+@pytest.mark.parametrize("run_kind,stage,reply", [
+    ("chat", "chat", executor_plan.CHAT_PLAN_CHANGE_REPLY),
+    ("supplementary", "supp", executor_plan.SUPP_PLAN_CHANGE_REPLY),
+])
+async def test_side_run_ticks_only_its_own_plan(run_kind, stage, reply):
     state, workflow = _state_with_plan()
-    chat = chat_plans.open_chat_plan(state, chat_plans.chat_plan_markdown("- A\n- B", request="q"))
+    side = plan_book.open_side_plan(state, "# Side\n\n- A\n- B\n", stage=stage)
     before = workflow.markdown
     agent = _agent()
-    context = _runtime(state, agent, run_kind="chat", plan_doc_key=chat.key)
+    context = _runtime(state, agent, run_kind=run_kind, plan_doc_key=side.key)
     await executor_plan.handle_update_plan(
         context, _call("update_plan", {"step": 1, "outcome": "done", "summary": "A ok"}))
-    assert "- [x] 1. A" in chat.markdown and chat.status == "executing"
+    assert "- [x] 1. A" in side.markdown and side.status == "executing"
     assert workflow.markdown == before and state.active_plan_key == workflow.key
-    agent.plan_published_callback.assert_awaited_once_with("tick")
+    agent.plan_published_callback.assert_awaited_once_with("tick", plan_key=side.key)
 
     action = await executor_plan.handle_propose_plan_change(
         context, _call("propose_plan_change", {"reason": "r", "new_pending_steps": "- C"}))
     assert action is ToolAction.CONTINUE
-    assert context.messages[-1]["content"] == executor_plan.CHAT_PLAN_CHANGE_REPLY
-    assert chat.revisions == []
+    assert context.messages[-1]["content"] == reply
+    assert side.revisions == []
     agent.plan_change_callback.assert_not_awaited()
 
     reminder = executor_plan.pending_steps_reminder(context)
@@ -482,6 +486,10 @@ def test_run_plan_doc_never_resolves_a_workflow_plan_for_chat():
     state, workflow = _state_with_plan()
     assert executor_plan.run_plan_doc(state, run_kind="chat", plan_doc_key=workflow.key) is None
     assert executor_plan.run_plan_doc(state, run_kind="chat", plan_doc_key=None) is None
+    assert executor_plan.run_plan_doc(state, run_kind="supplementary", plan_doc_key=workflow.key) is None
+    chat = plan_book.open_side_plan(state, "# Chat\n\n- A\n", stage="chat")
+    assert executor_plan.run_plan_doc(
+        state, run_kind="supplementary", plan_doc_key=chat.key) is None
     assert executor_plan.run_plan_doc(state, run_kind="ordinary", plan_doc_key=None) is workflow
 
 
@@ -498,3 +506,19 @@ async def test_plan_doc_key_rejected_for_ordinary_runs():
         await executor_controller.run_autonomous_analysis(
             SimpleNamespace(), AnalysisState(id="s", user_id="u"), "x",
             run_kind="ordinary", plan_doc_key="chat-001", bindings=SimpleNamespace(facade=bio_mod))
+
+
+@pytest.mark.asyncio
+async def test_supplementary_run_accepts_a_plan_key(monkeypatch):
+    reached = RuntimeError("reached loop context preparation")
+
+    async def _stop(*_args, **_kwargs):
+        raise reached
+
+    monkeypatch.setattr(executor_controller.executor_loop, "prepare_loop_context", _stop)
+    with pytest.raises(RuntimeError) as excinfo:
+        await executor_controller.run_autonomous_analysis(
+            SimpleNamespace(), AnalysisState(id="s", user_id="u"), "x",
+            run_kind="supplementary", plan_doc_key="supp-001",
+            bindings=SimpleNamespace(facade=bio_mod))
+    assert excinfo.value is reached

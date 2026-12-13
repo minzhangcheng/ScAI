@@ -24,6 +24,7 @@ from backend.models.schemas import (
 )
 from backend.services import plan_book
 from backend.services.session_store import load_session_from_disk, save_session_to_disk
+from backend.workflow.callbacks import CallbacksMixin
 from backend.workflow.messaging import MessagingMixin
 
 T0 = datetime(2026, 12, 11, 10, 40)
@@ -238,6 +239,24 @@ async def test_publish_plan_update_renders_sends_and_syncs():
     rendered = get_session_plans(session_id) / f"{KEY}.md"
     assert rendered.exists()
     assert rendered.read_text(encoding="utf-8").startswith(f"> Plan {KEY}")
+
+
+@pytest.mark.asyncio
+async def test_plan_published_callback_publishes_the_named_plan():
+    state = AnalysisState(id="plan-runtime-keyed", user_id="u")
+    workflow_doc = _doc()
+    side = _doc(key="supp-001", stage="supp", markdown="# Supp\n\n- [ ] 1. X\n")
+    state.plan_docs.extend([workflow_doc, side])
+    state.active_plan_key = KEY
+    workflow = SimpleNamespace(
+        session_id="plan-runtime-keyed",
+        _current_analysis_state=state,
+        _publish_plan_update=AsyncMock(),
+    )
+
+    await CallbacksMixin._plan_published_callback(workflow, "tick", plan_key="supp-001")
+
+    workflow._publish_plan_update.assert_awaited_once_with(state, side, "tick")
 
 
 @pytest.mark.asyncio

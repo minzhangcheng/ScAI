@@ -59,20 +59,7 @@ def open_chat_plan(
     at: datetime | None = None,
 ) -> PlanDoc:
     """Create the approved-but-inactive checklist for one Chat request."""
-    if not plan_book.markdown_has_steps(markdown):
-        raise plan_book.PlanBookError(
-            "A Chat plan needs at least one checklist step."
-        )
-    doc = plan_book.create_plan_doc(
-        state,
-        round_number=state.current_round,
-        stage="chat",
-        markdown=markdown,
-        at=at,
-        activate=False,
-    )
-    plan_book.approve(doc, by=["pi"], at=at)
-    return doc
+    return plan_book.open_side_plan(state, markdown, stage="chat", at=at)
 
 
 def add_correction_step(

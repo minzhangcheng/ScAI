@@ -23,8 +23,14 @@ CHAT_CORRECTION_CYCLES = 2
 CHAT_CORRECTION_STEPS = 20
 
 
-async def _publish_plan(reviews, state, doc, change: str) -> None:
-    """Broadcast one Chat plan change; Chat persists through ``persist()``."""
+async def _publish_plan(
+    reviews, state, doc, change: str, plan_key: str | None = None
+) -> None:
+    """Broadcast one Chat plan change; Chat persists through ``persist()``.
+
+    ``plan_key`` only mirrors the executor callback signature: this function
+    is already bound to the Chat document it publishes.
+    """
     try:
         plan_book.render_session_plan_files(state.id, state)
     except Exception:

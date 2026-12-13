@@ -30,6 +30,16 @@ CHAT_PLAN_CHANGE_REPLY = (
     "decides any correction."
 )
 
+#: Reply used when a supplementary-analysis run tries to change its plan.
+SUPP_PLAN_CHANGE_REPLY = (
+    "Supplementary plans cannot change during the run. Mark a step that cannot "
+    "run as failed with update_plan and explain why in report_findings."
+)
+
+#: Executor run kinds that write their own side plan, mapped to the document
+#: stage they may use.
+SIDE_PLAN_STAGES: dict[str, str] = {"chat": "chat", "supplementary": "supp"}
+
 
 def reset_plan_run_state(agent) -> None:
     """Reset the per-run plan bookkeeping carried on the agent."""
@@ -58,16 +68,18 @@ def run_plan_doc(
 ) -> plan_book.PlanDoc | None:
     """Return the plan document a run writes to, else ``None``.
 
-    Ordinary runs use the workflow's active plan. Chat runs may only use the
-    Chat document named by their own key, and never a workflow plan. Status is
-    not checked here: each caller keeps its approved/executing judgement.
+    Ordinary runs use the workflow's active plan. Chat and supplementary runs
+    may only use the side document named by their own key whose stage matches
+    the run kind, and never a workflow plan. Status is not checked here: each
+    caller keeps its approved/executing judgement.
     """
     kind = str(run_kind or "ordinary")
     if kind == "ordinary":
         return plan_book.active_plan_doc(state)
-    if kind == "chat" and plan_doc_key:
+    expected_stage = SIDE_PLAN_STAGES.get(kind)
+    if expected_stage and plan_doc_key:
         doc = plan_book.get_plan_doc(state, plan_doc_key)
-        if doc is not None and doc.stage == "chat":
+        if doc is not None and doc.stage == expected_stage:
             return doc
     return None
 
@@ -115,7 +127,7 @@ def pending_steps_reminder(context) -> Optional[str]:
     if not pending_numbers:
         return None
     agent._plan_pending_reminded = True
-    if getattr(context, "executor_run_kind", "ordinary") == "chat":
+    if getattr(context, "executor_run_kind", "ordinary") in SIDE_PLAN_STAGES:
         return (
             f"Plan steps {', '.join(pending_numbers)} are not ticked. Run them "
             "or mark them failed with update_plan; then call report_findings "
@@ -163,7 +175,7 @@ async def handle_update_plan(context, tool_call) -> ToolAction:
     agent._plan_cells_since_tick = []
     published = getattr(agent, "plan_published_callback", None)
     if published is not None:
-        await published("tick")
+        await published("tick", plan_key=doc.key)
 
     remaining = plan_book.pending_markdown(doc) or "(none)"
     _reply(
@@ -180,8 +192,10 @@ async def handle_propose_plan_change(context, tool_call) -> ToolAction:
     if doc is None:
         _reply(context, tool_call, NO_ACTIVE_PLAN_REPLY)
         return ToolAction.CONTINUE
-    if getattr(context, "executor_run_kind", "ordinary") == "chat":
-        _reply(context, tool_call, CHAT_PLAN_CHANGE_REPLY)
+    run_kind = getattr(context, "executor_run_kind", "ordinary")
+    if run_kind in SIDE_PLAN_STAGES:
+        reply = CHAT_PLAN_CHANGE_REPLY if run_kind == "chat" else SUPP_PLAN_CHANGE_REPLY
+        _reply(context, tool_call, reply)
         return ToolAction.CONTINUE
 
     args = tool_call.arguments or {}

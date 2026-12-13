@@ -746,6 +746,35 @@ def approve(doc: PlanDoc, *, by: Sequence[str], at: Optional[datetime] = None) -
     doc.approved_by = list(by)
 
 
+def open_side_plan(
+    state: AnalysisState,
+    markdown: str,
+    *,
+    stage: Literal["chat", "supp"],
+    at: Optional[datetime] = None,
+) -> PlanDoc:
+    """Create the approved-but-inactive checklist for one side run.
+
+    Chat requests and user-requested supplementary analyses run outside the
+    workflow's planning loop. Their document is approved but never activated:
+    ``state.active_plan_key`` keeps naming the workflow plan it is executing.
+    """
+    if not markdown_has_steps(markdown):
+        raise PlanBookError(
+            "A Chat or supplementary plan needs at least one checklist step."
+        )
+    doc = create_plan_doc(
+        state,
+        round_number=state.current_round,
+        stage=stage,
+        markdown=markdown,
+        at=at,
+        activate=False,
+    )
+    approve(doc, by=["pi"], at=at)
+    return doc
+
+
 def tick(
     doc: PlanDoc,
     step: int,

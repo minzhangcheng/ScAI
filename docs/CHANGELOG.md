@@ -11,6 +11,7 @@ some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
 
+- `0.69.13` — User-requested supplementary analyses record their own checklist plan (`supp-NNN`): the executor ticks it through an explicit plan key, the plan is finished when the request ends or is interrupted, and it appears in plan downloads and the analysis record but not in round chapters.
 - `0.69.12` — Chat and supplementary plan updates no longer replace the workflow plan shown in the plan panel; the "download all plans" file keeps the server's name; plan keys `index` and `analysis-record` are never projected as plan files.
 - `0.69.11` — Chat corrections now hand the executor the corrected plan instead of the pre-correction copy, and an interrupted Chat run saves its finished plan before announcing it.
 - `0.69.10` — Chat delegations record their own checklist plan (`chat-NNN`): the bioinformatics delegate ticks it, PI corrections drop pending steps that are no longer needed and append a correction step, and the plan is finished when the Chat run ends; chat plans appear in plan downloads and the analysis record but not in round report chapters.

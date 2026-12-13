@@ -37,8 +37,10 @@ async def run_autonomous_analysis(
         raise ValueError(
             "Figure follow-up executor runs were retired in 0.69.2 and cannot be resumed"
         )
-    if plan_doc_key and effective_run_kind != "chat":
-        raise ValueError("plan_doc_key is only valid for Chat executor runs")
+    if plan_doc_key and effective_run_kind not in executor_plan.SIDE_PLAN_STAGES:
+        raise ValueError(
+            "plan_doc_key is only valid for Chat and supplementary executor runs"
+        )
     executor_loop.bind_facade(bindings.facade)
     executor_collaboration.bind_facade(bindings.facade)
     executor_auxiliary.bind_facade(bindings.facade)
