@@ -8,7 +8,8 @@ from html import escape as _html_escape
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ...constants import LlmFailureAction, PI_DECIDE_SIGNAL, WaitInputReason, StateSyncChangeType
-from ...models.schemas import AgentType, AnalysisPhase, AnalysisState, PlanStep, TaskStatus
+from ...models.schemas import AgentType, AnalysisPhase, AnalysisState, TaskStatus
+from ...services import plan_runtime
 from ...services.interaction_record_capture import (
     find_open_integration_record,
     find_open_pi_decide_record,
@@ -210,14 +211,13 @@ def resolve_plan_review_wait(state: AnalysisState) -> int:
 
 
 def approved_plan_matches_current_context(state: AnalysisState) -> bool:
-    plan = state.current_plan
-    if not plan or plan.status != "approved":
+    doc = plan_runtime.execution_plan(state)
+    if doc is None:
         return False
     direction = state.current_round_direction or ""
-    lineage_id = current_lineage_id(state)
-    branch_id = None if lineage_id == "main" else lineage_id
     return (
-        plan.round_number == state.current_round
-        and plan.direction_key == normalize_direction_key(direction)
-        and plan.branch_id == branch_id
+        doc.round_number == state.current_round
+        and normalize_direction_key(doc.direction)
+        == normalize_direction_key(direction)
+        and doc.lineage_id == current_lineage_id(state)
     )

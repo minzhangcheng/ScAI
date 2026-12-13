@@ -44,7 +44,7 @@ async def test_pair_start_restores_progress_before_publication_and_graph_resume(
     from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
     from langgraph.graph import END, START, StateGraph
     from backend.config import get_session_states
-    from backend.models.schemas import AnalysisPlan, AnalysisState, TaskStatus
+    from backend.models.schemas import AnalysisState, TaskStatus
     from backend.routes import lifecycle
     from backend.routes.websockets import _needs_report_only
     from backend.services.session_store import load_session_from_disk
@@ -69,16 +69,19 @@ async def test_pair_start_restores_progress_before_publication_and_graph_resume(
 
     old = AnalysisState(
         id=sid, user_id="u1", current_round=1, scai_version=VERSION,
-        current_plan=AnalysisPlan(id="paired-plan", phase="exploration"),
         runtime_persistence=record,
     )
+    from backend.services import plan_runtime as plan_runtime_mod
+    from backend.tests.plan_support import bind_test_plan
+
+    bind_test_plan(old, key="paired-plan")
     schema = TypedDict("PairGraphState", {"analysis_state": AnalysisState})
     builder = StateGraph(schema)
     seen = []
 
     def work(value):
         seen.append((value["analysis_state"].current_round,
-                     value["analysis_state"].current_plan.id))
+                     plan_runtime_mod.execution_plan_id(value["analysis_state"])))
         return value
 
     builder.add_node("work", work)
@@ -92,7 +95,8 @@ async def test_pair_start_restores_progress_before_publication_and_graph_resume(
 
     current = old.model_copy(deep=True)
     current.current_round = 3
-    current.current_plan.id = "newer-plan"
+    plan_runtime_mod.execution_plan(current).key = "newer-plan"
+    current.execution_plan_key = "newer-plan"
     current.final_report_requested = True
     current.status = TaskStatus.PAUSED
     current.custom_models = {"pi": "current-model"}
@@ -106,7 +110,7 @@ async def test_pair_start_restores_progress_before_publication_and_graph_resume(
     def restore_after_progress_save(*args, **kwargs):
         persisted = load_session_from_disk(sid)
         assert persisted.current_round == 1
-        assert persisted.current_plan.id == "paired-plan"
+        assert plan_runtime_mod.execution_plan_id(persisted) == "paired-plan"
         assert persisted.runtime_persistence["current_revision"] == 61
         return original_restore(*args, **kwargs)
 
@@ -114,11 +118,11 @@ async def test_pair_start_restores_progress_before_publication_and_graph_resume(
     await lifecycle.run_analysis(sid, SimpleNamespace(state=SimpleNamespace(user_id="u1")))
     assert sessions[sid] is current
     assert current.current_round == 1
-    assert current.current_plan.id == "paired-plan"
+    assert plan_runtime_mod.execution_plan_id(current) == "paired-plan"
     assert current.custom_models == {"pi": "current-model"}
     assert current.agent_server_configs["pi"]["api_key"] == "current-key"
     assert not _needs_report_only(current, 3, False)
-    assert load_session_from_disk(sid).current_plan.id == "paired-plan"
+    assert plan_runtime_mod.execution_plan_id(load_session_from_disk(sid)) == "paired-plan"
     # Exercise the same injection followed by continuation that resume uses.
     async with aiosqlite.connect(states / "checkpoints.sqlite") as conn:
         saver = AsyncSqliteSaver(conn, serde=DurableJsonPlusSerializer())

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ...services import plan_runtime
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
 
@@ -142,7 +143,7 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         source_id or None,
         fallback_lineage=active_lineage,
         fallback_round=int(state.current_round or 0),
-        plan_id=str(getattr(state.current_plan, "id", "") or "") or None,
+        plan_id=plan_runtime.execution_plan_id(state),
         current_receipts=getattr(context.agent, "code_history", None) or [],
     )
     if _provenance_error:

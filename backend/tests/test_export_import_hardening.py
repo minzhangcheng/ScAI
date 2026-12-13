@@ -722,3 +722,33 @@ class TestExportProducesImportableArchives:
         assert portable["agent_server_configs"]["pi"]["llm_base_url"] == ""
         assert portable["literature_config"]["deep_research_api_key"] == ""
         assert portable["literature_config"]["deep_research_llm_base_url"] == ""
+
+
+def test_import_without_runtime_clears_execution_plan_scopes(monkeypatch):
+    """A plan's run scopes belong to the runtime; an import without it drops them."""
+    from backend.models.schemas import AnalysisState
+    from backend.routes.export_import_parts.import_state import (
+        _finalize_imported_state,
+    )
+    from backend.services import plan_book, plan_runtime
+
+    state = AnalysisState(user_id="u")
+    doc = plan_book.create_plan_doc(
+        state, round_number=1, stage="full", markdown="# P\n\n## Steps\n1. A"
+    )
+    plan_book.approve(doc, by=["pi"])
+    plan_runtime.bind_execution_plan(state, doc)
+    assert doc.bioinformatics_run_scope_id
+    assert doc.bioinformatics_settlement_scope_id
+
+    # The generation reservation belongs to the route; this test is about the
+    # plan scopes an import without a runtime cannot truthfully carry.
+    monkeypatch.setattr(
+        "backend.services.session_lifecycle.bind_import_generation",
+        lambda state: 0,
+    )
+    _finalize_imported_state(state, imported_runtime=False)
+
+    assert plan_runtime.execution_plan(state) is doc
+    assert doc.bioinformatics_run_scope_id is None
+    assert doc.bioinformatics_settlement_scope_id is None

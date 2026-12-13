@@ -8,8 +8,8 @@ import hashlib
 from backend.models.schemas import (
     AdataCheckpointRecord,
     AdataSourceSelection,
-    AnalysisPlan,
     AnalysisState,
+    PlanDoc,
 )
 from backend.config import get_session_dir
 from backend.services.adata_checkpoints.selection import (
@@ -93,8 +93,12 @@ def test_checkpoint_copy_registers_working_binding_without_rebinding_adata():
     async def _run():
         state, record = _state_with_checkpoint()
         sandbox = _FakeSandbox()
-        plan = AnalysisPlan(phase="exploration")
-        plan.id = "plan-copy"
+        plan = PlanDoc(
+            key="plan-copy",
+            round_number=1,
+            stage="full",
+            markdown="# Plan\n\n## Steps\n1. Copy the checkpoint",
+        )
         preparation = await ensure_adata_source_prepared(
             sandbox,
             state,

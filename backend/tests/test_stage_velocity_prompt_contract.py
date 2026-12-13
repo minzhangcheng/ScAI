@@ -10,7 +10,7 @@ from backend.agents.bioinformatics.shared import (
     _stage_guidance_text,
 )
 from backend.agents.pi_agent import PIAgent
-from backend.models.schemas import AnalysisPlan, AnalysisState, PlanStep
+from backend.models.schemas import AnalysisState
 from backend.workflow.agent_nodes.shared import build_phase_instruction
 
 

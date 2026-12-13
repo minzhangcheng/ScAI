@@ -15,8 +15,6 @@ import pytest
 
 from backend.models.schemas import (
     AnalysisState,
-    AnalysisPlan,
-    PlanStep,
     TreatmentGroup,
     DataFile,
     BiochemistryIndicator,
@@ -58,22 +56,18 @@ async def test_manual_indicator_origin_survives_save_and_reload_without_relabeli
 class TestAnalysisStateApiDictRoundTrip:
     """Verify to_api_dict() output is JSON-safe and field-complete."""
 
-    def test_state_with_plan_api_dict_is_json_serializable(self):
-        """State with a current_plan (contains datetime) must round-trip cleanly."""
+    def test_state_with_execution_plan_api_dict_is_json_serializable(self):
+        """Approved plan docs (with datetimes) must round-trip cleanly."""
+        from backend.tests.plan_support import bind_test_plan
+
         state = AnalysisState(user_id="test")
-        plan = AnalysisPlan(
-            phase="exploration",
-            stage="full",
-            overview="test plan",
-            steps=[PlanStep(id=1, title="QC", method="scanpy")],
-            status="approved",
-            approved_at=datetime(2026, 5, 15, 3, 5, 2),
-        )
-        state.current_plan = plan
+        doc = bind_test_plan(state)
+        doc.approved_at = datetime(2026, 5, 15, 3, 5, 2)
         api = state.to_api_dict()
         json.dumps(api)
-        assert api["current_plan"]["status"] == "approved"
-        assert "2026-05-15" in api["current_plan"]["approved_at"]
+        assert "current_plan" not in api
+        assert api["plan_docs"][0]["status"] == "approved"
+        assert "2026-05-15" in api["plan_docs"][0]["approved_at"]
 
     def test_api_dict_exposes_plan_docs_and_active_key(self):
         """The public payload carries the lineage plan docs and the active key."""
@@ -380,3 +374,13 @@ class TestAnalysisStateApiDictRoundTrip:
         assert [
             figure["name"] for figure in api["messages"][0]["content"]["figures"]
         ] == ["workspace_context"]
+
+
+def test_legacy_plan_carrier_symbols_are_gone():
+    from backend.models import schema_parts, schemas
+    from backend.models.schema_parts import enums
+
+    for name in ("AnalysisPlan", "PlanStep", "FigureRequirement", "PlanStatus"):
+        assert not hasattr(schema_parts, name), name
+        assert not hasattr(schemas, name), name
+    assert not hasattr(enums, "PlanStatus")

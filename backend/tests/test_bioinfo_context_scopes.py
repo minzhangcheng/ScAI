@@ -7,31 +7,17 @@ import pytest
 
 from backend.agents.bioinformatics_agent import BioinformaticsAgent
 from backend.agents import bioinformatics_agent as bioinformatics_facade
-from backend.models.schemas import (
-    AdataSourceSelection,
-    AgentType,
-    AnalysisPlan,
-    AnalysisState,
-    PlanStep,
-)
+from backend.models.schemas import AdataSourceSelection, AgentType, AnalysisState
+from backend.tests.plan_support import bind_test_plan
 from backend.tests.split_facade import setattr_facade
 from backend.utils.llm_client import ToolCall
 
 
-def _plan(*, plan_id: str, revision_of: str | None = None) -> AnalysisPlan:
-    return AnalysisPlan(
-        id=plan_id,
-        phase="exploration",
-        stage="full",
-        overview="Run the bounded revised workflow",
-        steps=[
-            PlanStep(id=1, title="QC", method="scanpy.pp.filter_cells", status="completed"),
-            PlanStep(id=2, title="DE", method="scanpy.tl.rank_genes_groups"),
-        ],
-        key_decision_points=["Review DE evidence"],
-        status="approved",
-        revision_of=revision_of,
-        revision_reason="The observed data require a different remaining method.",
+def _bind_plan(state, *, plan_id: str):
+    return bind_test_plan(
+        state,
+        key=plan_id,
+        markdown="# Revised plan\n\n## Steps\n1. QC — scanpy.pp.filter_cells\n2. DE — scanpy.tl.rank_genes_groups\n",
     )
 
 
@@ -142,7 +128,7 @@ async def test_resume_preserves_executor_messages_and_persists_new_plan(
         monkeypatch, "backend.agents.bioinformatics_agent", "CheckpointManager", _Checkpoint
     )
     state = AnalysisState(id="test-session", user_id="test-user")
-    state.current_plan = _plan(plan_id="new-plan", revision_of="old-plan")
+    _bind_plan(state, plan_id="new-plan")
 
     result = await agent.run_autonomous_analysis(
         state,
@@ -158,7 +144,9 @@ async def test_resume_preserves_executor_messages_and_persists_new_plan(
     assert saved["attempt_start_step"] == 1
     assert saved["total_steps"] == 2
     assert saved["messages"][:3] == original_messages
-    assert "APPROVED PLAN REVISION" in saved["messages"][-1]["content"]
+    from backend.agents.bioinformatics.shared import _APPROVED_PLAN_PREFIX
+
+    assert _APPROVED_PLAN_PREFIX in saved["messages"][-1]["content"]
     assert saved["analysis_context"] == {"kept": True}
 
 
@@ -171,9 +159,9 @@ async def test_chat_execution_and_report_preserve_links_without_old_plan_credit(
         module.bind_facade(bioinformatics_facade)
     agent = _bare_agent(monkeypatch, tmp_path)
     state = AnalysisState(user_id="chat-receipt", current_round=1)
-    state.current_plan = _plan(plan_id="historical-plan")
-    state.current_plan.adata_source = AdataSourceSelection(mode="checkpoint_copy", checkpoint_id="old-source")
-    state.current_plan.adata_source_preparation_id = "historical-preparation"
+    _bind_plan(state, plan_id="historical-plan")
+    state.plan_docs[-1].adata_source = AdataSourceSelection(mode="checkpoint_copy", checkpoint_id="old-source")
+    state.plan_docs[-1].adata_source_preparation_id = "historical-preparation"
     context = SimpleNamespace(
         agent=agent, state=state, executor_run_kind="chat", executor_run_scope_id="chat-request",
         executor_settlement_scope_id="chat-request", resolved_adata_source_context={},
@@ -238,11 +226,11 @@ async def test_chat_execution_and_report_preserve_links_without_old_plan_credit(
         **kwargs,
     ))
     assert error is None
-    assert attempt.current_plan_id is None
+    assert attempt.plan_key is None
     figure = PublicationFigure(
         name="chat-result", description="New result", figure_type="other",
         png_path="chat-result.jpg", pdf_path="chat-result.pdf",
-        producer_run_kind=kwargs["producer_run_kind"], plan_id=attempt.current_plan_id,
+        producer_run_kind=kwargs["producer_run_kind"], plan_id=attempt.plan_key,
     )
     assert figure.producer_run_kind == "chat"
     assert figure.plan_id is None

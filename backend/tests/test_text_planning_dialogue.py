@@ -23,7 +23,7 @@ import pytest
 from backend.constants import LlmFailureAction
 from backend.models.api_requests import PlanReviewRequest
 from backend.models.schemas import AnalysisPhase, AnalysisState, TaskStatus
-from backend.services import plan_book
+from backend.services import plan_book, plan_runtime
 from backend.services.plan_book import parse_steps
 from backend.utils.llm_client import UpstreamExhaustedError
 
@@ -262,7 +262,7 @@ async def _open_gate(stub, state, action, user_input=None):
 
 
 @pytest.mark.asyncio
-async def test_review_gate_approve_sets_carrier_and_route_flags():
+async def test_review_gate_approve_sets_execution_plan_and_route_flags():
     stub = _planning_stub()
     state, analysis_state = _make_state(markdown=PLAN_A)
 
@@ -271,9 +271,8 @@ async def test_review_gate_approve_sets_carrier_and_route_flags():
     doc = plan_book.active_plan_doc(analysis_state)
     assert doc.status == "approved"
     assert doc.approved_by == ["pi", "user"]
-    assert analysis_state.current_plan is not None
-    assert analysis_state.current_plan.id == doc.key
-    assert analysis_state.current_plan.status == "approved"
+    assert plan_runtime.execution_plan(analysis_state) is doc
+    assert doc.status == "approved"
     assert state["plan_approved"] is True
     assert analysis_state.status == TaskStatus.RUNNING
     review_payload = next(

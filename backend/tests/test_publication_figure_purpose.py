@@ -23,16 +23,14 @@ from backend.utils.llm_client import ToolCall
 PLAN_MARKDOWN = "# Round 1 plan\n\nGoal: QC.\n\n## Steps\n- [ ] 1. QC\n"
 
 
-def _carrier_state() -> AnalysisState:
-    """An approved round-1 text plan projected onto an empty-step carrier."""
+def _execution_state() -> AnalysisState:
+    """An approved round-1 text plan bound as the execution plan."""
     state = AnalysisState(user_id="figure-purpose", current_round=1)
     doc = plan_book.create_plan_doc(
         state, round_number=1, stage="full", markdown=PLAN_MARKDOWN,
     )
     plan_book.approve(doc, by=["pi", "user"])
-    plan_runtime.sync_carrier_plan(state, doc, phase="innovation")
-    assert state.current_plan is not None
-    assert state.current_plan.steps == []
+    plan_runtime.bind_execution_plan(state, doc)
     return state
 
 
@@ -92,10 +90,10 @@ def _figure_call(**arguments) -> ToolCall:
 
 
 @pytest.mark.asyncio
-async def test_receipt_bound_figure_is_result_under_text_plan_carrier():
+async def test_receipt_bound_figure_is_result_under_execution_plan():
     executor_collaboration.bind_facade(bioinformatics_facade)
-    state = _carrier_state()
-    state.code_history = [_receipt(state.current_plan.id)]
+    state = _execution_state()
+    state.code_history = [_receipt(plan_runtime.execution_plan_id(state))]
     context = _context(state)
 
     await handle_publication_figure(
@@ -123,17 +121,17 @@ async def test_figure_without_current_ordinary_receipt_is_supplementary(
     case, expected_reason, expected_source,
 ):
     executor_collaboration.bind_facade(bioinformatics_facade)
-    state = _carrier_state()
+    state = _execution_state()
     context = _context(state)
     arguments = {}
     if case == "unknown_receipt":
         arguments["evidence_execution_id"] = "missing"
     elif case == "other_round":
-        state.code_history = [_receipt(state.current_plan.id, round_number=2)]
+        state.code_history = [_receipt(plan_runtime.execution_plan_id(state), round_number=2)]
         arguments["evidence_execution_id"] = "exec-1"
     elif case == "supplementary_source":
         state.code_history = [
-            _receipt(state.current_plan.id, executor_run_kind="figure_followup")
+            _receipt(plan_runtime.execution_plan_id(state), executor_run_kind="figure_followup")
         ]
         arguments["evidence_execution_id"] = "exec-1"
     elif case == "chat_run":
@@ -152,8 +150,8 @@ async def test_figure_without_current_ordinary_receipt_is_supplementary(
 @pytest.mark.asyncio
 async def test_legacy_plan_step_argument_is_ignored():
     executor_collaboration.bind_facade(bioinformatics_facade)
-    state = _carrier_state()
-    state.code_history = [_receipt(state.current_plan.id)]
+    state = _execution_state()
+    state.code_history = [_receipt(plan_runtime.execution_plan_id(state))]
     context = _context(state)
 
     await handle_publication_figure(
@@ -173,7 +171,7 @@ async def test_legacy_plan_step_argument_is_ignored():
 
 def _task(state, logical_id, status="pending"):
     task = FigureRevisionTask(
-        logical_figure_id=logical_id, plan_id=state.current_plan.id,
+        logical_figure_id=logical_id, plan_id=plan_runtime.execution_plan_id(state),
         plan_requirement_key=None, lineage_id="main", round_number=1,
         reason="visual_revision", status=status,
     )
@@ -183,7 +181,7 @@ def _task(state, logical_id, status="pending"):
 
 def _result_context(state, **kwargs):
     executor_collaboration.bind_facade(bioinformatics_facade)
-    state.code_history = [_receipt(state.current_plan.id)]
+    state.code_history = [_receipt(plan_runtime.execution_plan_id(state))]
     return _context(state, **kwargs)
 
 
@@ -192,7 +190,7 @@ def _result_context(state, **kwargs):
 )
 @pytest.mark.asyncio
 async def test_unrelated_figure_is_not_folded_into_another_revision_task(status):
-    state = _carrier_state(); _task(state, "umap-figure-A", status)
+    state = _execution_state(); _task(state, "umap-figure-A", status)
     context = _result_context(state)
 
     await handle_publication_figure(
@@ -206,7 +204,7 @@ async def test_unrelated_figure_is_not_folded_into_another_revision_task(status)
 
 @pytest.mark.asyncio
 async def test_redraw_with_same_logical_id_joins_its_revision_task():
-    state = _carrier_state(); _task(state, "volcano-A")
+    state = _execution_state(); _task(state, "volcano-A")
     context = _result_context(state)
 
     await handle_publication_figure(
@@ -221,7 +219,7 @@ async def test_redraw_with_same_logical_id_joins_its_revision_task():
 
 @pytest.mark.asyncio
 async def test_redraw_by_figure_name_joins_its_revision_task():
-    state = _carrier_state(); _task(state, "declared-contrast")
+    state = _execution_state(); _task(state, "declared-contrast")
     context = _result_context(state)
 
     await handle_publication_figure(
@@ -235,7 +233,7 @@ async def test_redraw_by_figure_name_joins_its_revision_task():
 
 @pytest.mark.asyncio
 async def test_exhausted_task_refuses_its_own_redraw():
-    state = _carrier_state(); _task(state, "volcano-A", "exhausted_excluded")
+    state = _execution_state(); _task(state, "volcano-A", "exhausted_excluded")
     context = _result_context(state)
 
     await handle_publication_figure(
@@ -252,7 +250,7 @@ async def test_exhausted_task_refuses_its_own_redraw():
 @pytest.mark.asyncio
 async def test_long_logical_id_matches_truncated_task_id():
     long_id = "f" * 300
-    state = _carrier_state(); _task(state, long_id[:240])
+    state = _execution_state(); _task(state, long_id[:240])
     context = _result_context(state)
 
     await handle_publication_figure(
@@ -267,7 +265,7 @@ async def test_long_logical_id_matches_truncated_task_id():
 
 @pytest.mark.asyncio
 async def test_supplementary_figure_ignores_revision_tasks():
-    state = _carrier_state(); _task(state, "declared-contrast", "exhausted_excluded")
+    state = _execution_state(); _task(state, "declared-contrast", "exhausted_excluded")
     context = _result_context(state, executor_run_kind="chat")
 
     await handle_publication_figure(
@@ -280,7 +278,7 @@ async def test_supplementary_figure_ignores_revision_tasks():
 
 
 def test_pending_repair_prompt_has_no_plan_requirement_wording():
-    state = _carrier_state(); _task(state, "volcano-A")
+    state = _execution_state(); _task(state, "volcano-A")
     stub = SimpleNamespace(
         _build_data_context=lambda s: "",
         _build_notebook_context=lambda: "",

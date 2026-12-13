@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from backend.constants import LlmFailureAction
-from backend.models.schemas import AnalysisPlan, AnalysisState
+from backend.models.schemas import AnalysisState
+from backend.tests.plan_support import bind_test_plan
 from backend.utils.llm_client import UpstreamExhaustedError
 from backend.workflow.callbacks import CallbacksMixin
 from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
@@ -19,7 +20,7 @@ def _host():
     host = CallbacksMixin.__new__(CallbacksMixin)
     host.session_id = "consult-test"
     host._current_analysis_state = AnalysisState(id=host.session_id, user_id="user")
-    host._current_analysis_state.current_plan = AnalysisPlan(phase="innovation", status="approved", steps=[])
+    bind_test_plan(host._current_analysis_state)
     host._current_graph_state = {"planning_stage": "stage2"}
     host._settings_provider = SimpleNamespace(get_temperature=lambda _: 0.1)
     host._send_message = AsyncMock()

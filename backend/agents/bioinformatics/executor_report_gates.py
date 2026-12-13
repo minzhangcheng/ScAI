@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List
 import uuid
 
+from backend.services import plan_runtime
 from backend.services.sample_design import samples_per_group_by_modality
 
 
@@ -114,9 +115,7 @@ async def prepare_report_attempt(context, tool_call) -> ReportAttempt | None:
         ))
         return None
     chat_run = getattr(context, "executor_run_kind", "ordinary") == "chat"
-    active_plan_id = (
-        None if chat_run else str(getattr(state.current_plan, "id", "") or "") or None
-    )
+    active_plan_id = None if chat_run else plan_runtime.execution_plan_id(state)
     active_lineage = getattr(state, "restore_branch_id", None) or "main"
     cohort_identity = active_cohort_identity(state)
     active_cohort_digest = (
@@ -125,9 +124,9 @@ async def prepare_report_attempt(context, tool_call) -> ReportAttempt | None:
     active_cohort_generation = int(
         cohort_identity.get("cohort_generation", 0) or 0
     ) or None
+    _plan_doc = plan_runtime.execution_plan(state)
     active_preparation_id = str(
-        getattr(getattr(state, "current_plan", None), "adata_source_preparation_id", "")
-        or ""
+        getattr(_plan_doc, "adata_source_preparation_id", "") or ""
     ) or None
     if chat_run:
         active_preparation_id = (context.resolved_adata_source_context or {}).get("preparation_id")

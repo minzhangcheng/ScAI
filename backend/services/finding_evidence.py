@@ -16,6 +16,7 @@ import hashlib
 import json
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+from . import plan_runtime
 from .execution_evidence import (
     execution_is_current_receipt,
     finding_record_has_current_receipt,
@@ -536,7 +537,7 @@ def link_finding_evidence(
     if not key:
         clear_receipt_statistics(result)
         return
-    plan = getattr(analysis_state, "current_plan", None)
+    plan = plan_runtime.execution_plan(analysis_state)
     identity = identity_context(analysis_state, key, plan)
     executions = current_executions(analysis_state, identity)
     finding_records, present = collect_finding_records(result, identity)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import uuid
 
+from ...services import plan_runtime
 from .executor_dispatch import ToolAction
 from .executor_plan import note_plan_cell
 
@@ -77,9 +78,7 @@ def _execution_request_error(state, args, code_history) -> tuple[str, str | None
         pass
 
     normalized = _normalized_execution_code(code)
-    current_plan_id = str(
-        getattr(getattr(state, "current_plan", None), "id", "") or ""
-    ).strip() or None
+    plan_key = plan_runtime.execution_plan_id(state)
     current_round = int(getattr(state, "current_round", 0) or 0)
     current_lineage = getattr(state, "restore_branch_id", None) or "main"
     sandbox_state = getattr(state, "sandbox_state", None) or {}
@@ -91,10 +90,10 @@ def _execution_request_error(state, args, code_history) -> tuple[str, str | None
     current_cohort_generation = int(cohort.get("cohort_generation", 0) or 0)
     prior_ids: list[str] = []
     for execution in code_history:
-        execution_plan_id = str(
+        receipt_plan_id = str(
             getattr(execution, "plan_id", "") or ""
         ).strip() or None
-        if execution_plan_id != current_plan_id:
+        if receipt_plan_id != plan_key:
             continue
         if int(getattr(execution, "round_number", 0) or 0) != current_round:
             continue
@@ -192,7 +191,7 @@ def _adata_source_provenance(state, executor_context=None):
     """Return Host-stamped source pointers for one execution receipt."""
     plan = (
         None if getattr(executor_context, "executor_run_kind", None) == "chat"
-        else getattr(state, "current_plan", None)
+        else plan_runtime.execution_plan(state)
     )
     resolved = dict(
         getattr(executor_context, "resolved_adata_source_context", None) or {}
@@ -274,7 +273,7 @@ def _apply_registry_reconciliation_to_state(state, payload):
 
 def _resolved_input_binding_name(state, executor_context=None):
     """Return the plan's resolved working binding name, if any."""
-    planning = getattr(state, "current_plan", None)
+    planning = plan_runtime.execution_plan(state)
     preparation_id = str(
         (getattr(executor_context, "resolved_adata_source_context", None) or {}).get(
             "preparation_id"
@@ -332,9 +331,7 @@ def build_code_execution_receipt(
     run_kind = getattr(executor_context, "executor_run_kind", None)
     supplementary = run_kind in {"supplementary", "chat"}
     plan_id = (
-        None
-        if supplementary
-        else str(getattr(state.current_plan, "id", "") or "").strip() or None
+        None if supplementary else plan_runtime.execution_plan_id(state)
     )
     execution_purpose = "supplementary" if supplementary else "planned"
     if supplementary:

@@ -9,26 +9,22 @@ from backend.agents import bioinformatics_agent as bioinformatics_facade
 from backend.agents.bioinformatics import executor_execute
 from backend.agents.bioinformatics.executor_prompt import _executor_prompt_methods
 from backend.agents.bioinformatics.shared import current_execution_identity_error
-from backend.models.schemas import AnalysisPlan, AnalysisState, CodeExecution, PlanStep
+from backend.models.schemas import AnalysisState, CodeExecution
+from backend.services import plan_runtime
+from backend.tests.plan_support import bind_test_plan
 
 # The receipt builder resolves host helpers from the agent facade at runtime.
 executor_execute.bind_facade(bioinformatics_facade)
 
 
 def _state_with_plan() -> AnalysisState:
-    return AnalysisState(
-        id="receipt-session",
-        user_id="user",
-        current_plan=AnalysisPlan(
-            id="plan-current",
-            phase="exploration",
-            status="approved",
-            steps=[
-                PlanStep(id=1, title="Load", method="Load input"),
-                PlanStep(id=2, title="QC", method="Assess quality"),
-            ],
-        ),
+    state = AnalysisState(id="receipt-session", user_id="user")
+    bind_test_plan(
+        state,
+        key="plan-current",
+        markdown="# Receipt plan\n\n## Steps\n1. Load input\n2. Assess quality\n",
     )
+    return state
 
 
 def _ok_result():
@@ -197,7 +193,7 @@ def test_current_derived_record_rejects_foreign_plan_and_source_preparation():
         code="compute_result()",
         round_number=2,
         evidence_schema_version=2,
-        plan_id=state.current_plan.id,
+        plan_id=plan_runtime.execution_plan_id(state),
         plan_step_ids=[1],
         execution_purpose="planned",
         plan_binding_status="candidate",
@@ -219,7 +215,7 @@ def test_current_derived_record_rejects_foreign_plan_and_source_preparation():
     stale_generation = receipt.model_copy(update={"analysis_generation": 3})
     assert current_execution_identity_error(state, stale_generation) is None
 
-    state.current_plan.adata_source_preparation_id = "prep-current"
+    plan_runtime.execution_plan(state).adata_source_preparation_id = "prep-current"
     other_source = receipt.model_copy(
         update={"adata_source_preparation_id": "prep-other"}
     )

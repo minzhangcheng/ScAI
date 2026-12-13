@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import logging
 
+from ...services import plan_runtime
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,11 +34,19 @@ async def select_checkpoint_adata(agent, sandbox, state, *, boundary, summary):
         candidates = inventory.get("candidates") or []
         if not candidates or agent is None:
             return None
-        plan = getattr(state, "current_plan", None)
+        plan = plan_runtime.execution_plan(state)
         context = {
             "boundary": boundary,
             "completed_analysis_summary": str(summary or "")[:12000],
-            "approved_plan": plan.model_dump(mode="json") if plan is not None else None,
+            "approved_plan": (
+                {
+                    "key": plan.key,
+                    "stage": plan.stage,
+                    "markdown": plan.markdown,
+                    "adata_source": plan.adata_source.model_dump(mode="json"),
+                }
+                if plan is not None else None
+            ),
             "source_preparations": [
                 item.model_dump(mode="json")
                 for item in (getattr(state, "adata_source_preparations", None) or [])[-5:]

@@ -86,10 +86,8 @@ async def run_text_review_gate(self, state):
 
     if doc.status in ("approved", "executing") and not has_pending_revision(doc):
         # The review action was already applied (offline approval, restore, or an
-        # applied revision): sync the carrier and re-enter execution.
-        plan_runtime.sync_carrier_plan(
-            analysis_state, doc, phase=analysis_state.analysis_phase.value
-        )
+        # applied revision): bind the execution plan and re-enter execution.
+        plan_runtime.bind_execution_plan(analysis_state, doc)
         state["plan_approved"] = True
         if analysis_state.status == TaskStatus.WAITING_PLAN_REVIEW:
             self._set_status(analysis_state, TaskStatus.RUNNING)
@@ -272,12 +270,10 @@ async def approve_text_plan(self, state, analysis_state, doc, *, action: str) ->
         )
         await self._publish_plan_update(analysis_state, doc, "approved")
     # An already approved/executing plan without a proposal has nothing left to
-    # apply: only the carrier and route flags below are synced.
+    # apply: only the execution plan and route flags below are synced.
 
     self._set_status(analysis_state, TaskStatus.RUNNING)
-    plan_runtime.sync_carrier_plan(
-        analysis_state, doc, phase=analysis_state.analysis_phase.value
-    )
+    plan_runtime.bind_execution_plan(analysis_state, doc)
     state["plan_approved"] = True
     # Sync the persisted carrier before the dialog-closing message so the
     # frontend status badge is current when the review dialog disappears.

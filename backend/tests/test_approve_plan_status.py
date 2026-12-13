@@ -7,7 +7,7 @@ from backend.models.schemas import (
     AnalysisState,
     TaskStatus,
 )
-from backend.services import plan_book
+from backend.services import plan_book, plan_runtime
 from backend.workflow.planning import PlanningMixin
 from backend.workflow.planning_parts.text_review import approve_text_plan
 
@@ -68,15 +68,14 @@ async def test_approve_text_plan_transitions_to_running(action, expected_by):
     assert state["plan_approved"] is True
     assert doc.status == "approved"
     assert doc.approved_by == expected_by
-    assert analysis_state.current_plan is not None
-    assert analysis_state.current_plan.id == doc.key
+    assert plan_runtime.execution_plan(analysis_state) is doc
     assert stub._published == ["approved"]
     assert any(m["type"] == "plan_approved" for m in stub._messages)
 
 
 @pytest.mark.asyncio
 async def test_plan_approved_state_sync_before_message():
-    """The persisted carrier must be current before the dialog closes."""
+    """The persisted execution pointer must be current before the dialog closes."""
     state, analysis_state, doc = _make_state()
     stub = _ApproveStub()
 
@@ -103,4 +102,4 @@ async def test_approve_text_plan_applies_pending_revision():
     assert state["plan_revision_resume"] is True
     assert state["plan_revision_needed"] is False
     assert stub._published == ["revised"]
-    assert analysis_state.current_plan.id == doc.key
+    assert plan_runtime.execution_plan(analysis_state) is doc

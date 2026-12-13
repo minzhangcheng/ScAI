@@ -10,6 +10,7 @@ Version groups, release entries, and dates follow the original release record;
 some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
+- `0.69.14` — Remove the `current_plan` carrier: the approved plan being executed is now named by `execution_plan_key` and its AnnData source preparation and run scopes live on the plan document; sessions saved by 0.69.2–0.69.13 are migrated on load. An approved plan of a round with a research direction is no longer re-planned after a restart.
 
 - `0.69.13` — User-requested supplementary analyses record their own checklist plan (`supp-NNN`): the executor ticks it through an explicit plan key, the plan is finished when the request ends or is interrupted, and it appears in plan downloads and the analysis record but not in round chapters.
 - `0.69.12` — Chat and supplementary plan updates no longer replace the workflow plan shown in the plan panel; the "download all plans" file keeps the server's name; plan keys `index` and `analysis-record` are never projected as plan files.

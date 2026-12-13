@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any, Awaitable, Callable, Optional
 
+from ...services import plan_runtime
+
 
 #: One central recognizer for every legacy or scoped bioinformatics executor
 #: transcript.  Export/import/lifecycle code must call this instead of
@@ -144,7 +146,11 @@ def build_executor_checkpoint_identity(
     figure_followup: bool = False,
 ) -> ExecutorCheckpointIdentity:
     """Build the sole checkpoint identity from durable Host-owned facts."""
-    plan = None if run_kind in {"supplementary", "chat"} else getattr(state, "current_plan", None)
+    plan = (
+        None
+        if run_kind in {"supplementary", "chat"}
+        else plan_runtime.execution_plan(state)
+    )
     if hasattr(source_selection, "model_dump"):
         source_payload = source_selection.model_dump(mode="json")
     elif isinstance(source_selection, dict):
@@ -175,8 +181,10 @@ def build_executor_checkpoint_identity(
         current_lineage_id=current_lineage,
         origin_lineage_id=origin_lineage,
         reconcile_from_lineage_id=reconcile_from,
-        active_plan_id=str(getattr(plan, "id", "") or ""),
-        revision_of_plan_id=str(getattr(plan, "revision_of", "") or ""),
+        active_plan_id=str(getattr(plan, "key", "") or ""),
+        # PlanDoc keeps its revision chain in ``revisions``; the checkpoint
+        # field stays empty for archive compatibility.
+        revision_of_plan_id="",
         run_scope_id=str(run_scope_id or ""),
         settlement_scope_id=str(settlement_scope_id or ""),
         source_scope_id=str(getattr(preparation, "scope_id", "") or ""),

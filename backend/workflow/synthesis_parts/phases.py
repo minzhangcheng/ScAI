@@ -1,6 +1,7 @@
 """PI synthesis, persistence, and wait-gate phases."""
 from __future__ import annotations
 
+from backend.services import plan_book, plan_runtime
 from backend.services.round_snapshots.gates import round_boundary_gate
 from backend.services.round_snapshots.writer import capture_decision_snapshot
 from backend.utils.bioinformatics_evidence import render_evidence_briefs
@@ -475,7 +476,7 @@ async def persist_round_result(self, ctx):
         clear_settlement_scope_callback,
     )
 
-    _plan = getattr(analysis_state, "current_plan", None)
+    _plan_doc = plan_runtime.execution_plan(analysis_state)
     _prep_ids = []
     _evidence_ids = list(round_result.evidence_execution_ids or [])
     _by_id = {str(getattr(item, "id", "")): item for item in analysis_state.code_history}
@@ -516,14 +517,14 @@ async def persist_round_result(self, ctx):
         boundary="round_complete",
         event_scope=str(round_result.result_identity_key or ""),
         round_number=int(analysis_state.current_round or 0),
-        planning_stage=getattr(_plan, "stage", "full") or "full",
+        planning_stage=plan_runtime.execution_stage(_plan_doc),
         phase=str(round_result.phase or ""),
-        source_plan_id=getattr(_plan, "id", None),
+        source_plan_id=_plan_doc.key if _plan_doc is not None else None,
         round_result=round_result,
         direction=round_result.direction or analysis_state.current_round_direction or "",
         research_label=(
             round_result.direction
-            or getattr(_plan, "overview", "")
+            or (plan_book._plan_title(_plan_doc) if _plan_doc is not None else "")
             or f"Round {analysis_state.current_round} output"
         ),
         summary_at_capture=str(round_result.pi_summary or ""),

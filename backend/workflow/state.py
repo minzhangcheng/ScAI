@@ -83,9 +83,11 @@ class WorkflowState(TypedDict, total=False):
 
 def make_initial_workflow_state(analysis_state: AnalysisState, current_round: int = 0) -> "WorkflowState":
     """Build a clean WorkflowState for a fresh graph invocation."""
-    plan = analysis_state.current_plan
-    plan_approved = plan is not None and plan.status == "approved"
-    planning_stage = plan.stage if plan and plan.stage else "full"
+    from backend.services import plan_runtime
+
+    plan = plan_runtime.execution_plan(analysis_state)
+    plan_approved = plan is not None
+    planning_stage = plan_runtime.execution_stage(plan) if plan else "full"
     result: WorkflowState = {
         "analysis_state": analysis_state,
         "current_round": current_round,

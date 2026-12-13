@@ -10,7 +10,7 @@ import hashlib
 import uuid
 
 from ...constants import NO_OUTPUT_TOKEN_CAP
-from ...services import plan_book
+from ...services import plan_book, plan_runtime
 from ...services.plan_runtime import change_revision_count
 from ...utils.llm_client_parts.retry import retry_replay_safe_llm_call
 from ...utils.llm_client_parts.prompt_cache import (
@@ -1044,7 +1044,7 @@ async def prepare_loop_context(
         _resolved_settlement_scope = _resolved_run_scope
         resume_from_checkpoint = False
     else:
-        _source_owner_plan = getattr(state, "current_plan", None)
+        _source_owner_plan = plan_runtime.execution_plan(state)
         _owner_scope_key = (
             f"ordinary:{int(getattr(state, 'current_round', 0) or 0)}:"
             f"{planning_stage}:run"
@@ -1643,39 +1643,6 @@ async def prepare_loop_context(
                         "[Bioinformatics] Failed to persist resumed plan context: %s",
                         e,
                     )
-        elif state.current_plan:
-            # Transitional compatibility: sessions resumed before the text plan
-            # book existed still carry a legacy approved AnalysisPlan.
-            checkpoint_plan_id = checkpoint.get("active_plan_id")
-            if restored_messages_rebuilt:
-                checkpoint_plan_id = None
-            if inject_revised_plan_context(
-                messages,
-                state.current_plan,
-                checkpoint_plan_id,
-                source_context=dict(
-                    (getattr(state, "sandbox_state", None) or {}).get(
-                        "resolved_adata_source_context_v1"
-                    )
-                    or {}
-                ),
-            ):
-                try:
-                    await _save_executor_checkpoint(
-                        f"step_{step_count}_plan_{state.current_plan.id}",
-                    )
-                    logger.info(
-                        "[Bioinformatics] Injected approved legacy plan %s into "
-                        "resumed executor checkpoint (previous plan=%s)",
-                        state.current_plan.id,
-                        checkpoint_plan_id,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "[Bioinformatics] Failed to persist resumed plan context: %s",
-                        e,
-                    )
-
     return loop_context
 
 

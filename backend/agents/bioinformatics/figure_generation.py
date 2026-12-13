@@ -280,7 +280,7 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         request.source_execution_id,
         fallback_lineage=attempt.active_lineage,
         fallback_round=int(attempt.state.current_round or 0),
-        plan_id=attempt.current_plan_id,
+        plan_id=attempt.plan_key,
         current_receipts=getattr(attempt.agent, "code_history", None) or [],
     )
     if provenance_error:
@@ -302,7 +302,7 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         else request.producer_run_kind
     )
     receipt_bound_result = bool(
-        attempt.current_plan_id
+        attempt.plan_key
         and request.source_execution_id
         and (request.purpose or "result") == "result"
         and not request.diagnostic
@@ -325,7 +325,7 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         diagnostic=request.diagnostic,
         submitted_plan_step_id=request.submitted_plan_step_id,
         plan_step_id=request.plan_step_id,
-        plan_id=attempt.current_plan_id,
+        plan_id=attempt.plan_key,
         plan_requirement_key=request.plan_requirement_key,
         supervisor_binding_decision=request.supervisor_binding_decision,
         supervisor_binding_reason=request.supervisor_binding_reason,

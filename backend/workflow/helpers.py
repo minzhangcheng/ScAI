@@ -796,7 +796,7 @@ def decide_bioinfo_post_execution(
     non-blocking observation.
 
     Returns one of:
-      "revision"        — agent paused mid-plan; keep current stage + current_plan,
+      "revision"        — agent paused mid-plan; keep current stage + execution plan,
                           do not cache the partial result.
       "incomplete"      — execution did not finish cleanly and attempts remain;
                           keep the stage and request one more plan revision.

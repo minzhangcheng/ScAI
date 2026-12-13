@@ -104,7 +104,10 @@ def _ordered_entries(
         )
 
     # Keep an explicit plan selection ahead of entries that may be trimmed.
-    selection = getattr(getattr(state, "current_plan", None), "adata_source", None)
+    from ..plan_runtime import execution_plan
+
+    plan_doc = execution_plan(state)
+    selection = plan_doc.adata_source if plan_doc is not None else None
     selected_checkpoint_id = str(
         getattr(selection, "checkpoint_id", "") or ""
     )

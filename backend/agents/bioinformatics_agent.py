@@ -334,7 +334,6 @@ from .bioinformatics.shared import (  # noqa: F401
     _CELL_TYPE_ASSIGN_RE,
     _FAILED_EVIDENCE_OUTPUT_RE,
     build_approved_plan_context,
-    inject_revised_plan_context,
     build_plan_doc_context,
     inject_plan_doc_revision,
     execution_supports_evidence,

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
+from ...services import plan_runtime
 from .figure_dependencies import FigureDependencies
 from .shared import AnalysisState, PublicationFigure
 
@@ -181,7 +182,7 @@ class FigureAttemptState:
     final_jpg_path: Path
     final_pdf_path: Path
     sandbox_state: dict[str, Any]
-    current_plan_id: str | None
+    plan_key: str | None
     active_lineage: str
     logical_id: str
     prior_attempt: Any
@@ -263,11 +264,12 @@ async def prepare_figure_request(
         for char in request.figure_name
     )
     sandbox_state = request.state.sandbox_state or {}
-    current_plan = (
-        None if request.producer_run_kind == "chat"
-        else getattr(request.state, "current_plan", None)
+    execution_plan = (
+        None
+        if request.producer_run_kind == "chat"
+        else plan_runtime.execution_plan(request.state)
     )
-    current_plan_id = str(getattr(current_plan, "id", "") or "").strip() or None
+    plan_key = execution_plan.key if execution_plan is not None else None
     active_lineage = getattr(request.state, "restore_branch_id", None) or "main"
     logical_id = str(request.logical_figure_id or "").strip()[:240]
     if not logical_id:
@@ -286,7 +288,7 @@ async def prepare_figure_request(
 
     revision_task = find_figure_revision_task(
         request.state,
-        plan_id=current_plan_id,
+        plan_id=plan_key,
         logical_figure_id=logical_id,
     )
     starting_revision_count = (
@@ -305,7 +307,7 @@ async def prepare_figure_request(
         final_jpg_path=figures_dir / f"{safe_name}.jpg",
         final_pdf_path=figures_dir / f"{safe_name}.pdf",
         sandbox_state=sandbox_state,
-        current_plan_id=current_plan_id,
+        plan_key=plan_key,
         active_lineage=active_lineage,
         logical_id=logical_id,
         prior_attempt=prior_attempts[-1] if prior_attempts else None,

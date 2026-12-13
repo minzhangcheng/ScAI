@@ -2,6 +2,7 @@
 import logging
 
 from ..models.schemas import AnalysisPhase, TaskStatus
+from ..services import plan_runtime
 from .state import WorkflowState
 
 logger = logging.getLogger(__name__)
@@ -16,9 +17,8 @@ class RoutingMixin:
     def _should_plan(self, state: "WorkflowState") -> str:
         """Determine if planning dialogue is needed."""
         analysis_state = state["analysis_state"]
-        plan = analysis_state.current_plan
-        # If plan is already approved (from revision), skip to execution
-        if plan and plan.status == "approved":
+        # An existing execution plan is always approved: skip to execution.
+        if plan_runtime.execution_plan(analysis_state) is not None:
             return "skip_planning"
         return "do_planning"
 

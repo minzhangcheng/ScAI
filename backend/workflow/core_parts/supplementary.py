@@ -9,7 +9,7 @@ from backend.agents.literature.research import (
     literature_technical_failure,
 )
 from backend.models.schemas import AgentType
-from backend.services import supp_plans
+from backend.services import plan_runtime, supp_plans
 from backend.services.adata_checkpoints.selection import selection_signature
 from backend.utils.llm_client import UpstreamExhaustedError
 from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
@@ -363,7 +363,10 @@ async def _run_supplementary_analysis(
     # identical; it must never be an implicit executor fallback.
     from ...models.schemas import AdataSourceSelection
 
-    _current_source = getattr(getattr(state, "current_plan", None), "adata_source", None)
+    _execution_plan = plan_runtime.execution_plan(state)
+    _current_source = (
+        _execution_plan.adata_source if _execution_plan is not None else None
+    )
     _supp_source = supp_plan.get("adata_source")
     if _supp_source is None:
         _supp_source = (
@@ -380,11 +383,7 @@ async def _run_supplementary_analysis(
         and _current_source.model_dump(mode="json")
         == _supp_source.model_dump(mode="json")
     ):
-        _inherited_prep_id = getattr(
-            getattr(state, "current_plan", None),
-            "adata_source_preparation_id",
-            None,
-        )
+        _inherited_prep_id = _execution_plan.adata_source_preparation_id
     _durable = dict(_request_map.get(request_id) or {})
     _durable.update({
         "adata_source": _supp_source.model_dump(mode="json"),
@@ -658,7 +657,9 @@ async def _run_supplementary_analysis(
         round_number=int(state.current_round or 0),
         planning_stage=str(supp_plan.get("stage") or "full"),
         phase=str(getattr(state.analysis_phase, "value", state.analysis_phase) or ""),
-        source_plan_id=getattr(getattr(state, "current_plan", None), "id", None),
+        source_plan_id=(
+            _execution_plan.key if _execution_plan is not None else None
+        ),
         round_result=linked_round,
         direction=str(supp_plan.get("direction") or ""),
         research_label=request_text[:240],

@@ -43,9 +43,10 @@ def _state(*executions) -> AnalysisState:
     state.current_round = 1
     state.restore_branch_id = None
     state.code_history = list(executions)
-    # The plan identity used to be read off the execution plan's steps. The
-    # living plan document owns no steps on the carrier and must not be needed.
-    state.current_plan = SimpleNamespace(id="r01-stage1", steps=[])
+    # The plan identity is the execution plan key, never a step list.
+    from backend.tests.plan_support import bind_test_plan
+
+    bind_test_plan(state, key="r01-stage1")
     return state
 
 

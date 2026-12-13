@@ -1,6 +1,8 @@
 """PI planning phases."""
 from __future__ import annotations
 
+from ...services import plan_runtime
+
 
 def bind_facade(facade) -> None:
     globals().update(
@@ -19,17 +21,18 @@ async def start_pi_planning(self, state):
 
     if approved_plan_matches_current_context(analysis_state):
         logger.info("[%s] Plan already approved for current context, skipping re-planning", self.session_id)
-        plan = analysis_state.current_plan
+        doc = plan_runtime.execution_plan(analysis_state)
+        stage = plan_runtime.execution_stage(doc)
         state["plan_approved"] = True
-        state["planning_stage"] = plan.stage
+        state["planning_stage"] = stage
         state["planning_result"] = {
-            "plan": plan.model_dump(mode="json"),
+            "plan": {"key": doc.key, "stage": stage, "markdown": doc.markdown},
             "dialogue": [],
         }
         return state
-    elif analysis_state.current_plan and analysis_state.current_plan.status == "approved":
+    elif plan_runtime.execution_plan(analysis_state) is not None:
         logger.info("[%s] Approved plan is stale for current context; regenerating", self.session_id)
-        analysis_state.current_plan = None
+        plan_runtime.clear_execution_plan(analysis_state)
 
     # ── Species inference (Round 1 only) ─────────────────────────────
     if analysis_state.current_round == 1 and not analysis_state.species:
@@ -145,7 +148,7 @@ async def prepare_pi_planning(self, ctx, state):
     human_guidance = ctx["human_guidance"]
     adjusted_instructions = ctx["adjusted_instructions"]
     # Reset plan-related state for new round
-    analysis_state.current_plan = None
+    plan_runtime.clear_execution_plan(analysis_state)
     state["plan_approved"] = False
     state["plan_revision_needed"] = False
     # Do NOT reset plan_revision_resume here — it's set by _user_review_gate

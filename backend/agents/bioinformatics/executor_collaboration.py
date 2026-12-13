@@ -5,6 +5,7 @@ from typing import Optional
 
 from .executor_dispatch import ToolAction
 from .shared import current_execution_identity_error
+from ...services import plan_runtime
 from ...services.figure_revision_tasks import find_figure_revision_task
 
 
@@ -634,14 +635,14 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
     binding_decision = "accept" if purpose == "result" else "supplementary"
     plan = (
         None if getattr(context, "executor_run_kind", None) == "chat"
-        else getattr(state, "current_plan", None)
+        else plan_runtime.execution_plan(state)
     )
 
     revision_task = None
     if purpose == "result" and logical_figure_id:
         revision_task = find_figure_revision_task(
             state,
-            plan_id=str(getattr(plan, "id", "") or "") or None,
+            plan_id=plan.key if plan is not None else None,
             logical_figure_id=logical_figure_id,
         )
         if revision_task is not None:

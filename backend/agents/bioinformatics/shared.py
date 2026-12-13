@@ -31,6 +31,7 @@ import inspect
 import json as _json
 from backend.services import ora_kernel
 from backend.services.marker_priors import MarkerDB, summarize_database_priors
+from backend.services import plan_runtime
 from backend.services.plan_runtime import change_revision_count
 from backend.services.execution_evidence import (
     _FAILED_EVIDENCE_OUTPUT_RE,
@@ -297,32 +298,6 @@ Key Decision Points: {decisions}
 If results significantly deviate from plan expectations, report via consult_pi immediately.""" + format_adata_source_context(source_context)
 
 
-def inject_revised_plan_context(
-    messages: List[Dict[str, Any]],
-    plan: Any,
-    checkpoint_plan_id: Optional[str],
-    source_context: Optional[Dict[str, Any]] = None,
-) -> bool:
-    """Append an approved plan only when it differs from the checkpoint plan.
-
-    Returns True when a message was appended. Old checkpoints have no plan ID;
-    they intentionally receive the current approved plan once during migration.
-    """
-    if not plan or getattr(plan, "status", None) != "approved":
-        return False
-    if checkpoint_plan_id == str(plan.id):
-        return False
-    messages.append({
-        "role": "user",
-        "content": build_approved_plan_context(
-            plan,
-            resumed_from_plan_id=checkpoint_plan_id or "legacy-checkpoint",
-            source_context=source_context,
-        ),
-    })
-    return True
-
-
 def build_plan_doc_context(
     doc: Any,
     *,
@@ -504,9 +479,7 @@ def current_execution_identity_error(
         if not expected_scope or getattr(execution, "executor_run_scope_id", None) != expected_scope:
             return "execution_id belongs to another Chat request"
     else:
-        active_plan_id = str(
-            getattr(getattr(state, "current_plan", None), "id", "") or ""
-        )
+        active_plan_id = plan_runtime.execution_plan_id(state) or ""
         if not active_plan_id or str(getattr(execution, "plan_id", "") or "") != active_plan_id:
             return "execution_id belongs to another approved plan"
     active_lineage = getattr(state, "restore_branch_id", None) or "main"
@@ -516,9 +489,9 @@ def current_execution_identity_error(
     # or rebinding of the approved source advances them and must not make an
     # earlier execution unreferenceable.  The approved plan's preparation id,
     # when present, is the explicit source scope.
+    _plan_doc = plan_runtime.execution_plan(state)
     active_preparation_id = str(
-        getattr(getattr(state, "current_plan", None), "adata_source_preparation_id", "")
-        or ""
+        getattr(_plan_doc, "adata_source_preparation_id", "") or ""
     )
     if chat_receipt:
         active_preparation_id = (

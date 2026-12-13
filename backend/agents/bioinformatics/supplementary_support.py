@@ -7,6 +7,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 from uuid import uuid4
 
+from backend.services import plan_runtime
 from backend.services.cohort_identity import active_cohort_identity
 from backend.services.sample_design import (
     infer_execution_modalities,
@@ -56,8 +57,8 @@ def _validated_supplementary_findings(
         for modality in getattr(execution, "analysis_modalities", [])
     )
     modality = modality_names.get(modalities)
-    plan = getattr(state, "current_plan", None)
-    plan_id = str(getattr(plan, "id", "") or "") or None
+    plan = plan_runtime.execution_plan(state)
+    plan_id = plan_runtime.execution_plan_id(state)
     lineage_id = getattr(state, "restore_branch_id", None) or "main"
     cohort = active_cohort_identity(state)
     for index, value in enumerate(findings or [], start=1):
@@ -220,7 +221,7 @@ async def _execute_supplementary_pass(
         exec_figures = list(getattr(exec_result, "figures", None) or [])
 
         cohort = active_cohort_identity(state)
-        plan = getattr(state, "current_plan", None)
+        plan = plan_runtime.execution_plan(state)
         record = CodeExecution(
             code=code,
             output=output,
@@ -233,7 +234,7 @@ async def _execute_supplementary_pass(
             round_number=round_number,
             analysis_modalities=infer_execution_modalities(code),
             evidence_schema_version=2,
-            plan_id=str(getattr(plan, "id", "") or "") or None,
+            plan_id=plan_runtime.execution_plan_id(state),
             plan_step_ids=[],
             execution_purpose="repair",
             adata_source_preparation_id=step_metadata.get("preparation_id"),
@@ -487,7 +488,7 @@ async def run_supplementary_tasks(
         return _envelope("completed", "No supplementary tasks were requested.", [])
 
     source = dict(source_context or {})
-    if not source and not getattr(getattr(state, "current_plan", None), "adata_source_preparation_id", None):
+    if not source and not getattr(plan_runtime.execution_plan(state), "adata_source_preparation_id", None):
         source = dict(getattr(getattr(state, "annotation_state", None), "annotation_source", None) or {})
     metadata = await agent.resolve_analysis_source_metadata(
         source, require_cluster_key=False,

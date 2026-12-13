@@ -13,6 +13,8 @@ from . import (
     executor_report_gates,
 )
 
+from ...services import plan_runtime
+
 
 async def run_autonomous_analysis(
     agent,
@@ -78,8 +80,10 @@ async def run_autonomous_analysis(
             raise
         effective_kind = effective_run_kind
         request_record = {}
-        plan = None if effective_kind in {"supplementary", "chat"} else getattr(
-            state, "current_plan", None
+        plan = (
+            None
+            if effective_kind in {"supplementary", "chat"}
+            else plan_runtime.execution_plan(state)
         )
         if effective_kind == "supplementary":
             request_record = dict(

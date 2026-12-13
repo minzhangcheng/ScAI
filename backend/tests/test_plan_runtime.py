@@ -1,9 +1,4 @@
-"""Tests for the plan runtime carrier and the plan update projection.
-
-Task B2 of the P2 plan (ver 0.69.x). Covers the ``AnalysisPlan`` carrier built
-from a living Markdown ``PlanDoc``, plan retirement between rounds, and the
-render/send/sync projection used by every plan change.
-"""
+"""Tests for the execution plan pointer and the plan update projection."""
 import re
 import shutil
 from datetime import datetime
@@ -16,13 +11,12 @@ from backend.config import ensure_session_dirs, get_session_plans
 from backend.models.schemas import (
     AdataSourceSelection,
     AgentType,
-    AnalysisPlan,
     AnalysisState,
     PlanDoc,
     PlanRevision,
     WebSocketMessage,
 )
-from backend.services import plan_book
+from backend.services import plan_book, plan_runtime
 from backend.services.session_store import load_session_from_disk, save_session_to_disk
 from backend.workflow.callbacks import CallbacksMixin
 from backend.workflow.messaging import MessagingMixin
@@ -47,90 +41,124 @@ def _doc(**overrides) -> PlanDoc:
     return PlanDoc(**values)
 
 
-def _carrier(**overrides) -> AnalysisPlan:
-    values = dict(
-        id=KEY,
-        phase="exploration",
-        round_number=2,
-        stage="stage1",
-        status="approved",
+@pytest.mark.parametrize("case", ["same_key_same_source", "same_key_new_source", "new_key"])
+def test_bind_execution_plan_scopes(case):
+    source = AdataSourceSelection()
+    new_source = AdataSourceSelection(mode="checkpoint_copy", checkpoint_id="ck_1")
+    doc = _doc(
+        adata_source=source,
+        adata_source_preparation_id="prep_old",
+        bioinformatics_run_scope_id="run_scope_old",
+        bioinformatics_settlement_scope_id="settle_scope_old",
+        bound_adata_source=source,
+    )
+    state = AnalysisState(user_id="u", execution_plan_key=KEY)
+    if case == "same_key_new_source":
+        doc.adata_source = new_source
+    elif case == "new_key":
+        doc.key = "r03-stage2"
+        doc.adata_source = new_source
+    state.plan_docs.append(doc)
+
+    bound = plan_runtime.bind_execution_plan(state, doc)
+
+    assert bound is doc
+    assert state.execution_plan_key == doc.key
+    assert doc.bound_adata_source == doc.adata_source
+    assert doc.bound_adata_source is not doc.adata_source
+    if case == "same_key_same_source":
+        assert doc.adata_source_preparation_id == "prep_old"
+        assert doc.bioinformatics_run_scope_id == "run_scope_old"
+        assert doc.bioinformatics_settlement_scope_id == "settle_scope_old"
+    elif case == "same_key_new_source":
+        assert re.fullmatch(r"run_scope_[0-9a-f]{32}", doc.bioinformatics_run_scope_id)
+        assert doc.bioinformatics_run_scope_id != "run_scope_old"
+        # The settlement scope belongs to the round, not to the data source.
+        assert doc.bioinformatics_settlement_scope_id == "settle_scope_old"
+        assert doc.adata_source_preparation_id is None
+    else:
+        assert re.fullmatch(r"run_scope_[0-9a-f]{32}", doc.bioinformatics_run_scope_id)
+        assert re.fullmatch(
+            r"settle_scope_[0-9a-f]{32}",
+            doc.bioinformatics_settlement_scope_id,
+        )
+        assert doc.adata_source_preparation_id is None
+
+
+def test_clear_execution_plan_forgets_scopes_on_rebind():
+    source = AdataSourceSelection()
+    doc = _doc(
+        adata_source=source,
+        adata_source_preparation_id="prep_old",
+        bioinformatics_run_scope_id="run_scope_old",
+        bioinformatics_settlement_scope_id="settle_scope_old",
+        bound_adata_source=source,
+    )
+    state = AnalysisState(user_id="u")
+    state.plan_docs.append(doc)
+    # A first bind of a new key starts both scopes afresh.
+    plan_runtime.bind_execution_plan(state, doc)
+    first_run = doc.bioinformatics_run_scope_id
+    first_settlement = doc.bioinformatics_settlement_scope_id
+
+    plan_runtime.clear_execution_plan(state)
+
+    assert state.execution_plan_key is None
+    plan_runtime.bind_execution_plan(state, doc)
+    assert state.execution_plan_key == KEY
+    assert doc.bioinformatics_run_scope_id != first_run
+    assert doc.bioinformatics_settlement_scope_id != first_settlement
+    assert re.fullmatch(r"run_scope_[0-9a-f]{32}", doc.bioinformatics_run_scope_id)
+    assert re.fullmatch(
+        r"settle_scope_[0-9a-f]{32}", doc.bioinformatics_settlement_scope_id
+    )
+    assert doc.adata_source_preparation_id is None
+
+
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [("stage1", "stage1"), ("stage2", "stage2"), ("full", "full"),
+     ("chat", "full"), ("supp", "full")],
+)
+def test_execution_stage(stage, expected):
+    assert plan_runtime.execution_stage(_doc(stage=stage)) == expected
+    assert plan_runtime.execution_stage(None) == "full"
+
+
+def test_execution_plan_survives_checkpoint_round_trip():
+    from backend.utils.checkpoint import DurableJsonPlusSerializer
+
+    doc = _doc(
         adata_source=AdataSourceSelection(),
         adata_source_preparation_id="prep_old",
         bioinformatics_run_scope_id="run_scope_old",
         bioinformatics_settlement_scope_id="settle_scope_old",
+        bound_adata_source=AdataSourceSelection(),
     )
-    values.update(overrides)
-    return AnalysisPlan(**values)
-
-
-def test_carrier_reuses_scopes_for_same_key_and_source():
-    from backend.services import plan_runtime
-
-    state = AnalysisState(user_id="u", current_plan=_carrier())
-    doc = _doc()
-
-    carrier = plan_runtime.sync_carrier_plan(state, doc, phase="innovation")
-
-    assert carrier is state.current_plan
-    assert carrier.id == KEY
-    assert carrier.phase == "innovation"
-    assert carrier.round_number == 2
-    assert carrier.direction == ""
-    assert carrier.stage == "stage1"
-    assert carrier.overview == "Round 2 plan"
-    assert carrier.steps == []
-    assert carrier.status == "approved"
-    assert carrier.approved_at == T1
-    assert carrier.adata_source == doc.adata_source
-    assert carrier.adata_source is not doc.adata_source
-    assert carrier.adata_source_preparation_id == "prep_old"
-    assert carrier.bioinformatics_run_scope_id == "run_scope_old"
-    assert carrier.bioinformatics_settlement_scope_id == "settle_scope_old"
-
-
-def test_carrier_new_run_scope_when_source_changes():
-    from backend.services import plan_runtime
-
-    state = AnalysisState(user_id="u", current_plan=_carrier())
-    doc = _doc(
-        adata_source=AdataSourceSelection(mode="checkpoint_copy", checkpoint_id="ck_1")
+    state = AnalysisState(user_id="u")
+    state.plan_docs.append(doc)
+    plan_runtime.bind_execution_plan(state, doc)
+    bound = (
+        doc.adata_source_preparation_id,
+        doc.bioinformatics_run_scope_id,
+        doc.bioinformatics_settlement_scope_id,
     )
 
-    carrier = plan_runtime.sync_carrier_plan(state, doc, phase="exploration")
+    serde = DurableJsonPlusSerializer(allowed_json_modules=[
+        ("backend.models.schemas", name)
+        for name in ("AnalysisState", "PlanDoc", "AdataSourceSelection")
+    ])
+    type_ref, payload = serde.dumps_typed(state)
+    restored = serde.loads_typed((type_ref, payload))
 
-    assert carrier.id == KEY
-    assert re.fullmatch(r"run_scope_[0-9a-f]{32}", carrier.bioinformatics_run_scope_id)
-    assert carrier.bioinformatics_run_scope_id != "run_scope_old"
-    # The settlement scope belongs to the round, not to the data source.
-    assert carrier.bioinformatics_settlement_scope_id == "settle_scope_old"
-    assert carrier.adata_source_preparation_id is None
-    assert carrier.adata_source == doc.adata_source
-
-
-def test_carrier_fresh_scopes_for_new_key():
-    from backend.services import plan_runtime
-
-    for existing in (None, _carrier(id="r01-stage1")):
-        state = AnalysisState(user_id="u", current_plan=existing)
-        doc = _doc(key="r03-chat", stage="chat", markdown="## Steps\n- [ ] 1. Read\n")
-
-        carrier = plan_runtime.sync_carrier_plan(state, doc, phase="exploration")
-
-        assert carrier.id == "r03-chat"
-        assert carrier.stage == "full"
-        # No level-one heading: the key is the overview.
-        assert carrier.overview == "r03-chat"
-        assert re.fullmatch(
-            r"run_scope_[0-9a-f]{32}", carrier.bioinformatics_run_scope_id
-        )
-        assert re.fullmatch(
-            r"settle_scope_[0-9a-f]{32}",
-            carrier.bioinformatics_settlement_scope_id,
-        )
-        assert carrier.adata_source_preparation_id is None
-        if existing is not None:
-            assert carrier.bioinformatics_run_scope_id != "run_scope_old"
-            assert carrier.bioinformatics_settlement_scope_id != "settle_scope_old"
+    assert restored.execution_plan_key == KEY
+    restored_doc = restored.plan_docs[0]
+    assert (
+        restored_doc.adata_source_preparation_id,
+        restored_doc.bioinformatics_run_scope_id,
+        restored_doc.bioinformatics_settlement_scope_id,
+    ) == bound
+    assert restored_doc.bound_adata_source == restored_doc.adata_source
 
 
 def test_change_revision_count_counts_only_applied_changes():

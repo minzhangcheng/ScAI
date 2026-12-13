@@ -6,7 +6,6 @@ import json
 import pytest
 
 from backend.models.schemas import (
-    AnalysisPlan,
     AnalysisState,
     AdataCheckpointRecord,
     AdataLiveBindingRecord,
@@ -67,8 +66,10 @@ def test_public_session_payload_excludes_catalog_paths_and_tokens():
             preparation_id="prep-1",
         )
     ]
-    state.current_plan = AnalysisPlan(phase="exploration")
-    state.current_plan.adata_source = AdataSourceSelection(
+    from backend.tests.plan_support import bind_test_plan
+
+    doc = bind_test_plan(state)
+    doc.adata_source = AdataSourceSelection(
         mode="checkpoint_copy", checkpoint_id="cp_test"
     )
 
@@ -80,10 +81,11 @@ def test_public_session_payload_excludes_catalog_paths_and_tokens():
     assert "blob_relative_path" not in encoded
     assert "adata-checkpoints/blobs" not in encoded
     assert "token-must-not-leak" not in encoded
-    # The approved plan itself remains reviewable and carries only the source
-    # selection, never a Host path or application token.
-    assert payload["current_plan"]["adata_source"]["mode"] == "checkpoint_copy"
-    assert payload["current_plan"]["adata_source"]["checkpoint_id"] == "cp_test"
+    # The approved plan stays reviewable, while its Host-side source selection
+    # (and the checkpoint id) never reaches the public payload.
+    assert payload["plan_docs"][0]["status"] == "approved"
+    assert "adata_source" not in encoded
+    assert "cp_test" not in encoded
 
 
 def test_complete_bounded_sample_rejects_noncanonical_or_wrong_digest():

@@ -172,7 +172,7 @@ async def _ensure_locked(
     inherited_preparation_id: Optional[str] = None,
 ) -> AdataSourcePreparation:
     owner_id = str(
-        owner_id or getattr(plan, "id", "") or request_scope_id or uuid.uuid4().hex
+        owner_id or getattr(plan, "key", "") or request_scope_id or uuid.uuid4().hex
     )
     session_lineage = _session_lineage(state)
     registry_name = _registry_name(state, sandbox)
@@ -249,8 +249,8 @@ async def _ensure_locked(
                     sandbox_state["supplementary_requests_v1"] = request_map
             elif plan is not None:
                 consumers = list(inherited.consumer_plan_ids or [])
-                if plan.id not in consumers:
-                    consumers.append(plan.id)
+                if plan.key not in consumers:
+                    consumers.append(plan.key)
                     inherited.consumer_plan_ids = consumers
                     changed = True
                 if getattr(plan, "adata_source_preparation_id", None) != (
@@ -508,8 +508,8 @@ async def _ensure_locked(
     if plan is not None and owner_kind != "supplementary":
         plan.adata_source_preparation_id = preparation.preparation_id
         consumers = list(preparation.consumer_plan_ids or [])
-        if plan.id not in consumers:
-            consumers.append(plan.id)
+        if plan.key not in consumers:
+            consumers.append(plan.key)
         preparation.consumer_plan_ids = consumers
     elif owner_kind == "supplementary":
         consumers = list(preparation.consumer_supplementary_request_ids or [])

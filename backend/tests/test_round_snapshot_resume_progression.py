@@ -24,9 +24,7 @@ from backend.constants import (
 from backend.models.schemas import (
     AgentRoundCache,
     AnalysisPhase,
-    AnalysisPlan,
     AnalysisState,
-    PlanStep,
     RoundResult,
     TaskStatus,
 )
@@ -94,6 +92,8 @@ def _write_stateful_checkpoint(
 
 
 def _state_for_bundle(session_id: str, round_number: int, *, max_rounds: int = 6):
+    from backend.tests.plan_support import bind_test_plan
+
     state = _state(session_id, round_number=round_number, name="Progression")
     state.state_version = 1189
     state.max_rounds = max_rounds
@@ -103,15 +103,11 @@ def _state_for_bundle(session_id: str, round_number: int, *, max_rounds: int = 6
         round_number=round_number,
         results={"bioinformatics": {"stale": True}},
     )
-    state.current_plan = AnalysisPlan(
-        phase="innovation",
+    bind_test_plan(
+        state,
         stage="full",
-        overview="approved before restore",
-        status="approved",
-        steps=[
-            PlanStep(id=1, title="locked", method="m", status="completed"),
-            PlanStep(id=2, title="pending", method="m", status="pending"),
-        ],
+        round_number=round_number,
+        markdown="# Approved before restore\n\n## Steps\n1. locked\n2. pending\n",
     )
     state.round_results = [
         RoundResult(
@@ -290,6 +286,6 @@ async def test_real_state_graph_routes_restored_direction_through_next_round(bun
 
     assert result["analysis_state"].current_round == 2
     assert result["current_round"] == 2
-    assert result["analysis_state"].current_plan is None
+    assert result["analysis_state"].execution_plan_key is None
     assert result["analysis_state"].current_round_cache is None
     assert result["_preserve_round_on_initialize"] is False

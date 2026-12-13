@@ -52,7 +52,6 @@ from .schema_parts.enums import (  # noqa: F401
     AnalysisPhase,
     AnalysisPhaseType,
     PlanStage,
-    PlanStatus,
     FigureReviewStatus,
 )
 from .schema_parts.analysis import (  # noqa: F401
@@ -83,9 +82,6 @@ from .schema_parts.session import (  # noqa: F401
     AnnotationRecord,
     AgentRoundCache,
     DetailedReportSegment,
-    FigureRequirement,
-    PlanStep,
-    AnalysisPlan,
     SpeciesTissueQualification,
     DirectionSearchTerm,
     DirectionConceptGroup,
@@ -149,7 +145,9 @@ class AnalysisState(BaseModel):
             if payload.get("snapshot_failure") is not None:
                 payload = dict(payload)
                 payload["snapshot_failure"] = _sanitize_snapshot_failure(payload)
-            return payload
+            from backend.models.schema_parts.plan_doc import migrate_plan_carrier
+
+            return migrate_plan_carrier(payload)
         return value
 
     @model_serializer(mode="wrap")
@@ -297,7 +295,9 @@ class AnalysisState(BaseModel):
     detailed_report_fallback_pending: bool = False
 
     # Collaborative analysis planning
-    current_plan: Optional[AnalysisPlan] = None
+    #: Key of the approved plan currently being executed. Its AnnData source
+    #: preparation and run scopes live on that PlanDoc.
+    execution_plan_key: Optional[str] = None
     plan_dialogue_history: List[Dict[str, Any]] = Field(default_factory=list)  # PI↔生信对话记录
     # Living Markdown plans (0.69.x). backend/services/plan_book.py is the
     # only writer of PlanDoc.markdown; nothing reads the rendered files back.
@@ -535,7 +535,6 @@ class AnalysisState(BaseModel):
         "deg_thresholds": "deg_thresholds",
         "state_version": "state_version",
         "last_sync_timestamp": "last_sync_timestamp",
-        "current_plan": "current_plan",
         "plan_dialogue_history": "plan_dialogue_history",
         "plan_docs": "plan_docs",
         "active_plan_key": "active_plan_key",

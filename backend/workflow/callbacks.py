@@ -16,7 +16,7 @@ from ..services.plan_book import (
     record_change_decision,
     replace_pending,
 )
-from ..services.plan_runtime import change_revision_count
+from ..services.plan_runtime import change_revision_count, execution_plan_id
 from ..services.report.artifacts import has_blocking_layout_defects
 from .helpers import (
     wait_with_skip_time, reset_unattended_gate_budget,
@@ -316,13 +316,12 @@ QUESTION: {question}"""
             if analysis_state is not None:
                 from ..models.schemas import PIDecisionRecord
 
-                plan = getattr(analysis_state, "current_plan", None)
                 graph_state = self._current_graph_state or {}
                 analysis_state.pi_decision_records.append(PIDecisionRecord(
                     question=str(question or "")[:2000],
                     context=str(context or "")[:4000],
                     response=str(response or "")[:8000],
-                    plan_id=str(getattr(plan, "id", "") or "") or None,
+                    plan_id=execution_plan_id(analysis_state),
                     round_number=int(getattr(analysis_state, "current_round", 0) or 0),
                     planning_stage=str(graph_state.get("planning_stage") or "full"),
                 ))

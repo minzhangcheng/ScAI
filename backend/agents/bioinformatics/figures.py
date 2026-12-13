@@ -302,7 +302,6 @@ from .shared import (  # noqa: F401
     _CELL_TYPE_ASSIGN_RE,
     _FAILED_EVIDENCE_OUTPUT_RE,
     build_approved_plan_context,
-    inject_revised_plan_context,
     execution_supports_evidence,
     successful_evidence_executions,
     _STAGE1_GUIDANCE,

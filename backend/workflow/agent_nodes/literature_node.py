@@ -9,6 +9,7 @@ from copy import deepcopy
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ...models.schemas import AgentType, AnalysisPhase, AnalysisStep, MessageRole, TaskStatus
+from ...services import plan_runtime
 from ...utils.llm_client import UpstreamExhaustedError
 from ...utils.mechanism_policy import MECHANISM_EVIDENCE_POLICY
 from ...agents.bioinformatics_agent import count_saved_figures
@@ -79,7 +80,7 @@ class LiteratureNodeMixin:
         inputs = {
             "round": analysis.current_round,
             "lineage": analysis.restore_branch_id,
-            "plan_id": getattr(analysis.current_plan, "id", None),
+            "plan_id": plan_runtime.execution_plan_id(analysis),
             "node_retry_id": state.get("node_retry_id"),
             "instruction": analysis.initial_instruction,
             "species": analysis.species,

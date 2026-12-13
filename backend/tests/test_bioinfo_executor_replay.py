@@ -126,13 +126,13 @@ async def test_request_has_one_cache_boundary_before_dynamic_context(
 @pytest.mark.asyncio
 async def test_chat_uses_pi_selected_live_adata_instead_of_prior_plan(monkeypatch, tmp_path):
     from backend.models.schemas import AdataSourceSelection
-    from backend.tests.test_bioinfo_context_scopes import _plan
+    from backend.tests.plan_support import bind_test_plan
 
     agent = _bare_agent(monkeypatch, tmp_path)
     agent.is_live_adata = AsyncMock(return_value=True)
     state = AnalysisState(id="test-session", user_id="test-user")
-    state.current_plan = _plan(plan_id="older-plan")
-    state.current_plan.adata_source = AdataSourceSelection(
+    old_doc = bind_test_plan(state, key="older-plan")
+    old_doc.adata_source = AdataSourceSelection(
         mode="checkpoint_copy", checkpoint_id="older-checkpoint"
     )
     executor_loop.bind_facade(facade)

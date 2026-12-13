@@ -33,6 +33,7 @@ import inspect
 import json as _json
 from backend.services import ora_kernel
 from backend.services.marker_priors import MarkerDB, summarize_database_priors
+from ...services import plan_runtime
 from ...services.sample_design import sequencing_design_instruction
 from ...services.method_decision_cards import build_planning_guidance_query
 
@@ -159,7 +160,6 @@ from .shared import (  # noqa: F401
     _CELL_TYPE_ASSIGN_RE,
     _FAILED_EVIDENCE_OUTPUT_RE,
     build_approved_plan_context,
-    inject_revised_plan_context,
     execution_supports_evidence,
     successful_evidence_executions,
     _STAGE1_GUIDANCE,
@@ -259,7 +259,7 @@ class PlanningMixin:
         """
         from . import executor_checkpoint
 
-        plan = getattr(state, "current_plan", None)
+        plan = plan_runtime.execution_plan(state)
         source = getattr(plan, "adata_source", None)
         run_scope = str(
             getattr(plan, "bioinformatics_run_scope_id", "") or ""

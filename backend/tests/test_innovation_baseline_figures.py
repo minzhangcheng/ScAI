@@ -178,7 +178,10 @@ class _State:
         self.current_round = current_round
         self.publication_figures = list(publication_figures)
         self.restore_branch_id = "main"
-        self.current_plan = SimpleNamespace(id="plan-1")
+        self.execution_plan_key = "plan-1"
+        self.plan_docs = [
+            SimpleNamespace(key="plan-1", adata_source_preparation_id=None)
+        ]
         self.sandbox_state = {
             "analysis_generation": 4,
             "cohort_identity_v1": {

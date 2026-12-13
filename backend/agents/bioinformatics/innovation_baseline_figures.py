@@ -31,6 +31,8 @@ import logging
 from collections.abc import Iterable
 from typing import Any, Dict, List, Mapping, Optional
 
+from ...services import plan_runtime
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -808,9 +810,7 @@ def _entry_value(entry: Any, key: str, default: Any = None) -> Any:
 
 def _active_receipt_identity(state: Any) -> Optional[Dict[str, Any]]:
     """Return the current technical identity, or no identity to query."""
-    plan_id = str(
-        getattr(getattr(state, "current_plan", None), "id", "") or ""
-    ).strip()
+    plan_id = str(plan_runtime.execution_plan_id(state) or "").strip()
     if not plan_id:
         return None
     try:
@@ -819,7 +819,9 @@ def _active_receipt_identity(state: Any) -> Optional[Dict[str, Any]]:
             "plan_id": plan_id,
             "lineage_id": getattr(state, "restore_branch_id", None) or "main",
             "adata_source_preparation_id": getattr(
-                state.current_plan, "adata_source_preparation_id", None
+                plan_runtime.execution_plan(state),
+                "adata_source_preparation_id",
+                None,
             ),
         }
     except (TypeError, ValueError):

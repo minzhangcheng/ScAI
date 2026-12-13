@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from ..constants import PI_DECIDE_SIGNAL
 from ..models.schemas import AgentType, AnalysisPhase, BiochemistryIndicator, TaskStatus
-from ..services.plan_runtime import retire_active_plan
+from ..services.plan_runtime import clear_execution_plan, execution_plan, retire_active_plan
 from .retry import with_retry
 
 if TYPE_CHECKING:
@@ -197,7 +197,7 @@ class InitializeMixin:
             # "already approved" early-return short-circuits the next round.
             # Both are cleared together: the next round must plan anew and
             # must not replay a cached result from the round just completed.
-            analysis_state.current_plan = None
+            clear_execution_plan(analysis_state)
             # Retire the plan of the round that just ended so it can never be
             # resumed or mistaken for the next round's active plan.
             retire_active_plan(analysis_state)
@@ -244,14 +244,11 @@ class InitializeMixin:
             # Reset planning_context so stale stage1 data from previous round doesn't leak
             "planning_context": None,
             # Reset plan approval so the new round runs planning_dialogue;
-            # paired with clearing analysis_state.current_plan above.
+            # paired with clearing the execution plan above.
             # An explicit Start restores an already-approved plan; every
             # semantic continuation clears it so the new round plans afresh.
             "plan_approved": (
-                bool(
-                    analysis_state.current_plan
-                    and analysis_state.current_plan.status == "approved"
-                )
+                execution_plan(analysis_state) is not None
                 if preserve_restore
                 else False
             ),

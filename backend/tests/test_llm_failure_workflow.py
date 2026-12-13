@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 from backend.utils.llm_client import UpstreamExhaustedError
 from backend.constants import LlmFailureAction, StateSyncChangeType
-from backend.models.schemas import AnalysisPlan, AnalysisState, TaskStatus
+from backend.models.schemas import AnalysisState, TaskStatus
+from backend.services import plan_runtime
+from backend.tests.plan_support import bind_test_plan
 
 
 # ── Exceptional gates: bounded retries, then explicit user resolution ───
@@ -143,8 +145,8 @@ async def test_annotation_failure_requires_action_without_upstream_recovery(monk
     parked = _park_probe(monkeypatch)
     wf = _gate_self()
     wf._set_status = lambda state, status: setattr(state, "status", status)
-    plan = AnalysisPlan(id="annotation-plan", phase="exploration", stage="stage2", status="approved")
-    state = AnalysisState(user_id="u", current_plan=plan, round_wait_seconds=0)
+    state = AnalysisState(user_id="u", round_wait_seconds=0)
+    plan = bind_test_plan(state, key="annotation-plan", stage="stage2")
     error = UpstreamExhaustedError(
         "Analysis source preparation is missing or no longer exact",
         agent_name="bioinformatics", failure_kind="annotation_tool_failure",
@@ -159,7 +161,7 @@ async def test_annotation_failure_requires_action_without_upstream_recovery(monk
         assert state.llm_failure_info["failure_kind"] == "annotation_tool_failure"
         assert state.llm_failure_info["error"] == str(error)
         assert state.llm_failure_info["wait_seconds"] == -1
-        assert state.current_plan is plan
+        assert plan_runtime.execution_plan(state) is plan
         assert slept == []
         assert wf._unattended_gate_retries == {}
         assert "annotation tool failed" in wf._send_message.await_args.args[1]
@@ -168,7 +170,7 @@ async def test_annotation_failure_requires_action_without_upstream_recovery(monk
         assert await asyncio.wait_for(task, 2) == action
         wf._settings_provider.clear_client_cache.assert_not_called()
         assert state.llm_failure_info is None
-        assert state.current_plan is plan
+        assert plan_runtime.execution_plan(state) is plan
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -178,8 +180,8 @@ async def test_annotation_failure_requires_action_without_upstream_recovery(monk
 async def test_parse_failure_keeps_bounded_retry_without_upstream_classification(monkeypatch, caplog):
     slept = _no_backoff(monkeypatch)
     wf = _gate_self()
-    plan = AnalysisPlan(id="plan", phase="exploration", status="approved")
-    state = AnalysisState(user_id="u", current_plan=plan)
+    state = AnalysisState(user_id="u")
+    plan = bind_test_plan(state, key="plan")
     failures = []
 
     async def record_sync(state, change_type):
@@ -199,7 +201,7 @@ async def test_parse_failure_keeps_bounded_retry_without_upstream_classification
     assert "LLM output validation failed" in wf._send_message.await_args.args[1]
     assert slept == [0]
     wf._settings_provider.clear_client_cache.assert_not_called()
-    assert state.current_plan is plan
+    assert plan_runtime.execution_plan(state) is plan
 
 
 @pytest.mark.asyncio
@@ -241,18 +243,8 @@ async def test_unattended_exhaustion_retains_gate_and_retry_context(
     wf._pause_event = None
     wf._set_status = lambda state, status: setattr(state, "status", status)
 
-    plan = AnalysisPlan(
-        id="approved-stage2-plan",
-        phase="exploration",
-        stage="stage2",
-        status="approved",
-    )
-    analysis_state = AnalysisState(
-        user_id="u",
-        current_round=1,
-        round_wait_seconds=0,
-        current_plan=plan,
-    )
+    analysis_state = AnalysisState(user_id="u", current_round=1, round_wait_seconds=0)
+    plan = bind_test_plan(analysis_state, key="approved-stage2-plan", stage="stage2")
     workflow_state = {
         "analysis_state": analysis_state,
         "current_round": 1,
@@ -279,7 +271,7 @@ async def test_unattended_exhaustion_retains_gate_and_retry_context(
     assert analysis_state.llm_failure_info["node_name"] == node_name
     assert analysis_state.llm_failure_info["generation"] == 3
     assert analysis_state.current_round == 1
-    assert analysis_state.current_plan is plan
+    assert plan_runtime.execution_plan(analysis_state) is plan
     assert wf._llm_failure_events[node_name]
 
     # The terminal branch parks in the indefinite wait rather than skipping.
@@ -292,9 +284,9 @@ async def test_unattended_exhaustion_retains_gate_and_retry_context(
     assert calls == 4
     assert result["bioinformatics_result"]["status"] == "completed"
     assert analysis_state.current_round == 1
-    assert analysis_state.current_plan is plan
-    assert analysis_state.current_plan.stage == "stage2"
-    assert analysis_state.current_plan.status == "approved"
+    assert plan_runtime.execution_plan(analysis_state) is plan
+    assert plan.stage == "stage2"
+    assert plan.status == "approved"
 
 
 # ── Test 1: @with_retry decorator LLM failure handling ────────────────

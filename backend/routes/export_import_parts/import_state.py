@@ -22,6 +22,7 @@ from backend.config import (
     get_session_states, get_session_uploads, get_session_workspace, resolve_session_metadata_path,
 )
 from backend.models.schemas import AnalysisState, APIResponse
+from backend.services import plan_runtime
 from backend.services.reproducibility import REPRODUCIBILITY_DIR_NAME
 from backend.services.report.output_generation import (
     validate_and_rebind_imported_reports,
@@ -246,7 +247,7 @@ def _finalize_imported_state(
             state, runtime_available=bool(imported_runtime),
         )
         if not imported_runtime:
-            plan = getattr(state, "current_plan", None)
+            plan = plan_runtime.execution_plan(state)
             if plan is not None:
                 plan.bioinformatics_run_scope_id = None
                 plan.bioinformatics_settlement_scope_id = None

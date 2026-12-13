@@ -7,20 +7,18 @@ import pytest
 
 from backend.agents import bioinformatics_agent as bio_mod
 from backend.agents.bioinformatics import executor_execute
-from backend.models.schemas import AnalysisPlan, AnalysisState, CodeExecution, PlanStep
+from backend.models.schemas import AnalysisState, CodeExecution
+from backend.tests.plan_support import bind_test_plan
 
 
 def _state(plan_id: str = "plan-current") -> AnalysisState:
-    return AnalysisState(
-        id="no-progress-session",
-        user_id="user",
-        current_plan=AnalysisPlan(
-            id=plan_id,
-            phase="exploration",
-            status="approved",
-            steps=[PlanStep(id=1, title="Current task", method="Run it")],
-        ),
+    state = AnalysisState(id="no-progress-session", user_id="user")
+    bind_test_plan(
+        state,
+        key=plan_id,
+        markdown="# Guard plan\n\n## Steps\n1. Run the current task\n",
     )
+    return state
 
 
 def _execution(

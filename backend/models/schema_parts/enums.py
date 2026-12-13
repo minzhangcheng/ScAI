@@ -48,8 +48,6 @@ AnalysisPhaseType = Literal["exploration", "innovation", "integration"]
 
 PlanStage = Literal["full", "stage1", "stage2"]
 
-PlanStatus = Literal["draft", "pi_reviewing", "user_reviewing", "approved", "rejected", "executing", "revised"]
-
 class FigureReviewStatus(str, Enum):
     """Status of figure review by PI Agent"""
     PENDING = "pending"

@@ -31,7 +31,7 @@ from ...utils.sandbox import (
 from ...utils.checkpoint import CheckpointManager
 import inspect
 import json as _json
-from backend.services import ora_kernel
+from backend.services import ora_kernel, plan_runtime
 from backend.services.marker_priors import MarkerDB, summarize_database_priors
 
 from ...utils.formatting import format_revision_history, truncate_for_llm
@@ -138,7 +138,6 @@ from .shared import (  # noqa: F401
     _CELL_TYPE_ASSIGN_RE,
     _FAILED_EVIDENCE_OUTPUT_RE,
     build_approved_plan_context,
-    inject_revised_plan_context,
     execution_supports_evidence,
     successful_evidence_executions,
     _STAGE1_GUIDANCE,
@@ -258,7 +257,7 @@ class IntrospectionMixin:
             return {"selection_error": str(source["selection_error"])}
         preparation_id = source.get("preparation_id")
         if not preparation_id and not (source.get("adata_var") or source.get("active_adata_var") or source.get("var")):
-            preparation_id = getattr(getattr(state, "current_plan", None), "adata_source_preparation_id", None)
+            preparation_id = getattr(plan_runtime.execution_plan(state), "adata_source_preparation_id", None)
         anchor = None
         binding_status = None
         if preparation_id:

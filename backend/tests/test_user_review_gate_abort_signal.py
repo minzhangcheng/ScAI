@@ -29,7 +29,9 @@ async def test_user_review_gate_sends_status_when_no_plan():
 
     stub = _GateStub()
     analysis_state = MagicMock()
-    analysis_state.current_plan = None
+    analysis_state.plan_docs = []
+    analysis_state.active_plan_key = None
+    analysis_state.execution_plan_key = None
     state = {"analysis_state": analysis_state, "should_continue": False}
 
     result = await stub._user_review_gate(state)

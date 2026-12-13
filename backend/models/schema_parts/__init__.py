@@ -6,7 +6,6 @@ from .enums import (  # noqa: F401
     AnalysisPhase,
     AnalysisPhaseType,
     PlanStage,
-    PlanStatus,
     FigureReviewStatus,
 )
 from .analysis import (  # noqa: F401
@@ -37,9 +36,6 @@ from .session import (  # noqa: F401
     AnnotationRecord,
     AgentRoundCache,
     DetailedReportSegment,
-    FigureRequirement,
-    PlanStep,
-    AnalysisPlan,
     SpeciesTissueQualification,
     DirectionSearchQuery,
     PubMedArticle,

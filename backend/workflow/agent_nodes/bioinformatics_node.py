@@ -19,6 +19,7 @@ from ...services.plan_book import (
     finish,
     record_change_decision,
 )
+from ...services import plan_runtime
 from ...services.plan_runtime import change_revision_count
 from .plan_end_check import merge_executor_results, run_end_of_run_check
 
@@ -28,7 +29,7 @@ def _execution_cache_key(analysis_state, planning_stage):
 
     return "bioinformatics_execution:" + json.dumps([
         analysis_state.restore_branch_id or "main", analysis_state.current_round,
-        getattr(analysis_state.current_plan, "id", None), planning_stage,
+        plan_runtime.execution_plan_id(analysis_state), planning_stage,
     ])
 
 
@@ -1048,9 +1049,9 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
         def settle_stage1_checkpoint(outcome):
             return clear_settlement(outcome)
 
-        source_plan_id = str(
-            getattr(analysis_state.current_plan, "id", "") or ""
-        ) or (plan_doc.key if plan_doc is not None else "")
+        source_plan_id = plan_runtime.execution_plan_id(analysis_state) or (
+            plan_doc.key if plan_doc is not None else ""
+        )
 
         capture_outcome = await capture_and_persist_boundary(
             self,
@@ -1112,7 +1113,7 @@ async def finalize_bioinformatics_analysis(self, ctx, result):
             "stage1_figures": final_result.get("figures", []),
             "stage1_steps_executed": final_result.get("steps_executed", 0),
         }
-        analysis_state.current_plan = None
+        plan_runtime.clear_execution_plan(analysis_state)
         cache_invalidate(analysis_state, AgentType.BIOINFORMATICS)
     else:
         cache_store(analysis_state, AgentType.BIOINFORMATICS, final_result)
