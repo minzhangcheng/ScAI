@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import uuid
 from datetime import datetime
+from typing import Any
 
 from backend.agents.supervisor_agent import SupervisorAgent, SupervisorEvalResult
 from backend.agents.supervisor.shared import _serialize_record
 from backend.models.schemas import AgentType
-from backend.services import plan_book
+from backend.services import chat_plans, plan_book
 from backend.models.schema_parts.analysis import AnalysisStep, CodeExecution
 from backend.workflow.callbacks import CallbacksMixin
 
@@ -19,6 +21,20 @@ logger = logging.getLogger(__name__)
 CHAT_EXECUTION_STEPS = 60
 CHAT_CORRECTION_CYCLES = 2
 CHAT_CORRECTION_STEPS = 20
+
+
+async def _publish_plan(reviews, state, doc, change: str) -> None:
+    """Broadcast one Chat plan change; Chat persists through ``persist()``."""
+    try:
+        plan_book.render_session_plan_files(state.id, state)
+    except Exception:
+        logger.exception("[%s] Failed to render Chat plan files", state.id)
+    try:
+        await reviews._send_message(
+            "plan_updated", plan_book.plan_doc_event(doc, change), AgentType.PI
+        )
+    except Exception:
+        logger.exception("[%s] Failed to publish Chat plan %s", state.id, doc.key)
 
 
 class ChatReviewCallbacks:
@@ -140,6 +156,8 @@ async def run_reviewed_analysis(
     *, state, instruction, bio_agent, reviews, persist, collect_figures,
     execution_context,
     source_decision=None,
+    plan: Any = None,
+    request: str = "",
 ):
     """Review and correct within one Chat ownership reservation and kernel."""
     record = {
@@ -152,6 +170,10 @@ async def run_reviewed_analysis(
     }
     if source_decision is not None:
         record["adata_source_decision"] = dict(source_decision)
+    doc = chat_plans.open_chat_plan(
+        state, chat_plans.chat_plan_markdown(plan, request=request or instruction)
+    )
+    record["plan_key"] = doc.key
     state.chat_analysis_reviews.append(record)
     remaining = CHAT_EXECUTION_STEPS
     result = {}
@@ -163,13 +185,25 @@ async def run_reviewed_analysis(
     ) + plan_book.history_prompt_section(
         state,
         budget_chars=plan_book.CHAT_HISTORY_BUDGET_CHARS,
+        exclude_key=doc.key,
         heading=(
             "## Recorded analysis plans (background only; "
             "do not execute their unticked steps)"
         ),
     )
+    bio_agent.plan_published_callback = functools.partial(
+        _publish_plan, reviews, state, doc
+    )
     scopes = []
+
+    async def _close_plan():
+        if doc.status == "finished":
+            return
+        plan_book.finish(doc)
+        await _publish_plan(reviews, state, doc, "finished")
+
     try:
+        await _publish_plan(reviews, state, doc, "created")
         for cycle in range(CHAT_CORRECTION_CYCLES + 1):
             scope = f"chat_{uuid.uuid4().hex}"
             scopes.append(scope)
@@ -181,6 +215,7 @@ async def run_reviewed_analysis(
             current = await bio_agent.run_autonomous_analysis(
                 state, next_instruction, max_steps=allowance,
                 run_kind="chat", run_scope_id=scope, resume_from_checkpoint=False,
+                plan_doc_key=doc.key,
                 adata_source={
                     **(source_decision or {}),
                     "owner_id": record["id"],
@@ -217,6 +252,7 @@ async def run_reviewed_analysis(
                 if figure.producer_run_scope_id in scopes
             ]
             result["score_definitions"] = [s.model_dump(mode="json") for s in state.score_definitions]
+            result["chat_plan"] = {"key": doc.key, "markdown": doc.markdown}
             record["supervision"] = reviews.supervision_records()
             record["supervision_observations"] = list(reviews.observations)
             record["supervisor_enabled"] = bool(reviews._provider.get_model("supervisor"))
@@ -250,6 +286,11 @@ async def run_reviewed_analysis(
                 record["status"] = "budget_exhausted"
                 record["unexecuted_revision"] = decision["revision_instruction"]
                 break
+            chat_plans.add_correction_step(
+                doc, decision["revision_instruction"],
+                drop_steps=decision.get("drop_steps") or (),
+            )
+            await _publish_plan(reviews, state, doc, "revised")
             next_instruction = (
                 f"Original Chat request and scope:\n{instruction}\n\n"
                 f"PI-requested correction:\n{decision['revision_instruction']}\n\n"
@@ -259,6 +300,8 @@ async def run_reviewed_analysis(
                 "the visual review and artifact record are retained.\n\n"
                 "Prior executed evidence:\n" + execution_context(result)
             )
+        await _close_plan()
+        result["chat_plan"] = {"key": doc.key, "markdown": doc.markdown}
         result["chat_review"] = record
         result["steps_executed"] = CHAT_EXECUTION_STEPS - remaining
         return result
@@ -271,6 +314,7 @@ async def run_reviewed_analysis(
     finally:
         record["supervision"] = reviews.supervision_records()
         record["supervision_observations"] = list(reviews.observations)
+        await _close_plan()
         try:
             await persist()
         except Exception:

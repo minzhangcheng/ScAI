@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.9 · **Last updated**: 2026-12-13
+**Version**: 0.69.10 · **Last updated**: 2026-12-13
 
 ## Architecture and source map
 
@@ -60,7 +60,14 @@ escalations), further change proposals are rejected, and an execution that
 escalates past the limit stops for a person to review. The PI performs one
 end-of-run check (bounded by `plan_end_check_max_continues`), and finding-evidence
 links are attached mechanically when results are collected. Plan changes are
-published to the frontend plan panel. Sessions created before 0.69.2 (a current
+published to the frontend plan panel. Chat delegations that run Bioinformatics
+create their own plan (`chat-NNN`, approved by the PI, not made active): the
+executor ticks it through the run's explicit plan key, cannot propose changes,
+PI corrections remove the pending steps the PI marks as no longer needed
+(recorded in the plan's revisions) and append a correction step, and the plan
+is finished when the Chat run ends. Chat plans are part of the plan history,
+plan files and analysis record, but round report chapters exclude them.
+Sessions created before 0.69.2 (a current
 `scai_version` older than 0.69.2, or a restored snapshot whose source version is
 older) are read-only: they can be viewed, exported or deleted, but run/resume,
 chat delegation, headless start, partial-report approval and report generation

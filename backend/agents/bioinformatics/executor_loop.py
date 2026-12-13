@@ -17,6 +17,7 @@ from ...utils.llm_client_parts.prompt_cache import (
     PROMPT_CACHE_EPHEMERAL_TAIL_KEY,
     PromptCachePlan,
 )
+from . import executor_plan
 from .executor_auxiliary import LoopExit, TurnEffects, TurnStart, finalize_run
 
 
@@ -58,10 +59,12 @@ def _record_text_only_response(context) -> bool:
 
 
 def _plan_doc_for_run(context):
-    """Return the active plan document visible to this executor run."""
-    if getattr(context, "executor_run_kind", "ordinary") != "ordinary":
-        return None
-    return plan_book.active_plan_doc(getattr(context, "analysis_state", None))
+    """Return the plan document visible to this executor run."""
+    return executor_plan.run_plan_doc(
+        getattr(context, "analysis_state", None),
+        run_kind=getattr(context, "executor_run_kind", "ordinary"),
+        plan_doc_key=getattr(context, "plan_doc_key", None),
+    )
 
 
 def _plan_change_revision(doc) -> Optional[int]:
@@ -80,6 +83,7 @@ def _reattach_plan_doc(context) -> None:
             doc,
             revision_note="Plan re-attached after context compaction.",
             source_context=getattr(context, "resolved_adata_source_context", None),
+            allow_changes=getattr(context, "executor_run_kind", "ordinary") == "ordinary",
         ),
     })
 
@@ -577,6 +581,7 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
         save_checkpoint=_save_executor_checkpoint,
         supervisor_callback=_supervisor_callback,
         executor_run_kind=getattr(context, "executor_run_kind", "ordinary"),
+        plan_doc_key=getattr(context, "plan_doc_key", None),
         executor_run_scope_id=getattr(context, "executor_run_scope_id", None),
         executor_settlement_scope_id=getattr(
             context, "executor_settlement_scope_id", None
@@ -930,6 +935,7 @@ async def prepare_loop_context(
     settlement_scope_id: Optional[str] = None,
     run_kind: Optional[str] = None,
     supplementary_request_id: Optional[str] = None,
+    plan_doc_key: "str | None" = None,
 ) -> Dict[str, Any]:
     """
     Run analysis with autonomous technical steps, PI consultation, and step-level checkpointing.
@@ -1384,7 +1390,10 @@ async def prepare_loop_context(
         initial_instruction=initial_instruction,
         max_steps=max_steps,
         bindings=sys.modules[__name__],
-        include_approved_plan=_run_kind != "chat",
+        plan_doc=executor_plan.run_plan_doc(
+            state, run_kind=_run_kind, plan_doc_key=plan_doc_key
+        ),
+        allow_plan_changes=_run_kind == "ordinary",
     )
     messages = restored.messages
     all_findings = restored.findings
@@ -1574,6 +1583,7 @@ async def prepare_loop_context(
         mechanism_programs_registered=mechanism_programs_registered,
         evidence_gate_findings=evidence_gate_findings,
         executor_run_kind=_run_kind,
+        plan_doc_key=plan_doc_key,
         executor_run_scope_id=_resolved_run_scope,
         executor_settlement_scope_id=_resolved_settlement_scope,
         supplementary_request_id=supplementary_request_id,

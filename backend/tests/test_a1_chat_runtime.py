@@ -8,7 +8,9 @@ import pytest
 from fastapi import HTTPException
 
 import backend.state as app_state
-from backend.routes.chat_parts import endpoints, figures
+import backend.utils.runtime_apply as runtime_apply
+from backend.models.schemas import AnalysisState
+from backend.routes.chat_parts import delegation, delegation_flow, endpoints, figures
 
 
 @pytest.fixture(autouse=True)
@@ -201,3 +203,77 @@ async def test_per_turn_clients_close_on_success_and_failure(monkeypatch, tmp_pa
         prompt = client.chat.await_args.kwargs["messages"][0]["content"]
         assert "working variable: 'atlas'" in prompt
         assert "do not reload" in prompt
+
+
+class _StopExecution(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_delegation_passes_plan_and_request_to_agents(monkeypatch):
+    session_id = "chat-plan-pass"
+    state = AnalysisState(id=session_id, user_id="owner")
+    recorded = {}
+
+    async def record(session_id_arg, state_arg, agent_name, instruction,
+                     llm_client, message_callback, saved_files, *, plan=None, request=""):
+        recorded.update(plan=plan, request=request)
+        return {"summary": "done", "findings": []}, []
+
+    async def stop(*_args, **_kwargs):
+        raise _StopExecution
+
+    llm_manager = SimpleNamespace(openrouter=object())
+    monkeypatch.setattr(
+        "backend.utils.agent_llm.get_agent_llm_client",
+        lambda *_args: llm_manager.openrouter,
+    )
+    monkeypatch.setattr(delegation, "_execute_chat_agent", record)
+    delegation_flow.bind_facade(delegation)
+    monkeypatch.setattr(delegation_flow, "_send_chat_ws", stop)
+
+    with pytest.raises(_StopExecution):
+        await delegation_flow._execute_delegation_success(
+            session_id, state,
+            {"plan": "- Score\n- Plot",
+             "delegates": [{"agent": "bioinformatics", "instruction": "Do it"}]},
+            "Compare observed programs", [], llm_manager, SimpleNamespace(), 0.0, [],
+        )
+
+    assert recorded == {"plan": "- Score\n- Plot", "request": "Compare observed programs"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["workflow_running", "runtime_unavailable"])
+async def test_no_chat_plan_without_bioinformatics_run(monkeypatch, path):
+    session_id = "chat-no-plan"
+    state = AnalysisState(id=session_id, user_id="owner")
+
+    if path == "workflow_running":
+        delegation_flow.bind_facade(delegation)
+        monkeypatch.setattr(delegation_flow, "_persist_chat_terminal",
+                            AsyncMock(return_value=True))
+        monkeypatch.setattr(delegation_flow, "_send_chat_ws", AsyncMock())
+        delegation.workflows[session_id] = object()
+        result = await delegation_flow._execute_delegation_success(
+            session_id, state,
+            {"plan": "- Score", "delegates": [
+                {"agent": "bioinformatics", "instruction": "Do it"},
+            ]},
+            "Analyze", [], SimpleNamespace(openrouter=object()), SimpleNamespace(),
+            0.0, [],
+        )
+        assert result is delegation_flow._DELEGATION_STOP
+    else:
+        monkeypatch.setattr(delegation, "resolve_config_for_user",
+                            AsyncMock(return_value=SimpleNamespace(api=None)))
+        monkeypatch.setattr(delegation, "AgentSettingsProvider",
+                            lambda *_args, **_kwargs: SimpleNamespace())
+        monkeypatch.setattr(runtime_apply, "is_forward_resume_blocked",
+                            lambda *_args, **_kwargs: True)
+        result, _extra = await delegation._execute_chat_agent_inner(
+            session_id, state, "bioinformatics", "Do it", None, AsyncMock(), [],
+        )
+        assert result["error"] == "runtime_unavailable"
+
+    assert state.plan_docs == []

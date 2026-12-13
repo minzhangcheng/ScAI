@@ -833,6 +833,7 @@ class BioinformaticsAgent(
         settlement_scope_id: Optional[str] = None,
         run_kind: Optional[str] = None,
         supplementary_request_id: Optional[str] = None,
+        plan_doc_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         return await executor_controller.run_autonomous_analysis(
             self,
@@ -848,6 +849,7 @@ class BioinformaticsAgent(
             settlement_scope_id=settlement_scope_id,
             run_kind=run_kind,
             supplementary_request_id=supplementary_request_id,
+            plan_doc_key=plan_doc_key,
             bindings=ExecutorBindings.from_facade(),
         )
 

@@ -83,7 +83,8 @@ def chapter_plans(state, catalog):
     The current round's live plans are offered; a superseded plan stays
     available only when a catalog artifact still cites it, so the chapter can
     explain where that artifact came from. Archived lineages are never mixed
-    into a branch chapter.
+    into a branch chapter. Chat and supplementary plans are delegation
+    checklists, not round plans, so they are never offered as chapter plans.
     """
     artifact_ids = {item.artifact_id for item in catalog}
     lineage = state.restore_branch_id or "main"
@@ -95,6 +96,7 @@ def chapter_plans(state, catalog):
     plans = [
         doc for doc in state.plan_docs
         if doc.lineage_id == lineage and doc.status != "draft"
+        and doc.stage not in ("chat", "supp")
         and (
             (doc.round_number == state.current_round and doc.status != "superseded")
             or doc.key in cited_plan_ids

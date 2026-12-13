@@ -100,7 +100,8 @@ async def _execute_delegation_success(
                 result, extra = await _execute_chat_agent(
                     session_id, state, agent_name,
                     _delegation_instruction(d.get("instruction", "")),
-                    agent_client, chat_msg_callback, saved_files
+                    agent_client, chat_msg_callback, saved_files,
+                    plan=delegation.get("plan"), request=user_message,
                 )
                 extra_clients.extend(extra)
                 agent_results[agent_name] = result
@@ -129,7 +130,8 @@ async def _execute_delegation_success(
                     tasks.append(asyncio.create_task(_execute_chat_agent(
                         session_id, state, a_name,
                         _delegation_instruction(d.get("instruction", "")),
-                        a_client, chat_msg_callback, saved_files
+                        a_client, chat_msg_callback, saved_files,
+                        plan=delegation.get("plan"), request=user_message,
                     )))
                 raw_results = await asyncio.gather(*tasks, return_exceptions=True)
             except BaseException:

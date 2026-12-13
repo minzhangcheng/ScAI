@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-
-from ...services import plan_book
+from typing import Any
 
 
 @dataclass
@@ -36,7 +35,8 @@ def restore_executor_state(
     initial_instruction: str,
     max_steps: int,
     bindings,
-    include_approved_plan: bool = True,
+    plan_doc: Any = None,
+    allow_plan_changes: bool = True,
 ) -> RestoredExecutorState:
     logger = getattr(bindings, "logger")
     tool_calls_are_paired = getattr(bindings, "tool_calls_are_paired")
@@ -111,7 +111,6 @@ def restore_executor_state(
             dynamic_context_message,
             initial_instruction,
         )
-        plan_doc = plan_book.active_plan_doc(state) if include_approved_plan else None
         if plan_doc is not None and plan_doc.status in {"approved", "executing"}:
             _source_context = dict(
                 (getattr(state, "sandbox_state", None) or {}).get(
@@ -124,6 +123,7 @@ def restore_executor_state(
                 "content": build_plan_doc_context(
                     plan_doc,
                     source_context=_source_context or None,
+                    allow_changes=allow_plan_changes,
                 ),
             })
         findings = []

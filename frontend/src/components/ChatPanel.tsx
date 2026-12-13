@@ -223,7 +223,7 @@ export function ChatPanel() {
                 <div className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
                   <Loader2 className="w-4 h-4 animate-spin text-accent-500 shrink-0" />
                   <div>
-                    <div className="font-medium text-accent-700 dark:text-accent-300">{chatDelegationPlan || 'Coordinating agents...'}</div>
+                    <div className="font-medium text-accent-700 dark:text-accent-300 whitespace-pre-line">{chatDelegationPlan || 'Coordinating agents...'}</div>
                     <div className="text-xs text-slate-400 mt-0.5">{language === 'zh' ? '分析进度请查看 Analysis 标签页' : 'Progress in Analysis tab'}</div>
                   </div>
                 </div>

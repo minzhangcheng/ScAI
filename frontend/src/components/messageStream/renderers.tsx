@@ -663,7 +663,7 @@ function renderLegacyMessage(context: MessageRenderContext): ReactNode | undefin
                 <Sparkles className="w-4 h-4 shrink-0" />
                 <div>
                   <div className="font-medium">{language === 'zh' ? 'Chat分析委派开始' : 'Chat delegation started'}</div>
-                  {delegContent.plan && <div className="text-xs mt-0.5">{delegContent.plan}</div>}
+                  {delegContent.plan && <div className="text-xs mt-0.5 whitespace-pre-line">{delegContent.plan}</div>}
                   {delegContent.agents && <div className="text-xs text-violet-400 mt-0.5">Agents: {delegContent.agents.join(', ')}</div>}
                 </div>
               </div>

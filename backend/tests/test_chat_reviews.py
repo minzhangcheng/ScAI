@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from backend.agents.base import BaseAgent
+from backend.agents.pi.execution_review import ExecutionReviewMixin
 from backend.agents.pi.figures import FiguresMixin
 from backend.models.schemas import AnalysisState, PublicationFigure
 from backend.routes.chat_parts import delegation, reviews
@@ -30,7 +32,8 @@ def chat_run():
     state = AnalysisState(id="chat-review", user_id="owner")
     pi = SimpleNamespace(review_chat_execution=AsyncMock())
     provider = SimpleNamespace(get_model=lambda name: "model")
-    callbacks = ChatReviewCallbacks(state, provider, pi, AsyncMock(), AsyncMock(), None)
+    send = AsyncMock()
+    callbacks = ChatReviewCallbacks(state, provider, pi, send, AsyncMock(), None)
     agent = SimpleNamespace(run_autonomous_analysis=AsyncMock())
     saved = []
 
@@ -42,8 +45,11 @@ def chat_run():
             state=state, instruction="Compare observed programs", bio_agent=agent,
             reviews=callbacks, persist=persist, collect_figures=lambda scopes: [],
             execution_context=_build_execution_context,
+            plan="- Score programs\n- Plot UMAP",
+            request="Compare observed programs",
         )
 
+    run.send = send
     return state, pi, agent, saved, run
 
 
@@ -64,6 +70,7 @@ async def test_chat_delegation_first_instruction_carries_plan_history(chat_run):
     assert instruction.startswith("Compare observed programs")
     assert "do not execute their unticked steps" in instruction
     assert "### r01-earlier" in instruction
+    assert "### chat-001" not in instruction
 
 
 @pytest.mark.asyncio
@@ -233,6 +240,7 @@ async def test_chat_corrections_preserve_evidence_and_share_budget(
         assert all(f"code_{prior}()" in call.args[1] for prior in range(index))
     assert len({call.kwargs["run_scope_id"] for call in calls}) == len(used)
     assert all(call.kwargs["resume_from_checkpoint"] is False for call in calls)
+    assert all(call.kwargs["plan_doc_key"] == "chat-001" for call in calls)
     assert [row["id"] for row in result["code_history"]] == [f"e-{i}" for i in range(len(used))]
     assert len(result["analysis_log"]) == len(used)
     assert result["findings"] == [f"finding-{len(used) - 1}"]
@@ -247,6 +255,16 @@ async def test_chat_corrections_preserve_evidence_and_share_budget(
     assert [step.id for step in restored.analysis_log] == [
         f"log-{i}" for i in range(len(used))
     ]
+    assert restored.plan_docs[0].status == "finished"
+    assert restored.chat_analysis_reviews[0]["plan_key"] == "chat-001"
+    assert restored.active_plan_key is None
+    assert "Chat plan chat-001" in _build_execution_context(result)
+    corrections = [
+        step for step in plan_book.parse_steps(restored.plan_docs[0].markdown)
+        if step.title.startswith("PI correction")
+    ]
+    if expected_status == "budget_exhausted":
+        assert len(corrections) == len(used) - 1
     assert all(receipt.executor_run_kind == "chat" and receipt.plan_id is None
                and receipt.chat_review_id == restored.chat_analysis_reviews[0]["id"]
                for receipt in restored.code_history)
@@ -325,3 +343,84 @@ async def test_step_limit_is_durable_even_if_pi_accepts_partial_evidence(chat_ru
     restored = AnalysisState.model_validate_json(saved[-1])
     assert restored.chat_analysis_reviews[0]["execution_incomplete"] is True
     assert restored.code_history[0].executor_run_kind == "chat"
+
+
+@pytest.mark.asyncio
+async def test_chat_corrections_tick_one_plan(chat_run):
+    state, pi, agent, saved, run = chat_run
+
+    async def execute(state_arg, instruction, **kwargs):
+        doc = plan_book.get_plan_doc(state_arg, kwargs["plan_doc_key"])
+        first_pending = next(
+            step.number for step in plan_book.parse_steps(doc.markdown) if not step.checked
+        )
+        plan_book.tick(doc, first_pending, "done", "ok")
+        await agent.plan_published_callback("tick")
+        return _execution(first_pending, 2)
+
+    agent.run_autonomous_analysis.side_effect = execute
+    pi.review_chat_execution.side_effect = [
+        {"decision": "revise", "revision_instruction": "Recompute with raw counts",
+         "drop_steps": [2]},
+        {"decision": "accept"},
+    ]
+
+    await run()
+
+    doc = state.plan_docs[0]
+    steps = plan_book.parse_steps(doc.markdown)
+    assert [(s.number, s.title, s.checked) for s in steps] == [
+        (1, "Score programs", True),
+        (2, "PI correction: Recompute with raw counts", True),
+    ]
+    assert "dropped steps: 2. Plot UMAP" in doc.markdown
+    assert "Not run" not in doc.markdown and doc.status == "finished"
+    sent = [c.args for c in run.send.await_args_list if c.args[0] == "plan_updated"]
+    assert [a[1]["change"] for a in sent] == [
+        "created", "tick", "revised", "tick", "finished",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [asyncio.CancelledError(), RuntimeError("boom")])
+async def test_chat_plan_finishes_on_every_exit(chat_run, failure):
+    state, pi, agent, saved, run = chat_run
+    agent.run_autonomous_analysis.side_effect = failure
+    with pytest.raises(type(failure)):
+        await run()
+    restored = AnalysisState.model_validate_json(saved[-1])
+    assert restored.plan_docs[0].status == "finished"
+    assert "Not run" in restored.plan_docs[0].markdown
+
+
+class _ReviewPI(ExecutionReviewMixin, BaseAgent):
+    async def process(self, *args, **kwargs):
+        raise NotImplementedError
+
+
+def _review_pi(response: str):
+    pi = object.__new__(_ReviewPI)
+
+    async def chat_without_history(prompt):
+        pi.last_prompt = prompt
+        return response
+
+    pi.chat_without_history = chat_without_history
+    return pi
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw,expected", [
+    ([2, "3", True, 4], [2, 4]),
+    ("2", None),
+    (None, None),
+])
+async def test_chat_review_keeps_only_integer_drop_steps(raw, expected):
+    payload = {"decision": "revise", "rationale": "r", "revision_instruction": "Fix"}
+    if raw is not None:
+        payload["drop_steps"] = raw
+    pi = _review_pi(json.dumps(payload))
+    decision = await pi.review_chat_execution("req", "evidence", 10, 1)
+    assert decision["decision"] == "revise"
+    assert decision.get("drop_steps") == expected
+    assert "drop_steps" in pi.last_prompt

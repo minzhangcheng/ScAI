@@ -8,6 +8,7 @@ import pytest
 from backend.agents import bioinformatics_agent as bio_mod
 from backend.agents.bioinformatics import (
     executor_collaboration,
+    executor_controller,
     executor_plan,
     executor_report,
 )
@@ -20,7 +21,7 @@ from backend.agents.bioinformatics.shared import (
 from backend.agents.bioinformatics_agent import _resume_budget_after_plan_revision
 from backend.constants import LlmFailureAction
 from backend.models.schemas import AnalysisState
-from backend.services import plan_book
+from backend.services import chat_plans, plan_book
 from backend.services.plan_runtime import change_revision_count
 from backend.workflow.callbacks import CallbacksMixin
 from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
@@ -63,7 +64,7 @@ def _agent(**overrides) -> SimpleNamespace:
     return agent
 
 
-def _runtime(state, agent, *, run_kind: str = "ordinary") -> ToolRuntime:
+def _runtime(state, agent, *, run_kind: str = "ordinary", plan_doc_key=None) -> ToolRuntime:
     return ToolRuntime(
         agent=agent,
         state=state,
@@ -92,6 +93,7 @@ def _runtime(state, agent, *, run_kind: str = "ordinary") -> ToolRuntime:
         plan_revision_needed=False,
         plan_revision_context={},
         executor_run_kind=run_kind,
+        plan_doc_key=plan_doc_key,
     )
 
 
@@ -450,3 +452,49 @@ def test_resume_budget_does_not_reset_after_rejected_change():
         "attempt_start_step": 0,
     }
     assert _resume_budget(cp, change_revision_count(doc)) == (50, 0, False)
+
+
+@pytest.mark.asyncio
+async def test_chat_run_ticks_only_its_chat_plan():
+    state, workflow = _state_with_plan()
+    chat = chat_plans.open_chat_plan(state, chat_plans.chat_plan_markdown("- A\n- B", request="q"))
+    before = workflow.markdown
+    agent = _agent()
+    context = _runtime(state, agent, run_kind="chat", plan_doc_key=chat.key)
+    await executor_plan.handle_update_plan(
+        context, _call("update_plan", {"step": 1, "outcome": "done", "summary": "A ok"}))
+    assert "- [x] 1. A" in chat.markdown and chat.status == "executing"
+    assert workflow.markdown == before and state.active_plan_key == workflow.key
+    agent.plan_published_callback.assert_awaited_once_with("tick")
+
+    action = await executor_plan.handle_propose_plan_change(
+        context, _call("propose_plan_change", {"reason": "r", "new_pending_steps": "- C"}))
+    assert action is ToolAction.CONTINUE
+    assert context.messages[-1]["content"] == executor_plan.CHAT_PLAN_CHANGE_REPLY
+    assert chat.revisions == []
+    agent.plan_change_callback.assert_not_awaited()
+
+    reminder = executor_plan.pending_steps_reminder(context)
+    assert "2" in reminder and "propose_plan_change" not in reminder
+
+
+def test_run_plan_doc_never_resolves_a_workflow_plan_for_chat():
+    state, workflow = _state_with_plan()
+    assert executor_plan.run_plan_doc(state, run_kind="chat", plan_doc_key=workflow.key) is None
+    assert executor_plan.run_plan_doc(state, run_kind="chat", plan_doc_key=None) is None
+    assert executor_plan.run_plan_doc(state, run_kind="ordinary", plan_doc_key=None) is workflow
+
+
+def test_chat_plan_context_forbids_plan_changes():
+    state, doc = _state_with_plan()
+    text = build_plan_doc_context(doc, allow_changes=False)
+    assert "update_plan" in text and "propose_plan_change" not in text
+    assert "propose_plan_change" in build_plan_doc_context(doc)
+
+
+@pytest.mark.asyncio
+async def test_plan_doc_key_rejected_for_ordinary_runs():
+    with pytest.raises(ValueError, match="only valid for Chat"):
+        await executor_controller.run_autonomous_analysis(
+            SimpleNamespace(), AnalysisState(id="s", user_id="u"), "x",
+            run_kind="ordinary", plan_doc_key="chat-001", bindings=SimpleNamespace(facade=bio_mod))

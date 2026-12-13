@@ -194,7 +194,7 @@ Choose one of three actions:
 
 Plan Review includes a countdown. The pause control stops the timer displayed in the browser but does not reliably extend the server-side waiting deadline. If the deadline expires without an action, ScAI uses the dialog's automatic skip behavior. Use manual wait, and respond before the deadline, when the plan contains decisions that require expert review.
 
-During and after execution, the Analysis Plan panel shows the current plan with ticked steps. Use **Download plan (.md)** for the current plan or **Download all plans (.zip)** for every plan of this branch. The final report lists the same plan files and a merged analysis record under Related Reports & Downloads.
+During and after execution, the Analysis Plan panel shows the current plan with ticked steps. Use **Download plan (.md)** for the current plan or **Download all plans (.zip)** for every plan of this branch. The final report lists the same plan files and a merged analysis record under Related Reports & Downloads. Chat requests that run a new bioinformatics analysis also get their own plan (chat-001, chat-002, …); the panel shows it while the Chat analysis runs, and it is included in the plan downloads and the analysis record.
 
 ### Confirm cell annotations
 

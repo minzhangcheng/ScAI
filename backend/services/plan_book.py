@@ -517,17 +517,21 @@ _OUTCOME_LABELS = {"done": "Done", "partial": "Partial", "failed": "Failed"}
 _ACTOR_LABELS = {"bioinformatics": "Bioinformatics", "pi": "PI", "user": "User"}
 
 
-def _one_line_summary(text: str, max_chars: int) -> str:
+def one_line_summary(text: str, max_chars: int) -> str:
     """Collapse ``text`` to one trimmed line, truncating with an ellipsis.
 
     Every whitespace run (newlines included) becomes a single space, so an LLM
-    summary can never inject extra steps or break the step structure. Later
-    tasks reuse this helper with their own length limits.
+    summary can never inject extra steps or break the step structure. Callers
+    outside this module (Chat plans) reuse it with their own length limits.
     """
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > max_chars:
         text = text[: max_chars - 1].rstrip() + "…"
     return text
+
+
+#: Backwards-compatible private alias for older call sites.
+_one_line_summary = one_line_summary
 
 
 def _cells_text(cells: Sequence[int]) -> str:
@@ -669,8 +673,15 @@ def create_plan_doc(
     markdown: str,
     direction: str = "",
     at: Optional[datetime] = None,
+    activate: bool = True,
 ) -> PlanDoc:
-    """Create, store and activate a draft plan document from ``markdown``."""
+    """Create and store a draft plan document from ``markdown``.
+
+    Ordinary workflow plans become the active plan. Chat documents pass
+    ``activate=False``: the workflow's active plan must keep pointing at the
+    plan it is executing, and the Chat executor writes its document through an
+    explicit plan key instead.
+    """
     doc = PlanDoc(
         key=next_plan_key(
             state, round_number=round_number, stage=stage, direction=direction
@@ -683,7 +694,8 @@ def create_plan_doc(
         created_at=at or datetime.now(),
     )
     state.plan_docs.append(doc)
-    state.active_plan_key = doc.key
+    if activate:
+        state.active_plan_key = doc.key
     return doc
 
 

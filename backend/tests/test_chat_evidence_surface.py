@@ -103,6 +103,7 @@ async def test_report_pi_receives_chat_review_status_and_receipt_ids():
     state = AnalysisState(id="chat-pi-report", user_id="owner")
     state.chat_analysis_reviews.append({
         "id": "chat_review_1", "status": "accept",
+        "plan_key": "chat-001",
         "execution_incomplete": True,
         "cycles": [{"executor_status": "max_steps_reached",
                     "execution_ids": ["chat_execution_1"]}],
@@ -116,4 +117,5 @@ async def test_report_pi_receives_chat_review_status_and_receipt_ids():
     assert "Separate Chat Analysis Reviews" in prompt
     assert "chat_execution_1" in prompt
     assert '"execution_incomplete": true' in prompt
+    assert "chat-001" in prompt
     assert "separate from approved round plans" in prompt

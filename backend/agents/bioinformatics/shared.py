@@ -328,25 +328,37 @@ def build_plan_doc_context(
     *,
     revision_note: str = "",
     source_context: Optional[Dict[str, Any]] = None,
+    allow_changes: bool = True,
 ) -> str:
     """Build the bounded text-plan message used by the autonomous executor.
 
     The plan book is the single source of truth for the approved plan. The
     executor receives the whole plan text plus the two mechanical tools that
     keep it current: ``update_plan`` after every step and
-    ``propose_plan_change`` when the remaining steps must change.
+    ``propose_plan_change`` when the remaining steps must change. Chat plans
+    pass ``allow_changes=False``: their steps cannot change mid-run, so the
+    message names only ``update_plan`` and the PI review path.
     """
     plan_text = truncate_for_llm(str(getattr(doc, "markdown", "") or ""), max_chars=24_000)
     note = str(revision_note or "").strip()
     revision_block = f"\n\nRevision note: {note}" if note else ""
+    if allow_changes:
+        change_instruction = (
+            "Ticked steps are frozen; only unticked steps can change. Use "
+            "propose_plan_change instead of silently deviating from the plan, "
+            "and never run work that is not part of the plan without approval."
+        )
+    else:
+        change_instruction = (
+            "Ticked steps are frozen. This Chat plan cannot change during the "
+            "run: mark a step that cannot run as failed and explain it in "
+            "report_findings."
+        )
     return (
         f"{_APPROVED_PLAN_PREFIX}\n{plan_text}{revision_block}\n\n"
         "Call update_plan right after each step finishes: record the step "
         "number, its outcome and a one-line summary naming any produced "
-        "figures or tables. Ticked steps are frozen; only unticked steps can "
-        "change. Use propose_plan_change instead of silently deviating from "
-        "the plan, and never run work that is not part of the plan without "
-        "approval."
+        "figures or tables. " + change_instruction
         + format_adata_source_context(source_context)
     )
 

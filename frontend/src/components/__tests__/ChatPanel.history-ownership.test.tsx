@@ -111,6 +111,18 @@ describe('ChatPanel history response ownership', () => {
     vi.unstubAllGlobals()
   })
 
+  it('renders the delegation plan as a pre-line checklist', () => {
+    useAppStore.setState({
+      chatDelegationActive: true,
+      chatDelegationPlan: '- Score programs\n- Plot UMAP',
+    })
+    const view = render(<ChatPanel />)
+    const plan = view.getByText(/- Score programs/)
+    expect(plan).toHaveClass('whitespace-pre-line')
+    expect(plan.textContent).toBe('- Score programs\n- Plot UMAP')
+    view.unmount()
+  })
+
   it.each([false, true])('keeps PDF downloads with preview availability %s', async hasPreview => {
     const view = render(<ChatPanel />)
     const pdfPath = '/data/figures/original.pdf'

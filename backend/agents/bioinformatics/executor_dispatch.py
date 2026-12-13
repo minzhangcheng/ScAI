@@ -56,6 +56,7 @@ class ToolRuntime:
     max_consecutive_errors: int = 5
     max_total_errors: int = 50
     executor_run_kind: str = "ordinary"
+    plan_doc_key: Any = None
     executor_run_scope_id: Any = None
     executor_settlement_scope_id: Any = None
     supplementary_request_id: Any = None

@@ -11,6 +11,7 @@ from backend.agents.pi.synthesis import _synthesis_report_chapter
 from backend.agents.supervisor.evaluation_support import _parse_supervisor_response
 from backend.models.schemas import AnalysisState
 from backend.routes.chat_parts.delegation import _try_parse_delegation
+from backend.routes.chat_parts.endpoint_flow import _build_chat_system_prompt
 from backend.utils import formatting
 from backend.utils.llm_client_parts.protocol import (
     _anthropic_messages_translate,
@@ -35,6 +36,33 @@ def test_delegation_preserves_multiline_instructions(wrapper):
         "synthesis_instruction": "Summarize results\nInclude figures",
     }
     assert _try_parse_delegation(wrapper.format(_model_json(plan))) == plan
+
+
+@pytest.mark.parametrize("wrapper", ["{}", "```json\n{}\n```"])
+@pytest.mark.parametrize("plan,expected", [
+    (["Score programs", "", "Plot UMAP"], "- Score programs\n- Plot UMAP"),
+    ("Review data\nGenerate figures", "Review data\nGenerate figures"),
+])
+def test_delegation_normalizes_plan_to_markdown_checklist(wrapper, plan, expected):
+    payload = {
+        "delegation": True, "plan": plan,
+        "delegates": [{"agent": "bioinformatics", "instruction": "Inspect results."}],
+    }
+    assert _try_parse_delegation(wrapper.format(_model_json(payload)))["plan"] == expected
+
+
+def test_delegation_missing_plan_becomes_empty_checklist():
+    payload = {
+        "delegation": True,
+        "delegates": [{"agent": "bioinformatics", "instruction": "Inspect results."}],
+    }
+    assert _try_parse_delegation(_model_json(payload))["plan"] == ""
+
+
+def test_chat_system_prompt_asks_for_markdown_checklist():
+    prompt = _build_chat_system_prompt("")
+    assert "Markdown checklist" in prompt
+    assert '"plan": "- First concrete step\\n- Second concrete step"' in prompt
 
 
 @pytest.mark.parametrize("text", [

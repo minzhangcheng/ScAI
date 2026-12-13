@@ -461,8 +461,8 @@ async def _publish_chat_delegation(
         "id": _new_chat_message_id(),
         "role": "assistant",
         "content": (
-            "Working on it: "
-            f"{delegation.get('plan', 'Coordinating agents...')}"
+            "Working on it:\n\n"
+            f"{delegation.get('plan') or 'Coordinating agents...'}"
         ),
         "timestamp": datetime.now().isoformat(),
         "delegation_active": True,

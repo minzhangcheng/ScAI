@@ -23,6 +23,13 @@ PLAN_CHANGE_ESCALATED_REPLY = (
     "revised plan.]"
 )
 
+#: Reply used when a Chat executor run tries to change its plan mid-run.
+CHAT_PLAN_CHANGE_REPLY = (
+    "Chat plans cannot change during the run. Mark a step that cannot run as "
+    "failed with update_plan and explain why in report_findings; the PI review "
+    "decides any correction."
+)
+
 
 def reset_plan_run_state(agent) -> None:
     """Reset the per-run plan bookkeeping carried on the agent."""
@@ -46,11 +53,32 @@ def note_plan_cell(agent, execution_count: int) -> None:
         cells.append(count)
 
 
+def run_plan_doc(
+    state, *, run_kind: str, plan_doc_key: Optional[str]
+) -> Optional[plan_book.PlanDoc]:
+    """Return the plan document a run writes to, else ``None``.
+
+    Ordinary runs use the workflow's active plan. Chat runs may only use the
+    Chat document named by their own key, and never a workflow plan. Status is
+    not checked here: each caller keeps its approved/executing judgement.
+    """
+    kind = str(run_kind or "ordinary")
+    if kind == "ordinary":
+        return plan_book.active_plan_doc(state)
+    if kind == "chat" and plan_doc_key:
+        doc = plan_book.get_plan_doc(state, plan_doc_key)
+        if doc is not None and doc.stage == "chat":
+            return doc
+    return None
+
+
 def _active_executable_doc(context):
-    """Return the active plan document this run may write to, else ``None``."""
-    if getattr(context, "executor_run_kind", "ordinary") != "ordinary":
-        return None
-    doc = plan_book.active_plan_doc(context.state)
+    """Return the plan document this run may write to, else ``None``."""
+    doc = run_plan_doc(
+        context.state,
+        run_kind=getattr(context, "executor_run_kind", "ordinary"),
+        plan_doc_key=getattr(context, "plan_doc_key", None),
+    )
     if doc is None or doc.status not in {"approved", "executing"}:
         return None
     return doc
@@ -70,12 +98,14 @@ def pending_steps_reminder(context) -> Optional[str]:
     The reminder fires at most once per run; the second ``report_findings``
     call proceeds normally.
     """
-    if getattr(context, "executor_run_kind", "ordinary") != "ordinary":
-        return None
     agent = context.agent
     if getattr(agent, "_plan_pending_reminded", False):
         return None
-    doc = plan_book.active_plan_doc(context.state)
+    doc = run_plan_doc(
+        context.state,
+        run_kind=getattr(context, "executor_run_kind", "ordinary"),
+        plan_doc_key=getattr(context, "plan_doc_key", None),
+    )
     if doc is None or doc.status not in {"approved", "executing"}:
         return None
     pending_numbers = [
@@ -85,6 +115,12 @@ def pending_steps_reminder(context) -> Optional[str]:
     if not pending_numbers:
         return None
     agent._plan_pending_reminded = True
+    if getattr(context, "executor_run_kind", "ordinary") == "chat":
+        return (
+            f"Plan steps {', '.join(pending_numbers)} are not ticked. Run them "
+            "or mark them failed with update_plan; then call report_findings "
+            "again."
+        )
     return (
         f"Plan steps {', '.join(pending_numbers)} are not ticked. Run them, "
         "mark them with update_plan (failed if they cannot run), or "
@@ -143,6 +179,9 @@ async def handle_propose_plan_change(context, tool_call) -> ToolAction:
     doc = _active_executable_doc(context)
     if doc is None:
         _reply(context, tool_call, NO_ACTIVE_PLAN_REPLY)
+        return ToolAction.CONTINUE
+    if getattr(context, "executor_run_kind", "ordinary") == "chat":
+        _reply(context, tool_call, CHAT_PLAN_CHANGE_REPLY)
         return ToolAction.CONTINUE
 
     args = tool_call.arguments or {}

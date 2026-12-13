@@ -35,6 +35,7 @@ from backend.utils.auth import require_session_ownership
 from backend.utils.files import safe_filename, validate_session_id
 from backend.utils.formatting import loads_llm_json
 from backend.utils.upload import stream_save_file
+from backend.services.chat_plans import chat_plan_steps
 from backend.utils.settings_provider import AgentSettingsProvider
 from backend.utils.sandbox import _TPL_NOOP_INSTALL
 from backend.utils.websocket_delivery import (
@@ -155,6 +156,7 @@ def _try_parse_delegation(content: str) -> Optional[Dict[str, Any]]:
         if isinstance(parsed, dict) and parsed.get("delegation") is True:
             delegates = parsed.get("delegates", [])
             if isinstance(delegates, list) and len(delegates) > 0:
+                parsed["plan"] = chat_plan_steps(parsed.get("plan"))
                 return parsed
     except (json.JSONDecodeError, ValueError):
         pass
@@ -166,6 +168,7 @@ def _try_parse_delegation(content: str) -> Optional[Dict[str, Any]]:
             if isinstance(parsed, dict) and parsed.get("delegation") is True:
                 delegates = parsed.get("delegates", [])
                 if isinstance(delegates, list) and len(delegates) > 0:
+                    parsed["plan"] = chat_plan_steps(parsed.get("plan"))
                     return parsed
         except (json.JSONDecodeError, ValueError):
             pass
@@ -249,6 +252,12 @@ def _build_execution_context(result: Dict[str, Any]) -> str:
         parts.append(
             "Delegate execution outcome (reported by the executor):\n"
             + json.dumps(outcome, ensure_ascii=False, indent=2)
+        )
+    if isinstance(result.get("chat_plan"), dict):
+        chat_plan = result["chat_plan"]
+        parts.append(
+            f"Chat plan {chat_plan.get('key')} (ticked steps and results):\n"
+            + _synthesis_evidence_text(chat_plan.get("markdown") or "", limit=6000)
         )
     for key, title in (
         ("figure_review_records", "Figure attempts, including rejected/unreviewed renders"),
@@ -417,6 +426,9 @@ async def _execute_chat_agent(
     llm_client: Any,
     message_callback,
     saved_files: List[Dict[str, Any]],
+    *,
+    plan: Any = None,
+    request: str = "",
 ) -> Tuple[Dict[str, Any], List[Any]]:
     """Reserve the shared runtime; the inner path enforces is_forward_resume_blocked."""
     reservation = None
@@ -439,6 +451,8 @@ async def _execute_chat_agent(
             llm_client,
             message_callback,
             saved_files,
+            plan=plan,
+            request=request,
         )
     finally:
         if reservation is not None:
@@ -453,6 +467,9 @@ async def _execute_chat_agent_inner(
     llm_client: Any,
     message_callback,
     saved_files: List[Dict[str, Any]],
+    *,
+    plan: Any = None,
+    request: str = "",
 ) -> Tuple[Dict[str, Any], List[Any]]:
     """Execute a single agent in chat delegation context."""
     from backend.utils.sandbox import LocalJupyterSandbox
@@ -635,6 +652,8 @@ async def _execute_chat_agent_inner(
                 ),
                 execution_context=_build_execution_context,
                 source_decision=source_decision,
+                plan=plan,
+                request=request,
             )
             # These records live on AnalysisState. Include them in the PI
             # handoff so Methods are grounded in registered panels and

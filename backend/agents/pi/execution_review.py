@@ -108,6 +108,8 @@ ambiguous results are valid outcomes; do not request work to obtain a preferred
 conclusion. For revise, provide one actionable instruction restricted to this
 request and existing inputs. Preserve prior evidence; correct or supplement only
 what is needed. Do not restart the whole analysis or expand the research scope.
+For revise, list in drop_steps the unticked Chat plan steps that the correction
+makes unnecessary; ticked steps cannot be dropped.
 Remaining shared execution steps: {remaining_steps}.
 Remaining correction cycles: {remaining_revisions}.
 If no correction budget remains, disclose unresolved issues; do not imply repair.
@@ -116,6 +118,7 @@ Return JSON:
 {{"decision": "accept|limited|revise", "rationale": "reason",
   "issues": ["issue with evidence reference"],
   "revision_instruction": "instruction, only for revise",
+  "drop_steps": [pending Chat plan step numbers no longer needed, only for revise],
   "limitations": ["limitation to disclose in the final answer"]}}
 """
         unavailable = {
@@ -141,9 +144,15 @@ Return JSON:
                 or not data["revision_instruction"].strip()
             ):
                 return unavailable
-            return {key: data[key] for key in (
+            cleaned = {key: data[key] for key in (
                 "decision", "rationale", "issues", "limitations", "revision_instruction",
             ) if key in data}
+            if isinstance(data.get("drop_steps"), list):
+                cleaned["drop_steps"] = [
+                    step for step in data["drop_steps"]
+                    if isinstance(step, int) and not isinstance(step, bool)
+                ]
+            return cleaned
         except Exception:
             logger.warning("Chat PI execution review failed", exc_info=True)
             return unavailable

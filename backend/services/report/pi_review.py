@@ -512,6 +512,7 @@ IMPORTANT:
             for review in state.chat_analysis_reviews[-10:]:
                 reviews.append({
                     "review_id": review.get("id"),
+                    "plan_key": review.get("plan_key"),
                     "request": str(review.get("request") or "")[:500],
                     "pi_status": review.get("status"),
                     "execution_incomplete": bool(review.get("execution_incomplete")),

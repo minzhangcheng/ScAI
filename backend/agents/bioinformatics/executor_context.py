@@ -79,6 +79,7 @@ class ExecutorLoopContext:
     max_free_figure_iterations: int = 5
     max_free_register_score_iterations: int = 5
     executor_run_kind: str = "ordinary"
+    plan_doc_key: str | None = None
     executor_run_scope_id: str | None = None
     executor_settlement_scope_id: str | None = None
     supplementary_request_id: str | None = None

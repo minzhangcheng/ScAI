@@ -10,7 +10,7 @@ from backend.models.schemas import (
     AnalysisState, FigureReviewStatus,
     PublicationFigure,
 )
-from backend.services import plan_book
+from backend.services import chat_plans, plan_book
 from backend.services.report.round_chapters import (
     _chapter_analysis_context, assemble_round_chapter, chapter_plans, chapter_prompt,
     report_artifact_names, round_artifact_catalog,
@@ -180,8 +180,11 @@ def test_chapter_plans_skip_superseded_unless_cited(tmp_path, cited):
     old.status = "superseded"
     if cited:
         state.publication_figures[0].plan_id = old.key
+    chat = chat_plans.open_chat_plan(
+        state, chat_plans.chat_plan_markdown("- Chat work", request="q"))
     keys = [doc.key for doc in chapter_plans(state, round_artifact_catalog(state))]
     assert keys == ([old.key, new.key] if cited else [new.key])
+    assert chat.key not in keys
 
 
 def test_chapter_context_reads_plan_documents(tmp_path):
