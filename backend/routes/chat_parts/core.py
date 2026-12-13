@@ -35,10 +35,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/session", tags=["chat"])
 
-def _build_chat_context(
-    state: Any,
-    direction_context: str = "",
-) -> tuple:
+def _build_chat_context(state: Any) -> tuple:
     """Build analysis context summary for PI Agent chat.
 
     Returns:
@@ -110,16 +107,6 @@ def _build_chat_context(
             f"execution_ids={execution_ids[-12:]}; "
             f"unexecuted_revision={str(review.get('unexecuted_revision') or '')[:500]}. "
             "Use these as prior evidence, not as proof that unfinished work ran."
-        )
-
-    # A report follow-up may refer to a direction from an older round.  The
-    # caller resolves that context against the owned session before any chat
-    # mutation; keep the optional block separate from the ordinary recency
-    # summary so it cannot be supplied by the client.
-    if isinstance(direction_context, str) and direction_context.strip():
-        parts.append(
-            "\nServer-resolved selected-direction context:\n"
-            + direction_context.strip()
         )
 
     # Literature reports

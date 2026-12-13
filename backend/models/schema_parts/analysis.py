@@ -3,7 +3,7 @@
 """
 Data models for the Multi-Agent Single-Cell Analysis System
 """
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime
 import uuid
@@ -84,8 +84,8 @@ class CodeExecution(BaseModel):
     # Version 2 records are host-bound execution receipts. None identifies
     # historical executions that predate exact plan/cohort provenance.
     evidence_schema_version: Optional[int] = None
-    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     plan_id: Optional[str] = None
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     plan_step_ids: List[int] = Field(default_factory=list)
     execution_purpose: Literal[
         "planned", "supplementary", "repair", "unspecified",
@@ -184,8 +184,8 @@ class AnalysisStep(BaseModel):
     code_error: Optional[str] = None
     code_description: Optional[str] = None
     code_step_type: Optional[str] = None  # "technical" | "biological" (from tool arg step_type)
-    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     plan_id: Optional[str] = None
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     plan_step_ids: List[int] = Field(default_factory=list)
     execution_purpose: Optional[str] = None
     execution_id: Optional[str] = None
@@ -219,7 +219,7 @@ class AnalysisStep(BaseModel):
     pub_figure_name: Optional[str] = None
     pub_figure_description: Optional[str] = None
     pub_figure_type: Optional[str] = None
-    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     pub_figure_plan_step_id: Optional[int] = None
     pub_figure_code: Optional[str] = None
     pub_figure_result: Optional[str] = None
@@ -290,6 +290,22 @@ class ScoreDefinition(BaseModel):
     review_observations: List[str] = Field(default_factory=list)
     round_number: int = 0
     timestamp: datetime = Field(default_factory=datetime.now)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lift_legacy_review_observations(cls, data: Any) -> Any:
+        """Carry PI review notes that 0.69.5–0.69.7 stored on ``plan_drift``."""
+        if not isinstance(data, dict) or "review_observations" in data:
+            return data
+        drift = data.get("plan_drift")
+        raw = drift.get("pi_review_observations") if isinstance(drift, dict) else None
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return data
+        notes = [str(item).strip() for item in raw if item is not None]
+        return {**data, "review_observations": [note for note in notes if note]}
+
 
 class TreatmentGroup(BaseModel):
     """A treatment/experimental group definition"""

@@ -59,41 +59,18 @@ def _steps(doc):
 
 
 @pytest.mark.asyncio
-async def test_accept_replaces_pending_and_publishes_revised():
-    stub, result = await _run(
-        {"decision": "accept", "pending_markdown": "1. New step", "guidance": ""}
-    )
-
-    assert result["decision"] == "accept"
-    assert _steps(stub.doc) == [(1, True, "Done"), (2, False, "New step")]
-    revision = stub.doc.revisions[-1]
-    assert revision.decision == "accepted"
-    assert revision.decided_by == "pi"
+@pytest.mark.parametrize("decision,pending,title,recorded", [
+    ("accept", "1. New step", "New step", "accepted"),
+    ("edit", "1. PI step", "PI step", "edited"),
+    ("edit", "use pseudobulk", "New step", "accepted"),
+])
+async def test_accept_or_edit_replaces_pending_and_publishes_revised(decision, pending, title, recorded):
+    stub, result = await _run({"decision": decision, "pending_markdown": pending, "guidance": ""})
+    assert result["decision"] == decision
+    assert _steps(stub.doc) == [(1, True, "Done"), (2, False, title)]
+    assert stub.doc.revisions[-1].decision == recorded
+    assert stub.doc.revisions[-1].decided_by == "pi"
     stub._publish_plan_update.assert_awaited_once()
-    assert stub._publish_plan_update.await_args.args[2] == "revised"
-
-
-@pytest.mark.asyncio
-async def test_edit_uses_pi_pending_markdown():
-    stub, result = await _run(
-        {"decision": "edit", "pending_markdown": "1. PI step", "guidance": ""}
-    )
-
-    assert result["decision"] == "edit"
-    assert _steps(stub.doc) == [(1, True, "Done"), (2, False, "PI step")]
-    assert stub.doc.revisions[-1].decision == "edited"
-    assert stub._publish_plan_update.await_args.args[2] == "revised"
-
-
-@pytest.mark.asyncio
-async def test_edit_without_steps_falls_back_to_proposal():
-    stub, result = await _run(
-        {"decision": "edit", "pending_markdown": "use pseudobulk", "guidance": ""}
-    )
-
-    assert result["decision"] == "edit"
-    assert _steps(stub.doc) == [(1, True, "Done"), (2, False, "New step")]
-    assert stub.doc.revisions[-1].decision == "accepted"
     assert stub._publish_plan_update.await_args.args[2] == "revised"
 
 

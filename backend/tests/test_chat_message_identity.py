@@ -20,10 +20,12 @@ async def _run_simple_chat(
     client_calls=None,
     with_image=False,
     figure_inventory=None,
+    form=None,
 ):
     async def require_owner(*, session_id, user_id):
         assert session_id == state.id
-        assert user_id == state.user_id
+        if form is None:
+            assert user_id == state.user_id
         return state
 
     async def resolve_config(_user_id):
@@ -47,7 +49,7 @@ async def _run_simple_chat(
     monkeypatch.setattr(
         chat_endpoints,
         "_build_chat_context",
-        lambda _state, _direction_context="": ("", figure_inventory or []),
+        lambda _state: ("", figure_inventory or []),
     )
     monkeypatch.setattr(chat_endpoints, "async_save_session", AsyncMock())
     monkeypatch.setattr(chat_delegation, "_async_save_session_under_lifecycle", AsyncMock())
@@ -67,6 +69,23 @@ async def _run_simple_chat(
     from backend.utils import agent_llm
 
     monkeypatch.setattr(agent_llm, "get_agent_llm_client", lambda *_args: Client())
+
+    if form is not None:
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+
+        app = FastAPI()
+        app.include_router(chat_endpoints.router)
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test",
+            ) as client:
+                return await client.post(
+                    f"/api/session/{state.id}/chat",
+                    data={"message": "hello", **form},
+                )
+        finally:
+            sessions.pop(state.id, None)
 
     try:
         return await chat_endpoints.chat_with_pi(
@@ -166,6 +185,8 @@ def test_delegation_terminal_paths_preserve_placeholder_identity():
         "timestamp": "2026-08-04T00:00:00",
         "delegation_active": True,
         "reply_to": "user-id",
+        "branch_id": "main",
+        "followup_id": "f-1",
     }]
 
     replaced = chat_delegation._replace_latest_delegation_message(state, {
@@ -187,59 +208,12 @@ def test_delegation_terminal_paths_preserve_placeholder_identity():
 
 
 @pytest.mark.asyncio
-async def test_chat_ignores_retired_followup_id(monkeypatch):
-    """Old clients still post followup_id; it is ignored, never a 400."""
-    import inspect
-
-    from fastapi import FastAPI
-    from httpx import ASGITransport, AsyncClient
-
+async def test_chat_ignores_retired_handoff_fields(monkeypatch):
+    """Old clients may still post followup_id/branch_id; they are ignored, never a 400."""
     state = AnalysisState(id="chat-retired-followup", user_id="owner")
-
-    async def require_owner(*, session_id, user_id):
-        assert session_id == state.id
-        return state
-
-    async def resolve_config(_user_id):
-        return SimpleNamespace(
-            models=SimpleNamespace(pi_model="test-model"),
-            temperatures=SimpleNamespace(pi=0.1),
-        )
-
-    class Client:
-        async def chat(self, **kwargs):
-            return SimpleNamespace(content="A stable answer")
-
-        chat_with_vision = chat
-
-    monkeypatch.setattr(chat_endpoints, "require_session_ownership", require_owner)
-    monkeypatch.setattr(chat_endpoints, "resolve_config_for_user", resolve_config)
-    monkeypatch.setattr(
-        chat_endpoints, "_build_chat_context", lambda *_args, **_kwargs: ("", []),
+    response = await _run_simple_chat(
+        monkeypatch, state, form={"followup_id": "f-1", "branch_id": "main"},
     )
-    monkeypatch.setattr(chat_endpoints, "async_save_session", AsyncMock())
-    monkeypatch.setattr(chat_delegation, "_async_save_session_under_lifecycle", AsyncMock())
-
-    from backend.state import sessions
-    from backend.utils import agent_llm
-
-    sessions[state.id] = state
-    monkeypatch.setattr(agent_llm, "get_agent_llm_client", lambda *_args: Client())
-
-    app = FastAPI()
-    app.include_router(chat_endpoints.router)
-    try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://test",
-        ) as client:
-            response = await client.post(
-                f"/api/session/{state.id}/chat",
-                data={"message": "hello", "followup_id": "f-1"},
-            )
-    finally:
-        sessions.pop(state.id, None)
-
     assert response.status_code == 200, response.text
-    assert "followup_id" not in inspect.signature(chat_endpoints.chat_with_pi).parameters
-    user_messages = [msg for msg in state.chat_messages if msg.get("role") == "user"]
-    assert user_messages and "followup_id" not in user_messages[-1]
+    user = [m for m in state.chat_messages if m.get("role") == "user"][-1]
+    assert "followup_id" not in user and "branch_id" not in user

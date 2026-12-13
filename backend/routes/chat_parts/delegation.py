@@ -92,9 +92,6 @@ def _replace_latest_delegation_message(
         replacement.setdefault("id", current.get("id") or str(uuid.uuid4()))
         if current.get("reply_to"):
             replacement.setdefault("reply_to", current["reply_to"])
-        for key in ("branch_id",):
-            if current.get(key):
-                replacement.setdefault(key, current[key])
         state.chat_messages[index] = replacement
         return True
     return False
@@ -106,14 +103,14 @@ def _active_delegation_identity(state: AnalysisState) -> Dict[str, str]:
         if current.get("delegation_active"):
             return {
                 key: current[key]
-                for key in ("id", "reply_to", "branch_id")
+                for key in ("id", "reply_to")
                 if current.get(key)
             }
     for current in reversed(state.chat_messages):
         if current.get("role") == "assistant" and current.get("reply_to"):
             return {
                 key: current[key]
-                for key in ("id", "reply_to", "branch_id")
+                for key in ("id", "reply_to")
                 if current.get(key)
             }
     return {}
@@ -132,9 +129,6 @@ def _replace_latest_chat_terminal(
             continue
         replacement.setdefault("id", current.get("id") or str(uuid.uuid4()))
         replacement.setdefault("reply_to", current["reply_to"])
-        for key in ("branch_id",):
-            if current.get(key):
-                replacement.setdefault(key, current[key])
         state.chat_messages[index] = replacement
         return True
     return False

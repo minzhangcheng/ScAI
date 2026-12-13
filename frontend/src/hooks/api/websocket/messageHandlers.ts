@@ -59,12 +59,6 @@ function refreshContextBudget(agent: AgentType, context: MessageHandlerContext):
   }).catch(error => { if (ownsResponse()) devLog('Context budget refresh failed:', error) })
 }
 
-function chatIdentityFields(value: any): Pick<ChatMessage, 'branch_id'> {
-  return {
-    ...(value?.branch_id ? { branch_id: String(value.branch_id) } : {}),
-  }
-}
-
 function handleStateSync(data: any, context: MessageHandlerContext): void {
   const { stateSyncEpochRef } = context
   // Normalise: some backend paths nest fields under `content`
@@ -83,7 +77,6 @@ function handleStateSync(data: any, context: MessageHandlerContext): void {
       timestamp: terminalChat.timestamp || data.timestamp || new Date().toISOString(),
           pending_figures: terminalChat.pending_figures,
           reply_to: terminalChat.reply_to,
-          ...chatIdentityFields(terminalChat),
         }))
   }
 
@@ -306,7 +299,6 @@ export function handleWebSocketMessage(
           chat_review_ids: terminal.chat_review_ids,
           execution_incomplete: terminal.execution_incomplete,
           reply_to: terminal.reply_to,
-          ...chatIdentityFields(terminal),
         }))
       }
       // Refresh full chat history from backend to ensure consistency
@@ -349,7 +341,6 @@ export function handleWebSocketMessage(
           timestamp: data.timestamp || new Date().toISOString(),
           pending_figures: false,
           reply_to: terminal.reply_to,
-          ...chatIdentityFields(terminal),
         }))
       }
       useAppStore.getState().setChatLoading(false)
@@ -371,15 +362,13 @@ export function handleWebSocketMessage(
           timestamp: data.timestamp || new Date().toISOString(),
           pending_figures: false,
           reply_to: terminal.reply_to,
-          ...chatIdentityFields(terminal),
         }))
       } else {
           useAppStore.getState().addChatMessage({
             role: 'assistant',
             content: `Error: ${terminal.error || 'Unknown error during analysis'}`,
             timestamp: new Date().toISOString(),
-            ...chatIdentityFields(terminal),
-          })
+            })
       }
       useAppStore.getState().setChatLoading(false)
       useAppStore.getState().setChatDelegationActive(false)

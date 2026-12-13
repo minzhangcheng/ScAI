@@ -87,6 +87,7 @@ def _retired_state_fields() -> dict:
         "foundation_evidence_pending": {"reason": "x"},
         "plan_scope_correction_attempts": {"k": 1},
         "plan_scope_approval_records": [{"k": 1}],
+        "figure_attempt_execution_ids": {"scope-1": ["e-1"]},
     }
 
 
@@ -101,6 +102,24 @@ def test_retired_fields_in_stored_sessions_are_ignored():
     assert "plan_drift" not in dumped["score_definitions"][0]
     assert dumped["realtime_messages"][0]["type"] == "post_execution_review"
     assert state.to_api_dict()["legacy_read_only"] is True
+
+
+@pytest.mark.parametrize("drift,stored,expected", [
+    ({"pi_review_observations": ["Check ISG15 coverage"]}, None, ["Check ISG15 coverage"]),
+    ({"pi_review_observations": "Single note"}, None, ["Single note"]),
+    ({"pi_review_observations": ["", None, " kept "]}, None, ["kept"]),
+    ({"pi_review_observations": ["stale"]}, ["current"], ["current"]),
+    ({"x": 1}, None, []),
+    ("not-a-dict", None, []),
+])
+def test_legacy_score_review_observations_are_lifted(drift, stored, expected):
+    raw = {"score_name": "IFN", "method": "mean", "description": "d", "plan_drift": drift}
+    if stored is not None:
+        raw["review_observations"] = stored
+    state = AnalysisState(user_id="u", scai_version="0.69.7", score_definitions=[raw])
+    score = state.score_definitions[0]
+    assert score.review_observations == expected
+    assert "plan_drift" not in score.model_dump()
 
 
 @pytest.mark.parametrize("version,source,legacy", [
@@ -172,7 +191,3 @@ def test_current_session_api_dict_is_not_read_only():
     state = AnalysisState(user_id="u", scai_version="0.69.2")
     assert state.to_api_dict()["legacy_read_only"] is False
     assert TEXT_PLAN_MIN_VERSION == (0, 69, 2)
-
-
-def test_retired_figure_attempt_state_field_is_removed():
-    assert "figure_attempt_execution_ids" not in AnalysisState.model_fields

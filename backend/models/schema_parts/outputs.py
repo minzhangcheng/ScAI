@@ -184,15 +184,14 @@ class PublicationFigure(BaseModel):
     # asked to give. Defaults False, so sessions written before this field
     # deserialize unchanged.
     diagnostic: bool = False
-    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     submitted_plan_step_id: Optional[int] = None
     plan_requirement_key: Optional[str] = None
     supervisor_binding_decision: Optional[Literal[
         "accept", "rebind", "supplementary", "reject",
     ]] = None
     supervisor_binding_reason: Optional[str] = None
-    # Link the render back to the approved plan when the producer knows it.
-    # Older sessions and platform diagnostics legitimately have no step id.
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     plan_step_id: Optional[int] = None
     # Stable plan-level provenance prevents a render from an earlier plan that
     # reused the same numeric step id from closing a revised visual contract.
@@ -244,6 +243,7 @@ class PublicationFigure(BaseModel):
     source_execution_run_kind: Optional[str] = None
     source_execution_validated: Optional[bool] = None
     source_preparation_id: Optional[str] = None
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     figure_followup_task_id: Optional[str] = None
     provenance_validation_reason: Optional[str] = None
     expression_provenance: Dict[str, Any] = Field(default_factory=dict)
@@ -287,8 +287,8 @@ class PublicationTable(BaseModel):
     review_status: FigureReviewStatus = FigureReviewStatus.PENDING
     pi_feedback: Optional[str] = None
     lineage_id: str = "main"
-    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     plan_id: Optional[str] = None
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     plan_step_ids: List[int] = Field(default_factory=list)
     plan_binding_status: Literal[
         "candidate", "confirmed", "supplementary", "unverified",
@@ -370,10 +370,11 @@ class FigureRevisionTask(BaseModel):
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     logical_figure_id: str
-    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     plan_id: Optional[str] = None
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     plan_requirement_key: Optional[str] = None
     current_figure_id: str = ""
+    # Legacy plan-step provenance. New records leave it empty; figure_provenance's v2 and figure-follow-up checks still read it on older sessions.
     plan_step_id: Optional[int] = None
     lineage_id: Optional[str] = None
     round_number: int = 0

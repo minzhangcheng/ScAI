@@ -42,54 +42,16 @@ async def _call_next(_request):
 
 
 @pytest.mark.asyncio
-async def test_pending_status_revokes_an_existing_jwt(monkeypatch):
-    _install_user(monkeypatch, status="pending")
+@pytest.mark.parametrize("status,path,method,code,body", [
+    ("pending", "/api/v1/test", "GET", 403, b"Account is pending approval"),
+    ("pending", "/api/auth/logout", "POST", 200, None),
+    ("deleting", "/api/session/existing-session", "GET", 403, b"Account deletion is in progress."),
+    ("deleting", "/api/auth/logout", "POST", 200, None),
+])
+async def test_restricted_status_revokes_jwt_but_allows_logout(monkeypatch, status, path, method, code, body):
+    _install_user(monkeypatch, status=status)
     middleware = auth_middleware.AuthMiddleware(_call_next)
-
-    response = await middleware.dispatch(
-        _request("/api/v1/test"),
-        _call_next,
-    )
-
-    assert response.status_code == 403
-    assert b"Account is pending approval" in response.body
-
-
-@pytest.mark.asyncio
-async def test_pending_status_still_allows_logout(monkeypatch):
-    _install_user(monkeypatch, status="pending")
-    middleware = auth_middleware.AuthMiddleware(_call_next)
-
-    response = await middleware.dispatch(
-        _request("/api/auth/logout", method="POST"),
-        _call_next,
-    )
-
-    assert response.status_code == 200
-
-
-@pytest.mark.asyncio
-async def test_deleting_status_revokes_existing_jwt_for_session_routes(monkeypatch):
-    _install_user(monkeypatch, status="deleting")
-    middleware = auth_middleware.AuthMiddleware(_call_next)
-
-    response = await middleware.dispatch(
-        _request("/api/session/existing-session"),
-        _call_next,
-    )
-
-    assert response.status_code == 403
-    assert b"Account deletion is in progress." in response.body
-
-
-@pytest.mark.asyncio
-async def test_deleting_status_still_allows_logout(monkeypatch):
-    _install_user(monkeypatch, status="deleting")
-    middleware = auth_middleware.AuthMiddleware(_call_next)
-
-    response = await middleware.dispatch(
-        _request("/api/auth/logout", method="POST"),
-        _call_next,
-    )
-
-    assert response.status_code == 200
+    response = await middleware.dispatch(_request(path, method=method), _call_next)
+    assert response.status_code == code
+    if body is not None:
+        assert body in response.body

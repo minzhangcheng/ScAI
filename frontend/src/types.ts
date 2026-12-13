@@ -512,7 +512,6 @@ export interface ChatMessage {
   chat_review_ids?: string[]
   execution_incomplete?: boolean
   reply_to?: string
-  branch_id?: string
   files?: { filename: string; type: string; target_agent?: string }[]
   figures?: {
     name: string

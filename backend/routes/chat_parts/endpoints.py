@@ -556,7 +556,6 @@ async def chat_with_pi(
     file_types: str = Form(default='[]'),
     message_id: str = Form(default=''),
     files: List[UploadFile] = File(default=[]),
-    branch_id: str = Form(default=''),
 ):
     """Chat with PI Agent using analysis context. Supports file uploads with per-file agent targeting."""
     endpoint_flow.bind_facade(sys.modules[__name__])

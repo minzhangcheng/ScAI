@@ -26,14 +26,6 @@ def test_handler_records_invalid_provenance_without_rejecting_registration():
     assert "PI must decide" in block
 
 
-def test_score_registration_no_longer_freezes_a_plan_or_checks_drift():
-    block = inspect.getsource(executor_registration.handle_register_score)
-
-    assert "diff_panels" not in block
-    assert "describe_drift" not in block
-    assert "testing_family" in block
-
-
 async def _register(
     monkeypatch, **arguments
 ) -> tuple[AnalysisState, SimpleNamespace]:
