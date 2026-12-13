@@ -15,8 +15,6 @@ async def _run_simple_chat(
     state,
     *,
     message_id="",
-    followup_id="",
-    branch_id="",
     client_content="A stable answer",
     client_error="",
     client_calls=None,
@@ -51,14 +49,6 @@ async def _run_simple_chat(
         "_build_chat_context",
         lambda _state, _direction_context="": ("", figure_inventory or []),
     )
-    monkeypatch.setattr(
-        chat_endpoints,
-        "resolve_followup_reference",
-        lambda _state, requested, *, lineage_id: {
-            "followup_id": requested,
-            "source_context": {"direction": "trusted direction"},
-        },
-    )
     monkeypatch.setattr(chat_endpoints, "async_save_session", AsyncMock())
     monkeypatch.setattr(chat_delegation, "_async_save_session_under_lifecycle", AsyncMock())
     if with_image:
@@ -89,8 +79,6 @@ async def _run_simple_chat(
             file_types="[]",
             message_id=message_id,
             files=[SimpleNamespace(filename="incoming.png")] if with_image else [],
-            followup_id=followup_id,
-            branch_id=branch_id,
         )
     finally:
         sessions.pop(state.id, None)
@@ -196,3 +184,62 @@ def test_delegation_terminal_paths_preserve_placeholder_identity():
         "pending_figures": False,
         "reply_to": "user-id",
     }]
+
+
+@pytest.mark.asyncio
+async def test_chat_ignores_retired_followup_id(monkeypatch):
+    """Old clients still post followup_id; it is ignored, never a 400."""
+    import inspect
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    state = AnalysisState(id="chat-retired-followup", user_id="owner")
+
+    async def require_owner(*, session_id, user_id):
+        assert session_id == state.id
+        return state
+
+    async def resolve_config(_user_id):
+        return SimpleNamespace(
+            models=SimpleNamespace(pi_model="test-model"),
+            temperatures=SimpleNamespace(pi=0.1),
+        )
+
+    class Client:
+        async def chat(self, **kwargs):
+            return SimpleNamespace(content="A stable answer")
+
+        chat_with_vision = chat
+
+    monkeypatch.setattr(chat_endpoints, "require_session_ownership", require_owner)
+    monkeypatch.setattr(chat_endpoints, "resolve_config_for_user", resolve_config)
+    monkeypatch.setattr(
+        chat_endpoints, "_build_chat_context", lambda *_args, **_kwargs: ("", []),
+    )
+    monkeypatch.setattr(chat_endpoints, "async_save_session", AsyncMock())
+    monkeypatch.setattr(chat_delegation, "_async_save_session_under_lifecycle", AsyncMock())
+
+    from backend.state import sessions
+    from backend.utils import agent_llm
+
+    sessions[state.id] = state
+    monkeypatch.setattr(agent_llm, "get_agent_llm_client", lambda *_args: Client())
+
+    app = FastAPI()
+    app.include_router(chat_endpoints.router)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            response = await client.post(
+                f"/api/session/{state.id}/chat",
+                data={"message": "hello", "followup_id": "f-1"},
+            )
+    finally:
+        sessions.pop(state.id, None)
+
+    assert response.status_code == 200, response.text
+    assert "followup_id" not in inspect.signature(chat_endpoints.chat_with_pi).parameters
+    user_messages = [msg for msg in state.chat_messages if msg.get("role") == "user"]
+    assert user_messages and "followup_id" not in user_messages[-1]

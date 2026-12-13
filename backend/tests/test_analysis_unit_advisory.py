@@ -57,7 +57,7 @@ def _group(group_id, name, sample_count):
 # ------------------------------------------------------------- the channel
 
 def test_run_gates_does_not_refuse_at_n1():
-    report = run_gates([INFERENTIAL], score_definitions=[], scoring_plans=[],
+    report = run_gates([INFERENTIAL], score_definitions=[],
                        samples_per_group={"Con": 1, "DKO": 1})
     assert report.blocking == []
     assert report.passed is True
@@ -77,7 +77,7 @@ def test_measured_multimodal_session_is_not_refused():
 
     report = run_gates(
         [{"text": BULK, "modality": "bulk_rna_seq"}],
-        score_definitions=[], scoring_plans=[],
+        score_definitions=[],
                        samples_per_group_by_modality=samples)
     assert report.passed is True, (
         "a bulk contrast at n=3 per group must not be refused by a count "
@@ -91,7 +91,7 @@ def test_single_cell_finding_at_n1_surfaces_both_observations():
     report = run_gates(
         [{"text": "condition effect is significant (p = 0.004)",
           "modality": "single_cell"}],
-        score_definitions=[], scoring_plans=[],
+        score_definitions=[],
         samples_per_group_by_modality=samples,
     )
     assert report.blocking == []
@@ -105,7 +105,7 @@ def test_finding_text_cannot_override_structured_single_cell_modality():
     report = run_gates(
         [{"text": "Bulk RNA-seq condition effect is significant (p = 0.004)",
           "modality": "single_cell"}],
-        score_definitions=[], scoring_plans=[],
+        score_definitions=[],
         samples_per_group_by_modality=samples,
     )
     assert "unreplicated-single-cell-inference" in [
@@ -118,7 +118,7 @@ def test_multimodal_inferential_finding_must_name_its_source():
     samples = bio_mod._gate_samples_per_group_by_modality(_multimodal_state())
     report = run_gates(
         [{"text": "The condition effect is significant (p = 0.004)"}],
-        score_definitions=[], scoring_plans=[],
+        score_definitions=[],
         samples_per_group_by_modality=samples,
     )
     assert "modality-unresolved" in [f.gate for f in report.advisories]

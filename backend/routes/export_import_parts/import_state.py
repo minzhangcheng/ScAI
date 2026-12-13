@@ -274,7 +274,7 @@ def _finalize_imported_state(
     except Exception:
         logger.exception("AnnData checkpoint catalog reconciliation failed")
     _mark_runtime_availability_after_import(state, imported_pkl=imported_runtime)
-    from backend.services.figure_followup import revalidate_publication_figures
+    from backend.services.figure_provenance import revalidate_publication_figures
 
     revalidate_publication_figures(state)
     # Nothing can own a session that is being created right now.

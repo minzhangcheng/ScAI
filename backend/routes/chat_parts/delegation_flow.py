@@ -16,7 +16,6 @@ _DELEGATION_STOP = object()
 async def _execute_delegation_success(
     session_id, state, delegation, user_message, saved_files,
     llm_manager, config, start_time, extra_clients,
-    *, followup_id: str = "", branch_id: str = "main", source_context: str = "",
 ):
     import traceback
     from backend.utils.agent_llm import get_agent_llm_client
@@ -36,11 +35,6 @@ async def _execute_delegation_success(
             "PI and disclose it as a separate follow-up.\n\n"
             "PI delegation details:\n" + str(raw or "")
         )
-        if source_context and source_context.strip():
-            instruction += (
-                "\n\n## Server-resolved selected-direction context\n"
-                + source_context.strip()
-            )
         return instruction
 
     # 3. Create message callback that sends to WebSocket + persists
@@ -173,7 +167,6 @@ async def _execute_delegation_success(
         user_message,
         delegation,
         agent_results,
-        source_context=source_context,
     )
     delegation_provider = AgentSettingsProvider(state, config, global_client=llm_manager.openrouter, session_id=session_id)
     pi_model = delegation_provider.get_model(PI_AGENT_NAME)
@@ -274,11 +267,6 @@ async def _execute_delegation_success(
         "timestamp": datetime.now().isoformat(),
         "pending_figures": False,
     }
-    if followup_id:
-        assistant_msg.update({
-            "followup_id": followup_id,
-            "branch_id": branch_id,
-        })
     if merged_figures:
         assistant_msg["figures"] = merged_figures
     if chat_reviews:
@@ -306,7 +294,6 @@ async def _execute_delegation_success(
         **({"chat_review_ids": assistant_msg["chat_review_ids"],
             "execution_incomplete": assistant_msg["execution_incomplete"]}
            if chat_reviews else {}),
-        **({"followup_id": followup_id, "branch_id": branch_id} if followup_id else {}),
     })
 
     duration = time.time() - start_time
@@ -322,10 +309,6 @@ async def _run_chat_delegation(
     user_message: str,
     image_b64_list: List[str],
     saved_files: List[Dict[str, Any]],
-    *,
-    followup_id: str = "",
-    branch_id: str = "main",
-    source_context: str = "",
 ):
     """Background task: orchestrate delegated agent work, then PI synthesizes results."""
     from backend.services.legacy_sessions import (
@@ -380,9 +363,6 @@ async def _run_chat_delegation(
         outcome = await _execute_delegation_success(
             session_id, state, delegation, user_message, saved_files,
             llm_manager, config, start_time, _delegation_extra_clients,
-            followup_id=followup_id,
-            branch_id=branch_id,
-            source_context=source_context,
         )
         if outcome is _DELEGATION_STOP:
             return

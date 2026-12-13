@@ -210,7 +210,6 @@ ENDPOINT_FIELD_NAMES = frozenset({
 # would override the current code defaults or operator environment on startup.
 DEPLOYMENT_ONLY_SYSTEM_CONFIG_FIELDS = frozenset({
     "enable_method_decision_guidance",
-    "post_execution_review_max_iterations",
     "runtime_max_namespace_count",
     "runtime_max_single_object_bytes",
     "runtime_max_anndata_total_bytes",

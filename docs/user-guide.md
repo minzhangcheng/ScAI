@@ -180,13 +180,9 @@ Human review is part of the analysis, not an interruption to it. At each gate, c
 
 ### Review the analysis plan
 
-The **Plan Review** dialog summarizes the proposed workflow, phase, round, stage, and expected runtime.
+The **Plan Review** dialog shows the proposed plan as a Markdown checklist; the title gives the phase, round, and stage. Read the goal, the numbered steps, and any notes, and download the planning dialogue if you need the full audit trail. When the plan was revised after your feedback, the dialog says so above the plan.
 
 ![Plan Review dialog](images/plan.png)
-
-Expand individual steps to inspect the method, input, expected output, rationale, dependencies, and status. You can also download the planning dialogue for a more complete audit trail.
-
-![Expanded plan-step details](images/plan-detial.png)
 
 Choose one of three actions:
 

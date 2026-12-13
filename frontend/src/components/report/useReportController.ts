@@ -4,11 +4,11 @@ import { WS_AUTH_SUBPROTOCOL } from '../../constants/auth'
 import { API_BASE } from '../../constants/api'
 import { WS_CONNECT_TIMEOUT_MS, apiFetch, useConfig, useUserConfig } from '../../hooks/useApi'
 import { useSelfClearingError } from '../../hooks/useSelfClearingError'
-import { useAppStore, type Session } from '../../stores/appStore'
+import { useAppStore } from '../../stores/appStore'
 import { getToken } from '../../utils/authStorage'
 import { fetchAndDownload } from '../../utils/download'
 import { devLog } from '../../utils/logger'
-import { chatOwnerKey, normalizeBranchId } from '../../utils/chatOwnership'
+import { chatOwnerKey } from '../../utils/chatOwnership'
 import { reportBranchQuery } from '../../utils/reportBranch'
 import { reportPreviewRoute } from '../../utils/reportPreview'
 import { useTranslation } from '../../i18n/translations'
@@ -26,33 +26,6 @@ function reportOwnerMatches(
     && ownerRef.current === ownerKey
     && (generation === undefined || generationRef.current === generation)
     && chatOwnerKey(current?.id, current?.restoreBranchId) === ownerKey
-}
-
-function handoffReportFollowup(
-  followup: ReportFollowup,
-  currentSession: Session | null,
-  report: DetailedReport | null,
-  ownerKey: string | null,
-  generation: number,
-  ownerRef: { current: string | null },
-  generationRef: { current: number },
-  setPendingChatFollowup: (draft: import('../../stores/domain').PendingChatFollowup | null) => void,
-  setActiveTab: (tab: import('../../stores/appState').AppState['activeTab']) => void,
-): void {
-  if (!currentSession?.id || !followup.followup_id || !followup.suggested_instruction?.trim()) return
-  const currentBranchId = normalizeBranchId(currentSession.restoreBranchId)
-  if (!reportOwnerMatches(ownerKey, generation, ownerRef, generationRef)) return
-  const reportBranch = report?.branch_id || report?.appendix?.branch_id
-  if (reportBranch && normalizeBranchId(reportBranch) !== currentBranchId) return
-  const branchId = followup.branch_id || reportBranch || currentSession.restoreBranchId || 'main'
-  if (normalizeBranchId(branchId) !== currentBranchId) return
-  setPendingChatFollowup({
-    sessionId: currentSession.id,
-    branchId,
-    followupId: followup.followup_id,
-    instruction: followup.suggested_instruction.trim(),
-  })
-  setActiveTab('chat')
 }
 
 type ReportDownloadEndpoint = 'download-all-figures' | 'download-all-tables' | 'download-full'
@@ -84,22 +57,6 @@ interface ReportSection {
   content: string
   figures: ReportFigure[]
   tables: ReportTable[]
-}
-
-export interface ReportFollowup {
-  followup_id: string
-  question: string
-  why_it_matters?: string
-  disposition?: 'deepen_now' | 'offer_in_chat' | 'needs_new_data' | 'closed' | string
-  reason?: string
-  suggested_instruction?: string
-  required_input?: string
-  source_round?: number
-  direction?: string
-  branch_id?: string
-  evidence_references?: string[]
-  execution_outcome?: string
-  execution_reference?: string
 }
 
 export interface ReportAppendix {
@@ -145,7 +102,6 @@ export interface DetailedReport {
   figureless_sections?: string[]
   missing_sections?: string[]
   unreported_figures?: string[]
-  followups?: ReportFollowup[]
 }
 
 interface ReportPreview {
@@ -247,7 +203,6 @@ export function partialReportNotice(
 export function useReportController() {
   const {
     currentSession, language, addMessage, setReportGenerated, authUser, showConfigPanel,
-    setActiveTab, setPendingChatFollowup,
   } = useAppStore()
   const { t } = useTranslation(language)
   const adminConfig = useConfig()
@@ -552,16 +507,11 @@ export function useReportController() {
       'noopener,noreferrer',
     )
   }
-  const continueFollowupInChat = (followup: ReportFollowup) => handoffReportFollowup(
-    followup, currentSession, report, reportOwnerKey, reportGenerationRef.current,
-    reportOwnerRef, reportGenerationRef, setPendingChatFollowup, setActiveTab,
-  )
   return {
     archiveWarning, currentSession, doGenerateReport, downloadError, downloadReportArtifact,
     error, generating, language, legacyReadOnly, loading, openHtmlInNewTab, preview, report, reportArchives,
     safeDownload, setDownloadError, setShowValidationDialog, showConfigPanel,
     showValidationDialog, t, validating, validationMessage, validationUncertain, generateReport,
-    continueFollowupInChat,
   }
 }
 

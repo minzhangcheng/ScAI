@@ -184,6 +184,7 @@ class PublicationFigure(BaseModel):
     # asked to give. Defaults False, so sessions written before this field
     # deserialize unchanged.
     diagnostic: bool = False
+    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     submitted_plan_step_id: Optional[int] = None
     plan_requirement_key: Optional[str] = None
     supervisor_binding_decision: Optional[Literal[
@@ -286,6 +287,7 @@ class PublicationTable(BaseModel):
     review_status: FigureReviewStatus = FigureReviewStatus.PENDING
     pi_feedback: Optional[str] = None
     lineage_id: str = "main"
+    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     plan_id: Optional[str] = None
     plan_step_ids: List[int] = Field(default_factory=list)
     plan_binding_status: Literal[
@@ -368,6 +370,7 @@ class FigureRevisionTask(BaseModel):
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     logical_figure_id: str
+    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     plan_id: Optional[str] = None
     plan_requirement_key: Optional[str] = None
     current_figure_id: str = ""
@@ -490,8 +493,8 @@ class WebSocketMessage(BaseModel):
         "chat_delegation", "chat_result", "chat_error",
         # Supervisor monitoring
         "supervisor_feedback", "supervisor_checkpoint", "supervisor_summary",
-        # Retired post-execution review (pre-0.69.2); kept so older sessions'
-        # message history still loads
+        # Retired post-execution review event; permanently accepted so stored
+        # message history still loads.
         "post_execution_review",
         # Collaborative planning
         "plan_review", "plan_approved",

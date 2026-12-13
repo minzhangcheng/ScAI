@@ -31,7 +31,6 @@ def test_score_registration_no_longer_freezes_a_plan_or_checks_drift():
 
     assert "diff_panels" not in block
     assert "describe_drift" not in block
-    assert "scoring_plans" not in block
     assert "testing_family" in block
 
 
@@ -83,10 +82,7 @@ async def test_register_score_records_testing_family_and_ignores_plan_id(monkeyp
 
     score = state.score_definitions[0]
     assert score.testing_family == ["HALLMARK_A", "HALLMARK_B"]
-    assert score.plan_id == ""
-    assert "frozen plan" not in " ".join(
-        score.plan_drift.get("pi_review_observations", [])
-    )
+    assert "frozen plan" not in " ".join(score.review_observations)
     content = context.messages[-1]["content"]
     assert "plan_id" not in content
     assert "departs from plan" not in content

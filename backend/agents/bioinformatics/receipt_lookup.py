@@ -29,7 +29,7 @@ def artifact_provenance(
     *,
     fallback_lineage: str,
     fallback_round: int,
-    fallback_plan_id: Optional[str],
+    plan_id: Optional[str],
     current_receipts: Any = (),
 ) -> tuple[dict[str, Any], Optional[str]]:
     """Return provenance fields copied from the cited receipt.
@@ -43,7 +43,7 @@ def artifact_provenance(
             {
                 "lineage_id": fallback_lineage,
                 "round_number": int(fallback_round or 0),
-                "plan_id": fallback_plan_id,
+                "plan_id": plan_id,
                 "analysis_generation": int(
                     (getattr(state, "sandbox_state", None) or {}).get(
                         "analysis_generation", 0

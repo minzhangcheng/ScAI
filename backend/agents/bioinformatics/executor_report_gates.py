@@ -179,7 +179,6 @@ async def prepare_report_attempt(context, tool_call) -> ReportAttempt | None:
     _stats_report = run_statistical_gates(
         finding_records,
         score_definitions=_gate_score_definitions(state),
-        scoring_plans=state.scoring_plans,
         samples_per_group_by_modality=_gate_samples_per_group_by_modality(state),
     )
     if _stats_report.findings:

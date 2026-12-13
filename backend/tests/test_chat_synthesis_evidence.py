@@ -30,7 +30,6 @@ def test_synthesis_preserves_failed_attempts_stop_status_and_historical_scores(
             {"id": "retry", "code": "use_normalized()", "execution_status": "succeeded"},
         ],
         "score_definitions": [{"score_name": "historical_score", "execution_id": "old-execution"}],
-        "scoring_plans": [{"id": "old-plan"}],
     }
     if terminal_error:
         result["error"] = "Delegate stopped before returning final findings."
@@ -43,7 +42,7 @@ def test_synthesis_preserves_failed_attempts_stop_status_and_historical_scores(
         '"execution_status": "failed"', '"execution_status": "succeeded"', "Counts unavailable",
         f'"status": "{status}"', '"success": true', '"steps_executed": 30',
         '"attempt_execution_ids": [', "Annotation callback failed", "Code validation failed",
-        "historical_score", "old-execution", "old-plan", "may predate this delegation",
+        "historical_score", "old-execution", "may predate this delegation",
         "Figure artifacts returned for this delegation:\n[]",
     ):
         assert expected in prompt

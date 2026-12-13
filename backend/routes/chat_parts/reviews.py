@@ -217,7 +217,6 @@ async def run_reviewed_analysis(
                 if figure.producer_run_scope_id in scopes
             ]
             result["score_definitions"] = [s.model_dump(mode="json") for s in state.score_definitions]
-            result["scoring_plans"] = [s.model_dump(mode="json") for s in state.scoring_plans]
             record["supervision"] = reviews.supervision_records()
             record["supervision_observations"] = list(reviews.observations)
             record["supervisor_enabled"] = bool(reviews._provider.get_model("supervisor"))

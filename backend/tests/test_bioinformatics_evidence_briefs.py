@@ -14,7 +14,7 @@ from backend.agents.bioinformatics.executor_dispatch import ToolAction
 from backend.agents.pi_agent import PIAgent
 from backend.models.schemas import (
     AnalysisPhase, AnalysisState, CodeExecution, PublicationTable, RoundResult,
-    ScoreDefinition, ScoringPlan,
+    ScoreDefinition,
 )
 from backend.utils.bioinformatics_evidence import attach_evidence_sources, render_evidence_briefs
 from backend.utils import bioinformatics_evidence as briefs
@@ -32,11 +32,9 @@ def _state(tmp_path):
         score_definitions=[ScoreDefinition(
             id="score-old", score_name="mixed_response", method="score_genes",
             description="Recorded response panel", gene_list=["G1", "D1", "D2"],
-            n_genes_matched=2, round_number=1, plan_id="panel-plan",
+            n_genes_matched=2, round_number=1,
             parameters={"matched_genes": ["G1", "D1"], "missing_genes": ["D2"]},
         )],
-        scoring_plans=[ScoringPlan(id="panel-plan", score_name="mixed_response",
-                                  method="score_genes", panel_genes=["D1", "D2"])],
         publication_tables=[PublicationTable(
             id="table-1", name="Comparison", description="Measured comparison",
             csv_path=str(path), csv_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -88,7 +86,6 @@ async def test_report_freezes_exact_panel_and_rows_before_same_name_score_update
     assert record["evidence_summary"]["open_questions"] == _finding()["evidence_summary"]["open_questions"]
     sources = record["evidence_sources"]
     assert sources[0]["gene_list"] == ["G1", "D1", "D2"]
-    assert sources[0]["frozen_plan"]["panel_genes"] == ["D1", "D2"]
     assert sources[1]["rows"] == [{"row_index": 12, "values": {"feature": "G1", "effect": "2.25", "qvalue": "0.003"}}]
     state.score_definitions[0] = ScoreDefinition(
         id="score-new", score_name="mixed_response", method="another_method",
@@ -194,20 +191,19 @@ async def test_malformed_restored_briefs_keep_valid_fields_and_reach_pi(tmp_path
     assert "Original finding" in pi.chat.call_args.args[0]
 
 
-@pytest.mark.parametrize("failure", ["score", "frozen_plan", "table"])
+@pytest.mark.parametrize("failure", ["score", "table"])
 def test_source_failure_preserves_other_snapshots(tmp_path, monkeypatch, failure):
     state = _state(tmp_path)
     state.score_definitions.append(ScoreDefinition(id="good-score", score_name="other", method="score_genes", description="Other panel", gene_list=["G3"]))
     if failure == "table":
         monkeypatch.setattr(briefs, "_table_excerpt", MagicMock(side_effect=RuntimeError("excerpt failed")))
     else:
-        model = ScoreDefinition if failure == "score" else ScoringPlan
-        real_dump = model.model_dump
+        real_dump = ScoreDefinition.model_dump
         def dump(self, *args, **kwargs):
-            if self.id in {"score-old", "panel-plan"}:
+            if self.id == "score-old":
                 raise RuntimeError("snapshot failed")
             return real_dump(self, *args, **kwargs)
-        monkeypatch.setattr(model, "model_dump", dump)
+        monkeypatch.setattr(ScoreDefinition, "model_dump", dump)
     record = _finding()
     record["evidence_summary"]["score_ids"].append("good-score")
     record["evidence_summary"]["table_rows"].append({"table_id": "table-1", "row_match": {"feature": "G1", "qvalue": {"unparsed": 0.003}}})
@@ -219,8 +215,6 @@ def test_source_failure_preserves_other_snapshots(tmp_path, monkeypatch, failure
     assert "failed (RuntimeError)" in failed["note"]
     if failure != "table":
         assert sources[-1]["rows"][0]["values"]["effect"] == "2.25"
-    if failure == "frozen_plan":
-        assert failed["gene_list"] == ["G1", "D1", "D2"]
     assert record["text"] == _finding()["text"]
 
 

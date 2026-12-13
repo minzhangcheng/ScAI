@@ -1,7 +1,7 @@
 # Statistical-validity observations supplied to the PI before acceptance.
 """Structured statistical observations that never decide whether findings pass.
 
-The checks use registered scores, frozen plans, and measured sample facts so the
+The checks use registered scores and measured sample facts so the
 PI receives concrete limitations instead of relying on prompt memory. They do
 not reject, retry, force-release, or downgrade a result. Scientific acceptance
 and the response to each observation belong to the PI agent.
@@ -444,19 +444,13 @@ def _threshold_test_registered(score_definitions):
     return False
 
 
-def check_declared_testing_family(score_definitions, scoring_plans):
-    plans = {getattr(p, "id", ""): p for p in scoring_plans or ()}
+def check_declared_testing_family(score_definitions):
     out = []
     for score in score_definitions or ():
         kind = score_kind(score)
         if kind not in FAMILY_REQUIRED_KINDS:
             continue
-        # The family is recorded on the score. Fall back to a frozen scoring
-        # plan only for scores registered before workflows recorded it there.
         if getattr(score, "testing_family", None):
-            continue
-        plan = plans.get(getattr(score, "plan_id", ""))
-        if plan is not None and getattr(plan, "testing_family", None):
             continue
         out.append(GateFinding(
             gate="undeclared-testing-family",
@@ -856,7 +850,7 @@ def check_resampling_resolution(findings, score_definitions):
     return out
 
 
-def check_panel_redundancy(score_definitions, scoring_plans):
+def check_panel_redundancy(score_definitions):
     """Panels tested together whose membership is largely the same panel.
 
     Advisory and never blocking. Overlap is not an
@@ -962,7 +956,6 @@ def run_gates(
     findings,
     *,
     score_definitions=(),
-    scoring_plans=(),
     samples_per_group=None,
     samples_per_group_by_modality=None,
     cluster_labels=(),
@@ -982,7 +975,7 @@ def run_gates(
     report.findings.extend(
         check_underpowered_negative_claims(findings, score_definitions))
     report.findings.extend(
-        check_declared_testing_family(score_definitions, scoring_plans))
+        check_declared_testing_family(score_definitions))
     if samples_per_group_by_modality:
         for text, finding_modality in _finding_entries(findings):
             selected_modality, modality_samples = _samples_for_finding(
@@ -1064,7 +1057,7 @@ def run_gates(
     report.findings.extend(
         check_resampling_resolution(findings, score_definitions))
     report.findings.extend(
-        check_panel_redundancy(score_definitions, scoring_plans))
+        check_panel_redundancy(score_definitions))
     if not samples_per_group_by_modality:
         report.findings.extend(check_analysis_unit(findings, samples_per_group))
         report.findings.extend(check_cell_level_inference(findings, samples_per_group))

@@ -1,4 +1,4 @@
-"""Method-neutral bulk input profiling and method-decision contracts."""
+"""Method-neutral bulk input profiling and PI advisory receipts."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -73,13 +73,3 @@ async def test_consult_pi_returns_a_receipt_for_advisory_method_provenance():
     receipt = context.analysis_log[0].id
     assert context.analysis_log[0].step_type == "consult_pi"
     assert f"PI consultation receipt: {receipt}" in context.messages[-1]["content"]
-
-
-def test_report_gates_no_longer_watch_method_decisions():
-    import inspect
-
-    from backend.agents.bioinformatics import executor_report_gates
-
-    source = inspect.getsource(executor_report_gates)
-    assert "bulk-method-decision" not in source
-    assert "method_decisions" not in source

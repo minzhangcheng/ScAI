@@ -64,7 +64,6 @@ async def chat_with_pi(
     file_types: str = Form(default="[]"),
     message_id: str = Form(default=""),
     files: List[UploadFile] = File(default=[]),
-    followup_id: str = Form(default=""),
     branch_id: str = Form(default=""),
 ):
     """Chat with PI Agent using analysis context. Supports file uploads with per-file agent targeting."""
@@ -77,41 +76,6 @@ async def chat_with_pi(
 
     if config is None:
         raise HTTPException(status_code=400, detail="No API key configured. Please configure your LLM API key in Settings before sending a message.")
-
-    # Resolve report handoffs against the live session lineage before uploads,
-    # message append, or any other durable mutation.  A handoff never changes
-    # the runtime branch selected by the session.
-    active_lineage = str(
-        getattr(state, "restore_branch_id", None) or "main"
-    ).strip() or "main"
-    requested_followup_id = (
-        followup_id.strip() if isinstance(followup_id, str) else ""
-    )
-    resolved_followup: Dict[str, Any] | None = None
-    direction_context = ""
-    handoff_branch_id = active_lineage
-    if requested_followup_id:
-        requested_branch_id = (
-            branch_id.strip() if isinstance(branch_id, str) else active_lineage
-        ) or active_lineage
-        if requested_branch_id != active_lineage:
-            raise HTTPException(
-                status_code=400,
-                detail="Chat follow-up branch does not match the active session branch",
-            )
-        resolved_followup = resolve_followup_reference(
-            state,
-            requested_followup_id,
-            lineage_id=active_lineage,
-        )
-        if resolved_followup is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Chat follow-up reference is missing, stale, or not owned by this session branch",
-            )
-        direction_context = build_direction_projection_block(
-            resolved_followup.get("source_context")
-        )
 
     # Parse per-file metadata arrays
     def _parse_json_list(raw: str) -> list:
@@ -140,8 +104,6 @@ async def chat_with_pi(
                 per_file_types=per_file_types,
                 message=message,
                 message_id=user_message_id,
-                followup_id=requested_followup_id,
-                branch_id=handoff_branch_id,
             )
         )
     else:
@@ -155,18 +117,10 @@ async def chat_with_pi(
             "timestamp": datetime.now().isoformat(),
             "files": [],
         }
-        if requested_followup_id:
-            user_message.update({
-                "followup_id": requested_followup_id,
-                "branch_id": handoff_branch_id,
-            })
         state.chat_messages.append(user_message)
 
     # --- Build context & prompt ---
-    if direction_context:
-        context, figure_inventory = _build_chat_context(state, direction_context)
-    else:
-        context, figure_inventory = _build_chat_context(state)
+    context, figure_inventory = _build_chat_context(state)
     _custom_models = state.custom_models or {}
     _custom_temps = state.custom_temperatures or {}
     pi_model = _custom_models.get(PI_AGENT_NAME) or getattr(config.models, f"{PI_AGENT_NAME}_model", "")
@@ -272,9 +226,6 @@ async def chat_with_pi(
             image_b64_list,
             saved_files,
             user_message_id,
-            followup_id=requested_followup_id,
-            branch_id=handoff_branch_id,
-            source_context=direction_context,
         )
 
         return {"status": "processing", "plan": delegation.get("plan", "")}
@@ -320,11 +271,6 @@ async def chat_with_pi(
         "reply_to": user_message_id,
         "pending_figures": bool(generate_requests),
     }
-    if requested_followup_id:
-        assistant_msg.update({
-            "followup_id": requested_followup_id,
-            "branch_id": handoff_branch_id,
-        })
     if response_figures:
         assistant_msg["figures"] = list(response_figures)
     state.chat_messages.append(assistant_msg)

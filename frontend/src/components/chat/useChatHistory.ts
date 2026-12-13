@@ -5,7 +5,6 @@ import { useTranslation } from '../../i18n/translations'
 import { useAppStore } from '../../stores/appStore'
 import { reconcileChatHistory } from '../../utils/chatMessages'
 import { chatOwnerKey, normalizeBranchId } from '../../utils/chatOwnership'
-import type { PendingChatFollowup } from '../../stores/domain'
 
 export const MIN_TEXTAREA_HEIGHT = 72
 
@@ -58,7 +57,6 @@ export function createChatMessageId(): string {
 export function useChatHistory() {
   const {
     language, currentSession,
-    pendingChatFollowup, setPendingChatFollowup,
     chatMessages, addChatMessage, setChatMessages,
     chatLoading, setChatLoading,
     chatDelegationActive, chatDelegationPlan,
@@ -83,12 +81,6 @@ export function useChatHistory() {
   const sendRequestSequenceRef = useRef(0)
   const sendOwnerRef = useRef<ChatRequestOwner | null>(null)
   const [textareaHeight, setTextareaHeight] = useState(MIN_TEXTAREA_HEIGHT)
-  const appliedFollowupRef = useRef<{
-    sessionId: string | null
-    branchId: string
-    followupId: string
-    text: string
-  } | null>(null)
   const resizingRef = useRef(false)
   const resizeStartRef = useRef({ y: 0, height: 0 })
 
@@ -179,66 +171,6 @@ export function useChatHistory() {
     return () => controller.abort()
   }, [currentSession?.id, currentSession?.restoreBranchId, setChatMessages])
 
-  // A report handoff is an editable local draft.  Apply it only to the owning
-  // session and only once per reference so normal user edits are preserved.
-  useEffect(() => {
-    const draft: PendingChatFollowup | null = pendingChatFollowup
-    const sessionId = currentSession?.id || null
-    const currentBranchId = normalizeBranchId(currentSession?.restoreBranchId)
-    const draftBranchId = normalizeBranchId(draft?.branchId)
-    const applied = appliedFollowupRef.current
-
-    // A follow-up draft belongs to the session branch where it was created.
-    // Clear the whole current input on owner change, including edits made
-    // after the instruction was applied. Ordinary text has no applied owner
-    // and therefore survives a branch switch.
-    if (
-      applied
-      && (applied.sessionId !== sessionId || applied.branchId !== currentBranchId)
-    ) {
-      setInput('')
-      appliedFollowupRef.current = null
-    }
-
-    if (
-      !draft
-      || draft.sessionId !== sessionId
-      || draftBranchId !== currentBranchId
-      || !draft.followupId
-    ) {
-      if (appliedFollowupRef.current) {
-        // A cleared or mismatched handoff also invalidates text that was
-        // derived from it. This is a no-op after a successful send because
-        // the composer is already empty.
-        setInput('')
-        appliedFollowupRef.current = null
-      }
-      return
-    }
-    if (
-      appliedFollowupRef.current?.followupId === draft.followupId
-      && appliedFollowupRef.current.sessionId === sessionId
-      && appliedFollowupRef.current.branchId === currentBranchId
-    ) {
-      if (
-        appliedFollowupRef.current.text !== draft.instruction
-        && input === appliedFollowupRef.current.text
-      ) {
-        appliedFollowupRef.current.text = draft.instruction
-        setInput(draft.instruction)
-      }
-      return
-    }
-    appliedFollowupRef.current = {
-      sessionId,
-      branchId: currentBranchId,
-      followupId: draft.followupId,
-      text: draft.instruction,
-    }
-    setInput(draft.instruction)
-    setError(null)
-  }, [currentSession?.id, currentSession?.restoreBranchId, pendingChatFollowup, input])
-
   // Poll backend during loading as fallback (covers both delegation and slow figure generation)
   useEffect(() => {
     if (!chatLoading || !currentSession?.id) return
@@ -308,7 +240,6 @@ export function useChatHistory() {
 
   return {
     language, currentSession, chatMessages, addChatMessage, setChatMessages, chatLoading,
-    pendingFollowup: pendingChatFollowup, setPendingChatFollowup,
     setChatLoading, chatDelegationActive, chatDelegationPlan, setChatDelegationActive,
     setChatDelegationPlan, setChatAbortController, authUser, t, input, setInput, error,
     setError, selectedFiles, setSelectedFiles, defaultAgent, setDefaultAgent, filePreviews,

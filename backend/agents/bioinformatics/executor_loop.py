@@ -589,7 +589,6 @@ async def process_response(context, response, agent_reasoning) -> TurnEffects:
         else [],
         pending_dispatch=getattr(context, "pending_dispatch", None),
         resolved_adata_source_context=context.resolved_adata_source_context,
-        figure_followup_scope=getattr(context, "figure_followup_scope", None),
     )
     dispatch_context = ToolDispatchContext(
         messages=messages,
@@ -926,7 +925,6 @@ async def prepare_loop_context(
     supervisor_callback: Optional[Callable] = None,
     resume_from_checkpoint: bool = True,
     planning_stage: PlanStage = "full",  # "stage1", "stage2", or "full"
-    figure_followup: bool = False,
     adata_source: Any = None,
     run_scope_id: Optional[str] = None,
     settlement_scope_id: Optional[str] = None,
@@ -958,13 +956,8 @@ async def prepare_loop_context(
     # runtime.  The scoped transcript identity below depends on these values;
     # allocating them after checkpoint lookup both crashed the first run and
     # allowed a transcript to be selected without its owner being known.
-    if figure_followup:
-        if run_kind not in (None, "figure_followup"):
-            raise ValueError("figure_followup contradicts executor run_kind")
-        _run_kind = "figure_followup"
-    else:
-        _run_kind = str(run_kind or "ordinary")
-    if _run_kind not in {"ordinary", "supplementary", "figure_followup", "chat"}:
+    _run_kind = str(run_kind or "ordinary")
+    if _run_kind not in {"ordinary", "supplementary", "chat"}:
         raise ValueError(f"Unsupported executor run_kind: {_run_kind}")
     _source_owner_plan = None
     _request_record = {}
@@ -1044,19 +1037,11 @@ async def prepare_loop_context(
             raise ValueError("Chat execution requires a request run scope")
         _resolved_settlement_scope = _resolved_run_scope
         resume_from_checkpoint = False
-    elif _run_kind == "figure_followup":
-        _source_owner_plan = getattr(state, "current_plan", None)
-        _resolved_run_scope = str(run_scope_id or "").strip()
-        if not _resolved_run_scope:
-            raise ValueError("Figure follow-up requires a persisted run scope")
-        # This identity scopes only a disposable executor checkpoint. It is not
-        # an analytical settlement owner and is never added to the main ledger.
-        _resolved_settlement_scope = _resolved_run_scope
     else:
         _source_owner_plan = getattr(state, "current_plan", None)
         _owner_scope_key = (
             f"ordinary:{int(getattr(state, 'current_round', 0) or 0)}:"
-            f"{planning_stage}:{'figure' if figure_followup else 'run'}"
+            f"{planning_stage}:run"
         )
         _owner_scopes = dict(
             (getattr(state, "sandbox_state", None) or {}).get(
@@ -1066,12 +1051,7 @@ async def prepare_loop_context(
         )
         _stored_scopes = dict(_owner_scopes.get(_owner_scope_key) or {})
         _resolved_run_scope = str(
-            (
-                run_scope_id
-                if _run_kind == "figure_followup"
-                else None
-            )
-            or getattr(_source_owner_plan, "bioinformatics_run_scope_id", None)
+            getattr(_source_owner_plan, "bioinformatics_run_scope_id", None)
             or _stored_scopes.get("run_scope_id")
             or f"run_scope_{uuid.uuid4().hex}"
         )
@@ -1108,10 +1088,7 @@ async def prepare_loop_context(
             _scope_state = dict(getattr(state, "sandbox_state", None) or {})
             _scope_state["executor_owner_scopes_v1"] = _owner_scopes
             state.sandbox_state = _scope_state
-    if (
-        _run_kind != "figure_followup"
-        and _resolved_settlement_scope not in state.bioinformatics_settlement_attempt_ids
-    ):
+    if _resolved_settlement_scope not in state.bioinformatics_settlement_attempt_ids:
         state.bioinformatics_settlement_attempt_ids[_resolved_settlement_scope] = []
         _owner_state_changed = True
     # Allocate the one durable identity for this execution attempt before any
@@ -1178,12 +1155,11 @@ async def prepare_loop_context(
                 state.state_version = _attempt_state_snapshot["state_version"]
             raise
 
-    if _run_kind != "figure_followup":
-        await executor_runtime.prepare_sandbox(
-            self,
-            state,
-            bindings=sys.modules[__name__],
-        )
+    await executor_runtime.prepare_sandbox(
+        self,
+        state,
+        bindings=sys.modules[__name__],
+    )
 
     # Apply or verify the selected AnnData source after the runtime is
     # restored/started and before the executor restores its transcript.  A
@@ -1213,25 +1189,8 @@ async def prepare_loop_context(
     elif isinstance(_source_selection, dict):
         _source_selection = AdataSourceSelection.model_validate(_source_selection)
     _preparation = None
-    _figure_scope = None
-    if _run_kind == "figure_followup":
-        from backend.services.figure_followup import get_figure_followup_scope
-
-        _figure_scope = get_figure_followup_scope(state, _resolved_run_scope)
-        if _figure_scope is None:
-            raise ValueError("Figure follow-up has no persisted capability scope")
-        _prep_id = str(_figure_scope.get("source_preparation_id") or "")
-        _preparation = next(
-            (
-                record
-                for record in (getattr(state, "adata_source_preparations", None) or [])
-                if str(getattr(record, "preparation_id", "") or "") == _prep_id
-            ),
-            None,
-        ) if _prep_id else None
     if (
-        _run_kind != "figure_followup"
-        and _source_selection is not None
+        _source_selection is not None
         and getattr(_source_selection, "mode", "current") != "current"
     ):
         from backend.services.adata_checkpoints import (
@@ -1328,16 +1287,15 @@ async def prepare_loop_context(
             _preparation, "ancestor_checkpoint_id", None
         ),
     }
-    if _run_kind != "figure_followup":
-        _sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
-        _sandbox_state["resolved_adata_source_context_v1"] = dict(
-            _resolved_source_context
-        )
-        state.sandbox_state = _sandbox_state
-        await state.increment_version()
-        from backend.services.session_store import async_save_session
+    _sandbox_state = dict(getattr(state, "sandbox_state", None) or {})
+    _sandbox_state["resolved_adata_source_context_v1"] = dict(
+        _resolved_source_context
+    )
+    state.sandbox_state = _sandbox_state
+    await state.increment_version()
+    from backend.services.session_store import async_save_session
 
-        await async_save_session(str(state.id), state, force=True)
+    await async_save_session(str(state.id), state, force=True)
 
     # Build the scoped executor checkpoint identity only after runtime and
     # source resolution, so a transcript can never cross run/source/request.
@@ -1366,14 +1324,12 @@ async def prepare_loop_context(
         source_selection=_source_selection,
         preparation=_preparation,
         supplementary_request_id=supplementary_request_id,
-        figure_followup=figure_followup,
     )
     _scope_digest = _checkpoint_identity.scope_digest
     checkpoint_kwargs = {
         "prefix": executor_checkpoint.executor_checkpoint_prefix(
             run_kind=_run_kind,
             scope_digest=_scope_digest,
-            figure_followup=figure_followup,
         )
     }
     checkpoint_mgr = CheckpointManager(
@@ -1437,12 +1393,6 @@ async def prepare_loop_context(
     max_steps = restored.max_steps
     analysis_log = restored.analysis_log
     restored_messages_rebuilt = restored.messages_rebuilt
-    if figure_followup and not checkpoint_valid:
-        # Plotting existing results must still be able to cite their execution
-        # receipts, which the ordinary fresh-run path clears from the agent.
-        self.code_history = list(state.code_history)
-
-
     def _active_plan_id() -> Optional[str]:
         return None if _run_kind == "chat" else executor_support.active_plan_id(state)
 
@@ -1538,7 +1488,6 @@ async def prepare_loop_context(
                 if _preparation is not None else None
             ),
             checkpoint_request_id=supplementary_request_id,
-            checkpoint_figure_followup=figure_followup,
             attempt_execution_ids=list(loop_context.attempt_execution_ids),
             pending_dispatch=(
                 dict(loop_context.pending_dispatch)
@@ -1628,7 +1577,6 @@ async def prepare_loop_context(
         executor_run_scope_id=_resolved_run_scope,
         executor_settlement_scope_id=_resolved_settlement_scope,
         supplementary_request_id=supplementary_request_id,
-        figure_followup_scope=_figure_scope,
         attempt_execution_ids=list(
             (checkpoint or {}).get("attempt_execution_ids") or []
         ) if checkpoint_valid else [],

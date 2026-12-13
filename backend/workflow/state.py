@@ -42,19 +42,6 @@ class WorkflowState(TypedDict, total=False):
     plan_revision_needed: bool  # True when mid-execution revision is triggered
     plan_revision_context: Optional[Dict[str, Any]]  # Context for mid-execution revision
     plan_revision_resume: bool  # True when mid-execution revision is approved, route back to bioinfo
-    # Bounded Innovation scope decision. These are declared routing fields, not
-    # free-form notes: LangGraph drops undeclared channels before a conditional
-    # edge reads them.
-    plan_scope_status: Optional[str]  # valid | scope_correctable | evidence_missing | invalid
-    plan_scope_missing: List[str]
-    plan_scope_available_sources: List[str]
-    plan_scope_next_action: Optional[str]  # execute | correct_scope | revise_plan | wait_for_input
-    # Retired in 0.69.4 (no writer); kept for snapshot channel compatibility, removed in P5.
-    plan_scope_waiting_for_input: bool
-    plan_scope_correction_used: bool
-    plan_scope_failure: Optional[Dict[str, Any]]
-    # Retired in 0.69.4 (no writer); kept for snapshot channel compatibility, removed in P5.
-    plan_scope_save_failed: bool
     # Stable identity of the execution attempt whose failure spends the bounded
     # revision budget. Allocated and persisted before the model/executor request.
     execution_revision_attempt_id: Optional[str]
@@ -115,12 +102,6 @@ def make_initial_workflow_state(analysis_state: AnalysisState, current_round: in
         "planning_stage": planning_stage,
         # Declared routing defaults. A cold-loaded graph state may omit them;
         # initializing them here keeps conditional-edge reads type-stable.
-        # Retired in 0.69.4 (no writer); kept for snapshot channel compatibility,
-        # removed in P5.
-        "plan_scope_waiting_for_input": False,
-        "plan_scope_save_failed": False,
-        "plan_scope_missing": [],
-        "plan_scope_available_sources": [],
         "bioinformatics_available_sources": [],
         "execution_revision_save_failed": False,
     }

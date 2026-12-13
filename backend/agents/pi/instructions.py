@@ -2,7 +2,7 @@
 
 Moved verbatim out of backend/agents/pi_agent.py; composed into PIAgent.
 """
-from typing import Any, Dict, List, Mapping
+from typing import Any, Dict
 import json
 import logging
 
@@ -40,53 +40,6 @@ _INSTRUCTION_LIST_FIELDS = (
     "literature_topics",
     "recommended_future_experiments",
 )
-
-
-def build_out_of_scope_context(state: Any) -> str:
-    """Carry historical deferrals with their review scope and audit facts."""
-    seen: List[str] = []
-    for review in (getattr(state, "post_execution_reviews", None) or []):
-        if not isinstance(review, Mapping):
-            continue
-        plan = review.get("review_plan")
-        if not isinstance(plan, Mapping):
-            continue
-        audit = review.get("plan_audit")
-        audit = audit if isinstance(audit, Mapping) else {}
-        for item in (plan.get("out_of_scope") or []):
-            note = str(item).strip()
-            if not note:
-                continue
-            record = json.dumps({
-                "source_scope": "bounded post-execution supplementary review",
-                "round_number": review.get("round_number"),
-                "direction_pass_id": review.get("direction_pass_id"),
-                "review_attempt_id": review.get("review_attempt_id"),
-                "historical_note": note,
-                "audit_executed_families": audit.get("executed_families"),
-                "audit_unavailable_families": audit.get("unavailable_families"),
-            }, ensure_ascii=False)
-            if record not in seen:
-                seen.append(record)
-    if not seen:
-        return ""
-    # Keep recent observations without merging notes from different reviews.
-    lines = "\n".join(f"- {record}" for record in seen[-20:])
-    return f"""
-## Historical follow-ups deferred during supplementary review
-These are prior PI notes for a bounded supplementary pass, not session-wide
-capability rulings. Preserve their original reasons and reassess them against
-the current stage, registered inputs, execution evidence, and main executor.
-A method not executed, not nominated, or deferred by a pass's scope or budget
-has not thereby been shown unavailable. An empty audit_unavailable_families
-means no unavailability was recorded in that audit; null means no such audit
-field was retained. Neither proves that every method will succeed.
-You decide which follow-ups remain useful and feasible. Keep genuine missing
-data or measurement needs explicit; do not discard a current task solely
-because of a historical deferral. This scoped interpretation supersedes any
-earlier "Already ruled out" or blanket "Do NOT plan" wording in chat history.
-{lines}
-"""
 
 
 def _normalize_instruction_payload(value: Any) -> Dict[str, Any] | None:
@@ -334,9 +287,6 @@ PI Direction Assessment: {state.exploration_report.pi_direction_assessment[:500]
         if notes and notes.strip():
             notes_section = f"\n## User Notes for This Direction\n{notes.strip()}\n"
 
-        # Preserve earlier reasons without promoting deferrals to method bans.
-        out_of_scope_section = build_out_of_scope_context(state)
-
         # Recorded plans are read-only background for the next round.
         plan_history_section = plan_book.history_prompt_section(
             state, budget_chars=plan_book.PROMPT_HISTORY_BUDGET_CHARS
@@ -402,7 +352,7 @@ PI Direction Assessment: {state.exploration_report.pi_direction_assessment[:500]
 ## Research Objective: {state.initial_instruction}
 ## User's Chosen Research Direction: {user_direction}
 {exploration_context}
-{notes_section}{out_of_scope_section}{plan_history_section}
+{notes_section}{plan_history_section}
 {direction_context_block}
 ## Available Data
 {state.build_experimental_design_summary()}

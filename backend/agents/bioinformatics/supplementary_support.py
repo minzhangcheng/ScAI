@@ -92,9 +92,6 @@ def _validated_supplementary_findings(
                 score_definitions=list(
                     getattr(state, "score_definitions", None) or []
                 ),
-                scoring_plans=list(
-                    getattr(state, "scoring_plans", None) or []
-                ),
                 samples_per_group_by_modality=(
                     samples_per_group_by_modality(state)
                 ),

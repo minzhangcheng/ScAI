@@ -4,8 +4,7 @@ These tests exercise the Markdown-plan workflow added in ver 0.69.x:
 
 * ``planning_mode`` selects new / user-feedback / revision drafting.
 * ``run_text_planning_dialogue`` drafts a checklist, has the PI review it, and
-  records the plan as a ``PlanDoc`` without touching the legacy ``plan_scope``
-  approval machinery.
+  records the plan as a ``PlanDoc`` with its own review/approval records.
 * ``run_text_review_gate`` shows the plan, applies approve/skip/modify, and
   applies an in-flight revision proposal exactly once.
 
@@ -14,9 +13,9 @@ real workflow provides (message/state-sync/publish projections, core-agent
 guard, planning context). No LLM or session persistence is involved.
 """
 import asyncio
+import json
 import pickle
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -36,16 +35,6 @@ PLAN_A = (
 PLAN_B = "# Plan B\n\nGoal: QC.\n\n## Steps\n1. Revised step\n"
 PLAN_REVISION = "1. Add a follow-up comparison\n"
 REVISION_BASE = "# R\n\n## Steps\n1. Done step\n2. Pending step\n"
-
-
-class _PoisonPlanScope(ModuleType):
-    """Fail loudly if any workflow path imports legacy ``plan_scope``."""
-
-    def __getattr__(self, name):
-        raise AssertionError(
-            "backend.services.plan_scope must not be used by the text-plan flow "
-            f"(requested {name!r})"
-        )
 
 
 def _planning_stub():
@@ -151,13 +140,6 @@ def _revision_state():
     return state, analysis_state, doc
 
 
-@pytest.fixture
-def no_plan_scope(monkeypatch):
-    poison = _PoisonPlanScope("backend.services.plan_scope")
-    monkeypatch.setitem(sys.modules, "backend.services.plan_scope", poison)
-    return poison
-
-
 # ---------------------------------------------------------------------------
 # planning_mode
 # ---------------------------------------------------------------------------
@@ -203,7 +185,7 @@ def test_planning_mode_selection(case):
 
 
 @pytest.mark.asyncio
-async def test_new_plan_is_drafted_reviewed_and_left_as_draft(no_plan_scope):
+async def test_new_plan_is_drafted_reviewed_and_left_as_draft():
     stub = _planning_stub()
     state, analysis_state = _make_state()
 
@@ -228,7 +210,7 @@ async def test_new_plan_is_drafted_reviewed_and_left_as_draft(no_plan_scope):
 
 
 @pytest.mark.asyncio
-async def test_pi_return_is_limited_to_two_rounds(no_plan_scope):
+async def test_pi_return_is_limited_to_two_rounds():
     stub = _planning_stub()
 
     async def review(state, *, plan_markdown, stage, allow_return, **kwargs):
@@ -254,7 +236,7 @@ async def test_pi_return_is_limited_to_two_rounds(no_plan_scope):
 
 
 @pytest.mark.asyncio
-async def test_new_plan_retires_previous_active_plan(no_plan_scope):
+async def test_new_plan_retires_previous_active_plan():
     stub = _planning_stub()
     state, analysis_state = _make_state(markdown=PLAN_B, status="approved")
     old_doc = plan_book.active_plan_doc(analysis_state)
@@ -280,7 +262,7 @@ async def _open_gate(stub, state, action, user_input=None):
 
 
 @pytest.mark.asyncio
-async def test_review_gate_approve_sets_carrier_and_route_flags(no_plan_scope):
+async def test_review_gate_approve_sets_carrier_and_route_flags():
     stub = _planning_stub()
     state, analysis_state = _make_state(markdown=PLAN_A)
 
@@ -309,7 +291,7 @@ async def test_review_gate_approve_sets_carrier_and_route_flags(no_plan_scope):
 
 
 @pytest.mark.asyncio
-async def test_review_gate_skip_records_pi_only_approval(no_plan_scope):
+async def test_review_gate_skip_records_pi_only_approval():
     stub = _planning_stub()
     state, analysis_state = _make_state(markdown=PLAN_A)
 
@@ -326,7 +308,7 @@ async def test_review_gate_skip_records_pi_only_approval(no_plan_scope):
 
 
 @pytest.mark.asyncio
-async def test_review_gate_modify_routes_back_with_guidance(no_plan_scope):
+async def test_review_gate_modify_routes_back_with_guidance():
     stub = _planning_stub()
     stub.pi_agent.interpret_user_plan_feedback.return_value = {
         "intent": "modify",
@@ -349,7 +331,7 @@ async def test_review_gate_modify_routes_back_with_guidance(no_plan_scope):
 
 
 @pytest.mark.asyncio
-async def test_review_gate_applies_revision_proposal_once(no_plan_scope):
+async def test_review_gate_applies_revision_proposal_once():
     stub = _planning_stub()
     state, analysis_state = _make_state(
         markdown="# Round 2 plan\n\n## Steps\n1. Done step\n2. Pending step\n",
@@ -385,7 +367,7 @@ async def test_review_gate_applies_revision_proposal_once(no_plan_scope):
 
 
 @pytest.mark.asyncio
-async def test_revision_modify_round_trip_reaches_bioinformatics(no_plan_scope):
+async def test_revision_modify_round_trip_reaches_bioinformatics():
     stub = _planning_stub()
     stub.pi_agent.interpret_user_plan_feedback.return_value = {
         "intent": "modify", "action": "revise_with_bioinfo",
@@ -428,7 +410,7 @@ async def test_revision_modify_round_trip_reaches_bioinformatics(no_plan_scope):
 
 
 @pytest.mark.asyncio
-async def test_failed_revision_redraft_does_not_duplicate_user_note(no_plan_scope):
+async def test_failed_revision_redraft_does_not_duplicate_user_note():
     stub = _planning_stub()
     state, analysis_state, doc = _revision_state()
     state["plan_revision_needed"] = True
@@ -457,7 +439,7 @@ async def test_failed_revision_redraft_does_not_duplicate_user_note(no_plan_scop
 )
 @pytest.mark.asyncio
 async def test_clarify_or_skip_then_approve_does_not_leak_feedback(
-    no_plan_scope, judgment
+    judgment
 ):
     stub = _planning_stub()
     stub.pi_agent.interpret_user_plan_feedback.return_value = judgment
@@ -490,11 +472,13 @@ async def test_clarify_or_skip_then_approve_does_not_leak_feedback(
     )
 
 
+@pytest.mark.parametrize("persistence", ["pickle", "session_json"])
 @pytest.mark.asyncio
-async def test_revision_gate_survives_restart_without_graph_flag(no_plan_scope):
+async def test_revision_gate_survives_restart_without_graph_flag(persistence):
     stub = _planning_stub()
     _state, analysis_state, _doc = _revision_state()
-    restored = pickle.loads(pickle.dumps(analysis_state))
+    restored = (pickle.loads(pickle.dumps(analysis_state)) if persistence == "pickle"
+                else AnalysisState(**json.loads(analysis_state.model_dump_json())))
     fresh_state = {"analysis_state": restored, "planning_stage": "stage1"}  # 没有 plan_revision_needed
 
     await _open_gate(stub, fresh_state, "approve")
@@ -514,7 +498,7 @@ async def test_revision_gate_survives_restart_without_graph_flag(no_plan_scope):
 
 
 @pytest.mark.asyncio
-async def test_review_gate_fails_without_draftable_plan(no_plan_scope):
+async def test_review_gate_fails_without_draftable_plan():
     stub = _planning_stub()
     state, analysis_state = _make_state()
 
@@ -530,7 +514,7 @@ async def test_review_gate_fails_without_draftable_plan(no_plan_scope):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("revision", [False, True])
-async def test_pi_edit_without_steps_is_ignored(no_plan_scope, revision):
+async def test_pi_edit_without_steps_is_ignored(revision):
     stub = _planning_stub()
     stub.pi_agent.review_text_plan.return_value = {
         "decision": "edit", "markdown": "Looks fine, but use pseudobulk.", "comments": "c"
@@ -553,7 +537,7 @@ async def test_pi_edit_without_steps_is_ignored(no_plan_scope, revision):
 
 
 @pytest.mark.asyncio
-async def test_gate_heals_invalid_pending_proposal(no_plan_scope):
+async def test_gate_heals_invalid_pending_proposal():
     stub = _planning_stub()
     state, analysis_state, doc = _revision_state()
     doc.pending_proposal = "prose with no checklist"

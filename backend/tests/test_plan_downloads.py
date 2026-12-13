@@ -41,6 +41,16 @@ async def test_plan_download_routes_follow_branch():
 
 
 @pytest.mark.asyncio
+async def test_plan_routes_validate_session_id():
+    state = _state()
+    for call in (download_plan_file("../x", "r01-stage1.md", state=state),
+                 download_all_plans("../x", state=state)):
+        with pytest.raises(HTTPException) as error:
+            await call
+        assert error.value.status_code == 400
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case,filename",
     [

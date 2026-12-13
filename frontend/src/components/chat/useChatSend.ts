@@ -113,7 +113,6 @@ function useChatAttachmentActions(history: ChatHistoryController) {
 export function useChatSend(history: ChatHistoryController) {
   const {
     addChatMessage, chatLoading, currentSession, input, optimisticMessageIdsRef,
-    pendingFollowup, setPendingChatFollowup,
     selectedFiles, sendOwnerRef, sendRequestSequenceRef, setChatAbortController,
     setChatDelegationActive, setChatDelegationPlan, setChatLoading, setChatMessages,
     setError, setInput, setSelectedFiles, setTextareaHeight, t,
@@ -135,18 +134,7 @@ export function useChatSend(history: ChatHistoryController) {
     // Capture session ID at send time to detect cross-session pollution
     const sendSessionId = currentSession.id
     const sendBranchId = normalizeBranchId(currentSession.restoreBranchId)
-    const handoff = pendingFollowup
-      && pendingFollowup.sessionId === sendSessionId
-      && normalizeBranchId(pendingFollowup.branchId) === sendBranchId
-      && pendingFollowup.followupId
-      ? pendingFollowup
-      : null
-
     const message = input.trim() || (selectedFiles.length > 0 ? `[${selectedFiles.map(sf => sf.file.name).join(', ')}]` : '')
-    const retryDraftText = input.trim() || handoff?.instruction || ''
-    if (handoff) {
-      setPendingChatFollowup({ ...handoff, branchId: sendBranchId, instruction: retryDraftText })
-    }
     setInput('')
     setError(null)
     setTextareaHeight(MIN_TEXTAREA_HEIGHT)
@@ -195,9 +183,6 @@ export function useChatSend(history: ChatHistoryController) {
         type: sf.file.type.startsWith('image/') ? 'image' : 'file',
         target_agent: sf.targetAgent,
       })),
-      ...(handoff
-        ? { followup_id: handoff.followupId, branch_id: sendBranchId }
-        : {}),
     }
     addChatMessage(userMsg)
     setChatLoading(true)
@@ -211,10 +196,6 @@ export function useChatSend(history: ChatHistoryController) {
       formData.append('file_samples', JSON.stringify(filesToSend.map((sf) => sf.sampleNumber || null)))
       formData.append('file_types', JSON.stringify(filesToSend.map((sf) => sf.dataType || null)))
       formData.append('message_id', clientMessageId)
-      if (handoff) {
-        formData.append('followup_id', handoff.followupId)
-        formData.append('branch_id', sendBranchId)
-      }
       filesToSend.forEach((sf) => formData.append('files', sf.file))
 
       const data = await apiFetch<any>(`/session/${sendSessionId}/chat`, {
@@ -227,18 +208,6 @@ export function useChatSend(history: ChatHistoryController) {
       if (!ownsRequest()) {
         console.warn('ChatPanel: Session changed during request, discarding response')
         return
-      }
-
-      // The backend has accepted the request, so the editable handoff is no
-      // longer pending. Keep it on abort or any rejected request for retry.
-      if (handoff) {
-        const latestDraft = useAppStore.getState().pendingChatFollowup
-        if (
-          latestDraft?.sessionId === sendSessionId
-          && latestDraft.followupId === handoff.followupId
-        ) {
-          setPendingChatFollowup(null)
-        }
       }
 
       if (data.status === 'processing') {
@@ -261,12 +230,6 @@ export function useChatSend(history: ChatHistoryController) {
         figures: data.figures,
         pending_figures: data.pending_figures,
         reply_to: data.reply_to || clientMessageId,
-        ...(handoff
-          ? {
-              followup_id: data.followup_id || handoff.followupId,
-              branch_id: data.branch_id || sendBranchId,
-            }
-          : {}),
       }
       setChatMessages(upsertChatMessage(
         useAppStore.getState().chatMessages,
@@ -275,39 +238,14 @@ export function useChatSend(history: ChatHistoryController) {
     } catch (e: any) {
       if (!ownsRequest()) return
       if (e.name === 'AbortError') {
-        if (handoff) {
-          const latestDraft = useAppStore.getState().pendingChatFollowup
-          if (
-            latestDraft?.sessionId === sendSessionId
-            && normalizeBranchId(latestDraft.branchId) === sendBranchId
-            && latestDraft.followupId === handoff.followupId
-          ) {
-            setPendingChatFollowup({ ...latestDraft, instruction: retryDraftText })
-            setInput(retryDraftText)
-          }
-        }
         addChatMessage({
           id: createChatMessageId(),
           role: 'assistant',
           content: t('chatCancelled'),
           timestamp: new Date().toISOString(),
           reply_to: clientMessageId,
-          ...(handoff
-            ? { followup_id: handoff.followupId, branch_id: sendBranchId }
-            : {}),
         })
       } else {
-        if (handoff && ownsRequest()) {
-          const latestDraft = useAppStore.getState().pendingChatFollowup
-          if (
-            latestDraft?.sessionId === sendSessionId
-            && normalizeBranchId(latestDraft.branchId) === sendBranchId
-            && latestDraft.followupId === handoff.followupId
-          ) {
-            setPendingChatFollowup({ ...latestDraft, instruction: retryDraftText })
-            setInput(retryDraftText)
-          }
-        }
         setError(t('chatError'))
       }
     } finally {

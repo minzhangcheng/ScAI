@@ -14,7 +14,7 @@ from ...utils.formatting import loads_llm_json
 from ...utils.llm_client import UpstreamExhaustedError
 from ...services import plan_book
 from ...services.report.round_chapters import (
-    assemble_round_chapter, chapter_prompt, round_artifact_catalog,
+    assemble_round_chapter, chapter_plans, chapter_prompt, round_artifact_catalog,
 )
 from ..prompt_blocks import build_integration_block
 from ...utils.direction_payload import (
@@ -127,11 +127,16 @@ class SynthesisMixin:
                 )
             previous_context = "\n\n## Previous Rounds Summary\n" + "\n\n".join(prev_parts)
 
+        # The chapter context below carries this round's plans; keep them out
+        # of the earlier-plans history so the same text is not injected twice.
+        catalog = round_artifact_catalog(state)
+        chapter_plan_keys = {doc.key for doc in chapter_plans(state, catalog)}
         plan_history_section = plan_book.history_prompt_section(
             state,
             budget_chars=plan_book.PROMPT_HISTORY_BUDGET_CHARS,
+            exclude_keys=chapter_plan_keys,
             heading=(
-                "## Recorded analysis plans (the newest is this round's execution record)"
+                "## Earlier analysis plans (this round's plans are in the chapter context below)"
             ),
         )
 
@@ -232,7 +237,6 @@ INNOVATION PHASE — focused synthesis:
 """
 
         # Compose the reusable chapter in this same PI synthesis call.
-        catalog = round_artifact_catalog(state)
         prompt += chapter_prompt(catalog, state=state)
 
         # Try up to 2 times if response is empty

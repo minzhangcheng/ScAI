@@ -309,6 +309,20 @@ def test_history_prompt_section_wraps_history_or_is_empty():
     assert pb.history_prompt_section(state, budget_chars=6_000, exclude_key=doc.key) == ""
 
 
+def test_history_excludes_several_keys():
+    state = AnalysisState(user_id="u")
+    docs = []
+    for n, title in enumerate(["Alpha", "Beta", "Gamma"], 1):
+        doc = pb.create_plan_doc(state, round_number=n, stage="full",
+                                 markdown=f"# {title}\n\n## Steps\n1. S", direction=title.lower())
+        pb.approve(doc, by=["pi"])
+        docs.append(doc)
+    for kwargs in ({"exclude_keys": {docs[0].key, docs[1].key}},
+                   {"exclude_key": docs[0].key, "exclude_keys": [docs[1].key]}):
+        text = pb.history_prompt_section(state, budget_chars=6_000, **kwargs)
+        assert "# Gamma" in text and "# Alpha" not in text and "# Beta" not in text
+
+
 def test_plan_files_follow_lineage_and_skip_drafts():
     state = AnalysisState(user_id="u")
     assert pb.plan_files(state, lineage_id="main") == []

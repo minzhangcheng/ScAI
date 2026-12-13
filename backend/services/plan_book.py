@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Collection, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from backend.config import get_session_plans
 from backend.models.schemas import AnalysisState, PlanDoc, PlanDocStage, PlanRevision
@@ -1121,22 +1121,27 @@ def _visible_plans(
     state: AnalysisState,
     *,
     exclude_key: Optional[str] = None,
+    exclude_keys: Collection[str] = (),
     lineage_id: Optional[str] = None,
 ) -> List[PlanDoc]:
     """Return the plans a prompt may see, oldest first.
 
     Only non-draft plans on ``lineage_id`` are visible (the state's own lineage
-    when it is None); ``exclude_key`` drops the plan an operation is currently
-    working on. The stable sort by ``created_at`` keeps the recorded order of
-    plans created at the same time.
+    when it is None); ``exclude_key`` and ``exclude_keys`` drop the plans an
+    operation is currently working on or has already injected elsewhere. The
+    stable sort by ``created_at`` keeps the recorded order of plans created at
+    the same time.
     """
+    excluded = set(exclude_keys)
+    if exclude_key is not None:
+        excluded.add(exclude_key)
     lineage = lineage_id if lineage_id is not None else (state.restore_branch_id or "main")
     visible = [
         doc
         for doc in state.plan_docs
         if doc.lineage_id == lineage
         and doc.status != "draft"
-        and doc.key != exclude_key
+        and doc.key not in excluded
     ]
     visible.sort(key=lambda doc: doc.created_at)
     return visible
@@ -1156,6 +1161,7 @@ def history_for_prompt(
     *,
     budget_chars: int,
     exclude_key: Optional[str] = None,
+    exclude_keys: Collection[str] = (),
 ) -> str:
     """Return a deterministic prompt projection of the recorded plans.
 
@@ -1170,7 +1176,7 @@ def history_for_prompt(
     """
     if budget_chars <= 0:
         return ""
-    visible = _visible_plans(state, exclude_key=exclude_key)
+    visible = _visible_plans(state, exclude_key=exclude_key, exclude_keys=exclude_keys)
     if not visible:
         return ""
 
@@ -1195,6 +1201,7 @@ def history_prompt_section(
     *,
     budget_chars: int,
     exclude_key: Optional[str] = None,
+    exclude_keys: Collection[str] = (),
     heading: str = "## Recorded analysis plans",
 ) -> str:
     """Return the recorded-plan history as a ready-to-inject prompt section.
@@ -1204,7 +1211,8 @@ def history_prompt_section(
     which lets callers concatenate it unconditionally.
     """
     history = history_for_prompt(
-        state, budget_chars=budget_chars, exclude_key=exclude_key
+        state, budget_chars=budget_chars, exclude_key=exclude_key,
+        exclude_keys=exclude_keys,
     )
     if not history:
         return ""

@@ -32,6 +32,10 @@ async def run_autonomous_analysis(
     bindings,
 ):
     effective_run_kind = str(run_kind or "ordinary")
+    if effective_run_kind == "figure_followup":
+        raise ValueError(
+            "Figure follow-up executor runs were retired in 0.69.2 and cannot be resumed"
+        )
     executor_loop.bind_facade(bindings.facade)
     executor_collaboration.bind_facade(bindings.facade)
     executor_auxiliary.bind_facade(bindings.facade)
@@ -50,7 +54,6 @@ async def run_autonomous_analysis(
             supervisor_callback=supervisor_callback,
             resume_from_checkpoint=resume_from_checkpoint,
             planning_stage=planning_stage,
-            figure_followup=(effective_run_kind == "figure_followup"),
             adata_source=adata_source,
             run_scope_id=run_scope_id,
             settlement_scope_id=settlement_scope_id,

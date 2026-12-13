@@ -220,5 +220,5 @@ async def test_non_panel_registration_uses_artifact_not_matched_gene_power(
     assert score.power == {}
     assert any(
         "n_genes_matched applies only to gene_panel" in note
-        for note in score.plan_drift["pi_review_observations"]
+        for note in score.review_observations
     )

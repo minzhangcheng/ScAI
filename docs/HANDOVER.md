@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.7 · **Last updated**: 2026-12-12
+**Version**: 0.69.8 · **Last updated**: 2026-12-13
 
 ## Architecture and source map
 
@@ -65,6 +65,8 @@ published to the frontend plan panel. Sessions created before 0.69.2 (a current
 older) are read-only: they can be viewed, exported or deleted, but run/resume,
 chat delegation, headless start, partial-report approval and report generation
 are refused.
+
+Sessions from earlier releases still load after the 0.69.8 cleanup. Fields removed from the model schemas (scoring plans, method decisions, post-execution reviews and their follow-up handoff chain, plan-scope and foundation records) are ignored on load, and persisted literal values such as the `post_execution_review` message type and the `figure_followup` executor run type remain accepted so stored history round-trips. Record-level plan-binding fields on executions, steps, figures, tables and revision tasks are kept as provenance for old sessions; `backend/services/figure_provenance.py` still reads them during import, restore and reporting, while new records leave them at their defaults. Resuming a figure-follow-up executor checkpoint is refused with an error stating that the run kind was retired in 0.69.2.
 
 Recorded plans are read-only context for later work. PI next-round
 instructions, round synthesis, `consult_pi`, and Chat context receive the
@@ -235,10 +237,11 @@ A publication figure records provenance schema v3 when it cites a current ordina
 execution receipt; v3 binds the figure to that receipt (round, lineage, preparation,
 generation) and takes its purpose from the receipt, so plan-step linkage is no
 longer part of the figure contract. Schema v2, which encoded plan-step binding, is
-revalidated only for figure records written before 0.69.5. Offline re-rendering of
-an existing report (`backend/regenerate_report_html.py`) no longer shows
-post-execution review entries; the technical-review notice keeps figure-layout and
-report observations.
+revalidated only for figure records written before 0.69.5 (see
+`backend/services/figure_provenance.py`). Offline re-rendering of an existing
+report (`backend/regenerate_report_html.py`) keeps the technical-review notice for
+figure-layout and report observations; retired post-execution review records in
+stored reports are ignored.
 
 New analyses save PI-authored round chapters for reuse in final reports, with
 global methods and synthesis sections. Captions and artifact references remain

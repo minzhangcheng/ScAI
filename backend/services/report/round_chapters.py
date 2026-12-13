@@ -77,19 +77,39 @@ def round_artifact_catalog(state):
     return catalog
 
 
+def chapter_plans(state, catalog):
+    """Return the plans this round's chapter may cite, oldest first.
+
+    The current round's live plans are offered; a superseded plan stays
+    available only when a catalog artifact still cites it, so the chapter can
+    explain where that artifact came from. Archived lineages are never mixed
+    into a branch chapter.
+    """
+    artifact_ids = {item.artifact_id for item in catalog}
+    lineage = state.restore_branch_id or "main"
+    cited_plan_ids = {
+        record.plan_id
+        for record in [*state.publication_figures, *state.publication_tables]
+        if record.id in artifact_ids and record.plan_id
+    }
+    plans = [
+        doc for doc in state.plan_docs
+        if doc.lineage_id == lineage and doc.status != "draft"
+        and (
+            (doc.round_number == state.current_round and doc.status != "superseded")
+            or doc.key in cited_plan_ids
+        )
+    ]
+    plans.sort(key=lambda doc: doc.created_at)
+    return plans
+
+
 def _chapter_analysis_context(state, catalog):
     """Project recorded plans and artifact links without assigning narrative order."""
     artifact_ids = {item.artifact_id for item in catalog}
     records = [record for record in [*state.publication_figures, *state.publication_tables]
                if record.id in artifact_ids]
-    lineage = state.restore_branch_id or "main"
-    planned_ids = {record.plan_id for record in records if record.plan_id}
-    plans = [
-        doc for doc in state.plan_docs
-        if doc.lineage_id == lineage and doc.status != "draft"
-        and (doc.round_number == state.current_round or doc.key in planned_ids)
-    ]
-    plans.sort(key=lambda doc: doc.created_at)
+    plans = chapter_plans(state, catalog)
     plan_context = [{
         "plan_id": doc.key,
         "round_number": doc.round_number,

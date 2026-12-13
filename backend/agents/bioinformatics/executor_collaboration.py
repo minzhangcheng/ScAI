@@ -642,7 +642,6 @@ async def handle_publication_figure(context, tool_call) -> ToolAction:
         revision_task = find_figure_revision_task(
             state,
             plan_id=str(getattr(plan, "id", "") or "") or None,
-            plan_requirement_key=None,
             logical_figure_id=logical_figure_id,
         )
         if revision_task is not None:

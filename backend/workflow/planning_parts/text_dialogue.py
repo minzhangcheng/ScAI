@@ -2,7 +2,7 @@
 
 Bioinformatics drafts a Markdown checklist, the PI reviews or edits it, and the
 host owns the living plan through :mod:`backend.services.plan_book`. This module
-replaces the legacy JSON-plan dialogue; it never touches ``plan_scope``.
+replaces the legacy JSON-plan dialogue with living PlanDoc records.
 
 ``planning_mode`` decides whether the dialogue drafts a brand-new plan, rewrites
 the current draft from user feedback, or proposes new pending steps for an

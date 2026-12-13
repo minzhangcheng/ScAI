@@ -1,10 +1,13 @@
-"""Legacy figure-follow-up scope retention and fail-closed provenance.
+"""Legacy figure provenance validation and fail-closed reasons.
 
-Figure follow-up as a producer run kind was removed in C1/P2b, but supported
-legacy sessions can still carry persisted follow-up scopes and figures. The
-read-only scope getter and the provenance validator must therefore keep working
-and fail closed with a reason string instead of raising ``NameError``.
+Figure follow-up as a producer run kind was retired in 0.69.2, but supported
+legacy sessions can still carry persisted follow-up scopes, figures and executor
+checkpoints. The read-only scope getter and the provenance validators must keep
+working for those old records, and a resumed figure-follow-up executor run must
+be refused with an explicit error instead of running as an ordinary analysis.
 """
+
+import pytest
 
 from backend.models.schemas import (
     AnalysisState,
@@ -12,7 +15,7 @@ from backend.models.schemas import (
     FigureReviewStatus,
     PublicationFigure,
 )
-from backend.services.figure_followup import (
+from backend.services.figure_provenance import (
     SCOPE_KEY,
     get_figure_followup_scope,
     validate_publication_figure_provenance,
@@ -173,3 +176,37 @@ def test_v2_figure_keeps_plan_step_rules():
 
     assert isinstance(reason, str)
     assert "plan step is not linked" in reason
+
+
+def test_legacy_v2_figure_still_validates():
+    state = AnalysisState(
+        id="legacy-v2-provenance",
+        user_id="user",
+        current_round=1,
+        code_history=[_provenance_receipt(plan_step_ids=[2])],
+    )
+    figure = _provenance_figure(provenance_schema_version=2, plan_step_id=2)
+
+    assert validate_publication_figure_provenance(state, figure) is None
+
+    figure.plan_step_id = 3
+    reason = validate_publication_figure_provenance(state, figure)
+
+    assert isinstance(reason, str)
+    assert "plan step" in reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_figure_followup_resume_is_refused():
+    from backend.agents.bioinformatics.executor_controller import (
+        run_autonomous_analysis,
+    )
+
+    with pytest.raises(ValueError, match="retired in 0.69.2"):
+        await run_autonomous_analysis(
+            None,
+            None,
+            "resume legacy figure follow-up",
+            run_kind="figure_followup",
+            bindings=None,
+        )

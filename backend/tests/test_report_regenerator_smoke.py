@@ -36,7 +36,6 @@ def test_report_regenerator_smoke(tmp_path):
             "schema_version": 1,
             "status": "qualified",
             "rounds": [],
-            "post_execution_reviews": [],
             "annotation": {
                 "confirmation": {"status": "not_applicable"},
                 "validation": {"status": "not_run"},
@@ -112,28 +111,17 @@ def test_report_regenerator_smoke(tmp_path):
     assert retained["quality_disclosures"]["cautions"] == ["Evidence is qualified."]
 
 
-def test_legacy_post_execution_reviews_do_not_appear_in_regenerated_html(tmp_path):
-    """A pre-0.69.5 report.json may still carry post-execution review entries.
+def test_legacy_report_followups_do_not_render_in_regenerated_html(tmp_path):
+    """A pre-0.69.8 report.json may still carry follow-up records.
 
     The offline regenerator must accept that legacy payload and re-render the
     ordinary report - keeping figure reservation notices - without resurrecting
-    the removed "Post-execution technical review" block.
+    the removed "Follow-ups" section.
     """
     from backend.services.report.regenerator import generate_html_report
 
-    legacy_review = {
-        "round_number": 1,
-        "review_status": "failed",
-        "review_reason": "legacy review reason",
-        "review_plan": {
-            "verdict": "revise",
-            "step_decisions": [{"plan_step_id": 1, "status": "completed"}],
-        },
-        "plan_audit": {"n_steps": 1, "n_unmet": 0},
-        "assessment": {"remaining_gaps": []},
-    }
     report_data = {
-        "title": "Legacy Review Report",
+        "title": "Legacy Follow-up Report",
         "abstract": "Legacy abstract.",
         "conclusions": "Legacy conclusions.",
         "generated_at": "2024-01-01T00:00:00",
@@ -141,11 +129,14 @@ def test_legacy_post_execution_reviews_do_not_appear_in_regenerated_html(tmp_pat
         "partial_reason": "",
         "partial_reasons": [],
         "figureless_sections": [],
+        "followups": [{
+            "question": "Run the legacy follow-up?",
+            "disposition": "offer_in_chat",
+        }],
         "quality_disclosures": {
             "schema_version": 1,
             "status": "qualified",
             "rounds": [],
-            "post_execution_reviews": [legacy_review],
             "annotation": {
                 "confirmation": {"status": "not_applicable"},
                 "validation": {"status": "not_run"},
@@ -191,4 +182,5 @@ def test_legacy_post_execution_reviews_do_not_appear_in_regenerated_html(tmp_pat
     html_content = html_path.read_text(encoding="utf-8")
     assert "axis labels small" in html_content, "figure reservation notice was lost"
     assert "figure-reservation-notice" in html_content
-    assert "Post-execution technical review" not in html_content
+    assert "Run the legacy follow-up?" not in html_content
+    assert "Follow-ups" not in html_content

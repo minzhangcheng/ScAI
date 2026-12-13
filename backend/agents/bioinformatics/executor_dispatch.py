@@ -62,7 +62,6 @@ class ToolRuntime:
     attempt_execution_ids: list = field(default_factory=list)
     pending_dispatch: dict | None = None
     resolved_adata_source_context: dict = field(default_factory=dict)
-    figure_followup_scope: dict | None = None
     annotation_failure_reason: str = ""
 
 

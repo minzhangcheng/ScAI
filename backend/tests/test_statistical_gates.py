@@ -22,19 +22,14 @@ from backend.services.statistical_gates import (
 )
 
 
-def _score(name, *, method="gseapy.prerank", underpowered=False, plan_id="",
+def _score(name, *, method="gseapy.prerank", underpowered=False,
            effective_n=5):
     return SimpleNamespace(
         score_name=name,
         method=method,
-        plan_id=plan_id,
         power={"underpowered": underpowered, "effective_n": effective_n,
                "basis": "matched"},
     )
-
-
-def _plan(plan_id, *, family=()):
-    return SimpleNamespace(id=plan_id, testing_family=list(family))
 
 
 def test_testing_family_declared_on_score_satisfies_gate():
@@ -47,25 +42,7 @@ def test_testing_family_declared_on_score_satisfies_gate():
         testing_family=["HALLMARK_A", "HALLMARK_B"],
     )
 
-    assert check_declared_testing_family([score], []) == []
-
-
-def test_testing_family_falls_back_to_legacy_scoring_plan():
-    from backend.models.schemas import ScoreDefinition, ScoringPlan
-
-    plan = ScoringPlan(
-        score_name="s",
-        method="gseapy.prerank",
-        testing_family=["A"],
-    )
-    score = ScoreDefinition(
-        score_name="s",
-        method="gseapy.prerank",
-        description="ranked enrichment",
-        plan_id=plan.id,
-    )
-
-    assert check_declared_testing_family([score], [plan]) == []
+    assert check_declared_testing_family([score]) == []
 
 
 def test_underpowered_negative_claim_is_observed():
@@ -79,9 +56,8 @@ def test_underpowered_negative_claim_is_observed():
 
 
 def test_enrichment_without_a_declared_family_is_observed():
-    scores = [_score("enrich_a", method="gseapy.prerank", plan_id="p1")]
-    plans = [_plan("p1", family=[])]
-    out = check_declared_testing_family(scores, plans)
+    scores = [_score("enrich_a", method="gseapy.prerank")]
+    out = check_declared_testing_family(scores)
     assert len(out) == 1
     assert out[0].rule_id == "testing-family-must-be-declared"
 
@@ -105,7 +81,7 @@ def test_a_registered_joint_model_keeps_the_observation_as_a_note():
     exemption this check declares was unreachable."""
     scores = [_score("composition", method="pertpy.tools.Sccoda")]
     report = run_gates([_SIMPLEX_CLAIM], score_definitions=scores,
-                       scoring_plans=[], samples_per_group={"A": 3, "B": 3})
+                       samples_per_group={"A": 3, "B": 3})
     assert report.passed
     assert [f.gate for f in report.advisories] == ["simplex-ignored"], (
         "the caveat must still travel: method is free text the model writes, so "
@@ -114,10 +90,9 @@ def test_a_registered_joint_model_keeps_the_observation_as_a_note():
 
 
 def test_statistical_observation_message_is_actionable_and_non_blocking():
-    scores = [_score("panel_x", underpowered=True, plan_id="p1")]
-    plans = [_plan("p1", family=[])]
+    scores = [_score("panel_x", underpowered=True)]
     report = run_gates(["panel_x was not significant"],
-                       score_definitions=scores, scoring_plans=plans,
+                       score_definitions=scores,
                        samples_per_group={"A": 3, "B": 3})
     assert report.passed is True
     assert report.blocking == []
@@ -141,32 +116,24 @@ def _live_state(**kw):
     return state
 
 
-def _registered(name, method, round_number, *, plan_id="", parameters=None,
+def _registered(name, method, round_number, *, parameters=None,
                 background_source=""):
     from backend.models.schemas import ScoreDefinition
 
     return ScoreDefinition(
         score_name=name, method=method, description="",
-        parameters=parameters or {}, plan_id=plan_id,
+        parameters=parameters or {},
         background_source=background_source, round_number=round_number,
     )
-
-
-def _frozen_plan(plan_id, name, method, *, family=()):
-    from backend.models.schemas import ScoringPlan
-
-    return ScoringPlan(id=plan_id, score_name=name, method=method,
-                       testing_family=list(family))
 
 
 def test_an_earlier_rounds_defective_record_remains_available_to_pi_review():
     state = _live_state(
         score_definitions=[
             _registered("orphan_ora", "gseapy.enrich", 2),
-            _registered("stale_gsea", "gseapy.prerank", 2, plan_id="p3",
+            _registered("stale_gsea", "gseapy.prerank", 2,
                         parameters={"permutation_num": 1000}),
         ],
-        scoring_plans=[_frozen_plan("p3", "stale_gsea", "gseapy.prerank")],
         current_round=3,
     )
     carried = bio_mod._gate_score_definitions(state)
@@ -175,7 +142,6 @@ def test_an_earlier_rounds_defective_record_remains_available_to_pi_review():
     ]
     report = run_gates(["a positive observation about cluster identity"],
                        score_definitions=bio_mod._gate_score_definitions(state),
-                       scoring_plans=state.scoring_plans,
                        samples_per_group={"A": 8, "B": 8})
     assert report.passed
 
@@ -183,13 +149,12 @@ def test_an_earlier_rounds_defective_record_remains_available_to_pi_review():
 def test_the_current_rounds_scores_are_never_withheld():
     state = _live_state(
         score_definitions=[_registered("fresh_ora", "gseapy.enrich", 3)],
-        scoring_plans=[],
         current_round=3,
     )
     carried = bio_mod._gate_score_definitions(state)
     assert [s.score_name for s in carried] == ["fresh_ora"]
     report = run_gates(["a positive observation"], score_definitions=carried,
-                       scoring_plans=[], samples_per_group={"A": 8, "B": 8})
+                       samples_per_group={"A": 8, "B": 8})
     assert "ora-universe-undeclared" in [f.gate for f in report.advisories]
 
 

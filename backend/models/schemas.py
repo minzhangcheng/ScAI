@@ -56,10 +56,10 @@ from .schema_parts.enums import (  # noqa: F401
     FigureReviewStatus,
 )
 from .schema_parts.analysis import (  # noqa: F401
-    ScoringPlan, ContextBudgetObservation,
+    ContextBudgetObservation,
     AgentError,
     AgentMessage,
-    CodeExecution, BulkInputProfile, MethodDecision,
+    CodeExecution, BulkInputProfile,
     AnalysisStep, ScoreDefinitionArtifactRef,
     ScoreDefinition,
     TreatmentGroup,
@@ -84,10 +84,6 @@ from .schema_parts.session import (  # noqa: F401
     AgentRoundCache,
     DetailedReportSegment,
     FigureRequirement,
-    AcceptedFoundationStep,
-    AcceptedFoundationInventory,
-    FoundationReference,
-    PlanAnalysisScope,
     PlanStep,
     AnalysisPlan,
     SpeciesTissueQualification,
@@ -307,9 +303,6 @@ class AnalysisState(BaseModel):
     # only writer of PlanDoc.markdown; nothing reads the rendered files back.
     plan_docs: List[PlanDoc] = Field(default_factory=list)
     active_plan_key: Optional[str] = None
-    accepted_foundation_inventories: List[AcceptedFoundationInventory] = Field(
-        default_factory=list, max_length=8
-    )
 
     # Initial inputs
     initial_instruction: str = ""
@@ -328,7 +321,6 @@ class AnalysisState(BaseModel):
     # Code execution history (for reproducibility)
     code_history: List[CodeExecution] = Field(default_factory=list)
     bulk_input_profiles: List[BulkInputProfile] = Field(default_factory=list)
-    method_decisions: List[MethodDecision] = Field(default_factory=list)
     # Comprehensive analysis log (ALL steps with agent reasoning, chronological)
     analysis_log: List[AnalysisStep] = Field(default_factory=list)
 
@@ -357,10 +349,6 @@ class AnalysisState(BaseModel):
     adata_live_bindings: List[AdataLiveBindingRecord] = Field(default_factory=list)
     # Host-internal accumulator for not-yet-settled executor attempt IDs.
     bioinformatics_settlement_attempt_ids: Dict[str, List[str]] = Field(
-        default_factory=dict
-    )
-    # Figure rendering attempts are audit metadata, never analytical evidence.
-    figure_attempt_execution_ids: Dict[str, List[str]] = Field(
         default_factory=dict
     )
 
@@ -421,24 +409,6 @@ class AnalysisState(BaseModel):
     # Why a legacy revision count could not be attributed to the current
     # lineage/round/stage/task, and which conservative value was used.
     execution_revision_notes: List[Dict[str, Any]] = Field(default_factory=list)
-    # One independent, Host-owned repair of technical Innovation scope identity
-    # fields. It is never part of the executor revision budget.
-    plan_scope_correction_attempts: Dict[str, int] = Field(default_factory=dict)
-    # Durable evidence-gap disclosure. Set when approval must wait for a real
-    # source instead of asking a model to invent the missing Round 1 identity.
-    foundation_evidence_pending: Optional[Dict[str, Any]] = None
-    plan_scope_approval_records: List[Dict[str, Any]] = Field(default_factory=list)
-
-    # Scoring plans frozen before their results were known. register_score cites
-    # one of these; the handler re-hashes the panel to detect post-hoc revision.
-    scoring_plans: List[ScoringPlan] = Field(default_factory=list)
-
-    # Post-execution review records, one per audited bioinformatics execution.
-    # Carries the plan-versus-evidence audit and, when a supplementary pass ran,
-    # its plan and outcome. Keyed by a deterministic attempt id so node retry and
-    # snapshot restore reuse a completed review instead of paying for it twice.
-    post_execution_reviews: List[Dict[str, Any]] = Field(default_factory=list)
-    plan_evidence_reconciliations: List[Dict[str, Any]] = Field(default_factory=list)
     # Agent prompts (can be customized per session)
     custom_prompts: Dict[str, str] = Field(default_factory=dict)
     # Agent models (can be customized per session)
@@ -576,7 +546,7 @@ class AnalysisState(BaseModel):
         "detected_sample_counts": "detected_sample_counts",
         "publication_figures": "publication_figures",
         "publication_tables": "publication_tables",
-        "bulk_input_profiles": "bulk_input_profiles", "method_decisions": "method_decisions",
+        "bulk_input_profiles": "bulk_input_profiles",
         "figure_revision_tasks": "figure_revision_tasks",
         "graphic_abstract": "graphic_abstract",
         "integrated_report": "integrated_report",

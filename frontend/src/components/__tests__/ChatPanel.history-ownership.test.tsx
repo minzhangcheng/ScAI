@@ -100,7 +100,6 @@ describe('ChatPanel history response ownership', () => {
       language: 'en',
       currentSession: session('A'),
       chatMessages: [],
-      pendingChatFollowup: null,
       chatLoading: false,
       chatDelegationActive: false,
       chatDelegationPlan: null,
@@ -281,47 +280,15 @@ describe('ChatPanel history response ownership', () => {
     view.unmount()
   })
 
-  it.each(['accepted', 'failed', 'branch changed'])('handles an edited follow-up when %s', async outcome => {
-    useAppStore.setState({
-      currentSession: session('A', 'branch-a'),
-      pendingChatFollowup: {
-        sessionId: 'A', branchId: 'branch-a', followupId: 'fu-retry', instruction: 'Initial follow-up.',
-      },
-    })
+  it('sends ordinary chat messages without retired follow-up fields', async () => {
     const view = render(<ChatPanel />)
     await respond(0, { messages: [] })
-    const textarea = view.container.querySelector('textarea') as HTMLTextAreaElement
-    expect(textarea.value).toBe('Initial follow-up.')
-    fireEvent.change(textarea, { target: { value: 'Edited follow-up for retry.' } })
-    if (outcome === 'branch changed') {
-      act(() => useAppStore.getState().updateSession({ restoreBranchId: 'branch-b' }))
-      expect(textarea.value).toBe('')
-      expect(useAppStore.getState().pendingChatFollowup).toBeNull()
-      expect(pending[0].signal?.aborted).toBe(true)
-      await respond(1, { messages: [] })
-    } else {
-      fireEvent.click(view.getAllByRole('button').slice(-1)[0])
-      const optimistic = useAppStore.getState().chatMessages[0]
-      expect(optimistic.followup_id).toBe('fu-retry')
-      expect(optimistic.branch_id).toBe('branch-a')
-      expect((pending[1].body as FormData).get('followup_id')).toBe('fu-retry')
-      expect((pending[1].body as FormData).get('branch_id')).toBe('branch-a')
-      if (outcome === 'accepted') {
-        await respond(1, { id: 'accepted', content: 'Accepted.', reply_to: optimistic.id })
-        expect(useAppStore.getState().pendingChatFollowup).toBeNull()
-      } else {
-        await act(async () => {
-          pending[1].reject(new Error('temporary failure'))
-          await Promise.resolve()
-          await Promise.resolve()
-        })
-        expect(textarea.value).toBe('Edited follow-up for retry.')
-        expect(useAppStore.getState().pendingChatFollowup).toMatchObject({
-          sessionId: 'A', branchId: 'branch-a', followupId: 'fu-retry',
-          instruction: 'Edited follow-up for retry.',
-        })
-      }
-    }
+    sendMessage(view, 'hello')
+    expect(pending.length).toBe(2)
+    const sentForm = pending[1].body as FormData
+    expect(Array.from(sentForm.keys())).not.toContain('followup_id')
+    expect(Array.from(sentForm.keys())).not.toContain('branch_id')
+    await respond(1, { id: 'reply-1', content: 'ok' })
     view.unmount()
   })
 })

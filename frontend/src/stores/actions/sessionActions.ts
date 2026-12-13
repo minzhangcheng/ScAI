@@ -7,7 +7,6 @@ import { chatOwnerKey } from '../../utils/chatOwnership'
 type SetState = StoreApi<AppState>['setState']
 
 type CurrentSessionKeys = 'currentSession' | 'setCurrentSession' | 'updateSession'
-  | 'pendingChatFollowup' | 'setPendingChatFollowup'
 
 export function createCurrentSessionActions(set: SetState): Pick<AppState, CurrentSessionKeys> {
   return {
@@ -45,7 +44,6 @@ export function createCurrentSessionActions(set: SetState): Pick<AppState, Curre
                 chatDelegationPlan: null,
                 chatAbortController: null,
                 agentErrors: [],
-                pendingChatFollowup: null,
                 reportGenerated: false,
                 runtimeRestoreStatus: 'complete',
                 runtimeRestoreWarning: null,
@@ -97,7 +95,6 @@ export function createCurrentSessionActions(set: SetState): Pick<AppState, Curre
                     finalSummary: undefined,
                     figureRevisionTasks: [],
                     bulkInputProfiles: [],
-                    methodDecisions: [],
                     integratedReport: undefined,
                     integratedReportPublication: undefined,
                     graphicAbstract: undefined,
@@ -126,7 +123,6 @@ export function createCurrentSessionActions(set: SetState): Pick<AppState, Curre
                 chatDelegationPlan: null,
                 chatAbortController: null,
                 agentErrors: [],
-                pendingChatFollowup: null,
                 realtimeHistoryError: null,
                 reportGenerated: false,
                 runtimeRestoreStatus: 'complete',
@@ -151,8 +147,6 @@ export function createCurrentSessionActions(set: SetState): Pick<AppState, Curre
       })
       retired.chatController?.abort()
     },
-    pendingChatFollowup: null,
-    setPendingChatFollowup: pendingChatFollowup => set({ pendingChatFollowup }),
   }
 }
 

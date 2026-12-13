@@ -79,68 +79,36 @@ async def finalize_run(context) -> dict:
     _run_scope_id = str(getattr(context, "executor_run_scope_id", "") or "")
     _settlement_scope_id = getattr(context, "executor_settlement_scope_id", None)
     _scope_id = _settlement_scope_id
-    _figure_attempt_ids: list[str] = []
     _settlement_attempt_ids: list[str] = []
-    if _run_kind == "figure_followup":
-        _scope_id = None
-        _figure_map = dict(
-            getattr(context.analysis_state, "figure_attempt_execution_ids", None)
-            or {}
+    try:
+        _attempt_map = dict(
+            context.analysis_state.bioinformatics_settlement_attempt_ids or {}
         )
-        _persisted_figure = list(_figure_map.get(_run_scope_id, []) or [])
-        _figure_attempt_ids = sorted(set(_persisted_figure) | set(_run_attempt_ids))[-256:]
-        if _run_scope_id and _figure_attempt_ids:
-            _figure_map[_run_scope_id] = _figure_attempt_ids
-            # Bound by scope count without converting these audit IDs into
-            # analytical settlement evidence.
-            context.analysis_state.figure_attempt_execution_ids = dict(
-                list(_figure_map.items())[-128:]
-            )
-            try:
-                await context.analysis_state.increment_version()
-                from backend.services.session_store import async_save_session
-
-                await async_save_session(
-                    str(context.analysis_state.id),
-                    context.analysis_state,
-                    force=True,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Could not force-save figure-attempt IDs for %s: %s",
-                    _run_scope_id,
-                    exc,
-                )
-    else:
+    except Exception:
+        _attempt_map = {}
+    _persisted = list(_attempt_map.get(_scope_id, []) or [])
+    _settlement_attempt_ids = sorted(set(_persisted) | set(_run_attempt_ids))
+    if _scope_id:
+        _attempt_map[str(_scope_id)] = _settlement_attempt_ids
+        context.analysis_state.bioinformatics_settlement_attempt_ids = _attempt_map
+        # Persist the reached-kernel accumulator before the workflow can route
+        # to a plan revision or terminal settlement.  The scoped executor
+        # checkpoint remains the fallback if this Host-state write fails.
         try:
-            _attempt_map = dict(
-                context.analysis_state.bioinformatics_settlement_attempt_ids or {}
-            )
-        except Exception:
-            _attempt_map = {}
-        _persisted = list(_attempt_map.get(_scope_id, []) or [])
-        _settlement_attempt_ids = sorted(set(_persisted) | set(_run_attempt_ids))
-        if _scope_id:
-            _attempt_map[str(_scope_id)] = _settlement_attempt_ids
-            context.analysis_state.bioinformatics_settlement_attempt_ids = _attempt_map
-            # Persist the reached-kernel accumulator before the workflow can route
-            # to a plan revision or terminal settlement.  The scoped executor
-            # checkpoint remains the fallback if this Host-state write fails.
-            try:
-                await context.analysis_state.increment_version()
-                from backend.services.session_store import async_save_session
+            await context.analysis_state.increment_version()
+            from backend.services.session_store import async_save_session
 
-                await async_save_session(
-                    str(context.analysis_state.id),
-                    context.analysis_state,
-                    force=True,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Could not force-save executor settlement attempts for %s: %s",
-                    _scope_id,
-                    exc,
-                )
+            await async_save_session(
+                str(context.analysis_state.id),
+                context.analysis_state,
+                force=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not force-save executor settlement attempts for %s: %s",
+                _scope_id,
+                exc,
+            )
     if context.completed:
         # Keep the exact transcript until the workflow has durably settled the
         # corresponding AnnData boundary.  `completed=True` prevents a retry
@@ -178,7 +146,6 @@ async def finalize_run(context) -> dict:
         "attempt_execution_ids": _run_attempt_ids,
         "execution_attempt_id": getattr(context, "execution_attempt_id", None),
         "settlement_attempt_execution_ids": _settlement_attempt_ids,
-        "figure_attempt_execution_ids": _figure_attempt_ids,
         "cohort_identity": dict(
             (context.analysis_state.sandbox_state or {}).get(
                 "cohort_identity_v1", {}

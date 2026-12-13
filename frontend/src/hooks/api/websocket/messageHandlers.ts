@@ -59,9 +59,8 @@ function refreshContextBudget(agent: AgentType, context: MessageHandlerContext):
   }).catch(error => { if (ownsResponse()) devLog('Context budget refresh failed:', error) })
 }
 
-function chatIdentityFields(value: any): Pick<ChatMessage, 'followup_id' | 'branch_id'> {
+function chatIdentityFields(value: any): Pick<ChatMessage, 'branch_id'> {
   return {
-    ...(value?.followup_id ? { followup_id: String(value.followup_id) } : {}),
     ...(value?.branch_id ? { branch_id: String(value.branch_id) } : {}),
   }
 }

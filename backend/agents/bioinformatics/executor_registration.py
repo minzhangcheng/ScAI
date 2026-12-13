@@ -142,7 +142,7 @@ async def handle_register_publication_table(context, tool_call) -> ToolAction:
         source_id or None,
         fallback_lineage=active_lineage,
         fallback_round=int(state.current_round or 0),
-        fallback_plan_id=str(getattr(state.current_plan, "id", "") or "") or None,
+        plan_id=str(getattr(state.current_plan, "id", "") or "") or None,
         current_receipts=getattr(context.agent, "code_history", None) or [],
     )
     if _provenance_error:
@@ -443,9 +443,7 @@ async def handle_register_score(context, tool_call) -> ToolAction:
         n_genes_matched=n_matched,
         power=power,
         testing_family=testing_family,
-        plan_id="",
         panel_hash=(panel_hash(panel_members) if definition_kind == "gene_panel" else ""),
-        plan_drift={},
         round_number=state.current_round,
     )
     # Deduplicate: update existing score with same name, or append new
@@ -483,8 +481,7 @@ async def handle_register_score(context, tool_call) -> ToolAction:
         )
     if review_notes:
         # The observations must reach the report, not just the log.
-        score_def.plan_drift = dict(score_def.plan_drift or {})
-        score_def.plan_drift["pi_review_observations"] = list(review_notes)
+        score_def.review_observations = list(review_notes)
     if testing_family:
         result_lines.append(
             "Recorded testing family: " + ", ".join(testing_family) + "."

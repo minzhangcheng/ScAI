@@ -19,7 +19,6 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import json
 import re
-import hashlib
 
 from ..models.schema_parts.enums import AgentType
 from .formatting import as_list
@@ -742,15 +741,8 @@ def build_direction_context_block(context: Any) -> str:
 MAX_DIRECTION_ROUNDS = 12
 MAX_DIRECTION_FINDINGS = 8
 MAX_DIRECTION_MECHANISMS = 8
-MAX_DIRECTION_REVIEWS = 8
-MAX_DIRECTION_CHAT_OUTCOMES = 8
-MAX_DIRECTION_FOLLOWUPS = 12
 MAX_DIRECTION_TEXT = 1200
 MAX_DIRECTION_CONTEXT_TEXT = 16000
-
-FOLLOWUP_DISPOSITIONS = frozenset({
-    "deepen_now", "offer_in_chat", "needs_new_data", "closed",
-})
 
 
 def _model_dict(value: Any) -> Dict[str, Any]:
@@ -843,154 +835,6 @@ def _reference_values(value: Any, limit: int = MAX_DIRECTION_FINDINGS) -> List[s
         if len(references) >= limit:
             break
     return references
-
-
-def stable_followup_id(
-    pass_identity: str,
-    ordinal: int,
-    item: Dict[str, Any],
-) -> str:
-    """Derive a repeatable follow-up reference from a server-owned pass."""
-    identity_payload = {
-        "question": _bounded_text(item.get("question"), 800),
-        "why_it_matters": _bounded_text(item.get("why_it_matters"), 800),
-        "disposition": _bounded_text(item.get("disposition"), 80),
-        "reason": _bounded_text(item.get("reason"), 800),
-        "suggested_instruction": _bounded_text(item.get("suggested_instruction"), 800),
-        "required_input": _bounded_text(item.get("required_input"), 800),
-        "evidence_references": _reference_values(item.get("evidence_references")),
-    }
-    payload = json.dumps(
-        {"pass": str(pass_identity or ""), "ordinal": int(ordinal), "item": identity_payload},
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    return "fu-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def sanitize_followup_items(
-    values: Any,
-    *,
-    pass_identity: str = "",
-    source_round: int = 0,
-    direction: str = "",
-    lineage_id: str = "main",
-    limit: int = MAX_DIRECTION_FOLLOWUPS,
-) -> List[Dict[str, Any]]:
-    """Normalize PI-authored remaining questions into bounded handoff records.
-
-    This is a structural sanitizer. It preserves the PI's disposition and
-    uncertainty, but never decides whether a question is scientifically useful.
-    The workflow calls this once while persisting the PI decision.  It supplies
-    the server-owned pass identity, and this function assigns the resulting
-    ``followup_id`` once.  Persisted records are read by
-    ``_stored_followup_items`` below, which keeps that ID unchanged even when an
-    assessment adds an outcome or the item order changes.
-    """
-    if not isinstance(values, (list, tuple)):
-        return []
-    lineage = str(lineage_id or "main").strip() or "main"
-    default_identity = pass_identity or direction_pass_identity(
-        lineage, source_round, direction,
-    )
-    output: List[Dict[str, Any]] = []
-    seen: set[str] = set()
-    for ordinal, raw in enumerate(values):
-        if not isinstance(raw, dict):
-            continue
-        question = _bounded_text(raw.get("question"), 1000)
-        if not question:
-            continue
-        disposition = str(raw.get("disposition") or "").strip().lower()
-        if disposition not in FOLLOWUP_DISPOSITIONS:
-            continue
-        evidence = _reference_values(raw.get("evidence_references"))
-        # Source ownership is supplied by the workflow.  A PI response may
-        # describe the question, but it cannot move the follow-up to another
-        # round or direction by writing those fields in its payload.
-        try:
-            item_round = max(0, int(source_round or 0))
-        except (TypeError, ValueError):
-            item_round = 0
-        normalized = {
-            "question": question,
-            "why_it_matters": _bounded_text(raw.get("why_it_matters"), 1200),
-            "disposition": disposition,
-            "reason": _bounded_text(raw.get("reason"), 1200),
-            "evidence_references": evidence,
-            "suggested_instruction": _bounded_text(raw.get("suggested_instruction"), 1400),
-            "required_input": _bounded_text(raw.get("required_input"), 1200),
-            "source_round": item_round,
-            "direction": _bounded_text(direction, 800),
-            "lineage_id": lineage,
-        }
-        # The ID is server-owned. A raw PI response cannot choose the source
-        # record it will later resolve in Chat.
-        normalized["followup_id"] = stable_followup_id(default_identity, ordinal, normalized)
-        if normalized["followup_id"] in seen:
-            continue
-        seen.add(normalized["followup_id"])
-        output.append(normalized)
-        if len(output) >= max(0, int(limit)):
-            break
-    return output
-
-
-def _review_followup_values(review: Any) -> List[Any]:
-    """Read the one canonical persisted review location.
-
-    New records keep follow-ups at the review-record root.  Old records have no
-    follow-up decision and therefore intentionally produce an empty list rather
-    than trying to infer one from an assessment or free-text field.
-    """
-    if not isinstance(review, dict) or not isinstance(review.get("followups"), list):
-        return []
-    return list(review["followups"])
-
-
-def _stored_followup_items(values: Any, *, limit: int = MAX_DIRECTION_FOLLOWUPS) -> List[Dict[str, Any]]:
-    """Bound canonical persisted follow-ups without changing their IDs.
-
-    This is deliberately separate from ``sanitize_followup_items``.  A stored
-    decision is an addressable record: recomputing its hash from mutable text or
-    ordinal would invalidate an already rendered report after assessment merge.
-    """
-    if not isinstance(values, (list, tuple)):
-        return []
-    output: List[Dict[str, Any]] = []
-    seen: set[str] = set()
-    for raw in values:
-        if not isinstance(raw, dict):
-            continue
-        followup_id = str(raw.get("followup_id") or "").strip()
-        question = _bounded_text(raw.get("question"), 1000)
-        disposition = str(raw.get("disposition") or "").strip().lower()
-        if not followup_id or not question or disposition not in FOLLOWUP_DISPOSITIONS:
-            continue
-        if followup_id in seen:
-            continue
-        item = {
-            "followup_id": followup_id[:160],
-            "question": question,
-            "why_it_matters": _bounded_text(raw.get("why_it_matters"), 1200),
-            "disposition": disposition,
-            "reason": _bounded_text(raw.get("reason"), 1200),
-            "evidence_references": _reference_values(raw.get("evidence_references")),
-            "suggested_instruction": _bounded_text(raw.get("suggested_instruction"), 1400),
-            "required_input": _bounded_text(raw.get("required_input"), 1200),
-            "source_round": _round_number(raw),
-            "direction": _bounded_text(raw.get("direction"), 800),
-            "lineage_id": _lineage(raw),
-        }
-        for field_name in ("execution_outcome", "execution_reference"):
-            value = raw.get(field_name)
-            if value not in (None, "", [], {}):
-                item[field_name] = _bounded_text(value, 1200)
-        output.append(item)
-        seen.add(followup_id)
-        if len(output) >= max(0, int(limit)):
-            break
-    return output
 
 
 def _result_projection(result: Any) -> Dict[str, Any]:
@@ -1104,7 +948,7 @@ def build_direction_projection(
     lineage_id: Optional[str] = None,
     max_rounds: int = MAX_DIRECTION_ROUNDS,
 ) -> Dict[str, Any]:
-    """Collect bounded evidence and follow-up records for one direction."""
+    """Collect bounded evidence for one direction."""
     target_lineage = str(
         lineage_id or getattr(state, "restore_branch_id", None) or "main"
     ).strip() or "main"
@@ -1154,80 +998,6 @@ def build_direction_projection(
         for item in matching_results
         if item.get("direction_key")
     }
-    reviews: List[Dict[str, Any]] = []
-    followups: List[Dict[str, Any]] = []
-    for raw_review in reversed(list(getattr(state, "post_execution_reviews", None) or [])):
-        if not isinstance(raw_review, dict) or _lineage(raw_review) != target_lineage:
-            continue
-        review_key = normalize_direction_text(
-            raw_review.get("direction_key") or raw_review.get("direction", "")
-        )
-        review_round = _round_number(raw_review)
-        review_identity = str(
-            raw_review.get("direction_pass_id")
-            or raw_review.get("direction_pass_identity")
-            or raw_review.get("result_identity_key")
-            or ""
-        )
-        matches = bool(
-            (key and review_key == key)
-            or (review_identity and review_identity in pass_identities)
-            or (not key and review_round in {r.get("round_number") for r in matching_results})
-        )
-        if not matches:
-            continue
-        review_copy = {
-            "review_status": _bounded_text(raw_review.get("review_status"), 80),
-            "review_reason": _bounded_text(raw_review.get("review_reason"), 1200),
-            "round_number": review_round,
-            "direction": _bounded_text(raw_review.get("direction") or resolved_direction, 800),
-            "direction_key": review_key or key,
-            "review_attempt_id": _bounded_text(raw_review.get("review_attempt_id"), 120),
-            "assessment": _model_dict(raw_review.get("assessment")),
-        }
-        reviews.append(review_copy)
-        pass_identity = review_identity or direction_pass_identity(
-            target_lineage, review_round, review_key or key,
-        )
-        items = _review_followup_values(raw_review)
-        # Review records are already sanitized at decision persistence. Keep
-        # their IDs and mutable outcome fields unchanged across projection.
-        followups.extend(_stored_followup_items(items))
-        if len(reviews) >= MAX_DIRECTION_REVIEWS:
-            break
-
-    unique_followups: List[Dict[str, Any]] = []
-    seen_followups: set[str] = set()
-    for item in followups:
-        if item["followup_id"] in seen_followups:
-            continue
-        seen_followups.add(item["followup_id"])
-        unique_followups.append(item)
-        if len(unique_followups) >= MAX_DIRECTION_FOLLOWUPS:
-            break
-
-    chat_outcomes: List[Dict[str, Any]] = []
-    followup_ids = {item["followup_id"] for item in unique_followups}
-    for message in reversed(list(getattr(state, "chat_messages", None) or [])):
-        if not isinstance(message, dict):
-            continue
-        if str(message.get("branch_id") or "main") != target_lineage:
-            continue
-        message_followup = str(message.get("followup_id") or "")
-        if not message_followup or message_followup not in followup_ids:
-            continue
-        chat_outcomes.append({
-            "id": _bounded_text(message.get("id"), 120),
-            "role": _bounded_text(message.get("role"), 40),
-            "followup_id": message_followup,
-            "branch_id": target_lineage,
-            "reply_to": _bounded_text(message.get("reply_to"), 120),
-            "content": _bounded_text(message.get("content"), 1600),
-            "timestamp": _bounded_text(message.get("timestamp"), 80),
-        })
-        if len(chat_outcomes) >= MAX_DIRECTION_CHAT_OUTCOMES:
-            break
-
     available_data = ""
     try:
         available_data = _bounded_text(state.build_experimental_design_summary(), 2400)
@@ -1248,9 +1018,6 @@ def build_direction_projection(
         "pass_identities": sorted(pass_identities),
         "candidate": candidate_projection,
         "rounds": matching_results,
-        "reviews": reviews,
-        "followups": unique_followups,
-        "chat_outcomes": chat_outcomes,
         "available_data": available_data,
         "omissions": omissions,
     }
@@ -1401,45 +1168,6 @@ def build_direction_projection_block(
             if program.get("missing_evidence"):
                 lines.append("Missing/limiting evidence: " + _values_text(program["missing_evidence"], 4))
 
-    for review in (projection.get("reviews") or [])[:MAX_DIRECTION_REVIEWS]:
-        if review.get("review_attempt_id"):
-            _add_refs([review["review_attempt_id"]])
-        if review.get("assessment"):
-            assessment = review["assessment"]
-            summary = assessment.get("summary") if isinstance(assessment, dict) else ""
-            if summary:
-                lines.append(
-                    f"Follow-up assessment (round {review.get('round_number', '?')}): "
-                    f"{_bounded_text(summary, 1200)}"
-                )
-            if isinstance(assessment, dict) and assessment.get("remaining_gaps"):
-                lines.append("Assessment limitations: " + _values_text(assessment["remaining_gaps"]))
-
-    if projection.get("followups"):
-        lines.append("Remaining questions and PI dispositions:")
-        for item in projection["followups"][:MAX_DIRECTION_FOLLOWUPS]:
-            line = f"- [{item.get('disposition')}] {item.get('question')}"
-            if item.get("why_it_matters"):
-                line += f" Why it matters: {item['why_it_matters']}"
-            if item.get("reason"):
-                line += f" Reason: {item['reason']}"
-            if item.get("evidence_references"):
-                line += " Evidence refs: " + _values_text(item["evidence_references"], 8)
-                _add_refs(item["evidence_references"])
-            if item.get("execution_reference"):
-                line += " Outcome ref: " + _bounded_text(item["execution_reference"], 160)
-                _add_refs([item["execution_reference"]])
-            lines.append(line)
-
-    if projection.get("chat_outcomes"):
-        lines.append("Chat outcomes linked to these follow-ups:")
-        for outcome in projection["chat_outcomes"][:MAX_DIRECTION_CHAT_OUTCOMES]:
-            role = _bounded_text(outcome.get("role"), 40) or "message"
-            content = _bounded_text(outcome.get("content"), 1000)
-            identity = _bounded_text(outcome.get("id"), 120)
-            if identity:
-                _add_refs([identity])
-            lines.append(f"- {role}: {content}" + (f" (message {identity})" if identity else ""))
     if projection.get("available_data"):
         lines.append("Available-data context:\n" + _bounded_text(projection["available_data"], 2400))
 
@@ -1495,35 +1223,3 @@ def build_direction_projection_block(
             body_lines.pop()
             omitted_count += 1
     return "\n".join(body_lines) + trailer
-
-
-def resolve_followup_reference(
-    state: Any,
-    followup_id: str,
-    *,
-    lineage_id: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-    """Resolve a stable follow-up only inside the owned active lineage."""
-    requested = str(followup_id or "").strip()
-    if not requested or len(requested) > 160:
-        return None
-    target_lineage = str(lineage_id or getattr(state, "restore_branch_id", None) or "main").strip() or "main"
-    for raw_review in reversed(list(getattr(state, "post_execution_reviews", None) or [])):
-        if not isinstance(raw_review, dict) or _lineage(raw_review) != target_lineage:
-            continue
-        round_number = _round_number(raw_review)
-        direction = str(raw_review.get("direction") or "").strip()
-        key = normalize_direction_text(raw_review.get("direction_key") or direction)
-        items = _stored_followup_items(_review_followup_values(raw_review))
-        for item in items:
-            if item.get("followup_id") != requested:
-                continue
-            projection = build_direction_projection(
-                state, item.get("direction") or direction, lineage_id=target_lineage,
-            )
-            return {
-                **item,
-                "direction_key": projection.get("direction_key") or key,
-                "source_context": projection,
-            }
-    return None

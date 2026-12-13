@@ -270,26 +270,29 @@ async def test_agent_default_secret_updates_for_one_user_do_not_overwrite_each_o
     }
 
 
-def test_global_config_reloads_supplementary_budget_from_current_default():
+def test_global_config_reloads_deployment_only_field_from_current_default():
     from backend.config import SystemConfig
 
+    default = SystemConfig().enable_method_decision_guidance
     legacy_payload = SystemConfig(
         api={"api_key": RAW_KEY, "llm_base_url": "https://global.test/v1"},
         bioinfo_max_steps=120,
-        post_execution_review_max_tasks=3,
-        post_execution_review_max_iterations=5,
+        enable_method_decision_guidance=not default,
     ).model_dump(mode="json")
+    legacy_payload.update({"enable_post_execution_review": True,
+                           "post_execution_review_max_tasks": 3,
+                           "post_execution_review_max_iterations": 5})
 
     restored = SystemConfig.model_validate(open_system_config_payload(legacy_payload))
-    assert restored.post_execution_review_max_iterations == 20
+    assert restored.enable_method_decision_guidance is default
     assert restored.bioinfo_max_steps == 120
-    assert restored.post_execution_review_max_tasks == 3
     assert restored.api.api_key == RAW_KEY
     assert restored.api.llm_base_url == "https://global.test/v1"
-    assert legacy_payload["post_execution_review_max_iterations"] == 5
+    assert not hasattr(restored, "post_execution_review_max_tasks")
 
     persisted = seal_system_config_payload(restored.model_dump(mode="json"))
-    assert "post_execution_review_max_iterations" not in persisted
+    assert "enable_method_decision_guidance" not in persisted
+    assert not any(key.startswith("post_execution_review") for key in persisted)
     assert persisted["api"]["api_key"].startswith(SEALED_SECRET_PREFIX)
     assert RAW_KEY not in json.dumps(persisted)
     assert SystemConfig.model_validate(

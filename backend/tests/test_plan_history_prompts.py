@@ -97,12 +97,9 @@ async def test_pi_synthesis_prompt_includes_recorded_plans():
     await pi.synthesize_round(state)
 
     prompt = pi.chat.await_args_list[0].args[0]
-    assert (
-        "## Recorded analysis plans (the newest is this round's execution record)"
-        in prompt
-    )
-    assert "QC passed" in prompt
-    assert "# Active plan" in prompt
+    assert "## Earlier analysis plans (this round's plans are in the chapter context below)" in prompt
+    assert "# Earlier plan" in prompt
+    assert prompt.count("# Active plan") == 1   # 只在章节上下文里出现一次
 
 
 def test_chat_context_includes_recorded_plans(tmp_path, monkeypatch):

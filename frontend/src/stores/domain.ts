@@ -18,14 +18,6 @@ export interface AuthUser {
   status?: 'active' | 'pending' | 'readonly' | 'deleting'
 }
 
-/** A report follow-up handoff waiting for the user to edit and send in Chat. */
-export interface PendingChatFollowup {
-  sessionId: string
-  branchId: string
-  followupId: string
-  instruction: string
-}
-
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type ContentBlock = Record<string, any>
@@ -164,24 +156,6 @@ export interface BulkInputProfile {
   createdAt: string
 }
 
-export interface MethodDecision {
-  id: string
-  modality: string
-  inputProfileId?: string
-  planStepId?: number
-  claimLevel: 'inferential' | 'descriptive' | 'not_feasible'
-  decisionStatus: 'selected' | 'not_selected' | 'inconclusive'
-  method: string
-  rationale: string
-  diagnostics: string[]
-  limitations: string
-  executionId: string
-  decisionSource: 'approved_plan_and_bioinformatics' | 'bioinformatics_with_pi_consultation'
-  piConsultationId?: string
-  roundNumber: number
-  createdAt: string
-}
-
 export interface GraphicAbstract {
   id: string
   prompt: string
@@ -296,7 +270,6 @@ export interface Session {
   publicationTables?: PublicationTable[]
   figureRevisionTasks?: FigureRevisionTask[]
   bulkInputProfiles?: BulkInputProfile[]
-  methodDecisions?: MethodDecision[]
   graphicAbstract?: GraphicAbstract
   integratedReport?: string
   integratedReportPublication?: IntegratedReportPublication

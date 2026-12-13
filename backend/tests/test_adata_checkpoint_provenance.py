@@ -39,7 +39,7 @@ def test_explicit_source_receipt_wins_over_active_cohort():
         "exec-old",
         fallback_lineage="branch-new",
         fallback_round=7,
-        fallback_plan_id="plan-new",
+        plan_id="plan-new",
     )
     assert error is None
     assert provenance["analysis_generation"] == 2
@@ -57,7 +57,7 @@ def test_explicit_missing_source_is_technical_error_not_active_fallback():
         "exec-missing",
         fallback_lineage="branch-new",
         fallback_round=7,
-        fallback_plan_id="plan-new",
+        plan_id="plan-new",
     )
     assert provenance == {}
     assert "does not resolve" in str(error)
@@ -71,7 +71,7 @@ def test_explicit_failed_source_is_technical_error_not_active_fallback():
         "exec-old",
         fallback_lineage="branch-new",
         fallback_round=7,
-        fallback_plan_id="plan-new",
+        plan_id="plan-new",
     )
     assert provenance == {}
     assert "not a successful evidence receipt" in str(error)
@@ -84,7 +84,7 @@ def test_no_source_id_is_labeled_legacy_fallback():
         None,
         fallback_lineage="branch-new",
         fallback_round=7,
-        fallback_plan_id="plan-new",
+        plan_id="plan-new",
     )
     assert error is None
     assert provenance["legacy_provenance"] is True

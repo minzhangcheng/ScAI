@@ -169,7 +169,6 @@ def _table_excerpt(table, reference):
 def attach_evidence_sources(state, records):
     """Freeze the submitted brief's exact references before later score updates."""
     scores = {score.id: score for score in state.score_definitions}
-    plans = {plan.id: plan for plan in state.scoring_plans}
     tables = {table.id: table for table in state.publication_tables}
     for record in records:
         summary = normalize_evidence_summary(record.get("evidence_summary"))
@@ -187,18 +186,9 @@ def attach_evidence_sources(state, records):
                     source.update(score.model_dump(mode="json", include={
                         "id", "score_name", "method", "gene_list", "gene_list_source",
                         "definition_kind", "definition_status", "definition_artifacts",
-                        "n_genes", "n_genes_matched", "panel_hash", "plan_id",
-                        "plan_drift", "round_number", "parameters",
+                        "n_genes", "n_genes_matched", "panel_hash", "testing_family",
+                        "review_observations", "round_number", "parameters",
                     }))
-                    plan = plans.get(score.plan_id)
-                    if plan is not None:
-                        try:
-                            source["frozen_plan"] = plan.model_dump(mode="json", include={
-                                "id", "hypothesis", "falsifier", "panel_genes", "panel_source",
-                                "baseline_genes", "baseline_source", "edit_operations",
-                            })
-                        except Exception as exc:
-                            source["note"] = _failure_note("frozen-plan snapshot", exc, plan.id)
             except Exception as exc:
                 source["note"] = _failure_note("score snapshot", exc, score_id)
             sources.append(source)
@@ -334,8 +324,6 @@ def _source_preview(source):
         }
         if source.get("note"):
             preview = {"note": source["note"], **preview}
-        if source.get("frozen_plan"):
-            preview["frozen_panel_genes"] = source["frozen_plan"].get("panel_genes", [])[:16]
     elif source.get("kind") == "table":
         # Put nominated values before metadata, so a compact view still
         # shows the numbers rather than only a table's existence.

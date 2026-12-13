@@ -84,6 +84,7 @@ class CodeExecution(BaseModel):
     # Version 2 records are host-bound execution receipts. None identifies
     # historical executions that predate exact plan/cohort provenance.
     evidence_schema_version: Optional[int] = None
+    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     plan_id: Optional[str] = None
     plan_step_ids: List[int] = Field(default_factory=list)
     execution_purpose: Literal[
@@ -162,29 +163,6 @@ class BulkInputProfile(BaseModel):
     created_at: datetime = Field(default_factory=datetime.now)
 
 
-class MethodDecision(BaseModel):
-    """Agent scientific choice linked to objective execution provenance."""
-
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    modality: str = "bulk_rna_seq"
-    input_profile_id: Optional[str] = None
-    plan_step_id: Optional[int] = None
-    claim_level: Literal["inferential", "descriptive", "not_feasible"]
-    decision_status: Literal[
-        "selected", "not_selected", "inconclusive",
-    ] = "selected"
-    method: str
-    rationale: str
-    diagnostics: List[str] = Field(default_factory=list)
-    limitations: str = ""
-    execution_id: str
-    decision_source: Literal[
-        "approved_plan_and_bioinformatics", "bioinformatics_with_pi_consultation",
-    ] = "approved_plan_and_bioinformatics"
-    pi_consultation_id: Optional[str] = None
-    round_number: int = 0
-    created_at: datetime = Field(default_factory=datetime.now)
-
 class AnalysisStep(BaseModel):
     """A single step in the bioinformatics agent analysis log, covering all tool call types"""
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -206,6 +184,7 @@ class AnalysisStep(BaseModel):
     code_error: Optional[str] = None
     code_description: Optional[str] = None
     code_step_type: Optional[str] = None  # "technical" | "biological" (from tool arg step_type)
+    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     plan_id: Optional[str] = None
     plan_step_ids: List[int] = Field(default_factory=list)
     execution_purpose: Optional[str] = None
@@ -240,6 +219,7 @@ class AnalysisStep(BaseModel):
     pub_figure_name: Optional[str] = None
     pub_figure_description: Optional[str] = None
     pub_figure_type: Optional[str] = None
+    # Legacy provenance (pre-0.69.2 plan binding). New records keep the defaults; figure_provenance validators still read these on old sessions.
     pub_figure_plan_step_id: Optional[int] = None
     pub_figure_code: Optional[str] = None
     pub_figure_result: Optional[str] = None
@@ -304,45 +284,12 @@ class ScoreDefinition(BaseModel):
     # this score. The adjusted p-value depends on the other sets in the call,
     # so a family that is not declared cannot be interpreted.
     testing_family: List[str] = Field(default_factory=list)
-    # Legacy plan link from before testing families were recorded on the score.
-    # Kept so old sessions still load; new scores leave plan_id empty.
-    plan_id: str = ""
     panel_hash: str = ""
-    plan_drift: Dict[str, Any] = Field(default_factory=dict)
+    # PI review observations recorded with the score at registration time, so
+    # they reach the report instead of only the executor log.
+    review_observations: List[str] = Field(default_factory=list)
     round_number: int = 0
     timestamp: datetime = Field(default_factory=datetime.now)
-
-class ScoringPlan(BaseModel):
-    """A scoring plan frozen before its result is known.
-
-    Curating a gene panel is a legitimate judgement; revising it after seeing
-    the enrichment result is selection on the outcome. Freezing the panel makes
-    the difference auditable -- see services/analysis_plan for what this does
-    and does not prove.
-    """
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    score_name: str                    # links the plan to the score it governs
-    method: str                        # intended computation
-    hypothesis: str = ""               # what this score is meant to test
-    falsifier: str = ""                # what result would argue against it
-    # The frozen panel and its digest. panel_hash is what register_score checks.
-    panel_genes: List[str] = Field(default_factory=list)
-    panel_hash: str = ""
-    panel_source: str = ""             # provenance of the panel as scored
-    # The unedited database set this panel was derived from, when there is one.
-    # Keeping it lets the report show the curated and original side by side
-    # instead of only whichever one was finally used.
-    baseline_genes: List[str] = Field(default_factory=list)
-    baseline_source: str = ""
-    edit_operations: List[Dict[str, Any]] = Field(default_factory=list)
-    # Every gene set intended to go into the same multiple-testing correction.
-    # GSEA q-values depend on which other sets share the call, so a family that
-    # is not declared cannot be checked.
-    testing_family: List[str] = Field(default_factory=list)
-    registered_at_step: int = 0
-    round_number: int = 0
-    timestamp: datetime = Field(default_factory=datetime.now)
-
 
 class TreatmentGroup(BaseModel):
     """A treatment/experimental group definition"""

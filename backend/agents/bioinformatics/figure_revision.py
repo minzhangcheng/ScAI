@@ -2,10 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 import uuid
-from pathlib import Path
-from types import SimpleNamespace
 
 from .figure_persistence import abandon_render, guard_attempt_await
 from .figure_preflight import FigureAttemptState
@@ -68,36 +65,17 @@ async def execute_revision_candidate(
 ):
     deps = attempt.deps
     agent = attempt.agent
-    figure_followup = attempt.request.producer_run_kind == "figure_followup"
-    if figure_followup:
-        from ...services.figure_followup import validate_plotting_only_code
-
-        capability_error = validate_plotting_only_code(source)
-        if capability_error:
-            return SimpleNamespace(
-                output="",
-                error=f"Figure follow-up revision rejected: {capability_error}",
-            ), None
-
     candidate_id = str(uuid.uuid4())
-    candidate_figures_dir = (
-        Path(agent.sandbox.working_dir) / "figures"
-        if figure_followup
-        else attempt.figures_dir
-    )
+    candidate_figures_dir = attempt.figures_dir
     candidate_dir, candidate_jpg, candidate_pdf = deps.get(
         "_new_render_attempt_paths"
     )(candidate_figures_dir, attempt.safe_name, candidate_id)
-    if figure_followup:
-        instrumented_source, candidate_sensitive_call_count = source, 0
-        candidate_preinstall_runtime = False
-    else:
-        instrumented_source, candidate_sensitive_call_count = deps.get(
-            "instrument_expression_contract_calls"
-        )(source)
-        candidate_preinstall_runtime = deps.get(
-            "has_direct_expression_contract_call"
-        )(source)
+    instrumented_source, candidate_sensitive_call_count = deps.get(
+        "instrument_expression_contract_calls"
+    )(source)
+    candidate_preinstall_runtime = deps.get(
+        "has_direct_expression_contract_call"
+    )(source)
     runtime_code = deps.get("build_expression_runtime_code")
     guarded_source = (
         instrumented_source
@@ -119,11 +97,9 @@ async def execute_revision_candidate(
             deps.get("_discard_render_attempt")(candidate_dir)
             return runtime_setup, None
 
-    representation_will_change = False
-    if not figure_followup:
-        representation_will_change = deps.get("mutates_expression_representation")(
-            source
-        )
+    representation_will_change = deps.get("mutates_expression_representation")(
+        source
+    )
     preexisting_versions = (
         deps.get("workspace_artifact_versions")(agent.sandbox.working_dir)
         if representation_will_change
@@ -141,39 +117,37 @@ async def execute_revision_candidate(
                 wrapper, skip_safety_check=True
             )
         finally:
-            if not figure_followup:
-                try:
-                    (
-                        _invalidated_count,
-                        _stale_stems,
-                        candidate_staleness_note,
-                    ) = deps.get("record_executed_representation_change")(
-                        attempt.state,
-                        source,
-                        agent.sandbox.working_dir,
-                        preexisting_versions,
-                        execution_started=execution_started,
-                    )
-                    if candidate_staleness_note:
-                        attempt.staleness_note = candidate_staleness_note
-                except Exception as provenance_error:
-                    deps.get("logger").warning(
-                        "[Bioinformatics] Could not record revised figure expression "
-                        "representation invalidation: %s",
-                        deps.get("compact_traceback")(
-                            str(provenance_error), max_chars=1000
-                        ),
-                    )
+            try:
+                (
+                    _invalidated_count,
+                    _stale_stems,
+                    candidate_staleness_note,
+                ) = deps.get("record_executed_representation_change")(
+                    attempt.state,
+                    source,
+                    agent.sandbox.working_dir,
+                    preexisting_versions,
+                    execution_started=execution_started,
+                )
+                if candidate_staleness_note:
+                    attempt.staleness_note = candidate_staleness_note
+            except Exception as provenance_error:
+                deps.get("logger").warning(
+                    "[Bioinformatics] Could not record revised figure expression "
+                    "representation invalidation: %s",
+                    deps.get("compact_traceback")(
+                        str(provenance_error), max_chars=1000
+                    ),
+                )
     except BaseException:
         deps.get("_discard_render_attempt")(candidate_dir)
         raise
-    if not figure_followup:
-        contracts = deps.get("parse_expression_contracts")(candidate_result.output)
-        if contracts:
-            deps.get("record_expression_contract")(attempt.state, contracts)
-        candidate_result.output = deps.get("strip_expression_contract_markers")(
-            candidate_result.output
-        )
+    contracts = deps.get("parse_expression_contracts")(candidate_result.output)
+    if contracts:
+        deps.get("record_expression_contract")(attempt.state, contracts)
+    candidate_result.output = deps.get("strip_expression_contract_markers")(
+        candidate_result.output
+    )
     if candidate_result.error:
         candidate_result.error = deps.get("compact_traceback")(
             candidate_result.error, max_chars=3000
@@ -190,32 +164,6 @@ async def execute_revision_candidate(
     if candidate_error:
         deps.get("_discard_render_attempt")(candidate_dir)
         return candidate_result, candidate_error
-    if figure_followup:
-        owner_dir = None
-        try:
-            owner_dir, owner_jpg, owner_pdf = deps.get(
-                "_new_render_attempt_paths"
-            )(attempt.figures_dir, attempt.safe_name, candidate_id)
-            shutil.copyfile(candidate_jpg, owner_jpg)
-            shutil.copyfile(candidate_pdf, owner_pdf)
-            jpg_sha = deps.get("image_file_sha256")(candidate_jpg)
-            pdf_sha = deps.get("pdf_file_sha256")(candidate_pdf)
-            if (
-                not jpg_sha
-                or not pdf_sha
-                or jpg_sha != deps.get("image_file_sha256")(owner_jpg)
-                or pdf_sha != deps.get("pdf_file_sha256")(owner_pdf)
-            ):
-                raise OSError("validated renderer bytes changed while being staged")
-        except OSError as exc:
-            if owner_dir is not None:
-                deps.get("_discard_render_attempt")(owner_dir)
-            deps.get("_discard_render_attempt")(candidate_dir)
-            return candidate_result, (
-                f"Could not transfer validated figure revision from disposable renderer: {exc}"
-            )
-        deps.get("_discard_render_attempt")(candidate_dir)
-        candidate_dir, candidate_jpg, candidate_pdf = owner_dir, owner_jpg, owner_pdf
     candidate_error = deps.get("_publish_render_attempt")(
         candidate_dir,
         candidate_jpg,
@@ -239,7 +187,7 @@ def _accept_revision_output(attempt: FigureAttemptState, result, revised_code: s
         figure.source_execution_id,
         fallback_lineage=figure.lineage_id,
         fallback_round=figure.round_number,
-        fallback_plan_id=figure.plan_id,
+        plan_id=figure.plan_id,
         current_receipts=getattr(attempt.agent, "code_history", None) or [],
     )
     if provenance_error:
@@ -316,10 +264,6 @@ async def perform_revision(
     )
     attempt.revision_count += 1
     attempt.figure.revision_count = attempt.revision_count
-    revision_kwargs = (
-        {"figure_followup": True}
-        if attempt.request.producer_run_kind == "figure_followup" else {}
-    )
     try:
         revised_code = await agent._revise_figure_code(
             attempt.current_code,
@@ -331,7 +275,6 @@ async def perform_revision(
             attempt.figure.png_base64,
             revision_history=attempt.revision_history,
             layout_violations=attempt.figure.layout_violations,
-            **revision_kwargs,
         )
     except UpstreamExhaustedError:
         abandon_render(attempt)
@@ -419,7 +362,6 @@ async def perform_revision(
             attempt.figure.png_base64,
             revision_history=attempt.revision_history,
             layout_violations=attempt.figure.layout_violations,
-            **revision_kwargs,
         )
         is_valid_retry, _retry_error = agent._validate_code(retry_code)
         if is_valid_retry:

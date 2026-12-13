@@ -34,7 +34,6 @@ from backend.services.report.figure_discovery import (
 )
 from backend.workflow.direction_coverage import (
     clone_round_results_for_branch,
-    normalize_direction_key,
     normalize_legacy_round_result,
 )
 
@@ -593,39 +592,6 @@ def build_lineage_report_state(
         if step.executor_run_kind != "chat"
         or step.chat_review_id in chat_review_ids
     ]
-    inherited_round_keys = {
-        (
-            str(result.inherited_from_lineage_id),
-            int(result.round_number),
-            str(result.direction_key or ""),
-        )
-        for result in report_state.round_results
-        if result.inherited_from_lineage_id
-    }
-
-    def _review_belongs_to_report(review: Any) -> bool:
-        if not isinstance(review, dict):
-            return True
-        review_lineage = str(review.get("lineage_id") or "main").strip()
-        if review_lineage == target:
-            return True
-        try:
-            review_round = int(review.get("round_number", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
-            return False
-        review_direction = normalize_direction_key(
-            str(review.get("direction_key") or review.get("direction") or "")
-        )
-        return (review_lineage, review_round, review_direction) in inherited_round_keys
-
-    # Review records are session-level state and may contain decisions from
-    # several restored branches. Keep target-owned records plus records whose
-    # exact round identity was explicitly inherited into this branch.
-    report_state.post_execution_reviews = [
-        review
-        for review in (report_state.post_execution_reviews or [])
-        if _review_belongs_to_report(review)
-    ]
     selected_figures = []
     for figure in report_state.publication_figures:
         figure_lineage = str(getattr(figure, "lineage_id", None) or "main")
@@ -694,20 +660,6 @@ def build_lineage_report_state(
                 receipt_lineage
             )
 
-        inherited_round_lineages = {
-            (source_lineage, round_number)
-            for source_lineage, round_number, _direction_key in inherited_round_keys
-        }
-        method_receipt_identities: dict[str, set[tuple[str, int]]] = {}
-        for decision in report_state.method_decisions:
-            execution_id = str(decision.execution_id or "")
-            decision_round = int(decision.round_number or 0)
-            for source_lineage, round_number in inherited_round_lineages:
-                if execution_id and decision_round == round_number:
-                    method_receipt_identities.setdefault(
-                        execution_id, set()
-                    ).add((source_lineage, round_number))
-
         eligible_execution_by_id = {}
         artifact_execution_by_id = {}
         for execution in report_state.code_history:
@@ -717,10 +669,6 @@ def build_lineage_report_state(
                 execution_lineage == target
                 or execution_lineage
                 in finding_receipt_lineages.get(execution_id, set())
-                or (
-                    execution_lineage,
-                    int(execution.round_number or 0),
-                ) in method_receipt_identities.get(execution_id, set())
             ) and execution_is_current_receipt(
                 execution,
                 lineage_id=execution_lineage,
@@ -798,19 +746,14 @@ def build_lineage_report_state(
             if (source_id := _linked_artifact_execution_id(artifact)) is not None
         }
         # Historical report projection keeps every receipt that resolves to a
-        # retained finding, artifact or method-decision source on an authorized
-        # lineage.  It does not require the receipt to match today's active
-        # generation/cohort.
+        # retained finding or artifact source on an authorized lineage. It does
+        # not require the receipt to match today's active generation/cohort.
         report_execution_ids = (
             set(eligible_execution_by_id) | retained_artifact_execution_ids
         )
         report_state.code_history = [
             execution for execution in report_state.code_history
             if str(execution.id) in report_execution_ids
-        ]
-        report_state.method_decisions = [
-            decision for decision in report_state.method_decisions
-            if decision.execution_id in eligible_execution_by_id
         ]
         report_state.analysis_log = [
             step for step in report_state.analysis_log
@@ -1050,7 +993,7 @@ def build_lineage_report_state(
         report_state.sandbox_state = sandbox_state
     if target != "main":
         _restrict_unowned_branch_figures(report_state, workspace_path)
-    from backend.services.figure_followup import revalidate_publication_figures
+    from backend.services.figure_provenance import revalidate_publication_figures
 
     revalidate_publication_figures(report_state)
     return report_state

@@ -647,33 +647,6 @@ class SystemConfig(BaseModel):
         description="Max consecutive end-of-run plan-check continues; 0 disables continuing and ends the run at the check.",
     )
 
-    enable_post_execution_review: bool = Field(
-        default=True,
-        description="Deprecated since 0.69.2; has no effect. Enable the gated post-execution review (plan-versus-evidence audit -> PI triage -> restricted supplementary execution -> PI re-assessment) at the end of a bioinformatics execution. The plan audit itself always runs; this flag only controls the supplementary pass.",
-    )
-    post_execution_review_max_tasks: int = Field(
-        default=5,
-        ge=0,
-        le=10,
-        description="Deprecated since 0.69.2; has no effect. Max supplementary tasks the PI may commission per execution. This is the cost ceiling: a PI asked what else could be done proposes something every time, so the budget is fixed here rather than left to its judgment. 0 disables commissioning while keeping the audit.",
-    )
-    post_execution_review_max_iterations: int = Field(
-        default=20,
-        ge=1,
-        le=20,
-        description="Deprecated since 0.69.2; has no effect. Execution ceiling for the supplementary executor, reloaded from the code default on backend startup rather than persisted global settings. The actual allowance is twice the approved task count, capped by this setting and a hard limit of 20. One final reporting-only request is reserved separately.",
-    )
-    post_execution_review_timeout_seconds: int = Field(
-        default=0,
-        ge=0,
-        description="Deprecated since 0.69.2; has no effect. Wall-clock budget (seconds) for ONE supplementary step — its code generation, its execution and result capture. 0 (default) derives it from sandbox_timeout plus an LLM allowance, so a heavy analysis (GRN inference, deconvolution training, full ligand-receptor aggregation) gets its whole allowance rather than inheriting what earlier steps left over. Individual cells are also bounded and interrupted by sandbox_timeout itself. A step that overruns interrupts the kernel and is reported back to the executor, which then picks a cheaper route — it does not abandon the pass.",
-    )
-    post_execution_review_total_timeout_seconds: int = Field(
-        default=0,
-        ge=0,
-        description="Deprecated since 0.69.2; has no effect. Admission budget (seconds) for the supplementary pass. 0 derives it from the actual execution allowance plus one reporting-only request. It is raised to at least one execution step plus reporting. Reporting time is reserved before admitting execution steps; started steps retain their full timeout. Each LLM request has an effective minimum set by SCAI_LLM_TIMEOUT_SECONDS (default 600 seconds).",
-    )
-
     # State persistence (deprecated: use get_session_states/get_session_workspace instead)
     # Kept for serialization compatibility only.
     state_dir: str = str(STATE_DIR)

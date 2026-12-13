@@ -12,7 +12,7 @@ from backend.models.schemas import (
 )
 from backend.services import plan_book
 from backend.services.report.round_chapters import (
-    _chapter_analysis_context, assemble_round_chapter, chapter_prompt,
+    _chapter_analysis_context, assemble_round_chapter, chapter_plans, chapter_prompt,
     report_artifact_names, round_artifact_catalog,
 )
 from backend.tests.figure_image_helpers import write_valid_image
@@ -166,6 +166,22 @@ def test_saved_reference_cannot_borrow_a_same_named_replacement(tmp_path):
     write_valid_image(replacement, color=(220, 10, 10), min_bytes=2200)
     names = report_artifact_names(state, {"baseline.jpg": replacement}, [])
     assert original.id not in names
+
+
+@pytest.mark.parametrize("cited", [False, True])
+def test_chapter_plans_skip_superseded_unless_cited(tmp_path, cited):
+    state = _state(tmp_path)
+    old = plan_book.create_plan_doc(state, round_number=1, stage="full",
+                                    markdown="# Old\n\n## Steps\n1. A", direction="round")
+    plan_book.approve(old, by=["pi"])
+    new = plan_book.create_plan_doc(state, round_number=1, stage="full",
+                                    markdown="# New\n\n## Steps\n1. B", direction="round")
+    plan_book.approve(new, by=["pi"])
+    old.status = "superseded"
+    if cited:
+        state.publication_figures[0].plan_id = old.key
+    keys = [doc.key for doc in chapter_plans(state, round_artifact_catalog(state))]
+    assert keys == ([old.key, new.key] if cited else [new.key])
 
 
 def test_chapter_context_reads_plan_documents(tmp_path):

@@ -142,18 +142,14 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
     agent = attempt.agent
     deps = attempt.deps
     logger = deps.get("logger")
-    figure_followup = request.producer_run_kind == "figure_followup"
-    instrumented_code, sensitive_call_count = (
-        (request.code, 0)
-        if figure_followup
-        else deps.get("instrument_expression_contract_calls")(request.code)
-    )
-    preinstall_expression_runtime = (
-        False if figure_followup
-        else deps.get("has_direct_expression_contract_call")(request.code)
-    )
+    instrumented_code, sensitive_call_count = deps.get(
+        "instrument_expression_contract_calls"
+    )(request.code)
+    preinstall_expression_runtime = deps.get(
+        "has_direct_expression_contract_call"
+    )(request.code)
     runtime_code = deps.get("build_expression_runtime_code")
-    guarded_code = request.code if figure_followup else (
+    guarded_code = (
         instrumented_code
         if preinstall_expression_runtime or not sensitive_call_count
         else runtime_code() + "\n" + instrumented_code
@@ -168,15 +164,14 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
                 runtime_setup.error, max_chars=3000
             )
 
-    if not figure_followup:
-        representation_will_change = deps.get("mutates_expression_representation")(
-            request.code
-        )
-        attempt.preexisting_artifact_versions = (
-            deps.get("workspace_artifact_versions")(agent.sandbox.working_dir)
-            if representation_will_change
-            else {}
-        )
+    representation_will_change = deps.get("mutates_expression_representation")(
+        request.code
+    )
+    attempt.preexisting_artifact_versions = (
+        deps.get("workspace_artifact_versions")(agent.sandbox.working_dir)
+        if representation_will_change
+        else {}
+    )
     attempt.attempt_dir, attempt.staged_jpg_path, attempt.staged_pdf_path = deps.get(
         "_new_render_attempt_paths"
     )(attempt.figures_dir, attempt.safe_name, attempt.render_attempt_id)
@@ -197,36 +192,34 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
                 attempt.wrapped_code, skip_safety_check=True
             )
         finally:
-            if not figure_followup:
-                try:
-                    (
-                        _invalidated_count,
-                        _stale_stems,
-                        attempt.staleness_note,
-                    ) = deps.get("record_executed_representation_change")(
-                        attempt.state,
-                        request.code,
-                        agent.sandbox.working_dir,
-                        attempt.preexisting_artifact_versions,
-                        execution_started=user_code_execution_started,
-                    )
-                except Exception as provenance_error:
-                    logger.warning(
-                        "[Bioinformatics] Could not record figure expression "
-                        "representation invalidation: %s",
-                        deps.get("compact_traceback")(
-                            str(provenance_error), max_chars=1000
-                        ),
-                    )
+            try:
+                (
+                    _invalidated_count,
+                    _stale_stems,
+                    attempt.staleness_note,
+                ) = deps.get("record_executed_representation_change")(
+                    attempt.state,
+                    request.code,
+                    agent.sandbox.working_dir,
+                    attempt.preexisting_artifact_versions,
+                    execution_started=user_code_execution_started,
+                )
+            except Exception as provenance_error:
+                logger.warning(
+                    "[Bioinformatics] Could not record figure expression "
+                    "representation invalidation: %s",
+                    deps.get("compact_traceback")(
+                        str(provenance_error), max_chars=1000
+                    ),
+                )
     except BaseException:
         _discard_attempt_staging(attempt)
         raise
 
-    if not figure_followup:
-        expression_contracts = deps.get("parse_expression_contracts")(result.output)
-        if expression_contracts:
-            deps.get("record_expression_contract")(attempt.state, expression_contracts)
-        result.output = deps.get("strip_expression_contract_markers")(result.output)
+    expression_contracts = deps.get("parse_expression_contracts")(result.output)
+    if expression_contracts:
+        deps.get("record_expression_contract")(attempt.state, expression_contracts)
+    result.output = deps.get("strip_expression_contract_markers")(result.output)
     attempt.result = result
 
     if result.error:
@@ -287,7 +280,7 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
         request.source_execution_id,
         fallback_lineage=attempt.active_lineage,
         fallback_round=int(attempt.state.current_round or 0),
-        fallback_plan_id=attempt.current_plan_id,
+        plan_id=attempt.current_plan_id,
         current_receipts=getattr(attempt.agent, "code_history", None) or [],
     )
     if provenance_error:
@@ -363,21 +356,17 @@ async def execute_initial_render(attempt: FigureAttemptState) -> str | None:
             str(getattr(source_receipt, "adata_source_preparation_id", "") or "")
             or None
         ),
-        figure_followup_task_id=(
-            str(request.figure_followup_task_id or "") or None
-        ),
         expression_provenance=dict(
             attempt.sandbox_state.get("expression_contract_v1") or {}
         ),
     )
     agent._refresh_figure_integrity_hashes(figure)
     if receipt_bound_result:
-        from ...services.figure_followup import validate_publication_figure_provenance
+        from ...services.figure_provenance import validate_publication_figure_provenance
 
         reason = validate_publication_figure_provenance(
             attempt.state,
             figure,
-            followup_scope=request.figure_followup_scope,
             current_receipts=getattr(attempt.agent, "code_history", None) or [],
         )
         if reason:

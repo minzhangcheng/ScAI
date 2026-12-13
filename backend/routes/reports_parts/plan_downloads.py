@@ -9,7 +9,9 @@ from backend.models.schemas import AnalysisState
 from backend.services import plan_book
 from backend.services.report.paths import resolve_report_target_lineage
 from backend.utils.auth import require_session_ownership
-from backend.utils.files import content_disposition_header, slugify_session_name
+from backend.utils.files import (
+    content_disposition_header, slugify_session_name, validate_session_id,
+)
 
 from .core import router
 
@@ -22,6 +24,7 @@ async def download_plan_file(
     state: AnalysisState = Depends(require_session_ownership),
 ) -> Response:
     """Download one recorded analysis-plan Markdown file for the selected lineage."""
+    validate_session_id(session_id)
     lineage_id = resolve_report_target_lineage(branch_id)
     for plan_file in plan_book.plan_files(state, lineage_id=lineage_id):
         if plan_file.name == filename:
@@ -43,6 +46,7 @@ async def download_all_plans(
     state: AnalysisState = Depends(require_session_ownership),
 ) -> Response:
     """Download every recorded analysis-plan Markdown file as a zip for the selected lineage."""
+    validate_session_id(session_id)
     lineage_id = resolve_report_target_lineage(branch_id)
     plan_files = plan_book.plan_files(state, lineage_id=lineage_id)
     if not plan_files:

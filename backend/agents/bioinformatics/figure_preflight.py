@@ -168,8 +168,6 @@ class FigureRequestContext:
     dependencies: FigureDependencies
     producer_run_kind: str = "ordinary"
     producer_run_scope_id: Optional[str] = None
-    figure_followup_task_id: Optional[str] = None
-    figure_followup_scope: Optional[dict[str, Any]] = None
     analysis_metadata: Optional[dict[str, str]] = None
 
 
@@ -235,28 +233,12 @@ async def prepare_figure_request(
     logger.info(
         "[Bioinformatics] Generating publication figure: %s", request.figure_name
     )
-    if request.producer_run_kind == "figure_followup":
-        from ...services.figure_followup import validate_plotting_only_code
-
-        capability_error = validate_plotting_only_code(request.code)
-        if capability_error:
-            return None, f"Figure follow-up request rejected: {capability_error}"
     is_valid, error_msg = agent._validate_code(request.code)
     if not is_valid:
         return None, f"Error: Code validation failed - {error_msg}"
 
     runtime_figures_dir = Path(agent.sandbox.working_dir) / "figures"
     figures_dir = runtime_figures_dir
-    if request.producer_run_kind == "figure_followup":
-        try:
-            from ...config import get_session_workspace
-
-            figures_dir = get_session_workspace(request.state.id) / "figures"
-        except Exception as exc:
-            logger.exception(
-                "Could not resolve owner figure workspace for follow-up render"
-            )
-            return None, f"Could not resolve figure follow-up publication workspace: {exc}"
     try:
         from ...config import get_session_workspace
 
@@ -305,7 +287,6 @@ async def prepare_figure_request(
     revision_task = find_figure_revision_task(
         request.state,
         plan_id=current_plan_id,
-        plan_requirement_key=request.plan_requirement_key,
         logical_figure_id=logical_id,
     )
     starting_revision_count = (
@@ -332,12 +313,4 @@ async def prepare_figure_request(
         current_code=request.code,
         revision_count=starting_revision_count,
     )
-    if request.producer_run_kind == "figure_followup":
-        (
-            attempt.render_attempt_dir,
-            attempt.render_jpg_path,
-            attempt.render_pdf_path,
-        ) = deps.get("_new_render_attempt_paths")(
-            runtime_figures_dir, safe_name, attempt.render_attempt_id
-        )
     return attempt, None

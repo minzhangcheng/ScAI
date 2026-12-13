@@ -1,7 +1,4 @@
 """Contracts for deterministic report completeness and quality disclosures."""
-from types import SimpleNamespace
-
-
 from backend.models.schemas import (
     AnalysisState,
     RoundResult,
@@ -57,36 +54,7 @@ def test_legacy_and_current_evidence_limits_are_nonblocking_cautions():
     assert build_quality_disclosures(future)["status"] == "incomplete"
 
 
-def test_quality_disclosures_have_no_post_execution_reviews():
-    state = SimpleNamespace(
-        round_results=[],
-        post_execution_reviews=[{
-            "round_number": 1,
-            "review_status": "no_action",
-            "review_plan": {
-                "verdict": "no_action",
-                "step_decisions": [
-                    {"plan_step_id": 1, "status": "completed"},
-                    {"plan_step_id": 2, "status": "skipped"},
-                ],
-            },
-            "plan_audit": {"n_steps": 2, "n_unmet": 0},
-            "assessment": {"remaining_gaps": []},
-        }],
-        annotation_record=None,
-        annotation_state=None,
-    )
-
-    quality = build_quality_disclosures(state)
-
-    assert "post_execution_reviews" not in quality
-    assert not any(
-        "review" in text.lower()
-        for text in quality["blocking_issues"] + quality["cautions"]
-    )
-
-
-def test_technical_review_notice_ignores_post_execution_reviews():
+def test_technical_review_notice_ignores_retired_review_metadata():
     report = {
         "figures": [{
             "id": "f1",
@@ -104,4 +72,4 @@ def test_technical_review_notice_ignores_post_execution_reviews():
     html = render_technical_review_notice_html(report)
 
     assert "axis labels small" in html
-    assert "Post-execution technical review" not in html
+    assert "unit-test reason" not in html

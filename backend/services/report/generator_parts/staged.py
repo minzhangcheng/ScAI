@@ -378,10 +378,6 @@ async def _assemble_report(
         reports_dir=generator.output_dir,
         lineage_id=generator.target_lineage_id,
     )
-    followups = bindings.build_report_followups(
-        report_state,
-        lineage_id=generator.target_lineage_id,
-    )
     appendix_data = {
         "project_name": report_state.name,
         "project_description": report_state.initial_instruction,
@@ -502,13 +498,11 @@ async def _assemble_report(
         "unreported_figures": unreported_figures,
         "quality_disclosures": quality_disclosures,
         "degraded_fallback": force_fallback,
-        "followups": followups,
         "appendix": appendix_data,
         "analysis_log": generator._build_full_analysis_log(report_state),
         "chat_analysis_reviews": report_state.chat_analysis_reviews,
         "score_definitions": [sd.model_dump(mode="json") for sd in report_state.score_definitions] if report_state.score_definitions else [],
         "bulk_input_profiles": [item.model_dump(mode="json") for item in report_state.bulk_input_profiles],
-        "method_decisions": [item.model_dump(mode="json") for item in report_state.method_decisions],
     }
 
     # Sanitize NaN/Infinity values before saving (pandas data can contain these)

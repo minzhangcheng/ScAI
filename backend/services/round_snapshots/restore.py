@@ -561,7 +561,7 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
     """
     from backend.config import get_session_workspace
     from backend.models.schemas import TaskStatus
-    from backend.services.figure_followup import revalidate_publication_figures
+    from backend.services.figure_provenance import revalidate_publication_figures
     from backend.services.report.lineage import clone_publication_figures_for_branch
     from backend.workflow.direction_coverage import clone_round_results_for_branch
     from backend.workflow.restore_targets import (

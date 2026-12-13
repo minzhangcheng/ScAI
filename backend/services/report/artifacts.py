@@ -387,7 +387,7 @@ def publication_figure_provenance_error(state: Any, figure: Any) -> str | None:
             ) or None
         reason = "Analysis state is required to revalidate figure provenance."
     else:
-        from backend.services.figure_followup import (
+        from backend.services.figure_provenance import (
             validate_publication_figure_provenance as _validate,
         )
 

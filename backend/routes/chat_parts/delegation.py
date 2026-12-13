@@ -92,7 +92,7 @@ def _replace_latest_delegation_message(
         replacement.setdefault("id", current.get("id") or str(uuid.uuid4()))
         if current.get("reply_to"):
             replacement.setdefault("reply_to", current["reply_to"])
-        for key in ("followup_id", "branch_id"):
+        for key in ("branch_id",):
             if current.get(key):
                 replacement.setdefault(key, current[key])
         state.chat_messages[index] = replacement
@@ -106,14 +106,14 @@ def _active_delegation_identity(state: AnalysisState) -> Dict[str, str]:
         if current.get("delegation_active"):
             return {
                 key: current[key]
-                for key in ("id", "reply_to", "followup_id", "branch_id")
+                for key in ("id", "reply_to", "branch_id")
                 if current.get(key)
             }
     for current in reversed(state.chat_messages):
         if current.get("role") == "assistant" and current.get("reply_to"):
             return {
                 key: current[key]
-                for key in ("id", "reply_to", "followup_id", "branch_id")
+                for key in ("id", "reply_to", "branch_id")
                 if current.get(key)
             }
     return {}
@@ -132,7 +132,7 @@ def _replace_latest_chat_terminal(
             continue
         replacement.setdefault("id", current.get("id") or str(uuid.uuid4()))
         replacement.setdefault("reply_to", current["reply_to"])
-        for key in ("followup_id", "branch_id"):
+        for key in ("branch_id",):
             if current.get(key):
                 replacement.setdefault(key, current[key])
         state.chat_messages[index] = replacement
@@ -239,12 +239,6 @@ def _build_execution_context(result: Dict[str, Any]) -> str:
             score = score.model_dump(mode="json")
         score_definitions.append(score)
 
-    scoring_plans = []
-    for plan in result.get("scoring_plans") or []:
-        if not isinstance(plan, dict):
-            plan = plan.model_dump(mode="json")
-        scoring_plans.append(plan)
-
     parts = []
     brief = render_evidence_briefs(result.get("finding_records"))
     if brief:
@@ -305,22 +299,15 @@ def _build_execution_context(result: Dict[str, Any]) -> str:
             "may predate this delegation):\n"
             + _synthesis_evidence_text(score_definitions, limit=16000)
         )
-    if scoring_plans:
-        parts.append(
-            "Frozen scoring plans (session-wide structured pre-specified method records; "
-            "may predate this delegation):\n"
-            + _synthesis_evidence_text(scoring_plans, limit=16000)
-        )
     if (
         result.get("analysis_log")
         or result.get("code_history")
         or result.get("score_definitions")
-        or result.get("scoring_plans")
     ):
         parts.append(
             "Record availability: "
             f"{len(summaries)} report summaries; {len(executions)} execution records; "
-            f"{len(score_definitions)} score definitions; {len(scoring_plans)} scoring plans. "
+            f"{len(score_definitions)} score definitions. "
             "Absent records do not establish how a computation was performed."
         )
     return "\n".join(parts)
@@ -330,7 +317,6 @@ def _build_synthesis_prompt(
     user_message: str,
     delegation: Dict[str, Any],
     agent_results: Dict[str, Dict[str, Any]],
-    source_context: str = "",
 ) -> str:
     """Build PI synthesis prompt from delegation results."""
     parts = [
@@ -424,11 +410,6 @@ def _build_synthesis_prompt(
         "- If figures were generated during the analysis, you can reference them with [[FIGURE:figure_name]]\n"
         "- Always respond in English\n"
     )
-    if source_context and source_context.strip():
-        parts.append(
-            "\n## Server-resolved selected-direction context\n"
-            + source_context.strip()
-        )
     if delegation.get("synthesis_instruction"):
         parts.append(f"Additional guidance: {delegation['synthesis_instruction']}")
 
@@ -669,11 +650,6 @@ async def _execute_chat_agent_inner(
                 if hasattr(score, "model_dump") else score
                 for score in (getattr(state, "score_definitions", None) or [])
             ]
-            result["scoring_plans"] = [
-                plan.model_dump(mode="json")
-                if hasattr(plan, "model_dump") else plan
-                for plan in (getattr(state, "scoring_plans", None) or [])
-            ]
             return result, extra_clients
         finally:
             try:
@@ -743,10 +719,6 @@ async def _run_chat_delegation(
     user_message: str,
     image_b64_list: List[str],
     saved_files: List[Dict[str, Any]],
-    *,
-    followup_id: str = "",
-    branch_id: str = "main",
-    source_context: str = "",
 ):
     delegation_flow.bind_facade(sys.modules[__name__])
     return await delegation_flow._run_chat_delegation(
@@ -756,7 +728,4 @@ async def _run_chat_delegation(
         user_message,
         image_b64_list,
         saved_files,
-        followup_id=followup_id,
-        branch_id=branch_id,
-        source_context=source_context,
     )

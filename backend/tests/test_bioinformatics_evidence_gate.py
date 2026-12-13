@@ -284,7 +284,7 @@ async def test_register_score_limitations_remain_advisory_inside_real_tool_loop(
     assert result["evidence_verified"] is False
     assert state.evidence_gate_degraded is False
     assert len(state.score_definitions) == 1
-    assert "pi_review_observations" in state.score_definitions[0].plan_drift
+    assert state.score_definitions[0].review_observations
     gates = {item["gate"] for item in result["evidence_gate_findings"]}
     # Only provenance remains observable; frozen-plan linkage is no longer part
     # of register_score, so no plan observation can be produced here.

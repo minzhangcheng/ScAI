@@ -10,12 +10,10 @@ from .enums import (  # noqa: F401
     FigureReviewStatus,
 )
 from .analysis import (  # noqa: F401
-    ScoringPlan,
     AgentError,
     AgentMessage,
     CodeExecution,
     BulkInputProfile,
-    MethodDecision,
     AnalysisStep,
     ScoreDefinitionArtifactRef,
     ScoreDefinition,
@@ -40,10 +38,6 @@ from .session import (  # noqa: F401
     AgentRoundCache,
     DetailedReportSegment,
     FigureRequirement,
-    AcceptedFoundationStep,
-    AcceptedFoundationInventory,
-    FoundationReference,
-    PlanAnalysisScope,
     PlanStep,
     AnalysisPlan,
     SpeciesTissueQualification,

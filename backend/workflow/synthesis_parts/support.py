@@ -603,20 +603,6 @@ def _build_directions_with_results_for_correlation(analysis_state: AnalysisState
             if str(finding).strip()
         ][:20]
         evidence_gaps = _direction_result_evidence_gaps(result)
-        if result is not None:
-            for review in analysis_state.post_execution_reviews or []:
-                if (
-                    not isinstance(review, dict)
-                    or int(review.get("round_number") or 0) != result.round_number
-                ):
-                    continue
-                remaining = (review.get("assessment") or {}).get("remaining_gaps") or []
-                if not isinstance(remaining, (list, tuple, set)):
-                    remaining = [remaining]
-                for gap in remaining:
-                    text = str(gap or "").strip()
-                    if text and text not in evidence_gaps and len(evidence_gaps) < 12:
-                        evidence_gaps.append(f"Post-execution gap: {text}"[:500])
         directions_with_results.append({
             "direction": chosen_dir.get("direction", ""),
             "notes": chosen_dir.get("notes", ""),
