@@ -71,7 +71,6 @@ async def test_chat_prestarted_sandbox_supplies_history_without_new_receipts(
                     logger=logging.getLogger(__name__),
                     tool_calls_are_paired=lambda _: True,
                     AnalysisStep=AnalysisStep, CodeExecution=CodeExecution,
-                    build_approved_plan_context=MagicMock(),
                     build_plan_doc_context=MagicMock(return_value="plan"),
                 ),
             )
@@ -132,7 +131,6 @@ def test_checkpoint_restore_replaces_history_and_preserves_receipt_identity(save
         bindings=SimpleNamespace(
             logger=logging.getLogger(__name__), tool_calls_are_paired=lambda _: True,
             AnalysisStep=AnalysisStep, CodeExecution=CodeExecution,
-            build_approved_plan_context=MagicMock(),
             build_plan_doc_context=MagicMock(return_value="plan"),
         ),
     )

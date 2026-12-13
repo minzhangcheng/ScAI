@@ -10,6 +10,7 @@ Version groups, release entries, and dates follow the original release record;
 some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
+- `0.69.16` — The drafted workflow plan now records the round direction, so its key uses the direction slug and an approved plan keeps executing after a restart in the same round instead of being re-planned. A dead approved-plan context builder left over from the `current_plan` removal is gone.
 - `0.69.15` — Documentation and release-metadata close-out for the plan-text refactor; no behaviour change. An inventory of the plan tests found no duplicated cases worth removing, so the test suite is unchanged from 0.69.14.
 - `0.69.14` — Remove the `current_plan` carrier: the approved plan being executed is now named by `execution_plan_key` and its AnnData source preparation and run scopes live on the plan document; sessions saved by 0.69.2–0.69.13 are migrated on load. An approved plan of a round with a research direction is no longer re-planned after a restart.
 

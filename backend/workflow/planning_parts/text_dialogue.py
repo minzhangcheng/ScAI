@@ -131,6 +131,7 @@ async def _draft_new_plan(self, state, analysis_state):
         round_number=int(getattr(analysis_state, "current_round", 0) or 0) or 1,
         stage=stage,
         markdown=markdown,
+        direction=str(getattr(analysis_state, "current_round_direction", "") or ""),
     )
     _append_note(doc, analysis_state, "bioinformatics", "draft", markdown)
     await self._publish_plan_update(analysis_state, doc, "created")

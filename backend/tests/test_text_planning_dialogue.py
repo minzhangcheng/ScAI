@@ -210,6 +210,26 @@ async def test_new_plan_is_drafted_reviewed_and_left_as_draft():
 
 
 @pytest.mark.asyncio
+async def test_new_plan_records_the_round_direction():
+    """The drafted document carries the round direction and a slug plan key.
+
+    Without the direction the restart check in ``shared.py`` can never match a
+    direction round, and ``next_plan_key`` always falls back to ``rNN-plan``.
+    """
+    stub = _planning_stub()
+    state, analysis_state = _make_state(stage="full")
+    analysis_state.current_round = 2
+    analysis_state.current_round_direction = "CD8 exhaustion"
+
+    await stub._planning_dialogue(state)
+
+    doc = plan_book.active_plan_doc(analysis_state)
+    assert doc is not None
+    assert doc.direction == "CD8 exhaustion"
+    assert doc.key == "r02-cd8-exhaustion"
+
+
+@pytest.mark.asyncio
 async def test_pi_return_is_limited_to_two_rounds():
     stub = _planning_stub()
 

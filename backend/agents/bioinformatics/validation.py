@@ -137,7 +137,6 @@ from .shared import (  # noqa: F401
     _APPROVED_PLAN_PREFIX,
     _CELL_TYPE_ASSIGN_RE,
     _FAILED_EVIDENCE_OUTPUT_RE,
-    build_approved_plan_context,
     code_is_statically_unsafe,
     execution_supports_evidence,
     successful_evidence_executions,
