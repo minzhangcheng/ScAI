@@ -551,3 +551,17 @@ def test_api_plan_docs_filters_lineage_and_omits_internal_fields():
     assert [i["key"] for i in items] == ["r01-stage1"]
     assert (items[0]["done"], items[0]["total"]) == (0, 1)
     assert "planning_notes" not in items[0] and "pending_proposal" not in items[0]
+
+
+@pytest.mark.parametrize("key", ["index", "analysis-record"])
+def test_reserved_plan_keys_are_never_projected(tmp_path, key):
+    state = AnalysisState(user_id="u")
+    for _ in range(2):
+        doc = pb.create_plan_doc(state, round_number=1, stage="stage1",
+                                  markdown="# P\n\n## Steps\n1. A")
+        pb.approve(doc, by=["pi"])
+    state.plan_docs[0].key = key
+    files = pb.plan_files(state, lineage_id="main")
+    assert [f.plan_key for f in files] == [state.plan_docs[1].key, None]
+    pb.render_plan_files(tmp_path, state)
+    assert f"[{key}]" not in (tmp_path / "index.md").read_text()

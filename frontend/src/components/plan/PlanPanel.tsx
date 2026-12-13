@@ -56,7 +56,7 @@ export function PlanPanel({ session }: PlanPanelProps) {
       await fetchAndDownload(
         `${API_BASE}/session/${encodeURIComponent(session.id)}/plans/download${branchQuery}`,
         `${session.name}_plans.zip`,
-        { method: 'POST' },
+        { method: 'POST', preferResponseFilename: true },
       )
     } catch {
       setDownloadError(true)

@@ -132,4 +132,19 @@ describe('handleWebSocketMessage plan_updated', () => {
     expect(stored?.activePlanKey).toBe('r01-stage1')
     expect(useAppStore.getState().messages).toEqual(visibleMessages)
   })
+
+  it('keeps the workflow plan active when a chat or supplementary plan updates', () => {
+    for (const stage of ['chat', 'supp']) {
+      const workflow = planDoc({ key: 'r02-plan', stage: 'full', status: 'executing' })
+      const current = session({ planDocs: [workflow], activePlanKey: 'r02-plan' })
+      useAppStore.setState({ currentSession: current, messages: visibleMessages })
+      const side = planDoc({ key: `${stage}-001`, stage, status: 'executing', change: 'tick' })
+
+      planUpdated(side, current)
+
+      const next = useAppStore.getState().currentSession!
+      expect(next.activePlanKey).toBe('r02-plan')
+      expect(next.planDocs!.map((doc) => doc.key)).toEqual(['r02-plan', `${stage}-001`])
+    }
+  })
 })

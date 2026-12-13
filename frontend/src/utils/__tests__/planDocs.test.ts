@@ -104,4 +104,12 @@ describe('activePlanDoc', () => {
     expect(activePlanDoc(session())).toBeNull()
     expect(activePlanDoc(session({ planDocs: [superseded] }))).toBeNull()
   })
+
+  it('never resolves a chat or supplementary plan', () => {
+    const chat = doc('chat-001', { stage: 'chat', status: 'finished' })
+    const supp = doc('supp-001', { stage: 'supp', status: 'executing' })
+    expect(activePlanDoc(session({ planDocs: [older, chat, supp] }))).toBe(older)
+    expect(activePlanDoc(session({ planDocs: [older, chat], activePlanKey: 'chat-001' }))).toBe(older)
+    expect(activePlanDoc(session({ planDocs: [chat, supp] }))).toBeNull()
+  })
 })

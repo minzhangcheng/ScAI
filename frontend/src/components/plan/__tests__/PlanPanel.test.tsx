@@ -107,7 +107,7 @@ describe('PlanPanel', () => {
     fireEvent.click(screen.getByTestId('plan-download-all'))
     await waitFor(() => expect(fetchAndDownload).toHaveBeenNthCalledWith(
       2, '/api/session/session-a/plans/download?branch_id=b-1', 'session-a_plans.zip',
-      { method: 'POST' }))
+      { method: 'POST', preferResponseFilename: true }))
   })
 
   it('hides plan downloads while the plan is a draft', () => {

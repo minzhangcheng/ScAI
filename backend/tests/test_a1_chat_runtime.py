@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 import backend.state as app_state
-import backend.utils.runtime_apply as runtime_apply
+from backend.utils import runtime_apply
 from backend.models.schemas import AnalysisState
 from backend.routes.chat_parts import delegation, delegation_flow, endpoints, figures
 

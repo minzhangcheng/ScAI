@@ -13,11 +13,22 @@ export function upsertPlanDoc(
   return next
 }
 
+/** Whether the document belongs to a side run rather than the workflow.
+ *
+ * Chat delegations and user-requested supplementary analyses keep their own
+ * plans. They are listed in the plan book but never name the plan the
+ * session is currently working through.
+ */
+export function isSidePlan(doc: Pick<PlanDocView, 'stage'>): boolean {
+  return doc.stage === 'chat' || doc.stage === 'supp'
+}
+
 /** Resolve the plan document that belongs to the session's current position.
  *
  * The backend names the running plan in `activePlanKey`. Sessions restored
  * from older releases fall back to the last document that is still part of
- * the plan book.
+ * the plan book. Side plans (Chat, supplementary analysis) never qualify:
+ * they are not the workflow plan even while they execute.
  */
 export function activePlanDoc(
   session: Pick<Session, 'planDocs' | 'activePlanKey'> | null | undefined,
@@ -27,10 +38,10 @@ export function activePlanDoc(
   const key = session?.activePlanKey
   if (key) {
     const match = docs.find((doc) => doc.key === key)
-    if (match) return match
+    if (match && !isSidePlan(match)) return match
   }
   for (let i = docs.length - 1; i >= 0; i -= 1) {
-    if (docs[i].status !== 'superseded') return docs[i]
+    if (docs[i].status !== 'superseded' && !isSidePlan(docs[i])) return docs[i]
   }
   return null
 }

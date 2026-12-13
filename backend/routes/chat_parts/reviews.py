@@ -11,7 +11,7 @@ from typing import Any
 
 from backend.agents.supervisor_agent import SupervisorAgent, SupervisorEvalResult
 from backend.agents.supervisor.shared import _serialize_record
-from backend.models.schemas import AgentType
+from backend.models.schemas import AgentType, PlanDoc
 from backend.services import chat_plans, plan_book
 from backend.models.schema_parts.analysis import AnalysisStep, CodeExecution
 from backend.workflow.callbacks import CallbacksMixin
@@ -35,6 +35,15 @@ async def _publish_plan(reviews, state, doc, change: str) -> None:
         )
     except Exception:
         logger.exception("[%s] Failed to publish Chat plan %s", state.id, doc.key)
+
+
+def _store_plan(result: dict, doc: PlanDoc) -> None:
+    """Attach the Chat plan's current text to the turn result.
+
+    Corrections drop and renumber steps, so every instruction and the final
+    result must carry the current text rather than a snapshot taken earlier.
+    """
+    result["chat_plan"] = {"key": doc.key, "markdown": doc.markdown}
 
 
 class ChatReviewCallbacks:
@@ -252,7 +261,7 @@ async def run_reviewed_analysis(
                 if figure.producer_run_scope_id in scopes
             ]
             result["score_definitions"] = [s.model_dump(mode="json") for s in state.score_definitions]
-            result["chat_plan"] = {"key": doc.key, "markdown": doc.markdown}
+            _store_plan(result, doc)
             record["supervision"] = reviews.supervision_records()
             record["supervision_observations"] = list(reviews.observations)
             record["supervisor_enabled"] = bool(reviews._provider.get_model("supervisor"))
@@ -291,7 +300,7 @@ async def run_reviewed_analysis(
                 drop_steps=decision.get("drop_steps") or (),
             )
             await _publish_plan(reviews, state, doc, "revised")
-            result["chat_plan"] = {"key": doc.key, "markdown": doc.markdown}
+            _store_plan(result, doc)
             next_instruction = (
                 f"Original Chat request and scope:\n{instruction}\n\n"
                 f"PI-requested correction:\n{decision['revision_instruction']}\n\n"
@@ -303,7 +312,7 @@ async def run_reviewed_analysis(
             )
         if _finish_plan():
             await _publish_plan(reviews, state, doc, "finished")
-        result["chat_plan"] = {"key": doc.key, "markdown": doc.markdown}
+        _store_plan(result, doc)
         result["chat_review"] = record
         result["steps_executed"] = CHAT_EXECUTION_STEPS - remaining
         return result

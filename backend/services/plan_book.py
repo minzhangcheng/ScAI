@@ -33,8 +33,19 @@ PLAN_HISTORY_NOTE = (
     "this as read-only context."
 )
 PLAN_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+#: File stems owned by the plan render itself; a plan may never claim them.
+RESERVED_PLAN_KEYS = frozenset({"index", "analysis-record"})
 
 _TRUNCATION_NOTE = "_(Plan text truncated by host at 40000 characters.)_"
+
+
+def is_safe_plan_key(key: str) -> bool:
+    """Whether ``key`` may name a plan projection file.
+
+    Safe keys match ``PLAN_KEY_RE`` and never collide with the index or the
+    analysis record written next to the plan files.
+    """
+    return bool(PLAN_KEY_RE.fullmatch(key)) and key not in RESERVED_PLAN_KEYS
 
 #: Steps headers accepted from the LLM: ATX levels 1-3 or bold text. The
 #: matched line is rewritten to the canonical ``## Steps`` header.
@@ -1278,18 +1289,19 @@ def render_plan_files(plans_dir: Path, state: AnalysisState) -> None:
     This is a best-effort sync of ``state.plan_docs`` to ``plans_dir``: the
     whole body is wrapped in ``try/except OSError`` because a projection
     failure must never fail the state change that triggered it. Plans whose
-    persisted key does not fully match ``PLAN_KEY_RE`` are skipped with a
-    warning so a hand-edited session file can never write outside
-    ``plans_dir``. After writing, ``*.md`` files directly under ``plans_dir``
-    that this render did not write are deleted (stale keys, e.g. after a
-    rollback); subdirectories and non-Markdown files are left alone.
+    persisted key is not ``is_safe_plan_key`` are skipped with a warning so a
+    hand-edited session file can never write outside ``plans_dir`` or
+    overwrite ``index.md`` / ``analysis-record.md``. After writing, ``*.md``
+    files directly under ``plans_dir`` that this render did not write are
+    deleted (stale keys, e.g. after a rollback); subdirectories and
+    non-Markdown files are left alone.
     """
     try:
         plans_dir.mkdir(parents=True, exist_ok=True)
         written: Set[str] = set()
         index_lines: List[str] = []
         for doc in state.plan_docs:
-            if not PLAN_KEY_RE.fullmatch(doc.key):
+            if not is_safe_plan_key(doc.key):
                 logger.warning("Skipping plan with unsafe key %r", doc.key)
                 continue
             atomic_write_text(plans_dir / f"{doc.key}.md", render_plan_file(doc))
@@ -1342,7 +1354,7 @@ class PlanFile:
 def plan_files(state: AnalysisState, *, lineage_id: str) -> List[PlanFile]:
     """Return the downloadable plan files of ``lineage_id``.
 
-    Only non-draft plans whose key fully matches ``PLAN_KEY_RE`` are projected,
+    Only non-draft plans whose key is ``is_safe_plan_key`` are projected,
     oldest first, each rendered like ``<session>/plans/<key>.md``; a trailing
     ``analysis-record.md`` combines every visible plan into one running record.
     The list is empty when the lineage has no qualifying plan, so callers serve
@@ -1352,7 +1364,7 @@ def plan_files(state: AnalysisState, *, lineage_id: str) -> List[PlanFile]:
     docs = [
         doc
         for doc in _visible_plans(state, lineage_id=lineage_id)
-        if PLAN_KEY_RE.fullmatch(doc.key)
+        if is_safe_plan_key(doc.key)
     ]
     if not docs:
         return []

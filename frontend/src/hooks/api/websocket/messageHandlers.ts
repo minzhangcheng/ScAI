@@ -1,7 +1,7 @@
 import { useAppStore, Message, Session, AgentType, RoundResult, type PlanDocView } from '../../../stores/appStore'
 import { chatOwnerKey } from '../../../utils/chatOwnership'
 import { transformRoundResults } from '../../../utils/transformLoadResponse'
-import { upsertPlanDoc } from '../../../utils/planDocs'
+import { isSidePlan, upsertPlanDoc } from '../../../utils/planDocs'
 import { devLog } from '../../../utils/logger'
 import { resultIdentityKey } from '../../../utils/roundKey'
 import { normalizeTrustedApiUrl } from '../../../utils/urlSafety'
@@ -416,9 +416,14 @@ export function handleWebSocketMessage(
       }
       const currentSession = useAppStore.getState().currentSession
       if (!currentSession || currentSession.id !== session.id) return
+      const doc = content as PlanDocView
       useAppStore.getState().updateSession({
-        planDocs: upsertPlanDoc(currentSession.planDocs, content as PlanDocView),
-        activePlanKey: content.key as string,
+        planDocs: upsertPlanDoc(currentSession.planDocs, doc),
+        // Chat and supplementary plans are listed but never become the
+        // session's workflow plan.
+        activePlanKey: isSidePlan(doc)
+          ? currentSession.activePlanKey ?? null
+          : doc.key,
       })
       return
     }
