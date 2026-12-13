@@ -935,7 +935,7 @@ async def prepare_loop_context(
     settlement_scope_id: Optional[str] = None,
     run_kind: Optional[str] = None,
     supplementary_request_id: Optional[str] = None,
-    plan_doc_key: "str | None" = None,
+    plan_doc_key: str | None = None,
 ) -> Dict[str, Any]:
     """
     Run analysis with autonomous technical steps, PI consultation, and step-level checkpointing.

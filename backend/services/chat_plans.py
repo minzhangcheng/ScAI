@@ -9,8 +9,9 @@ through an explicit plan key.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
-from typing import Any, Iterable, Optional
+from typing import Any
 
 from backend.models.schemas import AnalysisState, PlanDoc, PlanRevision
 from backend.services import plan_book
@@ -55,7 +56,7 @@ def open_chat_plan(
     state: AnalysisState,
     markdown: str,
     *,
-    at: Optional[datetime] = None,
+    at: datetime | None = None,
 ) -> PlanDoc:
     """Create the approved-but-inactive checklist for one Chat request."""
     if not plan_book.markdown_has_steps(markdown):
@@ -79,7 +80,7 @@ def add_correction_step(
     revision_instruction: str,
     *,
     drop_steps: Iterable[Any] = (),
-    at: Optional[datetime] = None,
+    at: datetime | None = None,
 ) -> PlanRevision:
     """Append the PI's correction as a pending step and drop unnecessary ones.
 

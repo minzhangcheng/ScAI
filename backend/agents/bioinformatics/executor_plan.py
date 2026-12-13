@@ -54,8 +54,8 @@ def note_plan_cell(agent, execution_count: int) -> None:
 
 
 def run_plan_doc(
-    state, *, run_kind: str, plan_doc_key: Optional[str]
-) -> Optional[plan_book.PlanDoc]:
+    state, *, run_kind: str, plan_doc_key: str | None
+) -> plan_book.PlanDoc | None:
     """Return the plan document a run writes to, else ``None``.
 
     Ordinary runs use the workflow's active plan. Chat runs may only use the

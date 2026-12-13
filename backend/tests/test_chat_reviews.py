@@ -347,7 +347,7 @@ async def test_step_limit_is_durable_even_if_pi_accepts_partial_evidence(chat_ru
 
 @pytest.mark.asyncio
 async def test_chat_corrections_tick_one_plan(chat_run):
-    state, pi, agent, saved, run = chat_run
+    state, pi, agent, _saved, run = chat_run
 
     async def execute(state_arg, instruction, **kwargs):
         doc = plan_book.get_plan_doc(state_arg, kwargs["plan_doc_key"])
@@ -367,6 +367,10 @@ async def test_chat_corrections_tick_one_plan(chat_run):
 
     await run()
 
+    second = agent.run_autonomous_analysis.await_args_list[1].args[1]
+    assert "- [ ] 2. PI correction: Recompute with raw counts" in second
+    assert "- [ ] 2. Plot UMAP" not in second
+
     doc = state.plan_docs[0]
     steps = plan_book.parse_steps(doc.markdown)
     assert [(s.number, s.title, s.checked) for s in steps] == [
@@ -384,13 +388,30 @@ async def test_chat_corrections_tick_one_plan(chat_run):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [asyncio.CancelledError(), RuntimeError("boom")])
 async def test_chat_plan_finishes_on_every_exit(chat_run, failure):
-    state, pi, agent, saved, run = chat_run
+    _state, _pi, agent, saved, run = chat_run
     agent.run_autonomous_analysis.side_effect = failure
     with pytest.raises(type(failure)):
         await run()
     restored = AnalysisState.model_validate_json(saved[-1])
     assert restored.plan_docs[0].status == "finished"
     assert "Not run" in restored.plan_docs[0].markdown
+
+
+@pytest.mark.asyncio
+async def test_chat_plan_persists_before_finish_event(chat_run):
+    _state, _pi, agent, saved, run = chat_run
+    agent.run_autonomous_analysis.side_effect = RuntimeError("boom")
+
+    async def send(kind, content, agent_type):
+        if kind == "plan_updated" and content["change"] == "finished":
+            raise asyncio.CancelledError()
+
+    run.send.side_effect = send
+    with pytest.raises(asyncio.CancelledError):
+        await run()
+    restored = AnalysisState.model_validate_json(saved[-1])
+    assert restored.plan_docs[0].status == "finished"
+    assert restored.chat_analysis_reviews[0]["status"] == "interrupted"
 
 
 class _ReviewPI(ExecutionReviewMixin, BaseAgent):

@@ -228,8 +228,8 @@ async def test_delegation_passes_plan_and_request_to_agents(monkeypatch):
         "backend.utils.agent_llm.get_agent_llm_client",
         lambda *_args: llm_manager.openrouter,
     )
-    monkeypatch.setattr(delegation, "_execute_chat_agent", record)
     delegation_flow.bind_facade(delegation)
+    monkeypatch.setattr(delegation_flow, "_execute_chat_agent", record)
     monkeypatch.setattr(delegation_flow, "_send_chat_ws", stop)
 
     with pytest.raises(_StopExecution):

@@ -196,11 +196,11 @@ async def run_reviewed_analysis(
     )
     scopes = []
 
-    async def _close_plan():
+    def _finish_plan() -> bool:
         if doc.status == "finished":
-            return
+            return False
         plan_book.finish(doc)
-        await _publish_plan(reviews, state, doc, "finished")
+        return True
 
     try:
         await _publish_plan(reviews, state, doc, "created")
@@ -291,6 +291,7 @@ async def run_reviewed_analysis(
                 drop_steps=decision.get("drop_steps") or (),
             )
             await _publish_plan(reviews, state, doc, "revised")
+            result["chat_plan"] = {"key": doc.key, "markdown": doc.markdown}
             next_instruction = (
                 f"Original Chat request and scope:\n{instruction}\n\n"
                 f"PI-requested correction:\n{decision['revision_instruction']}\n\n"
@@ -300,7 +301,8 @@ async def run_reviewed_analysis(
                 "the visual review and artifact record are retained.\n\n"
                 "Prior executed evidence:\n" + execution_context(result)
             )
-        await _close_plan()
+        if _finish_plan():
+            await _publish_plan(reviews, state, doc, "finished")
         result["chat_plan"] = {"key": doc.key, "markdown": doc.markdown}
         result["chat_review"] = record
         result["steps_executed"] = CHAT_EXECUTION_STEPS - remaining
@@ -314,10 +316,12 @@ async def run_reviewed_analysis(
     finally:
         record["supervision"] = reviews.supervision_records()
         record["supervision_observations"] = list(reviews.observations)
-        await _close_plan()
+        finished_now = _finish_plan()
         try:
             await persist()
         except Exception:
             if record["status"] not in {"cancelled", "interrupted"}:
                 raise
             logger.warning("Could not persist interrupted Chat review", exc_info=True)
+        if finished_now:
+            await _publish_plan(reviews, state, doc, "finished")
