@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.19 · **Last updated**: 2026-12-14
+**Version**: 0.69.20 · **Last updated**: 2026-12-14
 
 ## Architecture and source map
 
@@ -29,7 +29,7 @@ application metadata.
 | `frontend/src/components/`, `frontend/src/pages/` | Application UI and configuration pages. |
 | `frontend/src/hooks/api/`, `frontend/src/stores/` | REST/WebSocket integration and Zustand state. |
 | `clients/python/` | Python client and batch API. |
-| `backend/tests/`, `test-profiles.toml`, `scripts/scai-test` | Backend tests and the supported test runner. |
+| `backend/tests/`, `backend/tests/test-profiles.toml`, `scripts/scai-test` | Backend tests and the supported test runner. |
 
 Several large modules expose compatibility facades over split implementation
 packages. For example, `backend/workflow/core.py` composes the workflow mixins;

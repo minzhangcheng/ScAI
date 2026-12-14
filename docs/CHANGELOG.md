@@ -11,6 +11,7 @@ some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
 
+- `0.69.20` — Remove the unused `debug_upload.py` upload diagnostic script; move `pytest.ini`, the root test conftest and `test-profiles.toml` under `backend/tests/`; exclude local test artifacts (`.realtest/`, `.scai-tmp/`) from the Docker build context so builds do not fail on unreadable session files.
 - `0.69.19` — Remove the two 0.66 audit records from the public tree; the test strategy and the notebook replay contract remain in `docs/`.
 - `0.69.18` — Remove the never-released 0.69.x migrations and dead code left over from the plan-text refactor: the 0.69.2–0.69.13 plan carrier and the 0.69.5–0.69.7 PI-review-note lift are gone (those development sessions re-plan the current round; 0.66 sessions are unaffected), along with unused agent, report, sandbox and lifecycle helpers and their stale or guard-only tests. HANDOVER now states that the legacy JSON `current_plan` is ignored on load.
 - `0.69.17` — The plan panel shows a running Chat or supplementary plan and returns to the workflow plan when it finishes; side plans left open by a crashed process, an import, a snapshot restore, or a supplementary request cancelled before its executor started are now finished.

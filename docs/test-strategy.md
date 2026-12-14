@@ -3,7 +3,7 @@
 This document defines the active test boundary for the repository. It is a
 test and evidence contract, not a release report. The supported Python entry
 point is `scripts/scai-test`; the supported frontend entry point is
-`scripts/scai-frontend-test`. `test-profiles.toml` is the single source of
+`scripts/scai-frontend-test`. `backend/tests/test-profiles.toml` is the single source of
 truth for the Python profile roster and profile arguments.
 
 ## Immutable Python test boundary

@@ -7,7 +7,7 @@ readonly PLATFORM="linux/amd64"
 readonly IMAGE_NAME="ghcr.io/minzhangcheng/scai-test-deps"
 readonly IMAGE_POINTER="docker/test-deps-image.json"
 readonly LOCAL_IDENTITY=".scai-test-deps-image.json"
-readonly PROFILES_TOML="test-profiles.toml"
+readonly PROFILES_TOML="backend/tests/test-profiles.toml"
 
 die() { echo "error: $*" >&2; exit 2; }
 usage() {

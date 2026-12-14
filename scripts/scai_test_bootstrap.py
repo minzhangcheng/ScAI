@@ -1,15 +1,9 @@
-"""Repository-root pytest conftest.
+"""Pytest bootstrap loaded before conftest and test-module imports.
 
-This file lives OUTSIDE the ``backend`` package so its top-level code runs
-before pytest imports ``backend`` (whose ``backend/config/_config.py`` resolves
-``SCAI_DATA_DIR`` and creates the data directory tree at import time). Guarding
-``SCAI_DATA_DIR`` here — not in ``backend/tests/conftest.py`` — guarantees a
-writable data dir before that import chain runs.
-
-Persistence tests perform blocking ``asyncio.to_thread`` disk writes under
-``SCAI_DATA_DIR``. A pre-set but *unwritable* ``SCAI_DATA_DIR`` (e.g. a read-only
-CI mount) otherwise makes ``backend`` import fail or those writes hang. Honor a
-usable pre-set value; otherwise fall back to a writable temp dir.
+``backend/tests/pytest.ini`` adds this module with ``-p`` so the writable
+``SCAI_DATA_DIR`` guard runs before ``backend/config/_config.py`` resolves the
+directory at import time. Keeping it outside the ``backend`` package avoids the
+package's own import-time config load.
 """
 
 import os
