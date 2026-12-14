@@ -57,7 +57,6 @@ def _validated_supplementary_findings(
         for modality in getattr(execution, "analysis_modalities", [])
     )
     modality = modality_names.get(modalities)
-    plan = plan_runtime.execution_plan(state)
     plan_id = plan_runtime.execution_plan_id(state)
     lineage_id = getattr(state, "restore_branch_id", None) or "main"
     cohort = active_cohort_identity(state)
@@ -221,7 +220,6 @@ async def _execute_supplementary_pass(
         exec_figures = list(getattr(exec_result, "figures", None) or [])
 
         cohort = active_cohort_identity(state)
-        plan = plan_runtime.execution_plan(state)
         record = CodeExecution(
             code=code,
             output=output,

@@ -217,6 +217,26 @@ def test_finish_marks_unrun_steps_and_is_idempotent():
     assert pb.pending_markdown(doc).count("Not run") == 2
 
 
+def test_finish_orphan_side_plans_closes_only_open_side_plans():
+    state = AnalysisState(user_id="u")
+    workflow = pb.create_plan_doc(state, round_number=1, stage="stage1",
+                                  markdown="# P\n\n## Steps\n1. A")
+    pb.approve(workflow, by=["pi"])
+    chat = pb.open_side_plan(state, "# C\n\n- A\n", stage="chat")
+    supp = pb.open_side_plan(state, "# S\n\n- A\n- B\n", stage="supp")
+    pb.tick(supp, 1, "done", "A ok")
+    done = pb.open_side_plan(state, "# D\n\n- A\n", stage="chat")
+    pb.finish(done)
+    finished_at = done.finished_at
+
+    closed = pb.finish_orphan_side_plans(state)
+
+    assert [d.key for d in closed] == [chat.key, supp.key]
+    assert chat.status == supp.status == "finished"
+    assert workflow.status == "approved" and done.finished_at == finished_at
+    assert pb.finish_orphan_side_plans(state) == []
+
+
 def test_replace_pending_keeps_ticked_steps_verbatim_even_out_of_order():
     state, doc = _approved()
     pb.tick(doc, 1, "done", "ok", at=T1)

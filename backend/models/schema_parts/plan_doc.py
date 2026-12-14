@@ -48,14 +48,14 @@ class PlanDoc(BaseModel):
     #: Runtime fields of the approved plan currently being executed. The host
     #: sets them when the plan is bound as the execution plan; they stay off
     #: the public plan payload.
-    adata_source_preparation_id: Optional[str] = None
-    bioinformatics_run_scope_id: Optional[str] = None
-    bioinformatics_settlement_scope_id: Optional[str] = None
+    adata_source_preparation_id: str | None = None
+    bioinformatics_run_scope_id: str | None = None
+    bioinformatics_settlement_scope_id: str | None = None
     #: Copy of the AnnData source at bind time, used to detect a source change.
-    bound_adata_source: Optional[AdataSourceSelection] = None
+    bound_adata_source: AdataSourceSelection | None = None
 
 
-def migrate_plan_carrier(payload: Dict[str, Any]) -> Dict[str, Any]:
+def migrate_plan_carrier(payload: dict[str, Any]) -> dict[str, Any]:
     """Fold a pre-0.69.14 ``current_plan`` carrier into the plan documents.
 
     Sessions saved by 0.69.2–0.69.13 carry a thin plan carrier whose ``id``

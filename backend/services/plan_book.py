@@ -751,7 +751,7 @@ def open_side_plan(
     markdown: str,
     *,
     stage: Literal["chat", "supp"],
-    at: Optional[datetime] = None,
+    at: datetime | None = None,
 ) -> PlanDoc:
     """Create the approved-but-inactive checklist for one side run.
 
@@ -773,6 +773,27 @@ def open_side_plan(
     )
     approve(doc, by=["pi"], at=at)
     return doc
+
+
+def finish_orphan_side_plans(state: AnalysisState) -> list[PlanDoc]:
+    """Finish every Chat or supplementary plan a previous run left open.
+
+    Only call this when this process cannot own a live Chat run or
+    supplementary analysis for ``state``: right after loading it from disk or
+    right after an import. Finishing a live side plan would cut its executor
+    off from the document it is ticking.
+
+    Returns the documents this call finished, in ``state.plan_docs`` order.
+    """
+    finished: list[PlanDoc] = []
+    for doc in state.plan_docs:
+        if doc.stage not in ("chat", "supp"):
+            continue
+        if doc.status not in ("approved", "executing"):
+            continue
+        finish(doc)
+        finished.append(doc)
+    return finished
 
 
 def tick(

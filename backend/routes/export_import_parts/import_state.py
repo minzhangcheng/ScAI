@@ -22,7 +22,7 @@ from backend.config import (
     get_session_states, get_session_uploads, get_session_workspace, resolve_session_metadata_path,
 )
 from backend.models.schemas import AnalysisState, APIResponse
-from backend.services import plan_runtime
+from backend.services import plan_book, plan_runtime
 from backend.services.reproducibility import REPRODUCIBILITY_DIR_NAME
 from backend.services.report.output_generation import (
     validate_and_rebind_imported_reports,
@@ -275,6 +275,9 @@ def _finalize_imported_state(
     except Exception:
         logger.exception("AnnData checkpoint catalog reconciliation failed")
     _mark_runtime_availability_after_import(state, imported_pkl=imported_runtime)
+    # An imported session cannot carry a live Chat run or supplementary
+    # analysis, so a side plan the archive left open would never finish itself.
+    plan_book.finish_orphan_side_plans(state)
     from backend.services.figure_provenance import revalidate_publication_figures
 
     revalidate_publication_figures(state)

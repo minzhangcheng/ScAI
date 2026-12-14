@@ -10,10 +10,11 @@ Version groups, release entries, and dates follow the original release record;
 some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
+
+- `0.69.17` — The plan panel shows a running Chat or supplementary plan and returns to the workflow plan when it finishes; side plans left open by a crashed process, an import, a snapshot restore, or a supplementary request cancelled before its executor started are now finished.
 - `0.69.16` — The drafted workflow plan now records the round direction, so its key uses the direction slug and an approved plan keeps executing after a restart in the same round instead of being re-planned. A dead approved-plan context builder left over from the `current_plan` removal is gone.
 - `0.69.15` — Documentation and release-metadata close-out for the plan-text refactor; no behaviour change. An inventory of the plan tests found no duplicated cases worth removing, so the test suite is unchanged from 0.69.14.
 - `0.69.14` — Remove the `current_plan` carrier: the approved plan being executed is now named by `execution_plan_key` and its AnnData source preparation and run scopes live on the plan document; sessions saved by 0.69.2–0.69.13 are migrated on load. An approved plan of a round with a research direction is no longer re-planned after a restart.
-
 - `0.69.13` — User-requested supplementary analyses record their own checklist plan (`supp-NNN`): the executor ticks it through an explicit plan key, the plan is finished when the request ends or is interrupted, and it appears in plan downloads and the analysis record but not in round chapters.
 - `0.69.12` — Chat and supplementary plan updates no longer replace the workflow plan shown in the plan panel; the "download all plans" file keeps the server's name; plan keys `index` and `analysis-record` are never projected as plan files.
 - `0.69.11` — Chat corrections now hand the executor the corrected plan instead of the pre-correction copy, and an interrupted Chat run saves its finished plan before announcing it.

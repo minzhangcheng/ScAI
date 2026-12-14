@@ -6,7 +6,7 @@ so the state and the document always agree.
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 from backend.services import plan_book, plan_runtime
 
@@ -20,11 +20,11 @@ DEFAULT_PLAN_MARKDOWN = (
 def bind_test_plan(
     state: Any,
     *,
-    key: Optional[str] = None,
+    key: str | None = None,
     stage: str = "full",
     direction: str = "",
     markdown: str = DEFAULT_PLAN_MARKDOWN,
-    round_number: Optional[int] = None,
+    round_number: int | None = None,
     status: str = "approved",
     **fields: Any,
 ):

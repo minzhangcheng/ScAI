@@ -753,12 +753,39 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
         # Save the cleaned-up state so PAUSED status persists
         await _persist_dump_under_lifecycle(session_id, state)
 
+    # A side plan left approved or executing by a previous process has no run
+    # that could finish it. Session-cache eviction skips every session with a
+    # live workflow, Chat task, or initialization in flight, so a cache miss
+    # here means this process owns no run for this session. The hook stays out
+    # of load_session_from_disk: publication recovery also calls that for
+    # cached sessions that may still be running.
+    from backend.services.plan_book import (
+        finish_orphan_side_plans,
+        render_session_plan_files,
+    )
+
+    _finished_side_plans = finish_orphan_side_plans(state)
+    if _finished_side_plans:
+        logger.warning(
+            f"Session {session_id}: finished "
+            f"{len(_finished_side_plans)} side plan(s) left open by a "
+            f"previous process: "
+            + ", ".join(doc.key for doc in _finished_side_plans)
+        )
+        try:
+            render_session_plan_files(session_id, state)
+        except Exception:
+            logger.warning(
+                f"Failed to render plan files for session {session_id}",
+                exc_info=True,
+            )
+
     # Clear the blockers the retired snapshot subsystem left behind. Spec 4.6.
     from backend.services.legacy_state_sanitizer import sanitize_legacy_state
 
     _sanitized = sanitize_legacy_state(state, workflow_active=False)
     _continuation_changed = _reconcile_checkpoint_continuation_state(state)
-    if _sanitized or _continuation_changed:
+    if _sanitized or _continuation_changed or _finished_side_plans:
         await _persist_recovery_marker(session_id, state)
 
     # Install under the same lifecycle lock deletion uses.  Re-check after all

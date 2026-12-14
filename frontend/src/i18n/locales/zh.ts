@@ -416,6 +416,8 @@ export const zh = {
 
     // Plan book panel and legacy read-only sessions
     planPanelTitle: '分析计划',
+    planPanelChatPlan: 'Chat 分析',
+    planPanelSuppPlan: '补充分析',
     planPanelProgress: '已完成 {done}/{total} 步',
     planStatusDraft: '草稿',
     planStatusApproved: '已批准',

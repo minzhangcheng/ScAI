@@ -7,7 +7,7 @@ import { useTranslation } from '../../i18n/translations'
 import type { TranslationKey } from '../../i18n/translations'
 import { useAppStore } from '../../stores/appStore'
 import type { Session } from '../../stores/appStore'
-import { activePlanDoc } from '../../utils/planDocs'
+import { activePlanDoc, isSidePlan } from '../../utils/planDocs'
 import { reportBranchQuery } from '../../utils/reportBranch'
 import { fetchAndDownload } from '../../utils/download'
 import { MarkdownContent } from '../MarkdownContent'
@@ -25,7 +25,8 @@ const PLAN_STATUS_KEYS: Record<string, TranslationKey> = {
   superseded: 'planStatusSuperseded',
 }
 
-/** Read-only view of the plan document the backend is currently executing. */
+/** Read-only view of the plan the session is working through: a running Chat
+ *  or supplementary plan, else the workflow plan. */
 export function PlanPanel({ session }: PlanPanelProps) {
   const language = useAppStore((state) => state.language)
   const { t } = useTranslation(language === 'zh' ? 'zh' : 'en')
@@ -77,6 +78,14 @@ export function PlanPanel({ session }: PlanPanelProps) {
         <span className="font-medium text-slate-800 dark:text-slate-100">
           {t('planPanelTitle')}
         </span>
+        {isSidePlan(plan) && (
+          <span
+            data-testid="plan-side-label"
+            className="rounded border border-slate-300 px-1.5 py-0.5 text-xs text-slate-500 dark:border-slate-600 dark:text-slate-400"
+          >
+            {t(plan.stage === 'chat' ? 'planPanelChatPlan' : 'planPanelSuppPlan')}
+          </span>
+        )}
         <span className="text-xs text-slate-500 dark:text-slate-400">{plan.key}</span>
         <span
           data-testid="plan-status"

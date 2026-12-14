@@ -105,11 +105,17 @@ describe('activePlanDoc', () => {
     expect(activePlanDoc(session({ planDocs: [superseded] }))).toBeNull()
   })
 
-  it('never resolves a chat or supplementary plan', () => {
-    const chat = doc('chat-001', { stage: 'chat', status: 'finished' })
-    const supp = doc('supp-001', { stage: 'supp', status: 'executing' })
-    expect(activePlanDoc(session({ planDocs: [older, chat, supp] }))).toBe(older)
-    expect(activePlanDoc(session({ planDocs: [older, chat], activePlanKey: 'chat-001' }))).toBe(older)
-    expect(activePlanDoc(session({ planDocs: [chat, supp] }))).toBeNull()
+  it('shows a running side plan, then returns to the workflow plan', () => {
+    const chat = doc('chat-001', { stage: 'chat', status: 'executing' })
+    const supp = doc('supp-001', { stage: 'supp', status: 'approved' })
+    const chatDone = doc('chat-001', { stage: 'chat', status: 'finished' })
+    const suppDone = doc('supp-001', { stage: 'supp', status: 'finished' })
+    const active = { activePlanKey: 'r01-stage1' }
+    expect(activePlanDoc(session({ planDocs: [older, chat], ...active }))).toBe(chat)
+    expect(activePlanDoc(session({ planDocs: [older, chat, supp], ...active }))).toBe(supp)
+    expect(activePlanDoc(session({ planDocs: [older, chat, suppDone], ...active }))).toBe(chat)
+    expect(activePlanDoc(session({ planDocs: [older, chatDone, suppDone], ...active }))).toBe(older)
+    expect(activePlanDoc(session({ planDocs: [older, chatDone], activePlanKey: 'chat-001' }))).toBe(older)
+    expect(activePlanDoc(session({ planDocs: [chatDone] }))).toBeNull()
   })
 })

@@ -118,6 +118,23 @@ describe('PlanPanel', () => {
     expect(screen.queryByTestId('plan-download-all')).not.toBeInTheDocument()
   })
 
+  it('labels a running chat or supplementary plan and hides the label for workflow plans', () => {
+    const workflow = planDoc({ key: 'r02-plan', stage: 'full', status: 'executing' })
+    for (const [stage, label] of [
+      ['chat', 'Chat analysis'],
+      ['supp', 'Supplementary analysis'],
+    ] as const) {
+      const side = planDoc({ key: `${stage}-001`, stage, status: 'executing' })
+      const { unmount } = render(
+        <PlanPanel session={session({ planDocs: [workflow, side], activePlanKey: 'r02-plan' })} />)
+      expect(screen.getByText(`${stage}-001`)).toBeInTheDocument()
+      expect(screen.getByTestId('plan-side-label')).toHaveTextContent(label)
+      unmount()
+    }
+    render(<PlanPanel session={session({ planDocs: [workflow], activePlanKey: 'r02-plan' })} />)
+    expect(screen.queryByTestId('plan-side-label')).toBeNull()
+  })
+
   it('reports a failed plan download', async () => {
     const plan = planDoc()
     vi.mocked(fetchAndDownload).mockRejectedValueOnce(new Error('boom'))

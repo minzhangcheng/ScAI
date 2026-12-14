@@ -416,6 +416,8 @@ export const en = {
 
     // Plan book panel and legacy read-only sessions
     planPanelTitle: 'Analysis Plan',
+    planPanelChatPlan: 'Chat analysis',
+    planPanelSuppPlan: 'Supplementary analysis',
     planPanelProgress: '{done}/{total} steps completed',
     planStatusDraft: 'Draft',
     planStatusApproved: 'Approved',

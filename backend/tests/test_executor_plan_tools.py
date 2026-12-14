@@ -21,7 +21,7 @@ from backend.agents.bioinformatics.shared import (
 from backend.agents.bioinformatics_agent import _resume_budget_after_plan_revision
 from backend.constants import LlmFailureAction
 from backend.models.schemas import AnalysisState
-from backend.services import chat_plans, plan_book
+from backend.services import plan_book
 from backend.services.plan_runtime import change_revision_count
 from backend.workflow.callbacks import CallbacksMixin
 from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError

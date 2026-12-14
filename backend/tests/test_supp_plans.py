@@ -7,13 +7,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from backend.models.schemas import AnalysisState
 from backend.services import plan_book, supp_plans
-from backend.workflow.core_parts import supplementary
 from backend.tests.test_supplementary_request_persistence import (
     _capture_and_settle,
     _queued_state,
     _supplementary_workflow,
 )
+from backend.workflow.core_parts import supplementary
 
 
 @pytest.mark.parametrize("tasks,expected", [
@@ -103,3 +104,40 @@ async def test_no_bioinformatics_tasks_creates_no_plan(monkeypatch):
     await supplementary._run_supplementary_analysis(
         workflow, state, "supp-request", "round")
     assert not any(d.stage == "supp" for d in state.plan_docs)
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_executor_still_finishes_supp_plan(monkeypatch):
+    state = _queued_state()
+    workflow = _supplementary_workflow(
+        state, {"bioinformatics_tasks": ["Score programs"]}, AsyncMock())
+    changes = []
+
+    async def publish(_state, _doc, change):
+        changes.append(change)
+        if change == "created":
+            raise asyncio.CancelledError()
+
+    workflow._publish_plan_update = AsyncMock(side_effect=publish)
+    monkeypatch.setattr(
+        "backend.services.session_store.async_save_session", AsyncMock())
+
+    with pytest.raises(asyncio.CancelledError):
+        await supplementary._run_supplementary_analysis(
+            workflow, state, "supp-request", "round")
+
+    doc = state.plan_docs[-1]
+    assert doc.stage == "supp" and doc.status == "finished"
+    record = state.sandbox_state["supplementary_requests_v1"]["supp-request"]
+    assert record["status"] == "interrupted"
+    assert changes == ["created", "finished"]
+    workflow.bioinformatics_agent.run_autonomous_analysis.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", ["draft", "superseded"])
+def test_finish_supp_plan_leaves_unfinishable_docs_alone(status):
+    state = AnalysisState(user_id="u")
+    doc = plan_book.open_side_plan(state, "# S\n\n- A\n", stage="supp")
+    doc.status = status
+    assert supp_plans.finish_supp_plan(state, doc.key) is None
+    assert doc.status == status

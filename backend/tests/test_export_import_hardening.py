@@ -752,3 +752,16 @@ def test_import_without_runtime_clears_execution_plan_scopes(monkeypatch):
     assert plan_runtime.execution_plan(state) is doc
     assert doc.bioinformatics_run_scope_id is None
     assert doc.bioinformatics_settlement_scope_id is None
+
+
+def test_import_finishes_orphan_side_plans(monkeypatch):
+    from backend.models.schemas import AnalysisState
+    from backend.routes.export_import_parts.import_state import _finalize_imported_state
+    from backend.services import plan_book
+
+    state = AnalysisState(user_id="u")
+    chat = plan_book.open_side_plan(state, "# C\n\n- A\n", stage="chat")
+    monkeypatch.setattr(
+        "backend.services.session_lifecycle.bind_import_generation", lambda state: 0)
+    _finalize_imported_state(state, imported_runtime=True)
+    assert chat.status == "finished"

@@ -400,20 +400,8 @@ async def _run_supplementary_analysis(
     supp_result = None
     plan_doc = None
     if bio_tasks and self.bioinformatics_agent:
-        # A previous process may have died between opening its plan and
-        # finishing it; retire that stale document before opening a new one.
-        supp_plans.finish_supp_plan(state, _durable.get("plan_key"))
-        plan_markdown = supp_plans.supp_plan_markdown(
-            bio_tasks, request=request_text,
-        )
-        if plan_markdown:
-            plan_doc = supp_plans.open_supp_plan(state, plan_markdown)
-            _durable["plan_key"] = plan_doc.key
-            _durable["updated_at"] = datetime.now().isoformat()
-            _request_map[request_id] = _durable
-            await _persist_request_map(state, _request_map)
-            await self._publish_plan_update(state, plan_doc, "created")
-        await self._send_message("status", "Running supplementary bioinformatics analysis...", AgentType.BIOINFORMATICS)
+        # The finally block restores the executor checkpoint owner, so these
+        # reads must happen before entering the try.
         _sandbox = getattr(self.bioinformatics_agent, "sandbox", None)
         _had_checkpoint_owner = hasattr(
             _sandbox, "active_executor_checkpoint_name",
@@ -422,6 +410,23 @@ async def _run_supplementary_analysis(
             _sandbox, "active_executor_checkpoint_name", None,
         )
         try:
+            # Opening the plan belongs inside the try: a cancellation between
+            # creation and executor start must still mark the request
+            # interrupted and finish the document.
+            # A previous process may have died between opening its plan and
+            # finishing it; retire that stale document before opening a new one.
+            supp_plans.finish_supp_plan(state, _durable.get("plan_key"))
+            plan_markdown = supp_plans.supp_plan_markdown(
+                bio_tasks, request=request_text,
+            )
+            if plan_markdown:
+                plan_doc = supp_plans.open_supp_plan(state, plan_markdown)
+                _durable["plan_key"] = plan_doc.key
+                _durable["updated_at"] = datetime.now().isoformat()
+                _request_map[request_id] = _durable
+                await _persist_request_map(state, _request_map)
+                await self._publish_plan_update(state, plan_doc, "created")
+            await self._send_message("status", "Running supplementary bioinformatics analysis...", AgentType.BIOINFORMATICS)
             combined_instruction = "Supplementary analysis tasks:\n" + "\n".join(f"- {t}" for t in bio_tasks)
             run_kwargs = {}
             if plan_doc is not None:

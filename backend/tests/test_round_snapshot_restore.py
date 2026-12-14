@@ -191,3 +191,36 @@ async def test_a_refusal_does_not_tell_the_caller_where_the_bundle_lives(capture
     assert str(bundle) not in detail
     assert MANIFEST_NAME not in detail
     assert "/" not in detail
+
+
+@pytest.mark.asyncio
+async def test_restore_finishes_side_plans_left_open_in_the_snapshot(captured):
+    """A captured side plan cannot be running in the session that opens it.
+
+    A decision snapshot can be taken while a Chat-delegated cell holds the
+    execution lock, so the captured state can name an approved or executing
+    side plan. The restored session owns no run for it; leaving it open would
+    make the plan panel show a stale Chat plan instead of the workflow plan.
+    """
+    from backend.services import plan_book
+    from backend.services.session_store import load_session_from_disk, sessions
+
+    def _open_chat_plan(state):
+        plan_book.open_side_plan(state, "# C\n\n- A\n", stage="chat")
+        plan_book.open_side_plan(state, "# S\n\n- A\n", stage="supp")
+
+    source, snapshot = await captured(prepare_state=_open_chat_plan)
+    new_id = await restore_snapshot_into_new_session(
+        source_session_id=source, snapshot=snapshot, user_id=OWNER,
+    )
+
+    cached = sessions.get(new_id)
+    assert cached is not None
+    side_docs = [doc for doc in cached.plan_docs if doc.stage in ("chat", "supp")]
+    assert side_docs and {doc.status for doc in side_docs} == {"finished"}
+    sessions.pop(new_id, None)
+    persisted = load_session_from_disk(new_id)
+    assert persisted is not None
+    assert {
+        doc.status for doc in persisted.plan_docs if doc.stage in ("chat", "supp")
+    } == {"finished"}

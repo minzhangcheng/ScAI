@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.16 · **Last updated**: 2026-12-14
+**Version**: 0.69.17 · **Last updated**: 2026-12-14
 
 ## Architecture and source map
 
@@ -69,7 +69,10 @@ is finished when the Chat run ends. Chat plans are part of the plan history,
 plan files and analysis record, but round report chapters exclude them.
 User-requested supplementary analyses get the same treatment (`supp-NNN`): their plan is
 opened right before the request's executor run and finished when that run ends or is
-interrupted.
+interrupted. The plan panel shows a running Chat or supplementary plan and returns to
+the workflow plan when it finishes; side plans a previous process left open are finished
+when the session is next loaded from disk, imported, or restored from a decision
+snapshot.
 The approved plan currently being executed is named by `AnalysisState.execution_plan_key`;
 its text lives in the plan document, and the plan document also carries the runtime state
 of that execution (the AnnData source preparation and the bioinformatics run and

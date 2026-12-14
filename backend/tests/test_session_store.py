@@ -22,7 +22,11 @@ from backend.models.schemas import (
 from backend.models.schemas import TaskStatus
 from backend.constants import STRIPPED_FIGURE_PLACEHOLDER
 from backend.state import last_save_times, sessions
-from backend.config import ensure_session_dirs, get_session_states, get_session_workspace
+from backend.config import (
+    ensure_session_dirs, get_session_plans, get_session_states,
+    get_session_workspace,
+)
+from backend.services import plan_book
 from backend.tests.figure_image_helpers import valid_image_bytes, valid_pdf_bytes
 from backend.utils.sandbox import NotebookState
 
@@ -174,3 +178,36 @@ async def test_loading_legacy_session_persists_publication_hash_backfill():
     assert persisted_figure.render_sha256 == figure.render_sha256
     assert persisted_figure.preview_sha256 == figure.preview_sha256
     assert persisted_figure.pdf_sha256 is None
+
+
+@pytest.mark.asyncio
+async def test_disk_load_finishes_side_plans_left_by_a_previous_process():
+    sid = "sess-orphan-side-plans"
+    ensure_session_dirs(sid)
+    state = _make_state(sid)
+    chat = plan_book.open_side_plan(state, "# C\n\n- A\n", stage="chat")
+    save_session_to_disk(sid, state)
+    sessions.pop(sid, None)
+
+    loaded = await ensure_session_loaded(sid)
+
+    assert plan_book.get_plan_doc(loaded, chat.key).status == "finished"
+    assert "Not run" in (get_session_plans(sid) / f"{chat.key}.md").read_text()
+    sessions.pop(sid, None)
+    persisted = load_session_from_disk(sid)
+    assert plan_book.get_plan_doc(persisted, chat.key).status == "finished"
+
+
+@pytest.mark.asyncio
+async def test_cached_session_keeps_its_running_side_plan():
+    sid = "sess-live-side-plan"
+    ensure_session_dirs(sid)
+    state = _make_state(sid)
+    chat = plan_book.open_side_plan(state, "# C\n\n- A\n", stage="chat")
+    save_session_to_disk(sid, state)
+    sessions[sid] = state
+    try:
+        loaded = await ensure_session_loaded(sid)
+        assert loaded is state and chat.status == "approved"
+    finally:
+        sessions.pop(sid, None)

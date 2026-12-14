@@ -8,7 +8,6 @@ the only place that binds a plan document as the execution plan or retires it.
 """
 import copy
 import uuid
-from typing import Optional
 
 from backend.models.schemas import AnalysisState, PlanDoc
 from backend.services.plan_book import (
@@ -64,7 +63,7 @@ def bind_execution_plan(analysis_state: AnalysisState, doc: PlanDoc) -> PlanDoc:
     return doc
 
 
-def execution_plan(analysis_state: Optional[AnalysisState]) -> Optional[PlanDoc]:
+def execution_plan(analysis_state: AnalysisState | None) -> PlanDoc | None:
     """Return the plan document currently being executed, if any."""
     if analysis_state is None:
         return None
@@ -74,7 +73,7 @@ def execution_plan(analysis_state: Optional[AnalysisState]) -> Optional[PlanDoc]
     return get_plan_doc(analysis_state, key)
 
 
-def execution_plan_id(analysis_state: AnalysisState) -> Optional[str]:
+def execution_plan_id(analysis_state: AnalysisState) -> str | None:
     """Return the key of the execution plan, if any."""
     doc = execution_plan(analysis_state)
     return doc.key if doc is not None else None
@@ -85,7 +84,7 @@ def clear_execution_plan(analysis_state: AnalysisState) -> None:
     analysis_state.execution_plan_key = None
 
 
-def execution_stage(doc: Optional[PlanDoc]) -> str:
+def execution_stage(doc: PlanDoc | None) -> str:
     """Return the planning stage of an execution plan.
 
     Chat and supplementary plans are not workflow plans: they execute the
@@ -103,7 +102,7 @@ def change_revision_count(doc: PlanDoc) -> int:
     )
 
 
-def retire_active_plan(analysis_state: AnalysisState) -> Optional[PlanDoc]:
+def retire_active_plan(analysis_state: AnalysisState) -> PlanDoc | None:
     """Retire the active plan of a round that is ending.
 
     Executing plans are finished so their unrun steps are stamped as not run;

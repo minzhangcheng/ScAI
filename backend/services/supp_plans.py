@@ -9,8 +9,9 @@ pointing at the workflow plan.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, Optional, Sequence
+from typing import Any
 
 from backend.models.schemas import AnalysisState, PlanDoc
 from backend.services import plan_book
@@ -43,7 +44,7 @@ def open_supp_plan(
     state: AnalysisState,
     markdown: str,
     *,
-    at: Optional[datetime] = None,
+    at: datetime | None = None,
 ) -> PlanDoc:
     """Create the approved-but-inactive checklist for one supplement."""
     return plan_book.open_side_plan(state, markdown, stage="supp", at=at)
@@ -51,16 +52,19 @@ def open_supp_plan(
 
 def finish_supp_plan(
     state: AnalysisState, plan_key: str | None
-) -> Optional[PlanDoc]:
+) -> PlanDoc | None:
     """Finish the supplementary document ``plan_key`` names, if it is one.
 
     Returns the document only when this call finished it; a missing key, a
-    workflow plan, and an already finished document all return ``None``.
+    workflow plan, and a document that is not running (draft, finished,
+    superseded) all return ``None``.
     """
     if not plan_key:
         return None
     doc = plan_book.get_plan_doc(state, str(plan_key))
-    if doc is None or doc.stage != "supp" or doc.status == "finished":
+    if doc is None or doc.stage != "supp":
+        return None
+    if doc.status not in ("approved", "executing"):
         return None
     plan_book.finish(doc)
     return doc

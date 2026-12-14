@@ -4,6 +4,7 @@ import type { Message, PlanDocView, Session } from '../../../../stores/appStore'
 import { useAppStore } from '../../../../stores/appStore'
 import { handleWebSocketMessage } from '../messageHandlers'
 import type { MessageHandlerContext } from '../types'
+import { activePlanDoc } from '../../../../utils/planDocs'
 
 function planDoc(overrides: Partial<PlanDocView> = {}): PlanDocView {
   return {
@@ -145,6 +146,11 @@ describe('handleWebSocketMessage plan_updated', () => {
       const next = useAppStore.getState().currentSession!
       expect(next.activePlanKey).toBe('r02-plan')
       expect(next.planDocs!.map((doc) => doc.key)).toEqual(['r02-plan', `${stage}-001`])
+      expect(activePlanDoc(next)?.key).toBe(`${stage}-001`)
+      planUpdated({ ...side, status: 'finished', change: 'finished' }, next)
+      const after = useAppStore.getState().currentSession!
+      expect(after.activePlanKey).toBe('r02-plan')
+      expect(activePlanDoc(after)?.key).toBe('r02-plan')
     }
   })
 })
