@@ -6,6 +6,10 @@ node_modules
 frontend/node_modules
 frontend/dist
 test-results/
+.realtest/
+.scai-tmp/
+.scai-test-deps-image.json
+.scai.pid
 .worktrees/
 data/
 backend/data/markers/

@@ -11,6 +11,7 @@ some early versions are summarized together.
 
 ## 0.68.x — (2026-12-01 onward)
 
+- `0.68.19` — Remove the unused `debug_upload.py` upload diagnostic script; move `pytest.ini`, the root test conftest and `test-profiles.toml` under `backend/tests/`; exclude local test artifacts (`.realtest/`, `.scai-tmp/`) from the Docker build context so builds do not fail on unreadable session files.
 - `0.68.18` — Remove the two 0.66 audit records from the public tree; the test strategy and the notebook replay contract remain in `docs/`.
 - `0.68.17` — Makes the Analysis page easier to use during long review sessions. The Decision log is collapsed by default and keeps its contents in a bounded scroll area, while plan-version details use the same View button to expand and collapse. Decision snapshots taken during cell annotation now derive their continuation key set from the paired LangGraph checkpoint instead of including executor-node temporary fields that have not been checkpointed, so the Round 1 annotation snapshot can be published and restored. Targeted backend and frontend regressions cover snapshot restore and both collapse interactions.
 

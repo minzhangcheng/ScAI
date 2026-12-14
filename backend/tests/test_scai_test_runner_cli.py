@@ -219,7 +219,7 @@ def test_raw_requires_arguments_and_keeps_raw_claim():
 
 def test_profile_roster_is_exactly_the_four_supported_profiles():
     """The roster is a contract: docs/test-strategy.md lists it verbatim."""
-    assert set(__import__("tomllib").loads((ROOT / "test-profiles.toml").read_text())["profiles"]) == {
+    assert set(__import__("tomllib").loads((ROOT / "backend/tests/test-profiles.toml").read_text())["profiles"]) == {
         "fast", "client", "kernel", "backend-full"
     }
 
@@ -278,7 +278,7 @@ def _fake_runner_repo(tmp_path: Path) -> tuple[Path, Path]:
         "scripts/test-deps-fingerprint.sh",
         "scripts/lock-test-deps.sh",
         "scripts/scai_test_tree.py",
-        "test-profiles.toml",
+        "backend/tests/test-profiles.toml",
         "requirements.txt",
         "requirements-nodeps.txt",
         "build-constraints.txt",
