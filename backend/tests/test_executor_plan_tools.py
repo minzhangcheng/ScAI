@@ -7,7 +7,6 @@ import pytest
 
 from backend.agents import bioinformatics_agent as bio_mod
 from backend.agents.bioinformatics import (
-    executor_collaboration,
     executor_controller,
     executor_plan,
     executor_report,
@@ -24,7 +23,6 @@ from backend.models.schemas import AnalysisState
 from backend.services import plan_book
 from backend.services.plan_runtime import change_revision_count
 from backend.workflow.callbacks import CallbacksMixin
-from backend.workflow.helpers import WorkflowSupersededError, WorkflowTerminatedError
 
 
 def _call(name: str, arguments: dict) -> SimpleNamespace:
@@ -381,31 +379,6 @@ async def test_plan_change_callback_respects_revision_cap():
     assert "rejected by PI" in doc.markdown
     kwargs = host.pi_agent.decide_plan_change.await_args.kwargs
     assert kwargs["allow_change"] is False
-
-
-@pytest.mark.asyncio
-async def test_consult_pi_no_longer_triggers_revision():
-    executor_collaboration.bind_facade(bio_mod)
-    state, doc = _state_with_plan()
-    agent = _agent(
-        pi_callback=AsyncMock(
-            return_value="Use the approved method. [__PLAN_REVISION_NEEDED__]"
-        ),
-    )
-    context = _runtime(state, agent)
-
-    action = await executor_collaboration.handle_consult_pi(
-        context,
-        _call("consult_pi", {
-            "question": "Which method?", "context": "The first one failed.",
-        }),
-    )
-
-    assert action is ToolAction.CONTINUE
-    assert context.plan_revision_needed is False
-    assert context.plan_revision_context == {}
-    assert "PI Response" in context.messages[-1]["content"]
-    assert context.analysis_log[-1].step_type == "consult_pi"
 
 
 def _resume_budget(checkpoint, revision):

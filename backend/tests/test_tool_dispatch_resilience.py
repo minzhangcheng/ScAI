@@ -67,15 +67,6 @@ async def test_dispatch_contract_covers_handler_parse_unknown_and_error():
     )
 
 
-def test_plan_registration_tools_are_no_longer_exposed():
-    from backend.agents.bioinformatics.tool_schemas import TOOLS
-
-    names = {tool["function"]["name"] for tool in TOOLS}
-    assert "register_analysis_plan" not in names
-    assert "register_method_decision" not in names
-    assert "register_score" in names
-
-
 def _install_llm_responses(monkeypatch, responses):
     """Point the agent at a fake client that replays the given responses."""
     from unittest.mock import AsyncMock, MagicMock

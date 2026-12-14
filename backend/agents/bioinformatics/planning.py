@@ -366,10 +366,3 @@ class PlanningMixin:
                         "evidence_execution_ids": fallback_ids,
                     })
         return records
-
-    async def _handle_report_findings(self, args: dict) -> list:
-        records = self._normalize_report_finding_records(args)
-        findings = [record["text"] for record in records]
-        self._last_finding_records = records
-        self._last_findings = findings
-        return findings

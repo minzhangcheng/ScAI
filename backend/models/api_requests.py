@@ -3,7 +3,7 @@
 Extracted verbatim from backend/main.py to decouple route handlers from
 the FastAPI app module.
 """
-from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -107,17 +107,6 @@ class AgentSettingsUpdateRequest(BaseModel):
     vision_enabled: bool
     literature_config: Optional[LiteratureConfigRequest] = None
     save_as_user_default: bool = False
-
-
-class AgentConfigUpdateRequest(BaseModel):
-    """Unified request for updating a single agent config field.
-
-    Only one value field should be provided per request.
-    The `field` parameter specifies which field to update.
-    """
-    agent: VALID_AGENTS
-    field: Literal["prompt", "model", "temperature", "vision_enabled"]
-    value: Union[str, float, bool]
 
 
 class BiochemistryInput(BaseModel):

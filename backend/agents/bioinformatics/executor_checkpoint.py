@@ -237,19 +237,6 @@ def latest_executor_checkpoint_path(
         return files[-1]
 
 
-def rebind_executor_checkpoint_name(
-    name: str,
-    source_session_id: str,
-    destination_session_id: str,
-) -> str:
-    """Keep the scoped suffix and swap the session-id prefix on import/restore."""
-    text = str(name)
-    prefix = f"{source_session_id}_bioinfo"
-    if text.startswith(prefix):
-        return f"{destination_session_id}{text[len(source_session_id):]}"
-    return text
-
-
 @dataclass
 class PendingToolCheckpoint:
     """A handle to checkpoint the executor at the tool call it is inside.
@@ -446,7 +433,6 @@ def build_checkpoint_payload(
     if checkpoint_identity:
         payload.update(dict(checkpoint_identity))
     return payload
-
 
 
 async def load_checkpoint(

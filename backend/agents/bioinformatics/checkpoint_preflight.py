@@ -99,17 +99,3 @@ async def bind_selected_checkpoint_adata(sandbox, selected):
     except Exception:
         logger.warning("Could not establish canonical AnnData binding", exc_info=True)
         return None
-
-
-async def ensure_checkpoint_adata(agent, sandbox, state, *, boundary, summary):
-    """Prepare the main namespace before a consumer pins its runtime generation."""
-    selected = await select_checkpoint_adata(
-        agent, sandbox, state, boundary=boundary, summary=summary,
-    )
-    if selected is None:
-        return None
-    lock = getattr(sandbox, "_exec_lock", None)
-    if lock is None:
-        return await bind_selected_checkpoint_adata(sandbox, selected)
-    async with lock:
-        return await bind_selected_checkpoint_adata(sandbox, selected)

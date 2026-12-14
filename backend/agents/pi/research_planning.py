@@ -10,9 +10,7 @@ import logging
 
 # Configure logger
 logger = logging.getLogger(__name__)
-from ...models.schemas import AnalysisState, RoundResult, DATA_TYPE_SCRNASEQ
-from ...services.sample_design import sequencing_design_instruction
-from ...utils.formatting import loads_llm_json
+from ...models.schemas import AnalysisState, RoundResult
 from ...utils.llm_client import UpstreamExhaustedError
 
 from .planning_response import (
@@ -564,96 +562,3 @@ If no additional data is needed, return empty lists.
         data = self._safe_parse_json(response, default={})
 
         return normalize_data_needs(data)
-
-    async def plan_bioinformatics_workflow(
-        self,
-        state: AnalysisState
-    ) -> List[str]:
-        """
-        Plan the bioinformatics analysis workflow based on research goals
-        
-        Returns:
-            List of high-level analysis steps to perform
-        """
-        # Build data availability info from unified data_files
-        seq_files = [f for f in state.data_files if f.section == "sequencing"]
-        data_info = []
-        for f in seq_files:
-            group = state.get_group_by_id(f.group_id)
-            group_label = group.name if group else "Ungrouped"
-            sample_label = f"Sample {f.sample_number}" if f.sample_number else ""
-            label = f"{group_label} {sample_label}".strip()
-            data_info.append(f"- {label} ({f.data_type}): {f.file_path}")
-
-        # Determine analysis characteristics
-        seq_group_ids = set(f.group_id for f in seq_files if f.data_type == DATA_TYPE_SCRNASEQ and f.group_id)
-        has_multiple_groups = len(seq_group_ids) > 1
-        has_velocity = any(f.data_type == "loom" for f in seq_files)
-
-        # Experimental design summary
-        design_summary = state.build_experimental_design_summary()
-        sample_design_facts = sequencing_design_instruction(state)
-
-        prompt = f"""
-## Project Information
-Project Name: {state.name}
-Research Objective: {state.initial_instruction}
-
-## Experimental Design
-{design_summary}
-
-## Measured Sequencing-Design Facts
-{sample_design_facts or "No additional design facts."}
-
-## Uploaded Sequencing Data
-{chr(10).join(data_info) if data_info else "No sequencing data uploaded"}
-
-## Data Characteristics
-- Multiple groups for comparison: {"Yes (" + str(len(seq_group_ids)) + " groups), differential/comparative analysis required" if has_multiple_groups else "Single group only"}
-- RNA velocity data: {"Yes, cell trajectory analysis possible" if has_velocity else "No"}
-
-Please plan the single-cell sequencing analysis workflow for this project. Return an ordered list of analysis steps.
-Note: The first step must be loading data.
-{"If multiple groups exist, preserve explicit group/sample labels, assess the uncorrected representation, and let the PI decide whether integration or correction is appropriate for the measured design." if has_multiple_groups else ""}
-
-Format requirement: Return a JSON array, each element is a brief description of an analysis step.
-Example: ["Load data", "Quality control", "Normalization", ...]
-
-Return only the JSON array, no other content.
-"""
-
-        response = await self.chat(prompt, temperature=0.3)
-
-        try:
-            json_match = re.search(r'\[[\s\S]*\]', response)
-            if json_match:
-                steps = loads_llm_json(json_match.group())
-                if isinstance(steps, list):
-                    return steps
-        except json.JSONDecodeError:
-            pass
-
-        # Default workflow if parsing fails
-        default_steps = [
-            "Load data and view basic information",
-            "Quality control: filter low-quality cells and genes",
-            "Data normalization and log transformation",
-            "Identify highly variable genes",
-            "PCA dimensionality reduction",
-            "Build neighbor graph and UMAP visualization",
-            "Leiden clustering",
-            "Identify marker genes for each cluster",
-            "Cell type annotation",
-        ]
-
-        if has_multiple_groups:
-            default_steps.extend([
-                "Multi-group differential expression analysis",
-                "Pathway enrichment analysis",
-                "Cell proportion comparison across groups"
-            ])
-
-        if has_velocity:
-            default_steps.append("RNA velocity analysis")
-
-        return default_steps

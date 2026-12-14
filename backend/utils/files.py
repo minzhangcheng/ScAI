@@ -156,7 +156,6 @@ def secure_html_response(
     return HTMLResponse(content=content, headers=headers)
 
 
-
 # Flat state files written before the session-centric directory migration.
 # Keep this exact: session IDs may contain underscores and one valid ID may be
 # a prefix of another, so a glob such as ``f"{session_id}*"`` crosses session
@@ -327,12 +326,3 @@ def atomic_write_json(path: Path, payload: Any, *, canonical: bool = False) -> N
     else:
         data = json.dumps(payload)
     atomic_write_text(path, data)
-
-
-def atomic_copy_file(src: Path, dst: Path) -> None:
-    """Atomically copy *src* to *dst*, fsyncing the destination directory.
-
-    Reads *src*, writes to a unique temp next to *dst*, then renames.
-    """
-    data = src.read_bytes()
-    atomic_write_bytes(dst, data)

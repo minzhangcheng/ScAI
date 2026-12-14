@@ -1,13 +1,9 @@
 """Focused contracts for host-validated execution receipts."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
-
-import pytest
 
 from backend.agents import bioinformatics_agent as bioinformatics_facade
 from backend.agents.bioinformatics import executor_execute
-from backend.agents.bioinformatics.executor_prompt import _executor_prompt_methods
 from backend.agents.bioinformatics.shared import current_execution_identity_error
 from backend.models.schemas import AnalysisState, CodeExecution
 from backend.services import plan_runtime
@@ -98,84 +94,6 @@ def test_execution_tool_result_has_no_plan_binding_text():
     assert "plan_step" not in text
     assert "Execution successful." in text
     assert f"Evidence execution ID: {receipt.id}" in text
-
-
-@pytest.mark.asyncio
-async def test_execute_code_ignores_legacy_plan_arguments(monkeypatch, tmp_path):
-    from backend.tests.test_bioinfo_context_scopes import _bare_agent
-
-    agent = _bare_agent(monkeypatch, tmp_path)
-    agent.sandbox.execute = AsyncMock(return_value=_ok_result())
-    agent.sandbox._last_execution_reached_kernel = True
-    agent._validate_code = MagicMock(return_value=(True, ""))
-    agent._detect_and_lookup_swallowed_error = AsyncMock(return_value=(None, ""))
-    agent._current_analysis_state = None
-    agent._notify = AsyncMock()
-    state = _state_with_plan()
-    context = SimpleNamespace(
-        agent=agent,
-        state=state,
-        messages=[],
-        analysis_log=[],
-        step_count=1,
-        agent_reasoning="run it",
-        has_substantive_work=False,
-        annotation_completed=True,
-        consecutive_errors=0,
-        total_errors=0,
-        max_consecutive_errors=10,
-        max_total_errors=100,
-        attempt_execution_ids=[],
-        pending_dispatch={},
-        save_checkpoint=None,
-        executor_run_kind="ordinary",
-    )
-    for name, value in {
-        "probe_canonical_cohort": AsyncMock(return_value=None),
-        "probe_binding_cohort": AsyncMock(return_value=None),
-        "record_cohort_transition": MagicMock(return_value={}),
-        "active_cohort_identity": MagicMock(return_value={}),
-        "record_executed_representation_change": MagicMock(return_value=(0, [], "")),
-        "record_expression_contract": MagicMock(),
-        "parse_expression_contracts": MagicMock(return_value=[]),
-        "strip_expression_contract_markers": MagicMock(side_effect=lambda text: text),
-        "truncate_for_llm": MagicMock(side_effect=lambda text: text),
-        "instrument_expression_contract_calls": MagicMock(side_effect=lambda code: (code, 0)),
-        "has_direct_expression_contract_call": MagicMock(return_value=False),
-        "_build_exec_autosave_wrapper": MagicMock(side_effect=lambda code, _dir, _ts: code),
-        "_resolved_input_binding_name": MagicMock(return_value=None),
-    }.items():
-        monkeypatch.setattr(executor_execute, name, value)
-    tool_call = SimpleNamespace(
-        id="call-legacy-plan",
-        arguments={
-            "code": "x = 1",
-            "description": "run",
-            "step_type": "technical",
-            "plan_step_ids": [1],
-            "execution_purpose": "planned",
-            "plan_id": "plan-current",
-        },
-    )
-
-    action = await executor_execute.handle_execute_code(context, tool_call)
-
-    assert action is executor_execute.ToolAction.CONTINUE
-    assert len(agent.code_history) == 1
-    receipt = agent.code_history[0]
-    assert receipt.plan_step_ids == []
-    assert receipt.execution_purpose == "planned"
-    content = context.messages[-1]["content"]
-    assert "plan_step_ids" not in content
-    assert "execution_purpose" not in content
-    assert "Plan binding" not in content
-
-
-def test_executor_prompt_no_longer_nominates_plan_steps():
-    prompt = _executor_prompt_methods()
-
-    assert "nominate execution_purpose and plan_step_ids" not in prompt
-    assert "Nominate only current plan steps" not in prompt
 
 
 def test_current_derived_record_rejects_foreign_plan_and_source_preparation():

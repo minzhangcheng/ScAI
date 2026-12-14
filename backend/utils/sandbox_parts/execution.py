@@ -575,8 +575,3 @@ class ExecutionMixin:
                 success=False,
                 error=str(e)
             )
-
-    async def execute_and_get_figures(self, code: str) -> Tuple[str, List[str]]:
-        """Execute code and return output and figures"""
-        result = await self.execute(code)
-        return result.output, result.figures

@@ -12,7 +12,7 @@ import re
 logger = logging.getLogger(__name__)
 
 from ..models.schemas import (
-    AgentType, AgentMessage, MessageRole, AnalysisState
+    AgentType, AnalysisState
 )
 from ..constants import NO_OUTPUT_TOKEN_CAP
 from ..utils.llm_client import (
@@ -541,17 +541,3 @@ class BaseAgent(ABC):
             Dict with results
         """
         raise NotImplementedError("Subclasses must implement process()")
-    
-    def create_message(
-        self,
-        role: MessageRole,
-        content: str,
-        **metadata
-    ) -> AgentMessage:
-        """Create an AgentMessage"""
-        return AgentMessage(
-            agent=self.agent_type,
-            role=role,
-            content=content,
-            metadata=metadata
-        )

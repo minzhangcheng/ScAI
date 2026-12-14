@@ -4,7 +4,6 @@ P0 security: these prove the auth/ownership fixes work automatically.
 """
 
 import pytest
-from unittest.mock import MagicMock
 
 from backend.utils.auth import (
     hash_password,
@@ -105,66 +104,6 @@ class TestOwnership:
         client = TestClient(app)
         resp = client.get("/api/auth/login")
         assert resp.status_code == 200
-
-    @pytest.mark.parametrize("path, user_id", [
-        ("/api/session/sess1/report/html", "unknown_user"),
-        ("/api/session/sess1/report/html", "user_a"),
-        ("/api/file/sess2/data/test.h5ad", "user_b"),
-    ])
-    def test_middleware_delegates_optional_path_ownership_to_routes(self, path, user_id):
-        """Optional paths reach route ownership checks even for an unknown DB user."""
-        from backend.middleware.auth import AuthMiddleware
-        from starlette.testclient import TestClient
-        from starlette.applications import Starlette
-        from starlette.responses import PlainTextResponse
-        from starlette.routing import Route
-
-        async def route(request):
-            return PlainTextResponse("ok")
-
-        app = Starlette(
-            routes=[Route(path, route)],
-            middleware=[(AuthMiddleware, [], {})],
-        )
-        client = TestClient(app)
-        token = create_access_token(user_id, user_id)
-        response = client.get(path, headers={"Authorization": f"Bearer {token}"})
-        assert response.status_code == 200
-
-    def test_middleware_passes_through_session_with_empty_owner(self):
-        """Middleware passes through auth-optional path even when session has empty user_id.
-
-        Ownership check (empty user_id means no owner) is the route's job.
-        """
-        from backend.middleware.auth import AuthMiddleware
-        from backend.state import sessions
-        from starlette.testclient import TestClient
-        from starlette.applications import Starlette
-        from starlette.responses import PlainTextResponse
-        from starlette.routing import Route
-
-        mock_state = MagicMock()
-        mock_state.user_id = ""
-        sessions["sess3"] = mock_state
-
-        try:
-            async def session_route(request):
-                return PlainTextResponse("ok")
-
-            app = Starlette(
-                routes=[Route("/api/session/sess3/report/html", session_route)],
-                middleware=[(AuthMiddleware, [], {})],
-            )
-            client = TestClient(app)
-
-            token = create_access_token("user_a", "user_a")
-            resp = client.get(
-                "/api/session/sess3/report/html",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            assert resp.status_code == 200
-        finally:
-            sessions.pop("sess3", None)
 
 
 class TestSafeFilename:

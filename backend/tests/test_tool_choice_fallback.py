@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, MagicMock
 from openai import BadRequestError
 
 from backend.utils import llm_client
-from backend.utils.llm_client import UpstreamExhaustedError
 
 
 @pytest.fixture
@@ -137,10 +136,8 @@ class TestChatWithToolsFallback:
             async def log_response_async(self, **kw): return None
         client.llm_logger = _NullLogger()
 
-        # BadRequest that is NOT tool_choice and NOT an adaptation signal: under
-        # the blacklist retry model it is treated as transient, retried, and on
-        # exhaustion surfaces as UpstreamExhaustedError (→ workflow HITL gate)
-        # rather than the raw BadRequestError.
+        # A BadRequest that is NOT about tool_choice is a deterministic client
+        # error: it is neither retried nor answered by the tool_choice fallback.
         other_err = _make_bad_request("Unknown error from upstream")
         create_mock = AsyncMock(side_effect=other_err)
         client.client = MagicMock()
@@ -148,11 +145,12 @@ class TestChatWithToolsFallback:
         client.client.chat.completions = MagicMock()
         client.client.chat.completions.create = create_mock
 
-        with pytest.raises(UpstreamExhaustedError):
+        with pytest.raises(BadRequestError):
             await client.chat_with_tools(
                 model="provider/some-model",
                 messages=[{"role": "user", "content": "hi"}],
                 tools=[{"type": "function", "function": {"name": "noop", "parameters": {"type": "object"}}}],
                 tool_choice="required",
             )
+        assert create_mock.await_count == 1
         assert "some-model" not in client._toolchoice_unsupported_models

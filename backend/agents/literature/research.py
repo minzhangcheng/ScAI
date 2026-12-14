@@ -227,51 +227,6 @@ class ResearchMixin:
             }
             return result
 
-    async def _evaluate_search_results(
-        self,
-        topic: str,
-        search_history: List[Dict[str, Any]]
-    ) -> Dict[str, Any]:
-        """Evaluate whether to keep searching (Gemini/OpenRouter modes).
-
-        Kept on the same contract as the PubMed evaluator: "stop searching" and
-        "the evidence supports a conclusion" are separate judgements, and a reply
-        we cannot read is neither.
-        """
-        history_summary = json.dumps(search_history, ensure_ascii=False, indent=2)
-
-        prompt = f"""Evaluate whether the search results so far are sufficient for a comprehensive
-literature review on the topic:
-
-Topic: {topic}
-
-Search history:
-{history_summary[:8000]}
-
-Respond in JSON format:
-{{
-    "search_exhausted": true or false,
-    "sufficient": true or false,
-    "evidence_strength": "strong | moderate | sparse | contradictory | insufficient",
-    "reasoning": "why the search is or is not exhausted, and how strong the evidence is",
-    "refined_query": "suggested refined search query if the search is not exhausted",
-    "missing_aspects": ["aspects not yet covered"]
-}}"""
-
-        response = await self.chat_without_history(prompt, temperature=0.3)
-        result = self._safe_parse_json(response)
-        if not result or "search_exhausted" not in result:
-            return {
-                "search_exhausted": False,
-                "evidence_strength": "unassessed",
-                "evaluation_failed": True,
-                "reasoning": (
-                    "The search evaluation could not be read. This says nothing about "
-                    "whether the retrieved literature supports any conclusion."
-                ),
-            }
-        return result
-
     async def integration_literature_search(
         self, state, integration_report: str, *, pi_plan_fn=None, pi_review_fn=None
     ) -> str:

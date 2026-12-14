@@ -35,14 +35,7 @@ else:
 
 logger = logging.getLogger(__name__)
 
-MAX_PLANNING_ROUNDS = 5
 MAX_SPECIES_INFERENCE_ATTEMPTS = 3
-
-
-def _consume_user_plan_feedback(state: dict) -> str:
-    value = state.get("user_plan_feedback") or ""
-    state["user_plan_feedback"] = None
-    return value
 
 
 def resolve_round_phase(current_round: int, current_phase: str,

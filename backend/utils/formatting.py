@@ -4,7 +4,6 @@ import json
 import logging
 from collections.abc import Iterable, Mapping
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -73,25 +72,6 @@ def coerce_json_text(value: Any, *, default: str = "") -> str:
         except (TypeError, ValueError, OverflowError):
             pass
     return str(value).strip()
-
-
-def fmt_tokens(n: int) -> str:
-    """Format token count with K/M suffix."""
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.2f}M"
-    elif n >= 1_000:
-        return f"{n / 1_000:.1f}K"
-    return str(n)
-
-
-def fmt_server(url: str) -> str:
-    """Extract hostname from a URL for display."""
-    if not url:
-        return "-"
-    try:
-        return urlparse(url).hostname or url
-    except Exception:
-        return url
 
 
 def loads_llm_json(response: str) -> Any:

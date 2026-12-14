@@ -18,7 +18,6 @@ from .layout import (
     canonical_blob_relative_path,
     sha256_file,
     staging_dir,
-    validate_sha256,
     verify_blob,
 )
 
@@ -212,19 +211,6 @@ def publish_or_reuse(
                 staging.unlink(missing_ok=True)
             except OSError:
                 pass
-
-
-def remove_blob_if_unreferenced(session_id: str, sha256: str, referenced: bool) -> bool:
-    """Remove one exact blob only when the caller proved it is unreferenced."""
-    if referenced:
-        return False
-    digest = validate_sha256(sha256)
-    path = blob_dir(str(session_id)) / f"{digest}.h5ad"
-    if not path.is_file() or path.is_symlink():
-        return False
-    path.unlink()
-    fsync_directory(path.parent)
-    return True
 
 
 def prune_unreferenced_checkpoint_blobs(session_id: str, state: Any) -> list[str]:

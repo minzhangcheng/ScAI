@@ -179,11 +179,6 @@ class AgentSettingsProvider:
             set_gate=before_retry is not _RETRY_CALLBACK_UNSET,
         )
 
-    def set_before_retry_callback(self, callback: Optional[Callable]) -> None:
-        """Set the lifecycle retry gate without changing notification wiring."""
-        self._before_retry_callback = callback
-        self._set_retry_callbacks_on_owned_clients(set_gate=True)
-
     def apply_retry_callback(self, client: Optional[OpenAICompatibleClient]) -> None:
         """Apply current retry callbacks to an externally-created client."""
         if client is None:

@@ -339,29 +339,6 @@ Please list 3-5 most important findings, one per line.
         )
         return references
 
-    async def _synthesize_multiple_reports(
-        self,
-        topic: str,
-        reports: List[str]
-    ) -> str:
-        """Combine multiple round reports into a single comprehensive review."""
-        reports_text = "\n\n---\n\n".join(
-            f"Report {i + 1}:\n{r[:6000]}" for i, r in enumerate(reports)
-        )
-
-        prompt = f"""Synthesize the following multiple research reports into a single comprehensive
-literature review on the topic: {topic}
-
-{reports_text}
-
-Create a unified, well-structured review that:
-1. Combines insights from all reports without redundancy
-2. Maintains all specific citations and references
-3. Provides a coherent narrative
-4. Highlights the most important findings"""
-
-        return await self.chat_without_history(prompt, temperature=0.4)
-
     async def extract_mechanism_signals(
         self,
         report_text: str,
@@ -440,36 +417,3 @@ If no mechanisms clearly co-occur with the observed data, return {{"mechanism_si
             except Exception:
                 continue
         return out
-
-    async def search_mechanism(
-        self,
-        phenotype: str,
-        genes: Optional[List[str]] = None,
-        state: Optional[AnalysisState] = None
-    ) -> Dict[str, Any]:
-        """Search for molecular mechanisms underlying a phenotype."""
-        if self.is_literature_disabled(state=state):
-            disabled = self.disabled_literature_result(phenotype)
-            return {
-                "phenotype": phenotype,
-                "report": disabled["report"],
-                "references": [],
-                "findings": [],
-                "status": "disabled",
-                "source_types": [],
-                "retrieval_activity": disabled["retrieval_activity"],
-            }
-        self.refresh_runtime_config_if_needed()
-        query_parts = [phenotype, "molecular mechanism"]
-        if genes:
-            query_parts.extend(genes[:5])
-
-        topic = " ".join(query_parts)
-        result = await self._do_research(topic, state)
-
-        return {
-            "phenotype": phenotype,
-            "report": result.get("report", ""),
-            "references": result.get("references", []),
-            "findings": result.get("findings", [])
-        }

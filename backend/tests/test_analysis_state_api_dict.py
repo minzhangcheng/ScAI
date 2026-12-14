@@ -374,13 +374,3 @@ class TestAnalysisStateApiDictRoundTrip:
         assert [
             figure["name"] for figure in api["messages"][0]["content"]["figures"]
         ] == ["workspace_context"]
-
-
-def test_legacy_plan_carrier_symbols_are_gone():
-    from backend.models import schema_parts, schemas
-    from backend.models.schema_parts import enums
-
-    for name in ("AnalysisPlan", "PlanStep", "FigureRequirement", "PlanStatus"):
-        assert not hasattr(schema_parts, name), name
-        assert not hasattr(schemas, name), name
-    assert not hasattr(enums, "PlanStatus")

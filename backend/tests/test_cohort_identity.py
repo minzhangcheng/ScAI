@@ -131,6 +131,8 @@ def test_report_requires_current_cohort_generation_even_for_same_digest():
                 old_record["text"], current_record["text"],
             ],
             bioinformatics_finding_records=[old_record, current_record],
+            bioinformatics_evidence_linked_count=2,
+            bioinformatics_evidence_total_count=2,
         )],
     )
 
@@ -232,6 +234,8 @@ def test_report_rejects_failed_and_cross_plan_execution_links():
             lineage_id="main",
             bioinformatics_findings=[record["text"] for record in records],
             bioinformatics_finding_records=records,
+            bioinformatics_evidence_linked_count=2,
+            bioinformatics_evidence_total_count=2,
         )],
     )
 

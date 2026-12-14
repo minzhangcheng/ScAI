@@ -39,7 +39,6 @@ from ...services.report.figure_attribution import attribute_figures_to_rounds  #
 from ..direction_coverage import current_lineage_id, direction_coverage_status
 from ...services.report.paths import resolve_report_output_dir
 from ...services.report.lineage import build_lineage_report_state
-from ...services.report.integrated_report import integrated_report_catalog_fingerprint
 
 from .shared import (  # noqa: F401
     logging,
@@ -495,62 +494,6 @@ class GraphicAbstractMixin:
             f"[{self.session_id}] Integrated report generated with "
             f"{len(figures_data)} brief figures"
         )
-
-    async def _assemble_brief_figures(
-        self, analysis_state, integrated_report
-    ) -> None:
-        """Compatibility wrapper for direct callers of the former one-step API."""
-        refs, limitations, figures_data = await self._prepare_brief_figures(
-            analysis_state
-        )
-        if not hasattr(analysis_state, "integrated_report_state"):
-            tables_data = [
-                {
-                    "id": tbl.id,
-                    "name": tbl.name,
-                    "description": tbl.description,
-                    "csv_path": tbl.csv_path,
-                    "review_status": tbl.review_status.value,
-                }
-                for tbl in analysis_state.publication_tables
-            ]
-            await self._send_message(
-                "integrated_report",
-                {
-                    "report": integrated_report,
-                    "figures": figures_data,
-                    "tables": tables_data,
-                    "total_figures": len(figures_data),
-                    "approved_figures": sum(
-                        1 for item in figures_data
-                        if item.get("review_status") == "approved"
-                    ),
-                },
-                AgentType.PI,
-            )
-            return
-        from ...models.schemas import IntegratedReportPublication
-        from ...services.report.integrated_report import sanitize_integrated_report
-
-        previous = analysis_state.integrated_report_state.published
-        revision = (previous.publication_revision if previous else 0) + 1
-        generation_id = str(uuid.uuid4())
-        fingerprint = integrated_report_catalog_fingerprint(refs)
-        analysis_state.integrated_report_state.published = IntegratedReportPublication(
-            generation_id=generation_id,
-            publication_revision=revision,
-            lineage_id=current_lineage_id(analysis_state),
-            markdown=sanitize_integrated_report(
-                str(integrated_report), refs, limitations,
-            ),
-            figure_refs=refs,
-            reporting_limitations=limitations,
-            catalog_fingerprint=fingerprint,
-        )
-        analysis_state.integrated_report = (
-            analysis_state.integrated_report_state.published.markdown
-        )
-        await self._emit_integrated_report(analysis_state)
 
     async def _generate_graphic_abstract(self, state: WorkflowState) -> WorkflowState:
         """Dispatcher: try image mode first when Painter is available; on failure (or when

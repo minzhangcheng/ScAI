@@ -1,15 +1,12 @@
 """Literal newlines in model strings must not discard plans or tool arguments."""
 
 import json
-from unittest.mock import AsyncMock
 
 import pytest
 
 from backend.agents.base import BaseAgent
-from backend.agents.pi.research_planning import ResearchPlanningMixin
 from backend.agents.pi.synthesis import _synthesis_report_chapter
 from backend.agents.supervisor.evaluation_support import _parse_supervisor_response
-from backend.models.schemas import AnalysisState
 from backend.routes.chat_parts.delegation import _try_parse_delegation
 from backend.routes.chat_parts.endpoint_flow import _build_chat_system_prompt
 from backend.utils import formatting
@@ -86,14 +83,6 @@ def test_normal_agent_parsers_preserve_controls_without_optional_repair(monkeypa
     # This tolerance is local to model output, not global JSON validation.
     with pytest.raises(json.JSONDecodeError):
         json.loads(raw)
-
-
-@pytest.mark.asyncio
-async def test_workflow_plan_does_not_fall_back_on_multiline_steps():
-    pi = ResearchPlanningMixin()
-    steps = ["Inspect existing data\nReuse verified results", "Generate figures"]
-    pi.chat = AsyncMock(return_value=_model_json(steps))
-    assert await pi.plan_bioinformatics_workflow(AnalysisState(user_id="u")) == steps
 
 
 def test_separately_fenced_report_chapter_preserves_multiline_text():

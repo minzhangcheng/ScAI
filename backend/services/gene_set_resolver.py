@@ -250,13 +250,6 @@ def partition_provenance(base_provenance: str, part: str) -> str:
     return f"{base_provenance}{PARTITION_SEPARATOR}{part}"
 
 
-def describe_partition(parts: dict) -> str:
-    """One-line summary of a split, for the tool result."""
-    return ", ".join(
-        f"{name}={len(parts.get(name) or [])}" for name in PARTITION_PARTS
-    )
-
-
 def build_provenance(resource: str, version: str, set_id: str) -> str:
     """Provenance string in the vocabulary services/gene_set_provenance parses."""
     return f"database:{resource}:{version}:{set_id}"

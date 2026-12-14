@@ -157,10 +157,6 @@ def parse_figure_content(output: str | None) -> dict[str, Any] | None:
     return None
 
 
-def census_ran(output: str | None) -> bool:
-    return parse_figure_content(output) is not None
-
-
 def _failure_texts(census: dict[str, Any]) -> list[str]:
     result: list[str] = []
     for text in census.get("texts") or []:

@@ -73,13 +73,6 @@ class ChunkedUploadManager:
         self._active_uploads: Dict[str, int] = {}  # session_id -> count
         self._active_uploads_lock = asyncio.Lock()
 
-    async def _get_upload_lock(self, upload_id: str) -> asyncio.Lock:
-        """Get or create a lock for a specific upload (thread-safe)"""
-        async with self._upload_locks_guard:
-            if upload_id not in self._upload_locks:
-                self._upload_locks[upload_id] = asyncio.Lock()
-            return self._upload_locks[upload_id]
-
     @asynccontextmanager
     async def _hold_upload_lock(self, upload_id: str):
         """Reference-count a per-upload lock and retire idle unknown IDs."""

@@ -145,9 +145,7 @@ class AnalysisState(BaseModel):
             if payload.get("snapshot_failure") is not None:
                 payload = dict(payload)
                 payload["snapshot_failure"] = _sanitize_snapshot_failure(payload)
-            from backend.models.schema_parts.plan_doc import migrate_plan_carrier
-
-            return migrate_plan_carrier(payload)
+            return payload
         return value
 
     @model_serializer(mode="wrap")
@@ -755,36 +753,9 @@ class AnalysisState(BaseModel):
             self.last_sync_timestamp = datetime.now()
             self.updated_at = datetime.now()
 
-    def add_error(self, agent: AgentType, error_type: str, message: str,
-                  details: Optional[str] = None) -> AgentError:
-        """Add a structured error record"""
-        error = AgentError(
-            agent=agent,
-            error_type=error_type,
-            message=message,
-            details=details,
-            round_number=self.current_round
-        )
-        self.agent_errors.append(error)
-        self.updated_at = datetime.now()
-        return error
-
     def get_unresolved_errors(self) -> List[AgentError]:
         """Get all unresolved errors"""
         return [e for e in self.agent_errors if not e.resolved]
-
-    def get_errors_by_agent(self, agent: AgentType) -> List[AgentError]:
-        """Get errors for a specific agent"""
-        return [e for e in self.agent_errors if e.agent == agent]
-
-    def resolve_error(self, error_id: str, resolution: Optional[str] = None):
-        """Mark an error as resolved"""
-        for error in self.agent_errors:
-            if error.id == error_id:
-                error.resolved = True
-                error.resolution = resolution
-                self.updated_at = datetime.now()
-                break
 
     def add_message(self, agent: AgentType, role: MessageRole, content: str, **metadata):
         """Add a message to history"""
@@ -797,10 +768,6 @@ class AnalysisState(BaseModel):
         self.messages.append(msg)
         self.updated_at = datetime.now()
         return msg
-    
-    def get_agent_messages(self, agent: AgentType) -> List[AgentMessage]:
-        """Get all messages for a specific agent"""
-        return [m for m in self.messages if m.agent == agent]
     
     def get_latest_round(self) -> Optional[RoundResult]:
         """Get the latest round result"""

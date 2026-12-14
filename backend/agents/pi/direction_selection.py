@@ -67,25 +67,6 @@ def _selection_is_readable(data) -> bool:
 class DirectionSelectionMixin:
     """Guardrails, dependency validation, and final selection of research directions."""
 
-    def _validate_direction_dependency_graph(self, graph: Dict[str, List[str]]) -> None:
-        """Validate direction dependency graph for cycles using DFS."""
-        visiting = set()
-        visited = set()
-
-        def visit(node: str) -> None:
-            if node in visiting:
-                raise ValueError(f"Cycle detected in direction dependency graph at {node}")
-            if node in visited:
-                return
-            visiting.add(node)
-            for dep in graph.get(node, []) or []:
-                visit(dep)
-            visiting.remove(node)
-            visited.add(node)
-
-        for node in graph:
-            visit(node)
-
     @staticmethod
     def _acyclic_direction_dependency_graph(
         graph: Dict[str, List[str]],

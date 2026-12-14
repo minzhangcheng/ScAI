@@ -16,33 +16,14 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
 
 from ..config import get_session_states
 
 logger = logging.getLogger(__name__)
 
-ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
-
-RuntimeStatus = Literal["complete", "missing", "state_only", "corrupt"]
-RuntimeRestoreStatus = Literal["complete", "unavailable", "intentionally_kept"]
-
 
 class RuntimeApplyError(Exception):
     """Journaled runtime apply failed or the installed pkl failed integrity."""
-
-
-class RuntimeChoiceRequired(Exception):
-    """Runtime is unavailable and the caller supplied no runtime_choice."""
-
-    def __init__(self, status: str):
-        self.status = status
-        super().__init__(f"runtime status '{status}' requires an explicit runtime_choice")
-
-
-def _journal_hmac(data: bytes) -> str:
-    from ..utils.crypto import sign_hmac_sha256
-    return sign_hmac_sha256(data)
 
 
 def _live_pkl(session_id: str) -> Path:
@@ -54,12 +35,9 @@ def _live_sig(session_id: str) -> Path:
     return _sig_path(_live_pkl(session_id), _integrity_dir(session_id))
 
 
-
 def _journal_path(session_id: str) -> Path:
     from .sandbox import _integrity_dir
     return _integrity_dir(session_id) / "runtime_apply.journal.json"
-
-
 
 
 def _quarantine_path(path: Path) -> Path | None:
@@ -76,8 +54,6 @@ def _quarantine_path(path: Path) -> Path | None:
     from backend.utils.files import fsync_directory
     fsync_directory(path.parent)
     return candidate
-
-
 
 
 def recover_runtime_apply_journal(session_id: str) -> None:
@@ -266,7 +242,6 @@ def verify_live_pkl_or_raise(session_id: str) -> None:
         )
 
 
-
 def _states_dir(session_id: str) -> Path:
     return get_session_states(session_id)
 
@@ -282,8 +257,6 @@ def runtime_h5ad_manifest_path(
     """Return the live h5ad sidecar manifest path for a session."""
     root = Path(states_dir) if states_dir is not None else _states_dir(session_id)
     return root / RUNTIME_H5AD_MANIFEST_FILENAME
-
-
 
 
 def _roll_back_workspace(session_id: str, pair: Path) -> dict[str, int]:

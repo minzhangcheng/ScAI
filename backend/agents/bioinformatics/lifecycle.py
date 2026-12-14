@@ -152,10 +152,6 @@ from .shared import (  # noqa: F401
 class LifecycleMixin:
     """Entry points and sandbox state persistence."""
 
-    async def execute_step(self, state: AnalysisState, instruction: str) -> Dict[str, Any]:
-        """Execute a single analysis step (legacy interface)"""
-        return await self.run_autonomous_analysis(state, instruction, max_steps=5)
-
     async def process(self, state: AnalysisState, instruction: str, **kwargs) -> Dict[str, Any]:
         """Main entry point for workflow"""
         self.refresh_runtime_config_if_needed()
@@ -217,32 +213,7 @@ class LifecycleMixin:
             "cohort_transition": result.get("cohort_transition", {}),
         }
 
-    def get_all_code(self) -> str:
-        """Get all executed code"""
-        return "\n\n".join([
-            f"# Cell {i+1}\n{ce.code}" 
-            for i, ce in enumerate(self.code_history)
-        ])
-
-    def get_execution_summary(self) -> str:
-        """Get summary of executions"""
-        if not self.code_history:
-            return "No code executed yet."
-        
-        errors = sum(1 for ce in self.code_history if ce.error)
-        figures = sum(len(ce.figures) for ce in self.code_history)
-        
-        return f"Cells: {len(self.code_history)}, Success: {len(self.code_history) - errors}, Errors: {errors}, Figures: {figures}"
-
     async def save_state(self):
         """Save current state"""
         if self.sandbox:
             await self.sandbox.save_session()
-
-    async def restore_state(self) -> dict:
-        """Restore state
-
-        Returns:
-            dict with sandbox start status including session_restored and restore_failed flags
-        """
-        return await self.sandbox.start()

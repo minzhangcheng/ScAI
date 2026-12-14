@@ -43,17 +43,11 @@ def _pi_instructions():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "method", ["innovation_instruction", "innovation_instruction_pi_directed"]
-)
-async def test_next_round_instruction_prompt_includes_recorded_plans(method):
+async def test_next_round_instruction_prompt_includes_recorded_plans():
     state, old, active = _state_with_plans()
     pi = _pi_instructions()
 
-    if method == "innovation_instruction":
-        await pi.innovation_instruction(state, "Direction A")
-    else:
-        await pi.innovation_instruction_pi_directed(state)
+    await pi.innovation_instruction(state, "Direction A")
 
     prompt = pi.chat.await_args_list[0].args[0]
     assert "## Recorded analysis plans" in prompt

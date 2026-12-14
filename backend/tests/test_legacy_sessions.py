@@ -1,6 +1,5 @@
 """Legacy-session read-only detection and run gating tests."""
 import hashlib
-import json
 import sys
 from pathlib import Path
 
@@ -9,7 +8,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 
 from backend.models.schemas import AnalysisState
-from backend.services import plan_book, plan_runtime
 from backend.services.legacy_sessions import (
     LEGACY_READ_ONLY_MESSAGE,
     TEXT_PLAN_MIN_VERSION,
@@ -20,7 +18,6 @@ from backend.services.legacy_sessions import (
 )
 from backend.services.legacy_state_sanitizer import RecoveryBlockedError
 from backend.tests.figure_image_helpers import valid_image_bytes
-from backend.workflow.state import make_initial_workflow_state
 
 
 def _legacy_session_payload() -> dict:
@@ -107,24 +104,6 @@ def test_retired_fields_in_stored_sessions_are_ignored():
     assert state.to_api_dict()["legacy_read_only"] is True
 
 
-@pytest.mark.parametrize("drift,stored,expected", [
-    ({"pi_review_observations": ["Check ISG15 coverage"]}, None, ["Check ISG15 coverage"]),
-    ({"pi_review_observations": "Single note"}, None, ["Single note"]),
-    ({"pi_review_observations": ["", None, " kept "]}, None, ["kept"]),
-    ({"pi_review_observations": ["stale"]}, ["current"], ["current"]),
-    ({"x": 1}, None, []),
-    ("not-a-dict", None, []),
-])
-def test_legacy_score_review_observations_are_lifted(drift, stored, expected):
-    raw = {"score_name": "IFN", "method": "mean", "description": "d", "plan_drift": drift}
-    if stored is not None:
-        raw["review_observations"] = stored
-    state = AnalysisState(user_id="u", scai_version="0.69.7", score_definitions=[raw])
-    score = state.score_definitions[0]
-    assert score.review_observations == expected
-    assert "plan_drift" not in score.model_dump()
-
-
 @pytest.mark.parametrize("version,source,legacy", [
     (None, None, True), ("0.66.19", None, True), ("0.69.1", None, True),
     ("0.69.2", None, False), ("1.0.0", None, False), ("garbage", None, True),
@@ -194,53 +173,3 @@ def test_current_session_api_dict_is_not_read_only():
     state = AnalysisState(user_id="u", scai_version="0.69.2")
     assert state.to_api_dict()["legacy_read_only"] is False
     assert TEXT_PLAN_MIN_VERSION == (0, 69, 2)
-
-
-@pytest.mark.parametrize("load", ["json", "dict"])
-def test_0_69_13_carrier_migrates_to_execution_plan(load):
-    state = AnalysisState(user_id="u", current_round=2, scai_version="0.69.13")
-    doc = plan_book.create_plan_doc(
-        state, round_number=2, stage="full",
-        markdown="# P\n\n## Steps\n1. A", direction="CD8",
-    )
-    plan_book.approve(doc, by=["pi"])
-    payload = json.loads(state.model_dump_json())
-    payload.pop("execution_plan_key", None)
-    for item in payload["plan_docs"]:
-        for field in (
-            "adata_source_preparation_id",
-            "bioinformatics_run_scope_id",
-            "bioinformatics_settlement_scope_id",
-            "bound_adata_source",
-        ):
-            item.pop(field, None)
-    payload["current_plan"] = {
-        "id": doc.key, "phase": "exploration", "stage": "full", "status": "approved",
-        "adata_source": {"mode": "current"}, "adata_source_preparation_id": "prep-1",
-        "bioinformatics_run_scope_id": "run_scope_x",
-        "bioinformatics_settlement_scope_id": "settle_scope_y", "steps": [],
-    }
-
-    restored = (
-        AnalysisState.model_validate_json(json.dumps(payload))
-        if load == "json" else AnalysisState(**payload)
-    )
-
-    migrated = plan_runtime.execution_plan(restored)
-    assert restored.execution_plan_key == doc.key and migrated is not None
-    assert (
-        migrated.adata_source_preparation_id,
-        migrated.bioinformatics_run_scope_id,
-        migrated.bioinformatics_settlement_scope_id,
-    ) == ("prep-1", "run_scope_x", "settle_scope_y")
-    assert migrated.bound_adata_source == migrated.adata_source
-    initial = make_initial_workflow_state(restored, current_round=2)
-    assert initial["plan_approved"] is True and initial["planning_stage"] == "full"
-
-
-def test_pre_0_69_2_carrier_without_plan_doc_is_dropped():
-    payload = json.loads(AnalysisState(user_id="u").model_dump_json())
-    payload["current_plan"] = {"id": "4b0c7f6e-uuid", "phase": "exploration", "steps": []}
-    restored = AnalysisState(**payload)
-    assert restored.execution_plan_key is None
-    assert plan_runtime.execution_plan(restored) is None

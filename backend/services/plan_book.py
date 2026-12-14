@@ -481,15 +481,6 @@ def _step_line_ranges_in(lines: List[str]) -> List[Tuple[int, int]]:
     return ranges
 
 
-def _step_line_ranges(markdown: str) -> List[Tuple[int, int]]:
-    """Return ``(start, end)`` line ranges (end exclusive) of every step.
-
-    Later operations splice these ranges instead of doing string replacement on
-    the whole document.
-    """
-    return _step_line_ranges_in(_as_lines(markdown))
-
-
 def parse_steps(markdown: str) -> List[PlanStepView]:
     """Parse the canonical steps of ``markdown`` into ``PlanStepView`` objects."""
     lines = _as_lines(markdown)

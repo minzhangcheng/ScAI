@@ -72,12 +72,6 @@ def image_to_base64(image: Image.Image, format: str = "PNG") -> str:
     return base64.b64encode(buffer.getvalue()).decode('utf-8')
 
 
-def base64_to_image(b64_string: str) -> Image.Image:
-    """Convert base64 string to PIL Image"""
-    image_data = base64.b64decode(b64_string)
-    return Image.open(io.BytesIO(image_data))
-
-
 def is_blank_tile(image: Image.Image, threshold: float = 0.95) -> bool:
     """
     Check if a tile is mostly blank/white
@@ -223,50 +217,6 @@ def create_overview_image(
     
     resized = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
     return image_to_base64(resized)
-
-
-def annotate_tile_positions(
-    original_size: Tuple[int, int],
-    tiles: List[Tuple[Image.Image, Tuple[int, int, int, int]]]
-) -> str:
-    """
-    Create a description of tile positions for context
-    
-    Args:
-        original_size: (width, height) of original image
-        tiles: List of tiles with their positions
-        
-    Returns:
-        Description string
-    """
-    width, height = original_size
-    
-    descriptions = [f"Original image size: {width}x{height} pixels"]
-    descriptions.append(f"Total tiles: {len(tiles)}")
-    
-    for i, (_, (x1, y1, x2, y2)) in enumerate(tiles):
-        # Calculate relative position
-        rel_x = (x1 + x2) / 2 / width
-        rel_y = (y1 + y2) / 2 / height
-        
-        position = ""
-        if rel_y < 0.33:
-            position = "top"
-        elif rel_y < 0.67:
-            position = "middle"
-        else:
-            position = "bottom"
-
-        if rel_x < 0.33:
-            position = "left-" + position
-        elif rel_x < 0.67:
-            position = "center-" + position
-        else:
-            position = "right-" + position
-
-        descriptions.append(f"Tile {i+1}: {position} (position: {x1},{y1} to {x2},{y2})")
-    
-    return "\n".join(descriptions)
 
 
 def categorize_figures(figures_dir: Path) -> Dict[str, List[Dict[str, Any]]]:

@@ -128,16 +128,6 @@ def _gate_score_definitions(state) -> List[Any]:
     return gate_score_definitions(state, run_gates=run_statistical_gates)
 
 
-def _gate_samples_per_group(state) -> Dict[str, int]:
-    """Compatibility facade for legacy callers requiring one count map."""
-    designs = samples_per_group_by_modality(state)
-    merged: Dict[str, int] = {}
-    for counts in designs.values():
-        for group, count in counts.items():
-            merged[group] = min(merged.get(group, count), count)
-    return merged
-
-
 # Configure logger
 logger = logging.getLogger(__name__)
 
@@ -458,11 +448,6 @@ class BioinformaticsAgent(
         self._pause_gate_deferred = False
 
 
-
-
-
-
-
     
     
     @staticmethod
@@ -689,8 +674,6 @@ class BioinformaticsAgent(
     _COMPACT_THRESHOLD_FACTOR = 0.90
     _COMPACT_TARGET_RATIO = 0.70
     RECENT_PROTECT = 6
-    _CHARS_PER_TOKEN = 3.5
-    _COMPACT_TRUNCATE_BUDGETS = [64 * 1024, 32 * 1024, 16 * 1024]
 
     @property
     def COMPACT_THRESHOLD_TOKENS(self) -> int:
@@ -769,15 +752,6 @@ class BioinformaticsAgent(
         )
 
 
-
-
-
-
-
-
-
-
-
     # Patterns that must never appear in validation cells (extra safeguard; the
     # copy + per-iteration invariant check are the primary mechanisms).
     _VALIDATION_DENYLIST = (
@@ -785,9 +759,6 @@ class BioinformaticsAgent(
         "sc.tl.dpt", "scvelo", "velocity", "sc.pp.normalize_total", "sc.pp.log1p",
         "sc.pp.scale", ".write(", ".write_h5ad",
     )
-
-
-
 
 
     async def _compute_database_priors(
@@ -860,9 +831,6 @@ class BioinformaticsAgent(
     # ============================================
     # Publication Figure Generation
     # ============================================
-
-
-
 
 
     # ============================================

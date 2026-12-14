@@ -311,21 +311,6 @@ def build_report_outline(state: Any) -> List[OutlineSection]:
     return sections
 
 
-def outline_section_titles(outline: Sequence[OutlineSection]) -> Dict[str, str]:
-    """Map section id → default title, for placeholder repair at parse time."""
-    return {sec.id: sec.default_title for sec in outline}
-
-
-def section_for_round(
-    outline: Sequence[OutlineSection], round_number: int
-) -> Optional[OutlineSection]:
-    """Return the section that owns figures from ``round_number``, if any."""
-    for sec in outline:
-        if round_number in sec.rounds:
-            return sec
-    return None
-
-
 def align_sections_to_outline(
     sections: List[Dict[str, Any]],
     outline: Sequence[OutlineSection],

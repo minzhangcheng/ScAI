@@ -29,8 +29,6 @@ MODELS_SUBDIR = Path("data") / "models"
 #: The model index CellTypist keeps next to the model files.
 INDEX_FILENAME = "models.json"
 MODEL_SUFFIX = ".pkl"
-#: Name of the per-session view under the kernel's temporary root.
-SESSION_VIEW_DIRNAME = "celltypist"
 
 
 def runtime_cache_root() -> Path:
@@ -59,11 +57,6 @@ def cached_model_files() -> List[Path]:
         p for p in entries
         if p.is_file() and (p.suffix == MODEL_SUFFIX or p.name == INDEX_FILENAME)
     ]
-
-
-def cached_model_names() -> List[str]:
-    """File names of the cached models, without the index."""
-    return [p.name for p in cached_model_files() if p.suffix == MODEL_SUFFIX]
 
 
 def link_cache_into(folder: Path) -> List[str]:

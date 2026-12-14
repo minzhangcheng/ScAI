@@ -69,12 +69,8 @@ def scrub_runtime_dependent_state(state_payload: dict) -> dict:
     import copy
 
     payload = copy.deepcopy(state_payload) if isinstance(state_payload, dict) else {}
-    # Legacy carriers (0.69.2–0.69.13) and stored execution plans both lose the
-    # run scopes: they name runtime continuation this archive cannot carry.
-    plan = payload.get("current_plan")
-    if isinstance(plan, dict):
-        plan["bioinformatics_run_scope_id"] = None
-        plan["bioinformatics_settlement_scope_id"] = None
+    # The execution plan loses its run scopes: they name runtime continuation
+    # this archive cannot carry.
     execution_key = payload.get("execution_plan_key")
     if execution_key:
         for item in payload.get("plan_docs") or []:

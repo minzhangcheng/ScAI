@@ -3,7 +3,7 @@
 """
 Data models for the Multi-Agent Single-Cell Analysis System
 """
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime
 import uuid
@@ -290,21 +290,6 @@ class ScoreDefinition(BaseModel):
     review_observations: List[str] = Field(default_factory=list)
     round_number: int = 0
     timestamp: datetime = Field(default_factory=datetime.now)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _lift_legacy_review_observations(cls, data: Any) -> Any:
-        """Carry PI review notes that 0.69.5–0.69.7 stored on ``plan_drift``."""
-        if not isinstance(data, dict) or "review_observations" in data:
-            return data
-        drift = data.get("plan_drift")
-        raw = drift.get("pi_review_observations") if isinstance(drift, dict) else None
-        if isinstance(raw, str):
-            raw = [raw]
-        if not isinstance(raw, list):
-            return data
-        notes = [str(item).strip() for item in raw if item is not None]
-        return {**data, "review_observations": [note for note in notes if note]}
 
 
 class TreatmentGroup(BaseModel):

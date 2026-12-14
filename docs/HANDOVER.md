@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.17 · **Last updated**: 2026-12-14
+**Version**: 0.69.18 · **Last updated**: 2026-12-14
 
 ## Architecture and source map
 
@@ -83,12 +83,7 @@ older) are read-only: they can be viewed, exported or deleted, but run/resume,
 chat delegation, headless start, partial-report approval and report generation
 are refused.
 
-Sessions saved by 0.69.2–0.69.13 carry a thin plan carrier (`current_plan`: a plan id with
-empty `steps`, the AnnData source, the source preparation id and the two executor scopes).
-On load it is folded into `execution_plan_key` and the plan document's runtime fields, so an
-approved plan of a round with a research direction is not re-planned after a restart; a
-carrier that names no stored plan document (the pre-0.69.2 case) is dropped. Sessions from
-earlier releases still load after the 0.69.8 cleanup. Fields removed from the model schemas (scoring plans, method decisions, post-execution reviews and their follow-up handoff chain, plan-scope and foundation records) are ignored on load, and persisted literal values such as the `post_execution_review` message type and the `figure_followup` executor run type remain accepted so stored history round-trips. Record-level plan-step fields (`plan_step_ids`, `plan_step_id`, `submitted_plan_step_id`, `pub_figure_plan_step_id`, `plan_requirement_key`, `figure_followup_task_id`) are kept as provenance for old sessions: new records leave them empty, and `backend/services/figure_provenance.py` still reads them during import, restore and reporting. The `plan_id`, `execution_purpose`, `plan_binding_status`/`plan_binding_reason` and `supervisor_binding_*` fields on the same records are written and read by current code. Resuming a figure-follow-up executor checkpoint is refused with an error stating that the run kind was retired in 0.69.2.
+Sessions from earlier releases still load after the 0.69.8 cleanup. Fields removed from the model schemas (the JSON `current_plan`, scoring plans, method decisions, post-execution reviews and their follow-up handoff chain, plan-scope and foundation records) are ignored on load, and persisted literal values such as the `post_execution_review` message type and the `figure_followup` executor run type remain accepted so stored history round-trips. Record-level plan-step fields (`plan_step_ids`, `plan_step_id`, `submitted_plan_step_id`, `pub_figure_plan_step_id`, `plan_requirement_key`, `figure_followup_task_id`) are kept as provenance for old sessions: new records leave them empty, and `backend/services/figure_provenance.py` still reads them during import, restore and reporting. The `plan_id`, `execution_purpose`, `plan_binding_status`/`plan_binding_reason` and `supervisor_binding_*` fields on the same records are written and read by current code. Resuming a figure-follow-up executor checkpoint is refused with an error stating that the run kind was retired in 0.69.2.
 
 Recorded plans are read-only context for later work. PI next-round
 instructions, round synthesis, `consult_pi`, and Chat context receive the

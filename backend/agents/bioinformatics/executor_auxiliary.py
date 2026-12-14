@@ -35,14 +35,6 @@ class TurnEffects:
     has_register_score: bool
 
 
-def classify_loop_exit(*, plan_revision_needed: bool, terminal: bool) -> LoopExit:
-    if plan_revision_needed:
-        return LoopExit.PLAN_REVISED
-    if terminal:
-        return LoopExit.TERMINAL
-    return LoopExit.CONTINUE
-
-
 async def finalize_run(context) -> dict:
     status = terminal_status(
         llm_error=context.llm_error,

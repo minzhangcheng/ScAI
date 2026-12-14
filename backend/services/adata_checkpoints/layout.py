@@ -94,26 +94,6 @@ def resolve_session_relative(session_id: str, relative_path: object) -> Path:
     return candidate
 
 
-def regular_file_identity(path: Path) -> tuple[int, int, int, int, int, int]:
-    """Return a stable identity tuple for a regular, non-symlink file."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(path), flags)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("checkpoint path is not a regular file")
-        return (
-            info.st_dev,
-            info.st_ino,
-            info.st_size,
-            info.st_mtime_ns,
-            info.st_ctime_ns,
-            info.st_nlink,
-        )
-    finally:
-        os.close(fd)
-
-
 def sha256_file(path: Path, *, chunk_size: int = 4 * 1024 * 1024) -> str:
     digest = hashlib.sha256()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)

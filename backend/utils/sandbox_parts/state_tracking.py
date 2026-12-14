@@ -95,17 +95,6 @@ class StateTrackingMixin:
     # little to serialize an analysis object by accident.
     # Containers whose persistability is not in question and whose size is.
 
-    def mark_runtime_committed(self, runtime_revision: int | None = None) -> None:
-        """Called after a snapshot capture transaction commits the runtime generation.
-
-        Sets ``saved_runtime_revision`` to *runtime_revision* (or the current
-        ``runtime_revision`` if omitted), marking the point at which the last
-        successful commit occurred.
-        """
-        if runtime_revision is None:
-            runtime_revision = self.runtime_revision
-        self.saved_runtime_revision = runtime_revision
-
     def runtime_persistence_snapshot(self) -> Dict[str, Any]:
         """Return the persisted runtime lifecycle for API/state synchronization."""
         return dict(self.notebook_state.runtime_persistence)

@@ -95,29 +95,6 @@ class PathsMixin:
         """Get path to the saved notebook"""
         return str(self.notebook_state.notebook_path)
 
-    def get_session_path(self) -> str:
-        """Get path to the session dump file"""
-        return str(self.notebook_state.session_path)
-
-    def get_all_state_files(self) -> List[str]:
-        """Get all state-related files for export"""
-        files = []
-        if self.notebook_state.notebook_path.exists():
-            files.append(str(self.notebook_state.notebook_path))
-        if self.notebook_state.state_path.exists():
-            files.append(str(self.notebook_state.state_path))
-        if self.notebook_state.session_path.exists():
-            files.append(str(self.notebook_state.session_path))
-        return files
-
     def get_code_history(self) -> List[Dict[str, Any]]:
         """Get all executed code cells"""
         return self.notebook_state.cells
-
-    def was_session_restored(self) -> bool:
-        """Check if session was successfully restored from previous state"""
-        return self._session_restored
-
-    def did_session_restore_fail(self) -> bool:
-        """Check if session restore was attempted but failed"""
-        return self._session_restore_failed

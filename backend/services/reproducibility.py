@@ -361,14 +361,6 @@ class ReproducibilityBundle:
         buf.seek(0)
         return buf
 
-    def _create_zip(self, source_dir: str, zip_path: str) -> None:
-        """Create a zip archive on disk of the reproducibility directory."""
-        source = Path(source_dir)
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for artifact in sorted(source.iterdir()):
-                if artifact.is_file() and not artifact.is_symlink():
-                    zf.write(artifact, artifact.name)
-
     # ------------------------------------------------------------------
     # Utilities
     # ------------------------------------------------------------------

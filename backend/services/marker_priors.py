@@ -172,10 +172,6 @@ class MarkerDB:
         self._load()
         return self._versions.get(source_key, "unknown")
 
-    def is_species_supported(self, organism: str) -> bool:
-        self._load()
-        return normalize_species(organism) in self._by_species
-
     def markers_for(self, organism: str) -> List[dict]:
         self._load()
         return self._by_species.get(normalize_species(organism), [])

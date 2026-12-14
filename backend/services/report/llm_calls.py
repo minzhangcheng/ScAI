@@ -177,21 +177,3 @@ class LLMCallsMixin:
         logger.warning(f"[{self._session_id}] All vision models failed, falling back to text-only")
         self._set_llm_context("report_pi")
         return await self._pi_chat(text_prompt, temperature, max_tokens)
-
-    async def _bio_chat_with_tools(
-        self,
-        messages: List[Dict],
-        temperature: float = 0.2
-    ):
-        """Chat with Bioinformatics Agent using tools"""
-        self._set_llm_context("report_bio")
-        return await self._budgeted_text_call(
-            "bioinformatics",
-            self.llm_client.chat_with_tools,
-            model=self.bio_model,
-            messages=messages,
-            tools=REPORT_TOOLS,
-            temperature=temperature,
-            max_tokens=NO_OUTPUT_TOKEN_CAP,
-            prefer_stream=True,
-        )

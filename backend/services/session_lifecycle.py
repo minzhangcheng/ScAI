@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import json
 import threading
 import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, TypeVar
+from typing import Any
 
 from backend.config import REPORTS_DIR, SESSION_DIR, STATE_DIR, UPLOAD_DIR, WORKSPACE_DIR
 from backend.constants import VERSION
@@ -45,7 +44,6 @@ _locks: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 _locks_guard = threading.Lock()
 _file_lock_state = threading.local()
-_T = TypeVar("_T")
 
 
 def get_lifecycle_lock(session_id: str) -> asyncio.Lock:
@@ -69,44 +67,6 @@ def get_lifecycle_lock(session_id: str) -> asyncio.Lock:
             lock = asyncio.Lock()
             loop_locks[session_id] = lock
         return lock
-
-
-async def establish_snapshot_operation(
-    session_id: str,
-    reserve: Callable[[], Awaitable[_T]],
-    *,
-    validate: Callable[[], Any | Awaitable[Any]] | None = None,
-    publish: Callable[[_T, int], Any] | None = None,
-) -> _T:
-    """Establish one pending/acquired safe point at the producer barrier.
-
-    The critical section is intentionally narrow: generation validation,
-    optional owner validation, the non-blocking SafePointManager mutation, and
-    (when supplied) synchronous publication of the operation's owner handle.
-    It must never contain acknowledgement waits, capture work, general session
-    persistence, or release. Producers and deletion take the same lifecycle
-    lock, so ``publish`` closes the reservation-to-registry visibility gap.
-    """
-    async with get_lifecycle_lock(session_id):
-        assert_session_generation_active(session_id)
-        if validate is not None:
-            checked = validate()
-            if inspect.isawaitable(checked):
-                await checked
-        reservation = await reserve()
-        if (
-            publish is not None
-            and reservation is not None
-            and reservation is not False
-        ):
-            record = read_lifecycle_record(session_id)
-            generation = int((record or {}).get("generation") or 0)
-            published = publish(reservation, generation)
-            if inspect.isawaitable(published):
-                raise TypeError(
-                    "snapshot operation publication must be synchronous"
-                )
-        return reservation
 
 
 def reset_lifecycle_locks() -> None:

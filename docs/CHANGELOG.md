@@ -11,6 +11,7 @@ some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
 
+- `0.69.18` — Remove the never-released 0.69.x migrations and dead code left over from the plan-text refactor: the 0.69.2–0.69.13 plan carrier and the 0.69.5–0.69.7 PI-review-note lift are gone (those development sessions re-plan the current round; 0.66 sessions are unaffected), along with unused agent, report, sandbox and lifecycle helpers and their stale or guard-only tests. HANDOVER now states that the legacy JSON `current_plan` is ignored on load.
 - `0.69.17` — The plan panel shows a running Chat or supplementary plan and returns to the workflow plan when it finishes; side plans left open by a crashed process, an import, a snapshot restore, or a supplementary request cancelled before its executor started are now finished.
 - `0.69.16` — The drafted workflow plan now records the round direction, so its key uses the direction slug and an approved plan keeps executing after a restart in the same round instead of being re-planned. A dead approved-plan context builder left over from the `current_plan` removal is gone.
 - `0.69.15` — Documentation and release-metadata close-out for the plan-text refactor; no behaviour change. An inventory of the plan tests found no duplicated cases worth removing, so the test suite is unchanged from 0.69.14.

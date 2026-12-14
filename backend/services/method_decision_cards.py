@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
 
 from .method_guidance_search import search_by_token_overlap
 
@@ -151,10 +150,6 @@ def all_cards() -> list[dict]:
 
 def corpus_meta() -> dict:
     return dict(_load()["meta"])
-
-
-def get_card(card_id: str) -> Optional[dict]:
-    return next((card for card in all_cards() if card.get("id") == card_id), None)
 
 
 def search_cards(query: str, limit: int = MAX_GUIDANCE_CARDS) -> list[dict]:

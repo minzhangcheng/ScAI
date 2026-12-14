@@ -374,9 +374,6 @@ class ClientDispatchMixin:
         )
         return result
 
-    def _cache_protocol_decision(self, model: str, protocol: str) -> None:
-        _PROBE_CACHE[_probe_key(self.base_url, model)] = protocol
-
     def _cache_protocol_decision_for_modality(
         self, model: str, protocol: str, modality: str
     ) -> None:
