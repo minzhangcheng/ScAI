@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.24 · **Last updated**: 2026-12-16
+**Version**: 0.69.25 · **Last updated**: 2026-12-17
 
 ## Architecture and source map
 
@@ -193,7 +193,10 @@ transaction before the next load.
 Session saves are throttled: rapid state changes coalesce, while completion
 statuses (including plan review, species resolution, and stopped) force an
 immediate write. A trailing write is scheduled after a throttled save, and
-shutdown flushes pending trailing saves before the process exits. Pausing first
+shutdown flushes pending trailing saves before the process exits. A completed
+durable write discards any pending trailing save, and trailing/shutdown flushes
+read the pending state only after taking the session's lifecycle lock, so an
+older captured state cannot overwrite a newer save. Pausing first
 persists the paused status; if the runtime save exceeds its bounded wait, the
 pause reports it as pending, the save continues in the background, and the
 analysis can resume without waiting for it. Runtime save writes log a phase

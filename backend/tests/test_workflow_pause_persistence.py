@@ -141,3 +141,51 @@ def test_record_save_phase_tracks_current_phase():
     runtime_save._record_save_phase(sandbox, "digest")
     assert sandbox._save_phase == "digest"
     assert isinstance(sandbox._save_phase_started, float)
+
+
+@pytest.mark.asyncio
+async def test_pending_pause_runtime_save_persists_latest_state_when_finished(
+    monkeypatch,
+):
+    """The background save's completion callback must write the current state."""
+    from backend.config import ensure_session_dirs
+    from backend.services import session_store
+
+    sid = "pause-runtime-save-finishes-latest"
+    ensure_session_dirs(sid)
+    state = _make_state(sid)
+    never = asyncio.Event()
+    sandbox = _hanging_sandbox(never)
+
+    async def persist(analysis_state, **kwargs):
+        await session_store.async_save_session(
+            sid, analysis_state, force=kwargs.get("force", False)
+        )
+
+    workflow = _make_workflow(state, sandbox, AsyncMock(side_effect=persist))
+    monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 0.1)
+
+    result = await asyncio.wait_for(workflow.pause(sid, analysis_state=state), 2)
+    try:
+        assert result["runtime_save"] == "pending"
+        paused = session_store.load_session_from_disk(sid)
+        assert paused is not None
+        assert paused.status is TaskStatus.PAUSED
+
+        background = workflow._pause_runtime_save_task
+        assert background is not None
+        state.name = "Latest after runtime save"
+        never.set()
+        await asyncio.wait_for(
+            asyncio.gather(background, return_exceptions=True), 2
+        )
+        for _ in range(200):
+            loaded = session_store.load_session_from_disk(sid)
+            if loaded is not None and loaded.name == "Latest after runtime save":
+                break
+            await asyncio.sleep(0.01)
+        assert loaded is not None
+        assert loaded.name == "Latest after runtime save"
+        assert loaded.status is TaskStatus.PAUSED
+    finally:
+        await _cancel_pause_task(workflow)

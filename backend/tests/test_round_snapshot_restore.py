@@ -116,6 +116,63 @@ async def test_the_fork_survives_losing_the_source_and_the_snapshot(captured):
 
 
 
+
+@pytest.mark.asyncio
+async def test_nested_restore_lists_ancestor_plans_in_the_analysis_record(captured):
+    """Restoring a branch keeps every ancestor plan in chronological order."""
+    from datetime import datetime
+
+    from backend.config import get_session_plans
+    from backend.models.schema_parts.analysis import CodeExecution
+    from backend.models.schema_parts.plan_doc import PlanDoc
+    from backend.services import plan_book
+    from backend.services.session_store import load_session_from_disk
+
+    def _seed_nested_branch(state):
+        state.restore_branch_id = "restore-a"
+        state.restore_source_lineage_id = "main"
+        state.last_restored_snapshot_id = "snap-prev"
+        state.plan_ancestor_lineages = ["main"]
+        state.code_history.append(
+            CodeExecution(code="print('branch')", lineage_id="restore-a")
+        )
+        state.plan_docs.extend([
+            PlanDoc(
+                key="r01-stage1",
+                round_number=1,
+                stage="stage1",
+                markdown="# r01-stage1\n",
+                lineage_id="main",
+                status="finished",
+                created_at=datetime(2026, 12, 1, 10, 0),
+            ),
+            PlanDoc(
+                key="r02-branch",
+                round_number=2,
+                stage="stage1",
+                markdown="# r02-branch\n",
+                lineage_id="restore-a",
+                status="finished",
+                created_at=datetime(2026, 12, 2, 10, 0),
+            ),
+        ])
+
+    source, snapshot = await captured(prepare_state=_seed_nested_branch)
+    new_id = await restore_snapshot_into_new_session(
+        source_session_id=source, snapshot=snapshot, user_id=OWNER,
+    )
+
+    restored = load_session_from_disk(new_id)
+    assert restored is not None
+    assert restored.plan_ancestor_lineages == ["restore-a", "main"]
+    keys = [doc["key"] for doc in plan_book.api_plan_docs(restored)]
+    assert keys == ["r01-stage1", "r02-branch"]
+    record = (get_session_plans(new_id) / "analysis-record.md").read_text(
+        encoding="utf-8"
+    )
+    assert record.index("# r01-stage1") < record.index("# r02-branch")
+
+
 def _sessions_on_disk() -> set[str]:
     from backend.services.session_store import list_saved_sessions
 
