@@ -72,3 +72,52 @@ async def read_generation_pair_state(
     current: AnalysisState, *, revision: int,
 ) -> AnalysisState | None:
     return await asyncio.to_thread(_read_pair_state, current, revision)
+
+
+def roll_back_unexecuted_steps(
+    current: AnalysisState, paired: AnalysisState, *, revision: int,
+) -> list[dict]:
+    """Reopen plan steps that the paired runtime revision never executed.
+
+    Recover restores the kernel and graph position of an earlier revision but
+    keeps the analysis state on disk, because the user's decisions -- the
+    annotation confirmation, plan approvals and plan finishes -- are newer
+    than that revision.  A step ticked after the revision, however, records
+    work the restored kernel never did, so it returns to pending and the plan
+    explains why.  Finished plans are left alone: finishing is itself a
+    decision, and reopening its steps would contradict the plan's own record.
+
+    Returns the steps that were reopened, in document order, for the
+    disclosure banner.
+    """
+    from backend.services import plan_book
+
+    paired_checked: dict[str, set[int]] = {}
+    for doc in paired.plan_docs:
+        paired_checked[doc.key] = {
+            view.number for view in plan_book.parse_steps(doc.markdown) if view.checked
+        }
+
+    rolled_back: list[dict] = []
+    for doc in current.plan_docs:
+        if doc.status not in ("approved", "executing"):
+            continue
+        seen = paired_checked.get(doc.key, set())
+        reopened_any = False
+        for view in plan_book.parse_steps(doc.markdown):
+            if not view.checked or view.number in seen:
+                continue
+            reopened = plan_book.reopen(doc, view.number, revision=revision)
+            rolled_back.append({
+                "plan_key": doc.key,
+                "step": reopened.number,
+                "text": reopened.title,
+            })
+            reopened_any = True
+        if (
+            reopened_any
+            and doc.status == "executing"
+            and not any(view.checked for view in plan_book.parse_steps(doc.markdown))
+        ):
+            doc.status = "approved"
+    return rolled_back

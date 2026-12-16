@@ -157,6 +157,8 @@ While the analysis runs:
 - **Pause** temporarily holds workflow progress at cooperative checkpoints. Use it when you need time to inspect an issue or adjust settings, then resume the same analysis. Pausing saves the paused status immediately; if saving the live kernel state takes longer, that save continues in the background and you can resume without waiting for it.
 - **Stop** ends the active analysis rather than temporarily holding it. Depending on the dialog, you may be able to terminate immediately or stop and summarize completed work. Review the wording before confirming because stopped work does not resume like paused work.
 
+**Recover** and **View read-only** appear when a restart or a mismatch leaves the saved runtime unable to continue exactly. Recover returns the kernel and graph position to the last successful save point. Your decisions are kept: annotation confirmations, plan approvals, plan finishes, and direction choices remain as recorded. Plan steps ticked after that save point are reopened with a **Rolled back on recover** note, and the runtime banner lists them. Other work done after the save point that did not change a decision is lost and cannot be recovered.
+
 ### Respond to model or agent failures
 
 If an upstream model provider returns an error, a connection fails, or a model produces unusable output, ScAI may pause the analysis and open a failure decision dialog.
@@ -172,7 +174,7 @@ Choose the appropriate action from those offered:
 - **Skip** continues without that operation's result. Use it only if the missing contribution is nonessential, and record the resulting limitation.
 - **Terminate Analysis** ends the workflow. Use it when continuing would be scientifically invalid, unsafe, or unnecessarily costly.
 
-These failure decisions do not use the routine **Round Wait Time** to automatically skip a failed operation. ScAI may first make a limited number of automatic retries for retryable failures; unresolved failures then wait for an explicit user action. Closing the dialog leaves the failure unresolved; click the corresponding failure badge in the analysis controls to reopen it. Marker-resource and species-resolution dialogs may offer different actions; follow the specific dialog rather than assuming every failure has the same options.
+These failure decisions do not use the routine **Round Wait Time** to automatically skip a failed operation. ScAI may first make a limited number of automatic retries for retryable failures; an automatic retry does not ask you to confirm that a request may already have been sent. Unresolved failures then wait for an explicit user action. Closing the dialog leaves the failure unresolved; click the corresponding failure badge in the analysis controls to reopen it. Marker-resource and species-resolution dialogs may offer different actions; follow the specific dialog rather than assuming every failure has the same options.
 
 ## Human-in-the-Loop Decisions
 
@@ -334,6 +336,8 @@ Open **Chat** in the current session to ask the PI about the analysis, clarify f
 
 Describe the question, relevant results or figures, requested output, and any limits on the work. For example, ask the PI to compare two interpretations, check a particular result, or prepare an additional figure from existing data. The PI can answer directly or coordinate specialist agents when the request requires analysis.
 
+Bioinformatics delegation is available only after the main workflow has fully finished. While the workflow is running or waiting at a decision gate, the PI explains that a new bioinformatics analysis cannot start yet; after completion, a short wait may remain while the final state is saved.
+
 Use the composer controls as follows:
 
 - Enter your message and select **Send**, or press **Enter**. Use **Shift+Enter** for a new line.
@@ -384,6 +388,8 @@ Review any new findings and figures against the underlying evidence before using
 | An operation fails repeatedly | Provider availability, model access, or agent configuration | Choose **Retry** after correcting a transient/configuration issue, **Skip** with a documented limitation, or **Terminate** if continuation is invalid |
 | You need time to review | The workflow is active but no termination is intended | Use **Pause**, inspect the issue, then resume |
 | The analysis should end | Continuing is no longer useful or scientifically appropriate | Use **Stop**; choose immediate termination or summarization according to the offered options |
+| Chat cannot start a new bioinformatics analysis | The main workflow may still be running or waiting, or its final state may still be saving | Wait for the workflow to finish, then resend the request; the PI reports the current reason |
+| Recover reopened a plan step | The step was ticked after the last successful runtime save, so the restored kernel never executed it | Re-run the step; the plan marks it **Rolled back on recover (runtime revision …)** |
 | A report claim seems too strong | The claim may combine analysis, literature context, and AI inference | Trace it to primary outputs and sources, revise the wording, and require independent experimental validation |
 
 When in doubt, preserve the audit trail: record what you changed, why you changed it, what evidence supported the decision, and which uncertainty remains.

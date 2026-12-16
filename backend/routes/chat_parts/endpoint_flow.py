@@ -126,6 +126,14 @@ async def chat_with_pi(
     pi_temp = _custom_temps.get(PI_AGENT_NAME) if _custom_temps.get(PI_AGENT_NAME) is not None else getattr(config.temperatures, PI_AGENT_NAME, 0.5)
 
     system_prompt = _build_chat_system_prompt(context)
+    block_reason = bio_delegation_block_reason(session_id, state)
+    if block_reason:
+        system_prompt += (
+            "\n\nBioinformatics delegation is unavailable right now: "
+            + block_reason
+            + " Do not delegate to the bioinformatics agent; answer from existing "
+            "results or delegate to other agents."
+        )
 
     # Build messages: system + history + new message
     chat_messages_list = [{"role": "system", "content": system_prompt}]

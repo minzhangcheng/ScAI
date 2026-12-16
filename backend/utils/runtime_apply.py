@@ -466,7 +466,12 @@ def generation_pair_is_restorable(session_id: str, revision: int | None) -> bool
     )
 
 
-def restore_generation_pair(session_id: str, *, revision: int) -> bool:
+def restore_generation_pair(
+    session_id: str,
+    *,
+    revision: int,
+    rolled_back_steps: list[dict] | None = None,
+) -> bool:
     """Put a committed generation's captured positions back beside its dump.
 
     The generation itself is healthy -- it passed its HMAC, its manifest
@@ -591,6 +596,7 @@ def restore_generation_pair(session_id: str, *, revision: int) -> bool:
                 "restored_revision": int(revision),
                 "discarded_revisions": max(0, discarded_from - int(revision)),
                 "discarded_since": discarded_since,
+                "rolled_back_steps": [dict(step) for step in (rolled_back_steps or [])],
             }
             with staged_state.open("w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2)

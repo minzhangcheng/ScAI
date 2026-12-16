@@ -83,7 +83,10 @@ async def _run_analysis_locked(session_id: str, user_id: str):
         # the dump was taken at. Retirement stays the fallback for a generation
         # with no usable pair, and for `unavailable` and `inconsistent`.
         from backend.utils.runtime_apply import restore_generation_pair
-        from backend.services.generation_pair_state import read_generation_pair_state
+        from backend.services.generation_pair_state import (
+            read_generation_pair_state,
+            roll_back_unexecuted_steps,
+        )
         from backend.services.session_store import refresh_runtime_persistence_projection
 
         committed = dict(
@@ -100,15 +103,26 @@ async def _run_analysis_locked(session_id: str, user_id: str):
                     detail="Previous workflow cleanup is incomplete",
                 )
             paired_state = await read_generation_pair_state(state, revision=int(committed))
+            rolled_back_steps: list[dict] = []
             if paired_state is not None:
+                # Decisions belong to the session, not to the checkpoint: the
+                # graph only moves at node boundaries, so a long turn hides
+                # every approval made inside it.  The pair supplies the runtime
+                # position and the baseline for plan progress; only steps the
+                # paired runtime never executed are reopened.
+                rolled_back_steps = roll_back_unexecuted_steps(
+                    state, paired_state, revision=int(committed),
+                )
                 # Progress must reach session.json before the notebook record
                 # can declare the pair current. Both WebSocket routing and
-                # resume's aupdate_state then see the paired plan and results.
+                # resume's aupdate_state then see the current plan and results.
                 # Keep the existing object identity for cached route references.
-                for name in type(state).model_fields:
-                    setattr(state, name, getattr(paired_state, name))
                 await bindings.async_save_session(session_id, state, force=True)
-                restored = restore_generation_pair(session_id, revision=int(committed))
+                restored = restore_generation_pair(
+                    session_id,
+                    revision=int(committed),
+                    rolled_back_steps=rolled_back_steps,
+                )
                 if restored:
                     refresh_runtime_persistence_projection(session_id, state)
 

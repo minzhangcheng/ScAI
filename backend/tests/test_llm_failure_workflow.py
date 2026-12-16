@@ -337,3 +337,88 @@ class TestSignalLlmFailureAction:
 
 
 # ── Test 4: Bioinformatics _bioinformatics_analysis propagation ────
+
+
+# ── Automatic retry after an in-process known failure ──────────────────
+
+
+@pytest.mark.asyncio
+async def test_auto_retry_after_llm_failure_reenters_without_ack_gate(monkeypatch):
+    import json
+    import logging
+    from types import SimpleNamespace
+
+    from backend.models.schemas import AgentType, MessageRole, TaskStatus
+    from backend.workflow import agents
+    from backend.workflow.agent_nodes import bioinformatics_node as node
+
+    slept = _no_backoff(monkeypatch)
+    node.bind_facade(agents)
+    monkeypatch.setattr(
+        node, "cache_hit", lambda *_args, **_kwargs: None, raising=False
+    )
+    monkeypatch.setattr(
+        node, "cache_invalidate", lambda *_args, **_kwargs: None, raising=False
+    )
+    monkeypatch.setattr(
+        node, "cache_store", lambda *_args, **_kwargs: None, raising=False
+    )
+    monkeypatch.setattr(
+        node, "logger", logging.getLogger("retry-ack"), raising=False
+    )
+    monkeypatch.setattr(node, "AgentType", AgentType, raising=False)
+    monkeypatch.setattr(node, "json", json, raising=False)
+    monkeypatch.setattr(node, "MessageRole", MessageRole, raising=False)
+    monkeypatch.setattr(
+        node, "count_saved_figures", lambda _log: 0, raising=False
+    )
+
+    state = AnalysisState(user_id="retry-ack", current_round=2)
+    state.status = TaskStatus.RUNNING
+    attempts = []
+    failures = []
+
+    async def run(_state, _instruction, **_kwargs):
+        attempts.append(len(attempts) + 1)
+        if len(attempts) == 1:
+            raise UpstreamExhaustedError(
+                "upstream exhausted", agent_name="bioinformatics"
+            )
+        return {"status": "completed"}
+
+    async def sync(analysis_state, change_type, **_kwargs):
+        if change_type == StateSyncChangeType.LLM_FAILURE.value:
+            failures.append(dict(analysis_state.llm_failure_info or {}))
+
+    wf = _gate_self()
+    wf._send_state_sync = AsyncMock(side_effect=sync)
+    wf._settings_provider = MagicMock()
+    wf.bioinformatics_agent = SimpleNamespace(run_autonomous_analysis=run)
+    wf._figure_review_callback = None
+    wf._supervisor_callback = None
+
+    wrapped = __import__(
+        "backend.workflow.retry", fromlist=["with_retry"]
+    ).with_retry("bioinformatics_analysis")(node.execute_bioinformatics_analysis)
+    result = await asyncio.wait_for(
+        wrapped(
+            wf,
+            {
+                "state": {"analysis_state": state},
+                "analysis_state": state,
+                "planning_stage": "full",
+                "instruction": "run",
+                "max_steps": 5,
+                "all_findings": [],
+                "all_figures": [],
+            },
+        ),
+        timeout=3,
+    )
+
+    assert result["status"] == "completed"
+    assert attempts == [1, 2]
+    assert [failure.get("failure_kind") for failure in failures] == [
+        "upstream_exhausted"
+    ]
+    assert slept == [0]

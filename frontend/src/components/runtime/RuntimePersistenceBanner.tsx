@@ -19,6 +19,12 @@ export interface RuntimePersistenceRecord {
     restored_revision?: number | null
     discarded_revisions?: number | null
     discarded_since?: string | null
+    /** Plan steps reopened because the restored runtime never executed them. */
+    rolled_back_steps?: Array<{
+      plan_key?: string | null
+      step?: number | null
+      text?: string | null
+    }> | null
   } | null
 }
 
@@ -108,6 +114,18 @@ export function RuntimePersistenceBanner({
               ? `丢弃了 ${discarded} 次单元格执行`
               : `${discarded} cell execution${discarded === 1 ? '' : 's'} discarded`}
           </p>
+        )}
+        {pairRestore.rolled_back_steps && pairRestore.rolled_back_steps.length > 0 && (
+          <div className="text-xs mt-0.5 opacity-80">
+            <div>{isZh ? '已回滚的计划步骤：' : 'Plan steps rolled back:'}</div>
+            <ul className="list-disc pl-4">
+              {pairRestore.rolled_back_steps.map((step, index) => (
+                <li key={`${step.plan_key ?? ''}:${step.step ?? index}`}>
+                  {[step.plan_key, step.text].filter(Boolean).join(' · ')}
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
       </div>
     )

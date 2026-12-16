@@ -15,7 +15,13 @@ from fastapi import APIRouter, Form, HTTPException, Request, UploadFile, File
 from fastapi.responses import JSONResponse
 
 from backend.config import get_session_workspace, get_session_reports, get_session_uploads, get_session_states, PI_AGENT_NAME
-from backend.models.schemas import WebSocketMessage, AgentType, DataFile, AnalysisState
+from backend.models.schemas import (
+    WebSocketMessage,
+    AgentType,
+    DataFile,
+    AnalysisState,
+    TaskStatus,
+)
 from backend.services.session_store import (
     _async_save_session_under_lifecycle,
     ensure_session_loaded,
@@ -58,6 +64,38 @@ from . import delegation_flow
 
 
 logger = logging.getLogger(__name__)
+
+CHAT_TEARDOWN_WAIT_SECONDS = 300.0
+BIO_DELEGATION_BLOCKED_MESSAGE = (
+    "Bioinformatics analysis is available after the main workflow has fully finished."
+)
+
+
+def bio_delegation_block_reason(session_id: str, state: AnalysisState) -> Optional[str]:
+    """Explain why Chat must not hand work to the bioinformatics agent right now."""
+    if session_id not in workflows:
+        return None
+    if state.status == TaskStatus.COMPLETED:
+        return None
+    return BIO_DELEGATION_BLOCKED_MESSAGE
+
+
+async def wait_for_workflow_teardown(
+    session_id: str,
+    timeout: Optional[float] = None,
+) -> bool:
+    """Wait until the finished workflow releases its session registration."""
+    if timeout is None:
+        timeout = CHAT_TEARDOWN_WAIT_SECONDS
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        if session_id not in workflows:
+            return True
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(1.0, remaining))
 
 
 async def _persist_chat_terminal(session_id: str, state: AnalysisState) -> bool:

@@ -319,6 +319,73 @@ async def _persist_execution_decision(self, analysis_state, change_type: str) ->
         raise RuntimeError("Session save did not acknowledge persistence")
 
 
+def _agent_model_identity(self, agent_name: str) -> tuple[str, str]:
+    """Best-effort configured model and endpoint for a failed agent.
+
+    The failure dialog needs to name what failed. Resolving this from the
+    live settings provider keeps it correct after a model switch, and a
+    resolution failure must never mask the original error.
+    """
+    provider = getattr(self, "_settings_provider", None)
+    agent = getattr(self, f"{agent_name}_agent", None)
+    if provider is None:
+        provider = getattr(agent, "_provider", None)
+    model = ""
+    client = None
+    if provider is not None:
+        try:
+            model = str(provider.get_model(agent_name) or "").strip()
+        except Exception:
+            model = ""
+        if not model:
+            return "", ""
+        try:
+            client = provider.get_llm_client(agent_name)
+        except Exception:
+            client = None
+    if not model and agent is not None:
+        try:
+            model = str(getattr(agent, "model", "") or "").strip()
+        except Exception:
+            model = ""
+        if not model:
+            return "", ""
+    if client is None and agent is not None:
+        try:
+            client = getattr(agent, "llm_client", None)
+        except Exception:
+            client = None
+    return model, str(getattr(client, "base_url", "") or "")
+
+
+async def _release_known_failed_request(self, analysis_state, attempt_id: str) -> None:
+    """Release an in-flight attempt whose outcome is known in this process.
+
+    ``in_flight`` exists for a request that may have reached the executor
+    before the process died. A caught exception proves the attempt did not
+    produce an unknown receipt, so it must not force a human acknowledgement
+    on the automatic retry. A failed release save only warns: the original
+    exception is the failure the caller must still see.
+    """
+    attempt = str(attempt_id or "").strip()
+    if not attempt:
+        return
+    acknowledge_execution_request(
+        analysis_state, attempt, next_action="known_failure_retry"
+    )
+    try:
+        await _persist_execution_decision(
+            self, analysis_state, "execution_request_known_failure"
+        )
+    except Exception:
+        logger.warning(
+            "[%s] Could not persist the known-failure release for attempt %s",
+            getattr(self, "session_id", "?"),
+            attempt,
+            exc_info=True,
+        )
+
+
 def _stop_after_execution_persistence_failure(self, state, analysis_state, exc) -> None:
     state["execution_revision_save_failed"] = True
     state["plan_revision_needed"] = False
@@ -369,11 +436,14 @@ async def _resolve_pending_execution_request(
     from ...constants import LlmFailureAction
     from ...utils.llm_client import UpstreamExhaustedError
 
+    model, llm_server = _agent_model_identity(self, "bioinformatics")
     error = UpstreamExhaustedError(
         "A prior execution request may have been sent but no response receipt "
         "was recorded. It will not be resent automatically. Choose Retry only "
         "if you intend to start that request again, or Skip to stop.",
         agent_name="bioinformatics",
+        model=model,
+        llm_server=llm_server,
         failure_kind="execution_request_unacknowledged",
     )
     wait = getattr(self, "_wait_for_llm_intervention", None)
@@ -513,14 +583,21 @@ async def execute_bioinformatics_analysis(self, ctx):
     # No retry loop: a failed runtime save no longer raises for a person to
     # answer (spec 5.1). RuntimeUnavailable still propagates -- there is nothing
     # to retry when nothing was ever saved, and the route offers the re-run.
-    result = await self.bioinformatics_agent.run_autonomous_analysis(
-        analysis_state,
-        instruction,
-        max_steps=max_steps,
-        figure_review_callback=self._figure_review_callback,
-        supervisor_callback=self._supervisor_callback,
-        planning_stage=planning_stage,  # Pass stage context to agent
-    )
+    try:
+        result = await self.bioinformatics_agent.run_autonomous_analysis(
+            analysis_state,
+            instruction,
+            max_steps=max_steps,
+            figure_review_callback=self._figure_review_callback,
+            supervisor_callback=self._supervisor_callback,
+            planning_stage=planning_stage,  # Pass stage context to agent
+        )
+    except Exception:
+        # The exception proves the request's outcome in this process. Release
+        # the in-flight marker before the workflow's automatic retry re-enters
+        # this node, or the retry would be mistaken for an ambiguous receipt.
+        await _release_known_failed_request(self, analysis_state, attempt_id)
+        raise
 
     return result
 

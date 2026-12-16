@@ -1070,9 +1070,17 @@ Respond ONLY with valid JSON (no markdown, no code fences):
                         result = await asyncio.wait_for(result, timeout=current_timeout)
                     return result
                 except asyncio.TimeoutError as exc:
+                    client = getattr(self, "llm_client", None)
+                    try:
+                        model = str(getattr(self, "model", "") or "")
+                    except Exception:
+                        model = ""
                     raise UpstreamExhaustedError(
                         f"Direction literature {agent_name} call timed out after {current_timeout:g}s",
-                        agent_name=agent_name, failure_kind="timeout",
+                        agent_name=agent_name,
+                        model=model,
+                        llm_server=str(getattr(client, "base_url", "") or ""),
+                        failure_kind="timeout",
                     ) from exc
                 finally:
                     if pause_deadlines_fn is not None:

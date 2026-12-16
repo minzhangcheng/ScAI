@@ -109,27 +109,32 @@ async def test_pair_start_restores_progress_before_publication_and_graph_resume(
 
     def restore_after_progress_save(*args, **kwargs):
         persisted = load_session_from_disk(sid)
-        assert persisted.current_round == 1
-        assert plan_runtime_mod.execution_plan_id(persisted) == "paired-plan"
+        # Decisions and progress live in the session, not in the checkpoint the
+        # graph only writes at node boundaries: the pair supplies the execution
+        # baseline, not the analysis state.
+        assert persisted.current_round == 3
+        assert plan_runtime_mod.execution_plan_id(persisted) == "newer-plan"
         assert persisted.runtime_persistence["current_revision"] == 61
         return original_restore(*args, **kwargs)
 
     monkeypatch.setattr(runtime_apply, "restore_generation_pair", restore_after_progress_save)
     await lifecycle.run_analysis(sid, SimpleNamespace(state=SimpleNamespace(user_id="u1")))
     assert sessions[sid] is current
-    assert current.current_round == 1
-    assert plan_runtime_mod.execution_plan_id(current) == "paired-plan"
+    assert current.current_round == 3
+    assert plan_runtime_mod.execution_plan_id(current) == "newer-plan"
     assert current.custom_models == {"pi": "current-model"}
     assert current.agent_server_configs["pi"]["api_key"] == "current-key"
-    assert not _needs_report_only(current, 3, False)
-    assert plan_runtime_mod.execution_plan_id(load_session_from_disk(sid)) == "paired-plan"
+    # An explicit report request is a user decision too; the pair restore does
+    # not silently drop it.
+    assert _needs_report_only(current, 3, False)
+    assert plan_runtime_mod.execution_plan_id(load_session_from_disk(sid)) == "newer-plan"
     # Exercise the same injection followed by continuation that resume uses.
     async with aiosqlite.connect(states / "checkpoints.sqlite") as conn:
         saver = AsyncSqliteSaver(conn, serde=DurableJsonPlusSerializer())
         graph = builder.compile(checkpointer=saver, interrupt_before=["work"])
         await graph.aupdate_state(config, {"analysis_state": current})
         await graph.ainvoke(None, config)
-    assert seen == [(1, "paired-plan")]
+    assert seen == [(3, "newer-plan")]
 
 
 @pytest.mark.asyncio

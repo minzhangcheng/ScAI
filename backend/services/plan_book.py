@@ -869,6 +869,48 @@ def finish(doc: PlanDoc, *, at: Optional[datetime] = None) -> None:
     doc.finished_at = at
 
 
+def reopen(
+    doc: PlanDoc,
+    step: int,
+    *,
+    revision: int,
+) -> PlanStepView:
+    """Reopen one ticked step whose execution a runtime rollback discarded.
+
+    Recover keeps the decisions the user made after the saved runtime revision
+    but restores the kernel from before them.  A step ticked after that
+    revision describes work the restored kernel never did, so it is planned
+    again; the reason is left on the step so the plan still explains itself.
+    """
+    if doc.status not in ("approved", "executing"):
+        raise PlanBookError(
+            f"Plan {doc.key} is {doc.status}; only an in-progress plan's steps "
+            "can be reopened."
+        )
+
+    lines = _as_lines(doc.markdown)
+    target: Optional[Tuple[int, int]] = None
+    for start, end in _step_line_ranges_in(lines):
+        match = _STEP_LINE_RE.match(lines[start])
+        if match is not None and int(match.group(2)) == step:
+            target = (start, end)
+            break
+    if target is None:
+        raise PlanBookError(f"Step {step} does not exist in plan {doc.key}.")
+
+    start, end = target
+    match = _STEP_LINE_RE.match(lines[start])
+    if match is None:  # defensive: step ranges only point at step lines
+        raise PlanBookError(f"Step {step} of plan {doc.key} is malformed.")
+    if match.group(1).lower() != "x":
+        return next(view for view in parse_steps(doc.markdown) if view.number == step)
+
+    lines[start] = re.sub(r"^- \[[xX]\]", "- [ ]", lines[start], count=1)
+    lines.insert(end, f"  - Rolled back on recover (runtime revision {revision})")
+    doc.markdown = _join_markdown(lines)
+    return next(view for view in parse_steps(doc.markdown) if view.number == step)
+
+
 def supersede(doc: PlanDoc) -> None:
     """Retire a plan that never executed.
 

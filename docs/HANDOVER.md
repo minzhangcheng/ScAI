@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.22 · **Last updated**: 2026-12-16
+**Version**: 0.69.23 · **Last updated**: 2026-12-16
 
 ## Architecture and source map
 
@@ -132,6 +132,11 @@ third waits for an explicit action. Annotation-tool failures require an explicit
 Retry, Skip, or Terminate choice. These recovery paths do not change the routine
 wait setting.
 
+An in-process failure caught by the bioinformatics node releases its execution
+request before the exception propagates, so an automatic retry re-enters the
+node without the unacknowledged-request gate. That gate remains for a request
+left in flight by a process crash, where the outcome is genuinely unknown.
+
 ## Scientific decisions and evidence
 
 The PI agent owns scientific planning, method review, evidence interpretation,
@@ -202,6 +207,13 @@ this pair and disclose the rollback through `runtime_persistence.pair_restore`.
 Retirement remains the fallback when no usable pair exists. `session.json`, the
 notebook itself, and workspace files have separate write paths; the paired
 checkpoint carries the corresponding analysis state.
+
+Recover keeps the decisions stored in the session (annotation confirmation, plan
+approvals and finishes, direction choices) and treats the paired checkpoint only
+as the execution baseline. Plan steps ticked after the saved revision are
+reopened with a `Rolled back on recover (runtime revision N)` line and listed in
+`pair_restore.rolled_back_steps`, so the user can see exactly what the restored
+kernel never executed.
 
 A failed save keeps the previous committed generation and reports the failure
 without parking the analysis on a new gate. Unsupported values are named in

@@ -57,6 +57,7 @@ from backend.utils.sandbox import _TPL_NOOP_INSTALL
 from .core import _build_chat_context, router
 
 from .delegation import (
+    bio_delegation_block_reason,
     _persist_chat_terminal,
     _run_chat_delegation,
     _try_parse_delegation,

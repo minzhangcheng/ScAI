@@ -59,4 +59,27 @@ describe('Runtime persistence disclosure', () => {
     expect(status).toHaveTextContent('17 cell executions discarded')
     expect(status).not.toHaveTextContent('Analysis in progress')
   })
+
+  it('lists the plan steps a pair restore rolled back, in both languages', () => {
+    const record: RuntimePersistenceRecord = {
+      coherence: 'current',
+      pair_restore: {
+        restored_revision: 44,
+        discarded_revisions: 17,
+        rolled_back_steps: [
+          { plan_key: 'r01-stage2', step: 1, text: 'Score the cells' },
+        ],
+      },
+    }
+    const { rerender } = render(
+      <RuntimePersistenceBanner record={record} sessionStatus="running" />,
+    )
+    const status = screen.getByRole('status')
+    expect(status).toHaveTextContent('Plan steps rolled back:')
+    expect(status).toHaveTextContent('r01-stage2 · Score the cells')
+
+    rerender(<RuntimePersistenceBanner record={record} sessionStatus="running" isZh />)
+    expect(screen.getByRole('status')).toHaveTextContent('已回滚的计划步骤：')
+    expect(screen.getByRole('status')).toHaveTextContent('r01-stage2 · Score the cells')
+  })
 })

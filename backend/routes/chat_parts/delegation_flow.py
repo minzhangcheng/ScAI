@@ -51,18 +51,29 @@ async def _execute_delegation_success(
         })
 
     # 4. Check for sandbox conflicts with running workflow
-    workflow_running = session_id in workflows
-    if workflow_running:
+    has_bioinformatics = any(d.get("agent") == "bioinformatics" for d in delegates)
+    block_reason = (
+        bio_delegation_block_reason(session_id, state) if has_bioinformatics else None
+    )
+    if block_reason is None and has_bioinformatics and session_id in workflows:
+        await _send_chat_ws(session_id, "chat_delegation", {
+            "status": "waiting_workflow_teardown",
+        })
+        if not await wait_for_workflow_teardown(
+            session_id, timeout=CHAT_TEARDOWN_WAIT_SECONDS,
+        ):
+            block_reason = (
+                "The main workflow is still saving its final state. "
+                "Please try again shortly."
+            )
+    if block_reason is not None:
         # Filter out bioinformatics to avoid sandbox conflict
         delegates = [d for d in delegates if d.get("agent") != "bioinformatics"]
         if not delegates:
             identity = _active_delegation_identity(state)
             terminal = {
                 "role": "assistant",
-                "content": (
-                    "Cannot run bioinformatics analysis while main workflow is active. "
-                    "Please wait for the workflow to complete."
-                ),
+                "content": block_reason,
                 "pending_figures": False,
                 "timestamp": datetime.now().isoformat(),
                 **identity,
@@ -71,8 +82,7 @@ async def _execute_delegation_success(
             if not await _persist_chat_terminal(session_id, state):
                 return _DELEGATION_STOP
             await _send_chat_ws(session_id, "chat_error", {
-                "error": "Cannot run bioinformatics analysis while main workflow is active. "
-                "Please wait for the workflow to complete.",
+                "error": block_reason,
                 **terminal,
             })
             return _DELEGATION_STOP
