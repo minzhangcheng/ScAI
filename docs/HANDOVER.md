@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.21 · **Last updated**: 2026-12-14
+**Version**: 0.69.22 · **Last updated**: 2026-12-16
 
 ## Architecture and source map
 
@@ -73,6 +73,10 @@ interrupted. The plan panel shows a running Chat or supplementary plan and retur
 the workflow plan when it finishes; side plans a previous process left open are finished
 when the session is next loaded from disk, imported, or restored from a decision
 snapshot.
+Snapshot restore adopts the finished plans of the source lineage: the restored
+state records the inherited lineages on `AnalysisState.plan_ancestor_lineages`,
+and those plans stay visible in the plan panel, plan downloads and analysis
+record alongside the restored session's own plans.
 The approved plan currently being executed is named by `AnalysisState.execution_plan_key`;
 its text lives in the plan document, and the plan document also carries the runtime state
 of that execution (the AnnData source preparation and the bioinformatics run and
@@ -180,6 +184,15 @@ are stored under the installation's integrity directory.
 commits the dump, signatures, metadata, and manifest together using a
 crash-recoverable journal. Recovery completes or rolls back an interrupted
 transaction before the next load.
+
+Session saves are throttled: rapid state changes coalesce, while completion
+statuses (including plan review, species resolution, and stopped) force an
+immediate write. A trailing write is scheduled after a throttled save, and
+shutdown flushes pending trailing saves before the process exits. Pausing first
+persists the paused status; if the runtime save exceeds its bounded wait, the
+pause reports it as pending, the save continues in the background, and the
+analysis can resume without waiting for it. Runtime save writes log a phase
+(`dump`, `digest`, `commit`, `publish`, `done`) so a stalled save can be located.
 
 The same transaction pairs a generation with notebook metadata, a SQLite backup
 of the LangGraph checkpoint, and the Bioinformatics step checkpoint when present.

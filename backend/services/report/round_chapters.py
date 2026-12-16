@@ -13,6 +13,7 @@ from backend.models.schema_parts.round_report import (
 )
 from backend.utils.formatting import truncate_for_llm
 
+from ..plan_book import visible_lineages
 from .artifacts import archival_path_matches_record, artifact_stems, eligible_artifacts
 from .report_outline import report_result_identity
 
@@ -82,12 +83,13 @@ def chapter_plans(state, catalog):
 
     The current round's live plans are offered; a superseded plan stays
     available only when a catalog artifact still cites it, so the chapter can
-    explain where that artifact came from. Archived lineages are never mixed
-    into a branch chapter. Chat and supplementary plans are delegation
-    checklists, not round plans, so they are never offered as chapter plans.
+    explain where that artifact came from. A branch chapter may cite its own
+    and its ancestors' plans, never an unrelated lineage's. Chat and
+    supplementary plans are delegation checklists, not round plans, so they are
+    never offered as chapter plans.
     """
     artifact_ids = {item.artifact_id for item in catalog}
-    lineage = state.restore_branch_id or "main"
+    lineages = set(visible_lineages(state))
     cited_plan_ids = {
         record.plan_id
         for record in [*state.publication_figures, *state.publication_tables]
@@ -95,7 +97,7 @@ def chapter_plans(state, catalog):
     }
     plans = [
         doc for doc in state.plan_docs
-        if doc.lineage_id == lineage and doc.status != "draft"
+        if doc.lineage_id in lineages and doc.status != "draft"
         and doc.stage not in ("chat", "supp")
         and (
             (doc.round_number == state.current_round and doc.status != "superseded")

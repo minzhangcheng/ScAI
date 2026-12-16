@@ -231,6 +231,12 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        from backend.services.session_store import flush_trailing_saves
+
+        try:
+            await flush_trailing_saves()
+        except Exception:
+            logger.warning("Failed to flush throttled session saves", exc_info=True)
         await _cancel_and_await(cleanup_task, ttl_task)
         from backend.utils.websocket_delivery import (
             drain_abandoned_transport_tasks,

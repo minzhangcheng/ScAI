@@ -1,0 +1,143 @@
+"""Pause must persist PAUSED before its runtime save finishes (D8)."""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from backend.models.schemas import AnalysisState, TaskStatus
+from backend.utils.sandbox_parts import runtime_save
+from backend.workflow.core import SingleCellAnalysisWorkflow
+from backend.workflow.core_parts import execution
+
+
+def _make_state(sid: str) -> AnalysisState:
+    return AnalysisState(
+        id=sid,
+        name="Test Pause Persistence",
+        user_id="user-1",
+        initial_instruction="test",
+        status=TaskStatus.RUNNING,
+    )
+
+
+def _make_workflow(state, sandbox, state_callback=None):
+    workflow = SingleCellAnalysisWorkflow.__new__(SingleCellAnalysisWorkflow)
+    workflow.session_id = state.id
+    pause_event = asyncio.Event()
+    pause_event.set()
+    workflow._pause_event = pause_event
+    workflow._continue_event = asyncio.Event()
+    workflow._annotation_event = asyncio.Event()
+    workflow._plan_review_event = asyncio.Event()
+    workflow._species_event = asyncio.Event()
+    workflow._species_user_response = None
+    workflow.bioinformatics_agent = None
+    workflow.sandbox = sandbox
+    workflow.compiled_graph = SimpleNamespace(
+        aget_state=AsyncMock(return_value=SimpleNamespace(values={}))
+    )
+    if state_callback is not None:
+        workflow.state_callback = state_callback
+    return workflow
+
+
+def _hanging_sandbox(never: asyncio.Event):
+    async def hanging_save():
+        await never.wait()
+        return True
+
+    return SimpleNamespace(
+        save_session=hanging_save,
+        sync_runtime_persistence_state=lambda analysis_state: {"status": "committed"},
+        notebook_state=SimpleNamespace(save=MagicMock()),
+    )
+
+
+async def _cancel_pause_task(workflow):
+    task = getattr(workflow, "_pause_runtime_save_task", None)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_pause_persists_paused_before_runtime_save_finishes(monkeypatch):
+    sid = "pause-persists-before-runtime-save"
+    state = _make_state(sid)
+    never = asyncio.Event()
+    sandbox = _hanging_sandbox(never)
+    calls = []
+
+    async def record_status(analysis_state, **kwargs):
+        calls.append((analysis_state.status, dict(kwargs)))
+
+    workflow = _make_workflow(state, sandbox, AsyncMock(side_effect=record_status))
+    monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 0.1)
+
+    result = await asyncio.wait_for(
+        workflow.pause(sid, analysis_state=state), 2
+    )
+
+    try:
+        assert result["runtime_save"] == "pending"
+        assert state.status is TaskStatus.PAUSED
+        assert any(
+            status is TaskStatus.PAUSED and kwargs.get("force") is True
+            for status, kwargs in calls
+        ), calls
+        assert workflow._pause_runtime_save_task is not None
+    finally:
+        await _cancel_pause_task(workflow)
+
+
+@pytest.mark.asyncio
+async def test_pause_runtime_save_within_wait_reports_completed(monkeypatch):
+    sid = "pause-runtime-save-completes"
+    state = _make_state(sid)
+    sandbox = SimpleNamespace(
+        save_session=AsyncMock(return_value=True),
+        sync_runtime_persistence_state=lambda analysis_state: {"status": "committed"},
+        notebook_state=SimpleNamespace(save=MagicMock()),
+    )
+    workflow = _make_workflow(state, sandbox, AsyncMock())
+    monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 5.0)
+
+    result = await asyncio.wait_for(
+        workflow.pause(sid, analysis_state=state), 2
+    )
+
+    assert result["runtime_save"] == "completed"
+    assert workflow._pause_runtime_save_task is None
+
+
+@pytest.mark.asyncio
+async def test_resume_while_pause_runtime_save_pending_does_not_deadlock(monkeypatch):
+    sid = "pause-resume-while-runtime-save-pending"
+    state = _make_state(sid)
+    never = asyncio.Event()
+    sandbox = _hanging_sandbox(never)
+    workflow = _make_workflow(state, sandbox, AsyncMock())
+    monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 0.1)
+
+    result = await asyncio.wait_for(
+        workflow.pause(sid, analysis_state=state), 2
+    )
+    try:
+        assert result["runtime_save"] == "pending"
+        workflow.signal_resume()
+        resumed = await asyncio.wait_for(
+            workflow.resume(sid, analysis_state=state), 2
+        )
+        assert workflow._pause_event.is_set()
+        assert resumed is not None
+        assert workflow._pause_runtime_save_task is not None
+    finally:
+        await _cancel_pause_task(workflow)
+
+
+def test_record_save_phase_tracks_current_phase():
+    sandbox = SimpleNamespace(session_id="phase-session")
+    runtime_save._record_save_phase(sandbox, "digest")
+    assert sandbox._save_phase == "digest"
+    assert isinstance(sandbox._save_phase_started, float)

@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from backend.agents.supervisor_agent import SupervisorAgent, SupervisorEvalResult
 from backend.agents.supervisor.shared import _serialize_record
@@ -24,17 +24,34 @@ CHAT_CORRECTION_STEPS = 20
 
 
 async def _publish_plan(
-    reviews, state, doc, change: str, plan_key: str | None = None
+    reviews,
+    state,
+    doc,
+    change: str,
+    plan_key: str | None = None,
+    *,
+    persist: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Broadcast one Chat plan change; Chat persists through ``persist()``.
 
     ``plan_key`` only mirrors the executor callback signature: this function
-    is already bound to the Chat document it publishes.
+    is already bound to the Chat document it publishes. A tick is the only
+    change whose state must reach disk immediately: the user may restart
+    before the executor returns, and an unpersisted tick would come back as
+    "Not run" after the restart's orphan sweep.
     """
     try:
         plan_book.render_session_plan_files(state.id, state)
     except Exception:
         logger.exception("[%s] Failed to render Chat plan files", state.id)
+    if change == "tick" and persist is not None:
+        try:
+            await persist()
+        except Exception:
+            logger.warning(
+                "[%s] Failed to persist Chat plan %s after a tick",
+                state.id, doc.key, exc_info=True,
+            )
     try:
         await reviews._send_message(
             "plan_updated", plan_book.plan_doc_event(doc, change), AgentType.PI
@@ -207,7 +224,7 @@ async def run_reviewed_analysis(
         ),
     )
     bio_agent.plan_published_callback = functools.partial(
-        _publish_plan, reviews, state, doc
+        _publish_plan, reviews, state, doc, persist=persist
     )
     scopes = []
 

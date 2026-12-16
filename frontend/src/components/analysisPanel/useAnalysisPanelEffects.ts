@@ -5,6 +5,7 @@ import type { AnnotationData } from '../../utils/annotationGate'
 import { resultIdentityKey } from '../../utils/roundKey'
 import type { Message, Session } from '../../stores/appStore'
 import { chatOwnerKey } from '../../utils/chatOwnership'
+import { selectPlanReviewData } from '../../utils/planDocs'
 import { normalizeTrustedApiUrl } from '../../utils/urlSafety'
 import type { ExplorationReportData, PlanReviewData } from './types'
 
@@ -136,19 +137,19 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
 
   useEffect(() => {
     if (options.currentSession?.status !== 'waiting_plan_review') return
-    let planMessage: Message | undefined
-    for (let index = options.messages.length - 1; index >= 0; index -= 1) {
-      if (options.messages[index].type === 'plan_review') {
-        planMessage = options.messages[index]
-        break
-      }
-    }
-    if (planMessage && planMessage.id !== options.lastPlanReviewMsgRef.current) {
-      options.lastPlanReviewMsgRef.current = planMessage.id
-      options.setPlanReviewData(planMessage.content as PlanReviewData)
+    const selected = selectPlanReviewData(options.messages, options.currentSession)
+    if (selected && selected.sourceId !== options.lastPlanReviewMsgRef.current) {
+      options.lastPlanReviewMsgRef.current = selected.sourceId
+      options.setPlanReviewData(selected.data)
       if (!options.showPlanReviewDialog) options.setShowPlanReviewDialog(true)
     }
-  }, [options.messages, options.currentSession?.status, options.showPlanReviewDialog])
+  }, [
+    options.messages,
+    options.currentSession?.status,
+    options.currentSession?.activePlanKey,
+    options.currentSession?.planDocs,
+    options.showPlanReviewDialog,
+  ])
 
   useEffect(() => {
     for (let index = options.messages.length - 1; index >= 0; index -= 1) {

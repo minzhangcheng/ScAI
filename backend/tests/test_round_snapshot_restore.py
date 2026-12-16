@@ -77,10 +77,24 @@ async def test_the_fork_survives_losing_the_source_and_the_snapshot(captured):
     either would find out only when the analysis failed.
     """
     from backend.config import get_session_dir, get_session_states
+    from backend.models.schema_parts.plan_doc import PlanDoc
+    from backend.services import plan_book
     from backend.services.session_store import load_session_from_disk
     from backend.utils.sandbox import _integrity_dir, _verify_pkl_integrity
 
-    source, snapshot = await captured()
+    def _seed_finished_plan(state):
+        state.plan_docs.append(
+            PlanDoc(
+                key="r03-stage1",
+                round_number=3,
+                stage="stage1",
+                markdown="# r03-stage1\n",
+                lineage_id="main",
+                status="finished",
+            )
+        )
+
+    source, snapshot = await captured(prepare_state=_seed_finished_plan)
     new_id = await restore_snapshot_into_new_session(
         source_session_id=source, snapshot=snapshot, user_id=OWNER,
     )
@@ -90,6 +104,10 @@ async def test_the_fork_survives_losing_the_source_and_the_snapshot(captured):
 
     restored = load_session_from_disk(new_id)
     assert restored is not None and restored.id == new_id
+    assert restored.plan_ancestor_lineages == ["main"]
+    assert "r03-stage1" in {
+        doc["key"] for doc in plan_book.api_plan_docs(restored)
+    }
     states = get_session_states(new_id)
     assert _verify_pkl_integrity(states / f"{new_id}_session.pkl", _integrity_dir(new_id))
     assert (get_session_dir(new_id) / "workspace" / "table.csv").is_file()

@@ -1,7 +1,15 @@
 """SingleCellAnalysisWorkflow execution method owners."""
 from __future__ import annotations
 
+import asyncio
+import time
 from contextlib import AsyncExitStack
+
+# How long pause() waits for the runtime save (dill export, digest, commit,
+# publish) before reporting "pending" and letting it finish in the background.
+# The kernel is single-threaded and durable I/O defers cancellation, so the
+# wait bounds the pause response rather than cancelling the save.
+PAUSE_RUNTIME_SAVE_WAIT_SECONDS = 60.0
 
 
 def bind_facade(facade) -> None:
@@ -743,6 +751,87 @@ async def resume(
     self._consume_restore_resume_metadata(analysis_state)
     return analysis_state
 
+
+async def _watch_pause_runtime_save(self, owner: asyncio.Task) -> None:
+    """Periodically report which runtime-save stage a slow pause is in."""
+    try:
+        while not owner.done():
+            await asyncio.sleep(60.0)
+            if owner.done():
+                return
+            sandbox = getattr(self, "sandbox", None)
+            phase = getattr(sandbox, "_save_phase", "unknown")
+            started = getattr(sandbox, "_save_phase_started", None)
+            elapsed = (
+                0.0 if started is None else max(0.0, time.monotonic() - started)
+            )
+            logger.warning(
+                "[%s] Pause runtime save still running: phase=%s elapsed=%.0fs",
+                self.session_id,
+                phase,
+                elapsed,
+            )
+    except asyncio.CancelledError:
+        raise
+
+
+async def _pause_runtime_save(self, analysis_state: AnalysisState) -> bool:
+    """Persist the runtime for a pause; True when a generation committed."""
+    if not getattr(self, "sandbox", None):
+        return False
+    watchdog = asyncio.create_task(
+        _watch_pause_runtime_save(self, asyncio.current_task()),
+        name=f"pause-runtime-save-watchdog:{self.session_id}",
+    )
+    persisted = False
+    try:
+        try:
+            saved = await self.sandbox.save_session()
+            persistence = self.sandbox.sync_runtime_persistence_state(
+                analysis_state
+            )
+            if not saved or persistence.get("status") == "failed":
+                raise RuntimeError(
+                    "runtime persistence did not commit a current generation"
+                )
+            persisted = True
+        except Exception:
+            logger.warning(
+                "[%s] Pause could not persist the runtime; keeping the "
+                "previous committed generation",
+                self.session_id,
+                exc_info=True,
+            )
+            # The pause could not persist the runtime. The previous committed
+            # generation stands, coherence reports the state as stale, and the
+            # UI carries a persistent non-blocking warning (spec 5.1). Arming a
+            # dialog and holding the pause is the gate this replaced.
+            try:
+                self.sandbox.sync_runtime_persistence_state(analysis_state)
+            except Exception:
+                logger.warning(
+                    "[%s] Could not synchronise runtime persistence after a "
+                    "failed pause save",
+                    self.session_id,
+                    exc_info=True,
+                )
+        # Independent of the dump (spec 5.1): a failed runtime save must not
+        # take the notebook with it.
+        try:
+            self.sandbox.notebook_state.save()
+        except Exception:
+            logger.warning(
+                "[%s] Notebook save failed while pausing",
+                self.session_id,
+                exc_info=True,
+            )
+        logger.info(f"[{self.session_id}] Sandbox pause persistence attempted")
+        return persisted
+    finally:
+        watchdog.cancel()
+        await asyncio.gather(watchdog, return_exceptions=True)
+
+
 async def pause(
     self,
     thread_id: str,
@@ -781,6 +870,7 @@ async def pause(
             "success": True,
             "status": TaskStatus.PAUSED.value,
             "still_blocked": False,
+            "runtime_save": "none",
         }
 
     # The tail lock covers workflow-owned review/follow-up work after the
@@ -804,55 +894,91 @@ async def pause(
         # is exposed; otherwise the cleared cooperative gate leaves a durable
         # RUNNING session that can never advance.
         self._set_status(analysis_state, TaskStatus.PAUSED)
+        self._pause_runtime_save_task = None
 
-        # Save sandbox state including Python session using dill. The Jupyter
-        # kernel is single-threaded, so this queues behind any in-flight
-        # execute() and captures a clean post-step snapshot.
-        if self.sandbox:
+        # Persist the PAUSED status immediately: the runtime save below may take
+        # minutes (dill export, digest, workspace commit) and a restart must
+        # never resume a session the user paused.
+        callback = getattr(self, "state_callback", None)
+        if callback is not None:
             try:
-                saved = await self.sandbox.save_session()
-                persistence = self.sandbox.sync_runtime_persistence_state(
-                    analysis_state
-                )
-                if not saved or persistence.get("status") == "failed":
-                    raise RuntimeError(
-                        "runtime persistence did not commit a current generation"
-                    )
+                await callback(analysis_state, force=True)
             except Exception:
                 logger.warning(
-                    "[%s] Pause could not persist the runtime; keeping the "
-                    "previous committed generation",
+                    "[%s] Could not save PAUSED before the runtime save",
                     self.session_id,
                     exc_info=True,
                 )
-                # The pause could not persist the runtime. The previous committed
-                # generation stands, coherence reports the state as stale, and the
-                # UI carries a persistent non-blocking warning (spec 5.1). Arming a
-                # dialog and holding the pause is the gate this replaced.
+
+        runtime_save = "none"
+        if self.sandbox:
+            task = asyncio.create_task(
+                _pause_runtime_save(self, analysis_state),
+                name=f"pause-runtime-save:{self.session_id}",
+            )
+            done, _ = await asyncio.wait(
+                {task}, timeout=PAUSE_RUNTIME_SAVE_WAIT_SECONDS,
+            )
+            if task in done:
                 try:
-                    self.sandbox.sync_runtime_persistence_state(analysis_state)
+                    runtime_save = "completed" if task.result() else "failed"
                 except Exception:
                     logger.warning(
-                        "[%s] Could not synchronise runtime persistence after a "
-                        "failed pause save",
+                        "[%s] Pause runtime save raised",
                         self.session_id,
                         exc_info=True,
                     )
-            # Independent of the dump (spec 5.1): a failed runtime save must not
-            # take the notebook with it.
-            try:
-                self.sandbox.notebook_state.save()
-            except Exception:
-                logger.warning(
-                    "[%s] Notebook save failed while pausing",
-                    self.session_id,
-                    exc_info=True,
+                    runtime_save = "failed"
+            else:
+                runtime_save = "pending"
+                self._pause_runtime_save_task = task
+                loop = asyncio.get_running_loop()
+
+                def _on_pause_runtime_save_done(finished: asyncio.Task) -> None:
+                    if getattr(self, "_pause_runtime_save_task", None) is finished:
+                        self._pause_runtime_save_task = None
+                    if finished.cancelled():
+                        logger.info(
+                            "[%s] Background pause runtime save cancelled",
+                            self.session_id,
+                        )
+                        return
+                    exc = finished.exception()
+                    if exc is not None:
+                        logger.warning(
+                            "[%s] Background pause runtime save failed: %r",
+                            self.session_id,
+                            exc,
+                        )
+                    else:
+                        logger.info(
+                            "[%s] Background pause runtime save finished "
+                            "(committed=%s)",
+                            self.session_id,
+                            finished.result(),
+                        )
+                    finished_callback = getattr(self, "state_callback", None)
+                    if finished_callback is not None:
+                        loop.create_task(
+                            finished_callback(analysis_state, force=True)
+                        )
+
+                task.add_done_callback(_on_pause_runtime_save_done)
+                phase = getattr(
+                    getattr(self, "sandbox", None), "_save_phase", "unknown",
                 )
-            logger.info(f"[{self.session_id}] Sandbox pause persistence attempted")
+                logger.warning(
+                    "[%s] Pause runtime save still running after %ss; "
+                    "continuing in background (phase=%s)",
+                    self.session_id,
+                    PAUSE_RUNTIME_SAVE_WAIT_SECONDS,
+                    phase,
+                )
 
     logger.info(f"[{self.session_id}] Workflow paused successfully")
     return {
         "success": True,
         "status": analysis_state.status.value,
         "still_blocked": False,
+        "runtime_save": runtime_save,
     }

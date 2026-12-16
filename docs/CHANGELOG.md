@@ -11,6 +11,7 @@ some early versions are summarized together.
 
 ## 0.69.x — (2026-12-11 onward)
 
+- `0.69.22` — Make pause and restart persistence reliable. A pause saves the paused status immediately; if the runtime save takes longer than its bounded wait it is reported as pending and continues in the background, so the analysis can resume without waiting for it (runtime saves now log their phase). After a refresh or restart, plan review shows the plan currently awaiting review instead of an older plan or revision message. A snapshot-restored session keeps the finished plans of its source lineage (`AnalysisState.plan_ancestor_lineages`) in its plan panel, plan downloads and analysis record. Session saves coalesce, force completion statuses, and flush on shutdown; a Chat plan tick is persisted before it is announced, so a done step survives a restart.
 - `0.69.21` — Exclude all local dotfiles and dot-directories from the Docker build context so images no longer ship tool state, caches, secrets or transfer archives.
 - `0.69.20` — Remove the unused `debug_upload.py` upload diagnostic script; move `pytest.ini`, the root test conftest and `test-profiles.toml` under `backend/tests/`; exclude local test artifacts (`.realtest/`, `.scai-tmp/`) from the Docker build context so builds do not fail on unreadable session files.
 - `0.69.19` — Remove the two 0.66 audit records from the public tree; the test strategy and the notebook replay contract remain in `docs/`.

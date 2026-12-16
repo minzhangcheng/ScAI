@@ -61,3 +61,24 @@ def test_add_correction_step_drops_unneeded_pending_steps(drop_steps, expected, 
     assert [(s.number, s.title, s.checked) for s in steps] == expected
     assert revision.reason == reason and reason in doc.markdown
     assert (revision.proposed_by, revision.decided_by, revision.decision) == ("pi", "pi", "accepted")
+
+
+@pytest.mark.parametrize("ticked", [False, True])
+def test_orphan_sweep_keeps_a_done_step(ticked):
+    state = AnalysisState(id="s", user_id="u")
+    doc = chat_plans.open_chat_plan(
+        state, chat_plans.chat_plan_markdown("- A\n- B", request="q")
+    )
+    if ticked:
+        plan_book.tick(doc, 1, "done", "ok")
+
+    closed = plan_book.finish_orphan_side_plans(state)
+
+    assert [item.key for item in closed] == [doc.key]
+    assert doc.status == "finished"
+    steps = plan_book.parse_steps(doc.markdown)
+    assert steps[0].checked is ticked
+    assert steps[1].checked is False
+    assert "Not run" in "".join(steps[1].lines)
+    if ticked:
+        assert "Done" in "".join(steps[0].lines)

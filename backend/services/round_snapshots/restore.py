@@ -561,6 +561,7 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
     """
     from backend.config import get_session_workspace
     from backend.models.schemas import TaskStatus
+    from backend.services import plan_book
     from backend.services.figure_provenance import revalidate_publication_figures
     from backend.services.report.lineage import clone_publication_figures_for_branch
     from backend.workflow.direction_coverage import clone_round_results_for_branch
@@ -606,6 +607,11 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
         source_lineage_id=source_lineage_id,
         workspace_path=get_session_workspace(state.id),
         state=state,
+    )
+    plan_book.adopt_plans_for_branch(
+        state,
+        source_lineage_id=source_lineage_id,
+        branch_id=branch_id,
     )
     state.restore_branch_id = branch_id
     state.restore_branch_label = branch_label
@@ -925,6 +931,15 @@ async def restore_snapshot_into_new_session(
         await async_save_session(session_id, state, force=True)
         commit_import_generation(state)
         await update_session_cache(session_id, state)
+
+        try:
+            plan_book.render_session_plan_files(session_id, state)
+        except Exception:
+            logger.warning(
+                "Could not render plan files for restored session %s",
+                session_id,
+                exc_info=True,
+            )
     except BaseException:
         _discard(session_id)
         raise

@@ -4,10 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import inspect
 import json
+import logging
 import time
 from typing import Any, Dict
 
 from backend.utils.runtime_names import PRIVATE_EXCLUSION_SCRIPT
+
+logger = logging.getLogger(__name__)
 
 
 class RuntimeCoverageError(RuntimeError):
@@ -48,6 +51,29 @@ def _nonnegative_finite(value: Any, *, maximum: float = _MAX_SAVE_PHASE_SECONDS)
     if number < 0 or number > maximum:
         return None
     return number
+
+
+def _record_save_phase(sandbox, phase: str) -> None:
+    """Record the current host-side save stage for pause diagnostics.
+
+    The stage is read by the pause watchdog and by slow-pause warnings; it is
+    purely observational and never affects the generation transaction.
+    """
+    now = time.monotonic()
+    previous = getattr(sandbox, "_save_phase", None)
+    started = getattr(sandbox, "_save_phase_started", None)
+    if previous and started is not None and previous != phase:
+        logger.info(
+            "[%s] Runtime save phase %s finished in %.1fs",
+            sandbox.session_id,
+            previous,
+            max(0.0, now - started),
+        )
+    sandbox._save_phase = phase
+    sandbox._save_phase_started = now
+    logger.info(
+        "[%s] Runtime save phase %s started", sandbox.session_id, phase,
+    )
 
 
 class SavePhaseRecorder:
@@ -1060,6 +1086,7 @@ async def _execute_save(
     started = time.monotonic()
     phase_recorder = SavePhaseRecorder()
     sandbox = context.sandbox
+    _record_save_phase(sandbox, "dump")
     result = await sandbox._execute_unlocked(
         save_code,
         records_history=False,
@@ -1187,6 +1214,7 @@ async def _execute_save(
                 sandbox.session_id,
                 states_dir=sandbox.notebook_state.state_dir,
             )
+            _record_save_phase(sandbox, "digest")
             _digest_started = time.monotonic()
             try:
                 target_digest = await bindings._run_durable_host_operation(
@@ -1318,6 +1346,7 @@ async def _execute_save(
                 else:
                     commit_outcome["completed"] = True
 
+            _record_save_phase(sandbox, "commit")
             await bindings._run_durable_host_operation(
                 _commit_on_host,
                 session_id=sandbox.session_id,
@@ -1366,6 +1395,7 @@ async def _execute_save(
                     exc_info=True,
                 )
             bindings.logger.info("Session saved successfully")
+            _record_save_phase(sandbox, "publish")
             await _publish_committed_projection(sandbox, bindings=bindings)
         except BaseException as exc:
             worker_error = commit_outcome.get("error")
@@ -1412,4 +1442,5 @@ async def _execute_save(
         sandbox._restore_failed_at_revision = None
         sandbox._restore_failed_globals = None
 
+    _record_save_phase(sandbox, "done")
     return True

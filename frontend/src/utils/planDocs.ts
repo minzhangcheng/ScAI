@@ -1,4 +1,5 @@
-import type { PlanDocView, Session } from '../stores/appStore'
+import type { PlanReviewData } from '../components/analysisPanel/types'
+import type { Message, PlanDocView, Session } from '../stores/appStore'
 
 /** Insert or replace a plan document, preserving creation order. */
 export function upsertPlanDoc(
@@ -52,4 +53,54 @@ export function activePlanDoc(
     if (docs[i].status !== 'superseded' && !isSidePlan(docs[i])) return docs[i]
   }
   return null
+}
+
+/** Pick the plan data the review dialog should display for this session.
+ *
+ * The newest `plan_review` message is only authoritative when it belongs to
+ * the active plan key (a revision gate lives in that message). A session that
+ * reloaded may have lost its plan_review message to save throttling; its active
+ * draft then comes from `planDocs`. A message for any other plan is never
+ * shown.
+ */
+export function selectPlanReviewData(
+  messages: Message[],
+  session: Pick<Session, 'planDocs' | 'activePlanKey'> | null | undefined,
+): { data: PlanReviewData; sourceId: string } | null {
+  let planMessage: Message | undefined
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].type === 'plan_review') {
+      planMessage = messages[index]
+      break
+    }
+  }
+  const activePlanKey = session?.activePlanKey
+  if (!activePlanKey) {
+    return planMessage
+      ? { data: planMessage.content as PlanReviewData, sourceId: planMessage.id }
+      : null
+  }
+  if (planMessage && (planMessage.content as PlanReviewData).plan?.key === activePlanKey) {
+    return { data: planMessage.content as PlanReviewData, sourceId: planMessage.id }
+  }
+  const docs = session?.planDocs ?? []
+  const draft = docs.find(
+    (doc) => doc.key === activePlanKey && doc.status === 'draft',
+  )
+  if (!draft) return null
+  return {
+    data: {
+      plan: {
+        key: draft.key,
+        markdown: draft.markdown,
+        stage: draft.stage,
+        round_number: draft.round_number,
+        status: draft.status,
+        is_revision: false,
+      },
+      round: draft.round_number,
+      stage: draft.stage,
+    },
+    sourceId: `doc:${draft.key}:${draft.revision_count}`,
+  }
 }

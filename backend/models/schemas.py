@@ -256,6 +256,10 @@ class AnalysisState(BaseModel):
     # Immediate source lineage captured before a decision snapshot restore
     # assigns the new child branch. Internal report provenance; not an API key.
     restore_source_lineage_id: Optional[str] = None
+    # Branch lineages whose plans this session may see, nearest first, own
+    # lineage excluded. Recorded at restore time; a branch's ancestor plans
+    # stay visible without copying their documents.
+    plan_ancestor_lineages: List[str] = Field(default_factory=list)
 
     # Snapshot runtime consistency (Stage 1 foundation safety).
     # "complete": kernel runtime matches restored business state.

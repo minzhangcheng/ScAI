@@ -1095,10 +1095,61 @@ def _plan_doc_payload(doc: PlanDoc) -> Dict[str, Any]:
     }
 
 
+def visible_lineages(
+    state: AnalysisState, lineage_id: Optional[str] = None
+) -> Tuple[str, ...]:
+    """Return the lineages whose plans this session may see, own lineage first.
+
+    A session sees its own lineage (``restore_branch_id or "main"``) and every
+    recorded ancestor, deduplicated in order. Asking for another lineage
+    explicitly (a download of a different branch) does not inherit ancestors,
+    which keeps that projection scoped to the requested lineage. A branch
+    restored before ``plan_ancestor_lineages`` existed falls back to the
+    immediate source lineage recorded by the restore.
+    """
+    own = state.restore_branch_id or "main"
+    if lineage_id is not None and lineage_id != own:
+        return (lineage_id,)
+    ancestors = list(state.plan_ancestor_lineages or [])
+    if not ancestors and state.restore_branch_id:
+        ancestors = [state.restore_source_lineage_id or "main"]
+    ordered: List[str] = []
+    for lineage in (own, *ancestors):
+        if lineage and lineage not in ordered:
+            ordered.append(lineage)
+    return tuple(ordered)
+
+
+def adopt_plans_for_branch(
+    state: AnalysisState, *, source_lineage_id: str, branch_id: str
+) -> None:
+    """Attach a restored branch's plan view before its branch id changes.
+
+    The branch inherits the previously visible ancestors, with the restored
+    source first, and takes over the source's open workflow plans (draft,
+    approved, executing; chat and supplementary side plans are left to the
+    orphan closer). Call this before ``state.restore_branch_id`` becomes
+    ``branch_id`` so the previous lineage and ancestors are still readable.
+    """
+    prior_ancestors = visible_lineages(state)[1:]
+    ancestors: List[str] = [source_lineage_id]
+    for lineage in prior_ancestors:
+        if lineage != source_lineage_id and lineage not in ancestors:
+            ancestors.append(lineage)
+    state.plan_ancestor_lineages = ancestors
+    for doc in state.plan_docs:
+        if (
+            doc.lineage_id == source_lineage_id
+            and doc.status in ("draft", "approved", "executing")
+            and doc.stage not in ("chat", "supp")
+        ):
+            doc.lineage_id = branch_id
+
+
 def api_plan_docs(state: AnalysisState) -> List[Dict[str, Any]]:
-    """Return the public payload of the current lineage's plans, oldest first."""
-    lineage = state.restore_branch_id or "main"
-    docs = [doc for doc in state.plan_docs if doc.lineage_id == lineage]
+    """Return the public payload of the visible plans, oldest first."""
+    lineages = set(visible_lineages(state))
+    docs = [doc for doc in state.plan_docs if doc.lineage_id in lineages]
     docs.sort(key=lambda doc: doc.created_at)
     return [_plan_doc_payload(doc) for doc in docs]
 
@@ -1190,20 +1241,21 @@ def _visible_plans(
 ) -> List[PlanDoc]:
     """Return the plans a prompt may see, oldest first.
 
-    Only non-draft plans on ``lineage_id`` are visible (the state's own lineage
-    when it is None); ``exclude_key`` and ``exclude_keys`` drop the plans an
-    operation is currently working on or has already injected elsewhere. The
-    stable sort by ``created_at`` keeps the recorded order of plans created at
-    the same time.
+    Only non-draft plans on the visible lineages (see ``visible_lineages``;
+    the state's own lineage and its ancestors when ``lineage_id`` is None) are
+    visible; ``exclude_key`` and ``exclude_keys`` drop the plans an operation
+    is currently working on or has already injected elsewhere. The stable sort
+    by ``created_at`` keeps the recorded order of plans created at the same
+    time.
     """
     excluded = set(exclude_keys)
     if exclude_key is not None:
         excluded.add(exclude_key)
-    lineage = lineage_id if lineage_id is not None else (state.restore_branch_id or "main")
+    lineages = set(visible_lineages(state, lineage_id))
     visible = [
         doc
         for doc in state.plan_docs
-        if doc.lineage_id == lineage
+        if doc.lineage_id in lineages
         and doc.status != "draft"
         and doc.key not in excluded
     ]

@@ -200,8 +200,10 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     # Grab workflow reference under lock to avoid race with cleanup_stale_sessions
     async with _state_lock:
         workflow = bindings.workflows.get(session_id)
+    runtime_save = "none"
     if workflow:
         result = await workflow.pause(session_id, analysis_state=state)
+        runtime_save = result.get("runtime_save", "none")
         await bindings._update_session_cache(session_id, state)
         await bindings.async_save_session(session_id, state, force=not result.get("success", True))
         if not result.get("success", True):
@@ -222,7 +224,11 @@ async def _pause_analysis_locked(session_id: str, user_id: str):
     return APIResponse(
         success=True,
         message="Analysis paused",
-        data={"status": state.status.value, "still_blocked": False},
+        data={
+            "status": state.status.value,
+            "still_blocked": False,
+            "runtime_save": runtime_save,
+        },
     )
 
 async def resume_analysis(session_id: str, request: Request):

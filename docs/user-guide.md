@@ -154,7 +154,7 @@ While the analysis runs:
 
 **Pause** and **Stop** have different meanings:
 
-- **Pause** temporarily holds workflow progress at cooperative checkpoints. Use it when you need time to inspect an issue or adjust settings, then resume the same analysis.
+- **Pause** temporarily holds workflow progress at cooperative checkpoints. Use it when you need time to inspect an issue or adjust settings, then resume the same analysis. Pausing saves the paused status immediately; if saving the live kernel state takes longer, that save continues in the background and you can resume without waiting for it.
 - **Stop** ends the active analysis rather than temporarily holding it. Depending on the dialog, you may be able to terminate immediately or stop and summarize completed work. Review the wording before confirming because stopped work does not resume like paused work.
 
 ### Respond to model or agent failures
@@ -181,6 +181,8 @@ Human review is part of the analysis, not an interruption to it. At each gate, c
 ### Review the analysis plan
 
 The **Plan Review** dialog shows the proposed plan as a Markdown checklist; the title gives the phase, round, and stage. Read the goal, the numbered steps, and any notes, and download the planning dialogue if you need the full audit trail. When the plan was revised after your feedback, the dialog says so above the plan.
+
+If you reopen or refresh the page while a plan is waiting for review, the dialog shows the plan currently awaiting review rather than an older plan or revision message.
 
 ![Plan Review dialog](images/plan.png)
 
@@ -277,6 +279,8 @@ Open **Analysis** and expand **Decision snapshots**. The header shows the snapsh
 ![Decision snapshots in Analysis with restore and delete controls](images/snapshot.png)
 
 **Restore into a new session** opens a copy of the analysis as it stood just before that decision, waiting at the same dialog so you can answer differently. The session you are looking at is not changed, keeps running, and keeps all of its snapshots — so you can try a second direction without giving up the first.
+
+A restored session also includes the plans that were already approved before the restore point; they appear in the plan panel, plan downloads, and the analysis record.
 
 Wait for the new session to be created and opened, then review the decision dialog and submit your choice. If the list shows **Restored into** links, use them to reopen sessions previously created from that snapshot.
 
