@@ -202,7 +202,7 @@ During and after execution, the Analysis Plan panel shows the current plan with 
 
 ### Confirm cell annotations
 
-For single-cell workflows, ScAI pauses at **Cell Annotation Confirmation** before using labels downstream.
+For single-cell workflows, ScAI pauses at **Cell Annotation Confirmation** before using labels downstream. Bulk-only sessions skip this gate and do not record cell annotations.
 
 ![Cell Annotation Confirmation table](images/cell-annot.png)
 
@@ -218,7 +218,7 @@ Select **Request More Analysis** when the evidence is insufficient. This opens *
 
 ![Requesting supplementary analysis during cell annotation review](images/addition_analysis.png)
 
-Describe a bounded supplementary task, including the relevant cluster IDs and the question to resolve, such as comparing marker expression for two plausible labels, checking cluster-specific differential expression, or consulting relevant literature. Select **Submit** to send the request; the PI coordinates agents to perform the supplementary work and update the review report. **Cancel** returns to annotation review without submitting the request.
+Describe a bounded supplementary task, including the relevant cluster IDs and the question to resolve, such as comparing marker expression for two plausible labels, checking cluster-specific differential expression, or consulting relevant literature. Select **Submit** to send the request; the PI coordinates agents to perform the supplementary work and update the review report. **Cancel** returns to annotation review without submitting the request. The supplementary work runs without blocking the review, and you return to the same annotation review when it finishes. You can also **Pause** while the review is open; the executor finishes its current step before the pause takes effect, and continuing resumes from the same review.
 
 Reassess the updated evidence before confirming. Annotation labels remain analytical interpretations and should be validated independently when they support a central claim.
 

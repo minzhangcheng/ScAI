@@ -4,9 +4,28 @@ from __future__ import annotations
 from typing import Optional
 
 from .executor_dispatch import ToolAction
+from .executor_loop import released_turn_lock
 from .shared import current_execution_identity_error
 from ...services import plan_runtime
 from ...services.figure_revision_tasks import find_figure_revision_task
+from ...models.schemas import AnalysisState
+
+
+def cell_annotation_applies(state: AnalysisState) -> bool:
+    """Whether this session can run the cell annotation workflow.
+
+    Cell annotation needs single-cell observations.  A session with bulk
+    RNA-seq and no single-cell data (or loom input) has no cells to annotate,
+    so the exploration-phase step does not apply to it.
+    """
+    if state.has_scrnaseq():
+        return True
+    if any(
+        f.data_type == "loom"
+        for f in state.get_files_by_section("sequencing")
+    ):
+        return True
+    return not state.has_bulk_rnaseq()
 
 
 def bind_facade(facade) -> None:
@@ -99,6 +118,17 @@ async def handle_annotate_clusters(context, tool_call) -> ToolAction:
     step_count = context.step_count
     agent_reasoning = context.agent_reasoning
     args = tool_call.arguments
+    if not cell_annotation_applies(state):
+        messages.append({
+            "role": "tool",
+            "tool_call_id": tool_call.id,
+            "content": (
+                "annotate_clusters applies to single-cell data only; this "
+                "session has bulk RNA-seq without single-cell data. Continue "
+                "without cell annotation."
+            ),
+        })
+        return ToolAction.CONTINUE
     context.has_substantive_work = True
     cluster_markers = args.get("cluster_markers", {})
     tissue = args.get("tissue", "")
@@ -211,7 +241,8 @@ async def handle_annotate_clusters(context, tool_call) -> ToolAction:
     if not _get_marker_db().usable() and self.marker_db_intervention_callback:
         from backend.constants import LlmFailureAction as _LFA
         from backend.workflow.helpers import WorkflowTerminatedError
-        action = await self.marker_db_intervention_callback()
+        async with released_turn_lock(self):
+            action = await self.marker_db_intervention_callback()
         if action == _LFA.TERMINATE:
             raise WorkflowTerminatedError("Analysis terminated by user at marker DB gate")
         if action == _LFA.RETRY:
@@ -261,12 +292,13 @@ async def handle_annotate_clusters(context, tool_call) -> ToolAction:
             save=context.save_checkpoint,
         )
         try:
-            annotation_result = await self.annotate_clusters_callback(
-                cluster_markers, tissue, organism,
-                analysis_log=analysis_log,
-                database_priors=database_priors,
-                annotation_source=annotation_source,
-            )
+            async with released_turn_lock(self):
+                annotation_result = await self.annotate_clusters_callback(
+                    cluster_markers, tissue, organism,
+                    analysis_log=analysis_log,
+                    database_priors=database_priors,
+                    annotation_source=annotation_source,
+                )
         finally:
             self.pending_tool_checkpoint = None
     else:
@@ -455,9 +487,10 @@ async def handle_validate_species(context, tool_call) -> ToolAction:
         )
         action = None
         if not assessment.get("match", True) and context.agent.species_validation_callback:
-            action = await context.agent.species_validation_callback(
-                gene_names, state.species, assessment
-            )
+            async with released_turn_lock(context.agent):
+                action = await context.agent.species_validation_callback(
+                    gene_names, state.species, assessment
+                )
             if action.get("action") == "custom":
                 context.agent.analysis_context["species_user_directive"] = action.get(
                     "user_input", ""

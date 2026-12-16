@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import uuid
+from contextlib import asynccontextmanager
 
 from ...constants import NO_OUTPUT_TOKEN_CAP
 from ...services import plan_book, plan_runtime
@@ -109,6 +110,51 @@ async def _wait_for_pause_gate(context) -> None:
             await context.agent._notify("status", "Analysis resumed")
         except Exception:
             pass
+
+
+@asynccontextmanager
+async def released_turn_lock(agent):
+    """Let another run (or a pause) take the turn lock during a human wait.
+
+    The executor holds ``_pause_turn_lock`` for a whole turn.  Work that waits
+    for a human decision still owns the agent position, so a supplementary
+    autonomous run or ``pause()`` would otherwise block on the same
+    non-reentrant lock until the user decides.  Re-acquire the lock before the
+    turn continues so exactly one turn owns the agent at a time.
+    """
+    lock = getattr(agent, "_pause_turn_lock", None)
+    if (
+        lock is None
+        or not lock.locked()
+        or not getattr(agent, "_pause_turn_active", False)
+    ):
+        yield
+        return
+    agent._pause_turn_active = False
+    lock.release()
+    try:
+        yield
+    finally:
+        await lock.acquire()
+        agent._pause_turn_active = True
+
+
+def annotation_completed_for(state, analysis_log) -> bool:
+    """Whether cell annotation is confirmed, or does not apply to this session."""
+    from .executor_collaboration import cell_annotation_applies
+
+    if not cell_annotation_applies(state):
+        return True
+    return bool(
+        analysis_log
+        and any(
+            step.step_type == "annotate_clusters"
+            and not (step.annotation_result_summary or "").startswith(
+                "[ANNOTATION FAILED]"
+            )
+            for step in analysis_log
+        )
+    )
 
 
 async def start_turn(context) -> TurnStart:
@@ -1530,17 +1576,11 @@ async def prepare_loop_context(
                 # previous committed generation and does not stop the run.
                 self.sandbox.sync_runtime_persistence_state(state)
 
-    annotation_completed = False
     # Restore annotation_completed from analysis_log so the PI observation is
-    # accurate after resume. Failed annotation
-    # attempts also write an annotate_clusters step (with summary prefixed
-    # "[ANNOTATION FAILED]"), so exclude those.
-    if analysis_log and any(
-        s.step_type == "annotate_clusters"
-        and not (s.annotation_result_summary or "").startswith("[ANNOTATION FAILED]")
-        for s in analysis_log
-    ):
-        annotation_completed = True
+    # accurate after resume. Failed annotation attempts also write an
+    # annotate_clusters step (with summary prefixed "[ANNOTATION FAILED]"), so
+    # exclude those. Pure bulk sessions have no such step and never will.
+    annotation_completed = annotation_completed_for(state, analysis_log)
     mechanism_programs: List[DataDrivenMechanismProgram] = []
     mechanism_programs_registered = bool(analysis_log and any(
         s.step_type == "register_mechanism_programs"

@@ -31,6 +31,9 @@ PI_DIRECTION_SEARCH_POLICY_VERSION = "direction_search_v1"
 PI_DIRECTION_MAX_INITIAL_TASKS = 6
 PI_DIRECTION_MAX_FOLLOWUP_TASKS = 4
 PI_DIRECTION_REVIEW_RESERVE_SECONDS = 90.0
+# Each extraction request carries at most this many articles so one slow
+# model call cannot force the whole task back through every article.
+DIRECTION_EXTRACTION_BATCH = 6
 from ...models.schemas import (
     AnalysisState,
     DirectionSearchQuery,
@@ -956,8 +959,17 @@ Respond ONLY with valid JSON (no markdown, no code fences):
         ).hexdigest()[:20]
         round_number = int(getattr(state, "current_round", 0) or 0) if state is not None else 0
         cycle = int(getattr(state, "integration_cycle", 0) or 0) if state is not None else 0
-        return (
+        legacy = (
             f"{phase}:{round_number}:{cycle}:" + ",".join(ids) +
+            f":{question_hash}:{PI_DIRECTION_SEARCH_POLICY_VERSION}"
+        )
+        if len(legacy) <= 300:
+            return legacy
+        # A wide candidate list must not outgrow the checkpoint model. The
+        # full ids stay in candidate_ids, so resume validation is unchanged.
+        digest = hashlib.sha256(",".join(ids).encode()).hexdigest()[:16]
+        return (
+            f"{phase}:{round_number}:{cycle}:" + f"ids-{digest}" +
             f":{question_hash}:{PI_DIRECTION_SEARCH_POLICY_VERSION}"
         )
 
@@ -1606,19 +1618,50 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                 execution.retrieved_pmids = raw_pmids[:20]
             execution.status = "zero_result" if not articles else "partial"
             if articles:
-                extractions, limits = await self._direction_llm_call_with_intervention(
-                    self._extract_direction_search_articles,
-                    (candidate, task, articles), {},
-                    state=state, phase=checkpoint.phase,
-                    intervention_fn=None,
-                    pause_deadlines_fn=pause_deadlines_fn,
-                    agent_name="literature",
-                )
-                checkpoint.extractions = [
-                    item for item in checkpoint.extractions
-                    if task.task_id not in item.task_ids
-                ]
-                checkpoint.extractions.extend(extractions)
+                completed_pmids = set(execution.extracted_pmids)
+                seen_extraction_pmids: set[str] = set()
+                remaining_articles: List[Dict[str, Any]] = []
+                for article in articles:
+                    pmid = str(article.get("pmid") or article.get("pubmed_id") or "")
+                    if pmid and pmid in seen_extraction_pmids:
+                        continue
+                    if pmid:
+                        seen_extraction_pmids.add(pmid)
+                        if pmid in completed_pmids:
+                            continue
+                    remaining_articles.append(article)
+                limits = []
+                for start in range(0, len(remaining_articles), DIRECTION_EXTRACTION_BATCH):
+                    batch_articles = remaining_articles[
+                        start:start + DIRECTION_EXTRACTION_BATCH
+                    ]
+                    batch_pmids = [
+                        str(article.get("pmid") or article.get("pubmed_id") or "")
+                        for article in batch_articles
+                        if str(article.get("pmid") or article.get("pubmed_id") or "")
+                    ]
+                    extractions, batch_limits = await self._direction_llm_call_with_intervention(
+                        self._extract_direction_search_articles,
+                        (candidate, task, batch_articles), {},
+                        state=state, phase=checkpoint.phase,
+                        intervention_fn=None,
+                        pause_deadlines_fn=pause_deadlines_fn,
+                        agent_name="literature",
+                    )
+                    batch_pmid_set = set(batch_pmids)
+                    checkpoint.extractions = [
+                        item for item in checkpoint.extractions
+                        if not (
+                            task.task_id in item.task_ids
+                            and item.pmid in batch_pmid_set
+                        )
+                    ]
+                    checkpoint.extractions.extend(extractions)
+                    execution.extracted_pmids = list(
+                        dict.fromkeys([*execution.extracted_pmids, *batch_pmids])
+                    )
+                    limits.extend(batch_limits)
+                    self._save_direction_checkpoint(state, checkpoint)
                 for limitation in limits:
                     self._add_direction_limitation(
                         checkpoint, task.direction_id, limitation

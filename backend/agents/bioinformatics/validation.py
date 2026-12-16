@@ -23,6 +23,7 @@ from datetime import datetime
 import aiofiles
 
 from ..base import BaseAgent, AgentConfig
+from .executor_loop import released_turn_lock
 from ...utils.settings_provider import AgentSettingsProvider
 from ...utils.sandbox import (
     validate_code_safety, DANGEROUS_PATTERNS, extract_code_from_markdown,
@@ -452,7 +453,10 @@ Set requires_reclustering true ONLY for strong intra-cluster mixed/bimodal linea
 
         # Mismatch — trigger HITL if callback available
         if self.species_validation_callback:
-            action = await self.species_validation_callback(gene_names, state.species, assessment)
+            async with released_turn_lock(self):
+                action = await self.species_validation_callback(
+                    gene_names, state.species, assessment
+                )
             if action.get("action") == "custom":
                 self.analysis_context["species_user_directive"] = action.get("user_input", "")
             return True
