@@ -31,6 +31,8 @@ def _isolate_registries():
     [
         (False, TaskStatus.RUNNING, None),
         (True, TaskStatus.COMPLETED, None),
+        (True, TaskStatus.FAILED, None),
+        (True, TaskStatus.STOPPED, None),
         (True, TaskStatus.RUNNING, BLOCKED),
         (True, TaskStatus.WAITING_INPUT, BLOCKED),
         (True, TaskStatus.WAITING_ANNOTATION, BLOCKED),

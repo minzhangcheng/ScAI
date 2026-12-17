@@ -209,3 +209,72 @@ def test_legacy_execution_without_extracted_pmids_loads():
     })
 
     assert execution.extracted_pmids == []
+
+
+@pytest.mark.asyncio
+async def test_batch_with_limitations_is_retried(monkeypatch):
+    agent = _agent()
+    task = _task()
+    checkpoint = _checkpoint()
+    batches = []
+    calls = {"count": 0}
+
+    async def search(query, max_results=20):
+        return _articles(12)
+
+    async def extract(candidate, task_arg, articles):
+        calls["count"] += 1
+        pmids = [str(article["pmid"]) for article in articles]
+        batches.append(pmids)
+        if calls["count"] == 1:
+            return [], [
+                "Literature extraction response was not valid JSON; raw inventory retained."
+            ]
+        return [
+            DirectionLiteratureExtraction(
+                pmid=pmid,
+                task_ids=[task_arg.task_id],
+                finding=f"Finding {pmid}",
+            )
+            for pmid in pmids
+        ], []
+
+    monkeypatch.setattr(agent, "_pubmed_search", search)
+    monkeypatch.setattr(agent, "_extract_direction_search_articles", extract)
+
+    await _run_task(agent, checkpoint, task)
+
+    execution = checkpoint.task_executions[0]
+    assert execution.extracted_pmids == [str(index) for index in range(7, 13)]
+    assert execution.status == "partial"
+    assert batches == [
+        [str(index) for index in range(1, 7)],
+        [str(index) for index in range(7, 13)],
+    ]
+
+    await _run_task(agent, checkpoint, task)
+
+    assert batches == [
+        [str(index) for index in range(1, 7)],
+        [str(index) for index in range(7, 13)],
+        [str(index) for index in range(1, 7)],
+    ]
+    assert set(execution.extracted_pmids) == {
+        str(index) for index in range(1, 13)
+    }
+    assert len(execution.extracted_pmids) == 12
+    assert execution.status == "completed"
+    assert {item.pmid for item in checkpoint.extractions} == {
+        str(index) for index in range(1, 13)
+    }
+
+
+def test_extracted_pmids_accepts_up_to_256():
+    pmids = [str(index) for index in range(200)]
+    execution = DirectionSearchExecution.model_validate({
+        "task_id": "t1",
+        "direction_id": "d1",
+        "extracted_pmids": pmids,
+    })
+
+    assert execution.extracted_pmids == pmids

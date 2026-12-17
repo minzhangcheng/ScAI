@@ -112,6 +112,24 @@ async def _wait_for_pause_gate(context) -> None:
             pass
 
 
+AGENT_RUN_FIELDS = (
+    "code_history",
+    "analysis_context",
+    "last_result",
+    "_plan_cells_since_tick",
+    "_plan_pending_reminded",
+    "pending_tool_checkpoint",
+    "_force_skip_counter",
+    "_force_skip_error_type",
+    "_last_findings",
+    "_last_finding_records",
+    "_current_analysis_state",
+    "_recent_sup_feedback",
+)
+
+_MISSING = object()
+
+
 @asynccontextmanager
 async def released_turn_lock(agent):
     """Let another run (or a pause) take the turn lock during a human wait.
@@ -130,12 +148,21 @@ async def released_turn_lock(agent):
     ):
         yield
         return
+    saved_run_fields = {
+        name: getattr(agent, name, _MISSING) for name in AGENT_RUN_FIELDS
+    }
     agent._pause_turn_active = False
     lock.release()
     try:
         yield
     finally:
         await lock.acquire()
+        for name, value in saved_run_fields.items():
+            if value is _MISSING:
+                if hasattr(agent, name):
+                    delattr(agent, name)
+            else:
+                setattr(agent, name, value)
         agent._pause_turn_active = True
 
 

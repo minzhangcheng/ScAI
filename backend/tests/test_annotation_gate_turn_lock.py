@@ -361,3 +361,240 @@ async def test_outer_annotation_turn_completes_after_nested_supplementary(
     assert any(step.code == "x" for step in state.analysis_log)
     assert context.step_count == 1
     assert context.annotation_completed is True
+
+
+@pytest.mark.asyncio
+async def test_released_turn_lock_restores_agent_run_fields():
+    turn_lock = asyncio.Lock()
+    agent = SimpleNamespace(_pause_turn_lock=turn_lock, _pause_turn_active=True)
+    code_history = [CodeExecution(code="outer")]
+    analysis_context = {"k": "outer"}
+    plan_cells = [3]
+    agent.code_history = code_history
+    agent.analysis_context = analysis_context
+    agent._plan_cells_since_tick = plan_cells
+    await turn_lock.acquire()
+    try:
+        async with executor_loop.released_turn_lock(agent):
+            agent.code_history = [CodeExecution(code="inner")]
+            agent.analysis_context = {"k": "inner"}
+            agent._plan_cells_since_tick = [9]
+            # A field absent before the nested run is not left behind by it.
+            agent.last_result = "inner"
+        assert agent.code_history is code_history
+        assert agent.analysis_context is analysis_context
+        assert agent._plan_cells_since_tick is plan_cells
+        assert not hasattr(agent, "last_result")
+        assert turn_lock.locked()
+        assert agent._pause_turn_active is True
+    finally:
+        if turn_lock.locked():
+            turn_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_outer_run_state_survives_real_nested_reset(
+    executor_hooks, monkeypatch
+):
+    import logging
+
+    from backend.agents.bioinformatics import executor_plan, executor_restore
+    from backend.workflow.core_parts import supplementary
+
+    state = AnalysisState(
+        id="annotate-gate-real-reset",
+        user_id="owner",
+        current_round=1,
+        status=TaskStatus.RUNNING,
+    )
+    pause_event = asyncio.Event()
+    pause_event.set()
+    turn_lock = asyncio.Lock()
+    nested_result = {
+        "status": "completed",
+        "findings": ["supplementary finding"],
+        "code_history": [CodeExecution(code="x")],
+        "analysis_log": [
+            AnalysisStep(step_number=1, step_type="execute_code", code="x")
+        ],
+        "settlement_attempt_execution_ids": [],
+        "resolved_adata_source_context": {},
+        "executor_settlement_scope_id": "supp-scope",
+    }
+    seen = {}
+
+    async def fake_run(analysis_state, instruction, **kwargs):
+        executor_plan.reset_plan_run_state(agent)
+        bindings = SimpleNamespace(
+            logger=logging.getLogger("test-nested-reset"),
+            tool_calls_are_paired=lambda messages: True,
+            AnalysisStep=AnalysisStep,
+            CodeExecution=CodeExecution,
+            build_plan_doc_context=lambda *args, **kw: "",
+        )
+        executor_restore.restore_executor_state(
+            agent,
+            analysis_state,
+            checkpoint=None,
+            checkpoint_valid=False,
+            static_system_prompt="system",
+            dynamic_context_message={"role": "user", "content": "context"},
+            initial_instruction="Analysis instruction: nested",
+            max_steps=1,
+            bindings=bindings,
+        )
+        nested = _context(
+            agent, analysis_state, run_role="nested", final_result=nested_result
+        )
+        return await executor_loop.run_turn_loop(nested)
+
+    agent = _agent(
+        callback=None,
+        pause_event=pause_event,
+        turn_lock=turn_lock,
+        run=fake_run,
+        state=state,
+    )
+    agent.code_history = [CodeExecution(code="outer-1")]
+    agent.analysis_context = {"k": "outer"}
+    agent._plan_cells_since_tick = [3]
+
+    workflow = SingleCellAnalysisWorkflow.__new__(SingleCellAnalysisWorkflow)
+    workflow.session_id = state.id
+    workflow._pause_event = pause_event
+    workflow._continue_event = asyncio.Event()
+    workflow._annotation_event = asyncio.Event()
+    workflow._plan_review_event = asyncio.Event()
+    workflow._species_event = asyncio.Event()
+    workflow._species_user_response = None
+    workflow.bioinformatics_agent = agent
+    workflow.state_callback = None
+    workflow._send_message = AsyncMock()
+    workflow._send_state_sync = AsyncMock()
+    workflow._publish_plan_update = AsyncMock()
+    workflow._wait_for_llm_intervention = AsyncMock()
+    workflow._figure_review_callback = AsyncMock()
+    workflow._current_graph_state = {
+        "analysis_state": state,
+        "bioinformatics_result": None,
+        "literature_result": None,
+    }
+    workflow._build_and_save_detailed_segment = AsyncMock(
+        return_value=SimpleNamespace(id="supp-segment", supplement_owner_key=None)
+    )
+    workflow.pi_agent = SimpleNamespace(
+        plan_supplementary_analysis=AsyncMock(
+            return_value={
+                "bioinformatics_tasks": ["completed once"],
+                "literature_topics": [],
+            }
+        ),
+        plan_literature_search=AsyncMock(),
+        review_literature_search=AsyncMock(),
+    )
+    workflow.literature_agent = None
+
+    async def callback(cluster_markers, tissue, organism, **kwargs):
+        seen["supplementary"] = await workflow._run_supplementary_analysis(
+            state, "run supplementary", "annotation"
+        )
+        return dict(CONFIRMED)
+
+    agent.annotate_clusters_callback = callback
+    context = _context(agent, state)
+
+    async def fake_save(*args, **kwargs):
+        return None
+
+    async def fake_capture(*args, before_state_save=None, **kwargs):
+        outcome = SimpleNamespace(
+            available=True, disclosure=None, error_summary=None, record=None
+        )
+        if before_state_save is not None:
+            before_state_save(outcome)
+        return outcome
+
+    monkeypatch.setattr(
+        "backend.services.session_store.async_save_session", fake_save
+    )
+    monkeypatch.setattr(
+        "backend.workflow.adata_checkpoint_hooks.capture_and_persist_boundary",
+        fake_capture,
+    )
+
+    await asyncio.wait_for(executor_loop.run_turn_loop(context), 5)
+
+    assert [c.code for c in agent.code_history][0] == "outer-1"
+    assert all(c.code != "x" for c in agent.code_history)
+    assert agent.analysis_context == {"k": "outer"}
+    assert agent._plan_cells_since_tick == [3]
+    assert workflow._current_graph_state["bioinformatics_result"]["findings"] == [
+        "[Supplementary] supplementary finding"
+    ]
+    assert [c.code for c in state.code_history] == ["x"]
+    assert any(step.code == "x" for step in state.analysis_log)
+    assert context.step_count == 1
+    assert context.annotation_completed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "callback_name",
+    ["marker_db_intervention_callback", "species_validation_callback"],
+)
+async def test_human_gate_callbacks_release_turn_lock(
+    executor_hooks, monkeypatch, callback_name
+):
+    from backend.constants import LlmFailureAction
+
+    state = AnalysisState(
+        id=f"gate-lock-{callback_name}",
+        user_id="owner",
+        status=TaskStatus.RUNNING,
+        species="mouse",
+    )
+    pause_event = asyncio.Event()
+    pause_event.set()
+    turn_lock = asyncio.Lock()
+    agent = _agent(
+        callback=None, pause_event=pause_event, turn_lock=turn_lock, state=state
+    )
+    await turn_lock.acquire()
+    agent._pause_turn_active = True
+    seen = {}
+    try:
+        if callback_name == "marker_db_intervention_callback":
+            async def callback():
+                seen["locked"] = turn_lock.locked()
+                return LlmFailureAction.SKIP
+
+            agent.marker_db_intervention_callback = callback
+            monkeypatch.setattr(
+                executor_collaboration,
+                "_get_marker_db",
+                lambda: SimpleNamespace(usable=lambda: False, reload=lambda: None),
+            )
+            await executor_collaboration.handle_annotate_clusters(
+                _context(agent, state), _tool_call()
+            )
+        else:
+            async def callback(gene_names, species, assessment):
+                seen["locked"] = turn_lock.locked()
+                return {"action": "skip"}
+
+            agent.species_validation_callback = callback
+            agent._assess_gene_species_match = AsyncMock(
+                return_value={"match": False, "mismatch_genes": ["GeneA"]}
+            )
+            await executor_collaboration.handle_validate_species(
+                _context(agent, state),
+                SimpleNamespace(
+                    id="call-species", arguments={"gene_names": ["GeneA"]}
+                ),
+            )
+        assert seen == {"locked": False}
+        assert turn_lock.locked() is True
+        assert agent._pause_turn_active is True
+    finally:
+        if turn_lock.locked():
+            turn_lock.release()

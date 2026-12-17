@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.25 · **Last updated**: 2026-12-17
+**Version**: 0.69.26 · **Last updated**: 2026-12-17
 
 ## Architecture and source map
 
@@ -122,7 +122,11 @@ Literature are core agents; unavailable core models require user intervention.
 Pathology, Biochemistry, Painter, Supervisor, and Technique are optional. Most
 agents inherit `BaseAgent`; `SupervisorAgent` exposes a parallel interface.
 LLM protocol handling and English output enforcement live in
-`backend/utils/llm_client.py`.
+`backend/utils/llm_client.py`. Failure diagnostics resolve the calling agent's
+configured model and endpoint through
+`backend/utils/agent_identity.py:resolve_agent_model_identity`: provider lookups
+fall back to the agent's own model and client, and diagnostic failures never
+mask the original error.
 
 The Python client supports session submission, completion monitoring, and export
 downloads; see its [README](../clients/python/README.md). Routine decision gates
@@ -201,6 +205,11 @@ persists the paused status; if the runtime save exceeds its bounded wait, the
 pause reports it as pending, the save continues in the background, and the
 analysis can resume without waiting for it. Runtime save writes log a phase
 (`dump`, `digest`, `commit`, `publish`, `done`) so a stalled save can be located.
+While the executor waits at a human gate it releases its turn lock so
+supplementary work or a pause can proceed; `released_turn_lock` snapshots
+`AGENT_RUN_FIELDS` (code history, analysis context, plan tick state, and the
+related per-run fields) and restores them when the outer turn reacquires the
+lock, so nested supplementary runs cannot leak their state into the outer turn.
 
 The same transaction pairs a generation with notebook metadata, a SQLite backup
 of the LangGraph checkpoint, and the Bioinformatics step checkpoint when present.
@@ -211,12 +220,26 @@ Retirement remains the fallback when no usable pair exists. `session.json`, the
 notebook itself, and workspace files have separate write paths; the paired
 checkpoint carries the corresponding analysis state.
 
-Recover keeps the decisions stored in the session (annotation confirmation, plan
-approvals and finishes, direction choices) and treats the paired checkpoint only
-as the execution baseline. Plan steps ticked after the saved revision are
-reopened with a `Rolled back on recover (runtime revision N)` line and listed in
-`pair_restore.rolled_back_steps`, so the user can see exactly what the restored
-kernel never executed.
+Recover starts from the paired checkpoint state (`merge_recover_state` in
+`backend/services/generation_pair_state.py`), so the restored session's progress
+fields — including `current_round`, `round_results`, `code_history`,
+`analysis_log`, and `publication_figures` — match the restored kernel and graph
+position. `_RECOVER_USER_INPUT_FIELDS` (`chat_messages`,
+`chat_analysis_reviews`, `realtime_messages`, `data_files`, `human_messages`,
+and the pending human input/upload fields) always comes from the live session,
+because user input and its visible history are not part of the kernel
+namespace. `_RECOVER_DECISION_FIELDS`
+(annotation state and record, plan documents and active/execution keys, direction
+selections and records, `final_report_requested`, and species fields) come from
+the live session only when `same_recover_stage` holds for `current_round`,
+`analysis_phase`, and `integration_cycle`. In that same stage, plan steps ticked
+after the saved revision are reopened with a
+`Rolled back on recover (runtime revision N)` line and listed in
+`pair_restore.rolled_back_steps`. When the save point is in an earlier stage, all
+decisions follow the pair, no steps are reopened, and
+`pair_restore.decisions_kept` is false; the runtime banner then explains that
+decisions made after the save point were rolled back too. The merged state is
+saved and its plan files re-rendered before the paired runtime is restored.
 
 A failed save keeps the previous committed generation and reports the failure
 without parking the analysis on a new gate. Unsupported values are named in

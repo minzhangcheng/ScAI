@@ -1,15 +1,21 @@
-"""Recover must keep the decisions a user already made (0.69.23 D2).
+"""Recover restores the paired runtime and keeps only explicit user choices.
 
-The e2e run showed Recover restoring the runtime revision written at 17:46 but
-losing the annotation confirmation (15:42), the finished r01-stage1 plan, and
-the approved r01-stage2 plan.  The paired analysis state is read from the
-checkpoint database, which only moves at graph-node boundaries, so a long
-bioinformatics turn hides every decision made inside it.  Recovery then copies
-that older state over the session and saves it.
+Recover puts the kernel, the executor checkpoint, the graph position and the
+workspace back to an earlier runtime revision.  Analysis progress therefore
+belongs to the paired state, not to the newer session: leaving the newer
+``current_round``, ``code_history``, ``analysis_log`` or figures beside a
+restored kernel lets a later node run with a round the old kernel never saw.
 
-The test drives the same path ``run_resume`` uses for a blocked forward resume:
-read the paired state as the baseline, reopen the plan steps the runtime never
-saw, keep every decision the user made, save, and restore the pair.
+Only two groups come from the live session:
+
+* user input (chat and realtime history, chat review records, uploaded files,
+  and queued or recorded human interventions) never lives in the kernel
+  namespace, so a rollback cannot delete it;
+* decisions (annotation confirmation, plans and their approvals, directions,
+  report requests, species) made inside a long graph node never reached the
+  checkpoint.  They are kept only while the checkpoint and the session are in
+  the same round, phase and integration cycle; plan steps ticked after the
+  checkpoint are reopened.
 """
 from __future__ import annotations
 
@@ -17,16 +23,26 @@ import json
 import shutil
 import sqlite3
 import uuid
+from unittest.mock import ANY
 
 import pytest
 
-from backend.config import ensure_session_dirs, get_session_states
+from backend.config import ensure_session_dirs, get_session_plans, get_session_states
+from backend.constants import VERSION
 from backend.models.schema_parts.session import AnnotationConfirmationState
-from backend.models.schemas import AnalysisState, TaskStatus
+from backend.models.schemas import (
+    AnalysisPhase,
+    AnalysisState,
+    CodeExecution,
+    DataFile,
+    PublicationFigure,
+    TaskStatus,
+)
 from backend.services import plan_book
 from backend.services.generation_pair_state import (
+    merge_recover_state,
     read_generation_pair_state,
-    roll_back_unexecuted_steps,
+    same_recover_stage,
 )
 from backend.services.session_store import async_save_session, ensure_session_loaded
 from backend.state import sessions, workflows
@@ -83,6 +99,19 @@ def _capture_pair(session_id: str, revision: int) -> None:
     )
 
 
+def _stale_persistence(committed: int, current: int) -> dict:
+    return {
+        "status": "live_dirty",
+        "current_revision": current,
+        "saved_revision": committed,
+        "committed_revision": committed,
+        "committed_source": "regular_save",
+        "committed_digest": "a" * 64,
+        "last_attempt_status": "succeeded",
+        "last_attempt_revision": committed,
+    }
+
+
 @pytest.fixture(autouse=True)
 def _isolate_registries():
     sessions.clear()
@@ -93,81 +122,282 @@ def _isolate_registries():
 
 
 @pytest.mark.asyncio
-async def test_recover_keeps_decisions_and_rolls_back_later_progress():
+async def test_same_round_recover_keeps_decisions_and_restores_runtime_records():
+    """A long node hides decisions; only the steps it ticked still roll back."""
     session_id = f"recover-{uuid.uuid4().hex[:8]}"
     ensure_session_dirs(session_id)
 
-    state = AnalysisState(id=session_id, user_id="owner")
-    state.current_round = 1
-    state.status = TaskStatus.RUNNING
-    state.annotation_state = AnnotationConfirmationState(
+    paired = AnalysisState(id=session_id, user_id="owner", current_round=1)
+    paired.status = TaskStatus.RUNNING
+    paired.annotation_state = AnnotationConfirmationState(
         pending=True, confirmed=False, tissue="liver",
     )
-    stale = state.model_copy(deep=True)
-    # The graph checkpoint froze here, when the node started.  Every decision
-    # below happens inside the turn and therefore never reaches the checkpoint.
-    _write_checkpoint(session_id, stale, 1)
-
-    state.annotation_state.pending = False
-    state.annotation_state.confirmed = True
-    stage1 = plan_book.create_plan_doc(
-        state, round_number=1, stage="stage1",
+    paired.code_history = [CodeExecution(code="early")]
+    paired.publication_figures = []
+    paired.chat_messages = [{"role": "user", "content": "old"}]
+    paired_stage1 = plan_book.create_plan_doc(
+        paired, round_number=1, stage="stage1",
         markdown="# Stage 1\n\n## Steps\n1. Annotate the clusters\n",
     )
-    plan_book.approve(stage1, by=["pi", "user"])
-    plan_book.finish(stage1)
+    plan_book.approve(paired_stage1, by=["pi", "user"])
+    plan_book.tick(paired_stage1, 1, "done", "Annotated every cluster")
+
+    # Same round: the checkpoint froze at the node entrance, while the user
+    # confirmed the annotation and moved the plan forward inside the turn.
+    current = paired.model_copy(deep=True)
+    current.annotation_state = AnnotationConfirmationState(
+        pending=False, confirmed=True, tissue="liver",
+    )
+    plan_book.finish(plan_book.get_plan_doc(current, paired_stage1.key))
     stage2 = plan_book.create_plan_doc(
-        state, round_number=1, stage="stage2",
+        current, round_number=1, stage="stage2",
         markdown="# Stage 2\n\n## Steps\n1. Score the cells\n",
     )
     plan_book.approve(stage2, by=["pi", "user"])
-    await async_save_session(session_id, state, force=True)
-
-    # Runtime save revision 57 captured the checkpoint as it stood above.
-    _capture_pair(session_id, 57)
-
-    # Progress made after that save must be rolled back by Recover.
     plan_book.tick(stage2, 1, "done", "Scored every cell")
-    await async_save_session(session_id, state, force=True)
-    assert plan_book.get_plan_doc(state, stage2.key).status == "executing"
-
-    sessions.pop(session_id, None)
-    workflows.pop(session_id, None)
-    live = await ensure_session_loaded(session_id)
-    assert live is not None
-
-    # Exactly what run_resume does when forward resume is blocked.
-    paired = await read_generation_pair_state(live, revision=57)
-    assert paired is not None
-    assert paired.annotation_state is not None
-    # The checkpoint still says the annotation is pending: it only moves at
-    # node boundaries.  The user's confirmation lives in the session and wins.
-    assert paired.annotation_state.confirmed is False
-    rolled_back = roll_back_unexecuted_steps(live, paired, revision=57)
-    assert rolled_back == [
-        {"plan_key": stage2.key, "step": 1, "text": "Score the cells"},
+    current.code_history = [
+        CodeExecution(code="early"),
+        CodeExecution(code="late"),
     ]
-    assert live.annotation_state.confirmed is True
-    await async_save_session(session_id, live, force=True)
-    assert restore_generation_pair(
-        session_id, revision=57, rolled_back_steps=rolled_back,
-    ) is True
+    current.publication_figures = [
+        PublicationFigure(
+            id="fig-late", name="Late UMAP", description="made after the save",
+            figure_type="umap", png_path="figures/late.png",
+            pdf_path="figures/late.pdf",
+        ),
+    ]
+    current.chat_messages = [
+        {"role": "user", "content": "old"},
+        {"role": "user", "content": "new"},
+    ]
 
-    sessions.pop(session_id, None)
-    restored = await ensure_session_loaded(session_id)
-    assert restored is not None
-    assert restored.annotation_state is not None
-    assert restored.annotation_state.confirmed is True
-    restored_stage1 = plan_book.get_plan_doc(restored, stage1.key)
-    assert restored_stage1 is not None
-    assert restored_stage1.status == "finished"
-    restored_stage2 = plan_book.get_plan_doc(restored, stage2.key)
-    assert restored_stage2 is not None
-    assert restored_stage2.status == "approved"
-    assert "Rolled back on recover (runtime revision 57)" in restored_stage2.markdown
-    assert "- [ ] 1. Score the cells" in restored_stage2.markdown
-    pair_restore = restored.runtime_persistence["pair_restore"]
-    assert pair_restore["rolled_back_steps"] == rolled_back
+    merge = merge_recover_state(current, paired, revision=57)
+    assert merge.decisions_kept is True
+    assert merge.state.annotation_state.confirmed is True
+    merged_stage2 = plan_book.get_plan_doc(merge.state, "r01-stage2")
+    assert merged_stage2.status == "approved"
+    assert "Rolled back on recover (runtime revision 57)" in merged_stage2.markdown
+    assert [c.code for c in merge.state.code_history] == ["early"]
+    assert merge.state.publication_figures == []
+    assert [m["content"] for m in merge.state.chat_messages][-1] == "new"
+    assert merge.rolled_back_steps == [
+        {"plan_key": "r01-stage2", "step": 1, "text": ANY},
+    ]
+    # The merge never mutates the states it reads from.
+    assert len(current.code_history) == 2
+    assert current.annotation_state.confirmed is True
+    assert len(current.publication_figures) == 1
+    stored_stage2 = plan_book.get_plan_doc(current, "r01-stage2")
+    assert "- [x] 1. Score the cells" in stored_stage2.markdown
+
+
+def test_cross_round_recover_restores_paired_progress_and_keeps_history():
+    session_id = f"recover-{uuid.uuid4().hex[:8]}"
+    paired = AnalysisState(
+        id=session_id, user_id="owner", current_round=1,
+        execution_plan_key="r01-stage1",
+    )
+    paired.chat_messages = [{"role": "user", "content": "old"}]
+    paired.data_files = [
+        DataFile(
+            id="file-early", filename="early.csv",
+            file_path="/uploads/early.csv", section="sequencing",
+            data_type="scrnaseq",
+        ),
+    ]
+    current = paired.model_copy(deep=True)
+    current.current_round = 3
+    current.execution_plan_key = "r03-x"
+    current.final_report_requested = True
+    current.data_files = [
+        *paired.data_files,
+        DataFile(
+            id="file-late", filename="late.csv",
+            file_path="/uploads/late.csv", section="sequencing",
+            data_type="scrnaseq",
+        ),
+    ]
+    current.chat_messages = [
+        {"role": "user", "content": "old"},
+        {"role": "user", "content": "new"},
+    ]
+
+    merge = merge_recover_state(current, paired, revision=57)
+    assert merge.decisions_kept is False
+    assert merge.rolled_back_steps == []
+    # Progress follows the paired runtime: the round, plan and report request
+    # made after it were decisions for a stage that is no longer restored.
+    assert merge.state.current_round == 1
+    assert merge.state.execution_plan_key == "r01-stage1"
+    assert merge.state.final_report_requested is False
+    # User input is not runtime state and survives the rollback.
+    assert [f.id for f in merge.state.data_files] == ["file-early", "file-late"]
+    assert [m["content"] for m in merge.state.chat_messages] == ["old", "new"]
+    assert paired.current_round == 1
+    assert len(paired.data_files) == 1
+
+
+def test_same_stage_recover_keeps_recorded_human_interventions_and_chat_reviews():
+    """Interventions and chat reviews are user-visible records, not runtime state."""
+    session_id = f"recover-{uuid.uuid4().hex[:8]}"
+    paired = AnalysisState(id=session_id, user_id="owner", current_round=1)
+    paired.human_messages = []
+    paired.pending_human_input = None
+    paired.pending_uploaded_files = []
+    paired.chat_analysis_reviews = []
+
+    current = paired.model_copy(deep=True)
+    current.human_messages = [
+        {
+            "timestamp": "2026-12-16T10:00:00",
+            "message": "Focus the next round on the T-cell compartment.",
+            "target_agent": "bioinformatics",
+            "uploaded_files": [],
+        },
+    ]
+    current.pending_human_input = "Check the exhausted T-cell signature next."
+    current.pending_uploaded_files = [
+        {"filename": "review-notes.txt", "file_path": "/uploads/review-notes.txt"},
+    ]
+    current.chat_analysis_reviews = [
+        {"id": "chat_review_1", "status": "completed", "request": "review the plot"},
+    ]
+
+    merge = merge_recover_state(current, paired, revision=57)
+
+    assert merge.decisions_kept is True
+    assert merge.state.human_messages == current.human_messages
+    assert merge.state.pending_human_input == "Check the exhausted T-cell signature next."
+    assert merge.state.pending_uploaded_files == current.pending_uploaded_files
+    assert merge.state.chat_analysis_reviews == current.chat_analysis_reviews
+
+
+@pytest.mark.parametrize(
+    ("round_number", "phase", "cycle", "expected"),
+    [
+        (1, AnalysisPhase.EXPLORATION, 0, True),
+        (2, AnalysisPhase.EXPLORATION, 0, False),
+        (1, AnalysisPhase.INNOVATION, 0, False),
+        (1, AnalysisPhase.EXPLORATION, 1, False),
+    ],
+)
+def test_same_recover_stage_compares_round_phase_and_cycle(
+    round_number, phase, cycle, expected,
+):
+    paired = AnalysisState(
+        id="recover-stage", user_id="owner",
+        current_round=1, analysis_phase=AnalysisPhase.EXPLORATION,
+        integration_cycle=0,
+    )
+    current = paired.model_copy(deep=True)
+    current.current_round = round_number
+    current.analysis_phase = phase
+    current.integration_cycle = cycle
+    assert same_recover_stage(current, paired) is expected
+
+
+@pytest.mark.asyncio
+async def test_recover_route_applies_merge_and_records_flag(monkeypatch):
+    """The forward-resume route saves the merged state before restoring the pair."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from backend.routes import lifecycle
+    from backend.utils import runtime_apply
+
+    session_id = f"recover-{uuid.uuid4().hex[:8]}"
+    ensure_session_dirs(session_id)
+    states = get_session_states(session_id)
+    pair = states / "generation" / "44"
+    pair.mkdir(parents=True)
+
+    paired = AnalysisState(
+        id=session_id, user_id="u1", current_round=1, scai_version=VERSION,
+    )
+    paired.status = TaskStatus.RUNNING
+    paired.annotation_state = AnnotationConfirmationState(
+        pending=True, confirmed=False, tissue="liver",
+    )
+    paired.code_history = [CodeExecution(code="early")]
+    _write_checkpoint(session_id, paired, 1)
+    shutil.copyfile(states / "checkpoints.sqlite", pair / "checkpoints.sqlite")
+    (pair / "state.json").write_text(json.dumps({
+        "session_id": session_id,
+        "runtime_persistence": _stale_persistence(44, 44) | {"status": "current"},
+    }))
+    runtime_apply._live_pkl(session_id).write_bytes(b"committed")
+
+    current = paired.model_copy(deep=True)
+    current.status = TaskStatus.PAUSED
+    current.runtime_persistence = _stale_persistence(44, 61)
+    current.annotation_state = AnnotationConfirmationState(
+        pending=False, confirmed=True, tissue="liver",
+    )
+    current.code_history = [
+        CodeExecution(code="early"),
+        CodeExecution(code="late"),
+    ]
+    current.chat_messages = [
+        {"role": "user", "content": "old"},
+        {"role": "user", "content": "new"},
+    ]
+    current.data_files = [
+        DataFile(
+            id="file-late", filename="late.csv",
+            file_path="/uploads/late.csv", section="sequencing",
+            data_type="scrnaseq",
+        ),
+    ]
+    current.publication_figures = [
+        PublicationFigure(
+            id="fig-late", name="Late UMAP", description="made after the save",
+            figure_type="umap", png_path="figures/late.png",
+            pdf_path="figures/late.pdf",
+        ),
+    ]
+    stage1 = plan_book.create_plan_doc(
+        current, round_number=1, stage="stage1",
+        markdown="# Stage 1\n\n## Steps\n1. Annotate the clusters\n",
+    )
+    plan_book.approve(stage1, by=["pi", "user"])
+    plan_book.tick(stage1, 1, "done", "Annotated every cluster")
+    plan_book.finish(stage1)
+    stage2 = plan_book.create_plan_doc(
+        current, round_number=1, stage="stage2",
+        markdown="# Stage 2\n\n## Steps\n1. Score the cells\n",
+    )
+    plan_book.approve(stage2, by=["pi", "user"])
+    plan_book.tick(stage2, 1, "done", "Scored every cell")
+    monkeypatch.setitem(sessions, session_id, current)
+    monkeypatch.setattr(
+        lifecycle, "require_session_ownership", AsyncMock(return_value=current),
+    )
+    monkeypatch.setattr(lifecycle, "assert_recovery_clear", lambda *a, **k: None)
+
+    await lifecycle.run_analysis(
+        session_id, SimpleNamespace(state=SimpleNamespace(user_id="u1")),
+    )
+
+    assert sessions[session_id] is current
+    assert current.annotation_state.confirmed is True
+    assert [c.code for c in current.code_history] == ["early"]
+    assert current.publication_figures == []
+    assert current.current_round == 1
+    assert [m["content"] for m in current.chat_messages][-1] == "new"
+    assert [f.id for f in current.data_files] == ["file-late"]
+    persisted = json.loads(
+        (states / f"{session_id}_state.json").read_text(encoding="utf-8")
+    )
+    pair_restore = persisted["runtime_persistence"]["pair_restore"]
+    assert pair_restore["decisions_kept"] is True
+    assert pair_restore["restored_revision"] == 44
+    assert pair_restore["rolled_back_steps"] == [
+        {"plan_key": "r01-stage2", "step": 1, "text": "Score the cells"},
+    ]
+    rendered = (get_session_plans(session_id) / "r01-stage2.md").read_text(
+        encoding="utf-8",
+    )
+    assert "Rolled back on recover (runtime revision 44)" in rendered
 
 
 @pytest.mark.asyncio
@@ -198,8 +428,10 @@ async def test_recover_keeps_work_inside_a_finished_plan():
     paired = await read_generation_pair_state(live, revision=58)
     assert paired is not None
 
-    assert roll_back_unexecuted_steps(live, paired, revision=58) == []
-    kept = plan_book.get_plan_doc(live, doc.key)
+    merge = merge_recover_state(live, paired, revision=58)
+    assert merge.decisions_kept is True
+    assert merge.rolled_back_steps == []
+    kept = plan_book.get_plan_doc(merge.state, doc.key)
     assert kept is not None
     assert kept.status == "finished"
     assert "- [x] 1. Annotate the clusters" in kept.markdown

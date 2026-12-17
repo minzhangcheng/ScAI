@@ -112,6 +112,50 @@ async def test_pause_runtime_save_within_wait_reports_completed(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_pause_keeps_background_save_tracked(monkeypatch):
+    sid = "pause-cancelled-keeps-background-save"
+    state = _make_state(sid)
+    never = asyncio.Event()
+    sandbox = _hanging_sandbox(never)
+    calls = []
+
+    async def record_status(analysis_state, **kwargs):
+        calls.append((analysis_state.status, dict(kwargs)))
+
+    workflow = _make_workflow(state, sandbox, AsyncMock(side_effect=record_status))
+    monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 5.0)
+
+    pause_task = asyncio.create_task(workflow.pause(sid, analysis_state=state))
+    try:
+        await asyncio.sleep(0.05)
+        pause_task.cancel()
+        await asyncio.gather(pause_task, return_exceptions=True)
+
+        background = workflow._pause_runtime_save_task
+        assert background is not None
+        assert not background.done()
+        calls_before_completion = len(calls)
+
+        never.set()
+        await asyncio.wait_for(
+            asyncio.gather(background, return_exceptions=True), 2
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        assert len(calls) > calls_before_completion
+        status, kwargs = calls[-1]
+        assert status is TaskStatus.PAUSED
+        assert kwargs.get("force") is True
+        assert workflow._pause_runtime_save_task is None
+    finally:
+        if not pause_task.done():
+            pause_task.cancel()
+            await asyncio.gather(pause_task, return_exceptions=True)
+        await _cancel_pause_task(workflow)
+
+
+@pytest.mark.asyncio
 async def test_resume_while_pause_runtime_save_pending_does_not_deadlock(monkeypatch):
     sid = "pause-resume-while-runtime-save-pending"
     state = _make_state(sid)

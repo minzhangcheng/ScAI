@@ -329,7 +329,7 @@ class DirectionSearchExecution(BaseModel):
     total_hit_count: Optional[int] = Field(default=None, ge=0)
     duplicate_count: int = Field(default=0, ge=0)
     retrieved_pmids: List[str] = Field(default_factory=list, max_length=20)
-    extracted_pmids: List[str] = Field(default_factory=list, max_length=64)
+    extracted_pmids: List[str] = Field(default_factory=list, max_length=256)
     error: Optional[str] = None
     elapsed_seconds: Optional[float] = Field(default=None, ge=0)
     budget_limitation: str = ""

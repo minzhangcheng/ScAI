@@ -138,11 +138,17 @@ export function useAnalysisPanelEffects(options: AnalysisPanelEffectsOptions) {
   useEffect(() => {
     if (options.currentSession?.status !== 'waiting_plan_review') return
     const selected = selectPlanReviewData(options.messages, options.currentSession)
-    if (selected && selected.sourceId !== options.lastPlanReviewMsgRef.current) {
-      options.lastPlanReviewMsgRef.current = selected.sourceId
-      options.setPlanReviewData(selected.data)
-      if (!options.showPlanReviewDialog) options.setShowPlanReviewDialog(true)
+    if (selected) {
+      if (selected.sourceId !== options.lastPlanReviewMsgRef.current) {
+        options.lastPlanReviewMsgRef.current = selected.sourceId
+        options.setPlanReviewData(selected.data)
+        if (!options.showPlanReviewDialog) options.setShowPlanReviewDialog(true)
+      }
+      return
     }
+    if (options.showPlanReviewDialog) options.setShowPlanReviewDialog(false)
+    options.setPlanReviewData(null)
+    options.lastPlanReviewMsgRef.current = ''
   }, [
     options.messages,
     options.currentSession?.status,

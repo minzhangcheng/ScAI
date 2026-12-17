@@ -471,6 +471,7 @@ def restore_generation_pair(
     *,
     revision: int,
     rolled_back_steps: list[dict] | None = None,
+    decisions_kept: bool = True,
 ) -> bool:
     """Put a committed generation's captured positions back beside its dump.
 
@@ -597,6 +598,7 @@ def restore_generation_pair(
                 "discarded_revisions": max(0, discarded_from - int(revision)),
                 "discarded_since": discarded_since,
                 "rolled_back_steps": [dict(step) for step in (rolled_back_steps or [])],
+                "decisions_kept": bool(decisions_kept),
             }
             with staged_state.open("w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2)

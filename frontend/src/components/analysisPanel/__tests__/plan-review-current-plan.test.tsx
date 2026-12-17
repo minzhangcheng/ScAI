@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import { useRef, useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -116,5 +116,25 @@ describe('PlanReviewDialog after reload', () => {
     render(<Harness currentSession={session()} messages={[staleMessage()]} />)
     expect(await screen.findByText('R2 plan')).toBeTruthy()
     expect(screen.queryByText(/R1 stage 2/)).toBeNull()
+  })
+
+  it('closes the review dialog when the active plan no longer has review data', async () => {
+    const { rerender } = render(
+      <Harness currentSession={session()} messages={[staleMessage()]} />
+    )
+    expect(await screen.findByText('R2 plan')).toBeTruthy()
+
+    const withoutReviewData = {
+      ...session(),
+      activePlanKey: 'r03-y',
+      planDocs: session().planDocs,
+    } as unknown as Session
+    rerender(
+      <Harness currentSession={withoutReviewData} messages={[staleMessage()]} />
+    )
+
+    await waitFor(() => {
+      expect(screen.queryByText('R2 plan')).toBeNull()
+    })
   })
 })

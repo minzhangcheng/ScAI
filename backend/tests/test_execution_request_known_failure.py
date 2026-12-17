@@ -232,8 +232,119 @@ async def test_failure_info_carries_model_and_server_for_direction_timeout(
         phase="exploration",
         intervention_fn=intervene,
         timeout_seconds=0.01,
+        agent_name="literature",
     )
 
     assert result is None
     assert state.llm_failure_info["model"] == "m-test"
     assert state.llm_failure_info["llm_server"] == "http://llm.test/v1"
+
+
+@pytest.mark.parametrize(
+    ("provider_model", "agent_model", "provider_base_url", "agent_base_url", "raises"),
+    [
+        ("pi-m", None, "http://pi/v1", None, False),
+        ("", "own-m", "http://pi/v1", "http://own/v1", False),
+        (None, None, None, None, True),
+        (None, None, None, None, None),
+    ],
+    ids=["provider", "agent-fallback", "provider-raises", "no-provider"],
+)
+def test_resolve_agent_model_identity(
+    provider_model, agent_model, provider_base_url, agent_base_url, raises
+):
+    from backend.utils.agent_identity import resolve_agent_model_identity
+
+    agent = None
+    if agent_model is not None:
+        agent = SimpleNamespace(
+            model=agent_model,
+            llm_client=SimpleNamespace(base_url=agent_base_url),
+        )
+    provider = None
+    if raises is not None:
+        if raises:
+            def fail_model(_name):
+                raise RuntimeError("provider unavailable")
+
+            provider = SimpleNamespace(
+                get_model=fail_model,
+                get_llm_client=fail_model,
+            )
+        else:
+            provider = SimpleNamespace(
+                get_model=lambda _name: provider_model,
+                get_llm_client=lambda _name: SimpleNamespace(
+                    base_url=provider_base_url
+                ),
+            )
+
+    expected = (
+        ("pi-m", "http://pi/v1")
+        if provider_model == "pi-m"
+        else ("own-m", "http://own/v1")
+        if agent_model == "own-m"
+        else ("", "")
+    )
+    assert resolve_agent_model_identity(
+        "bioinformatics", provider=provider, agent=agent
+    ) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("agent_name", "expected_model", "expected_server"),
+    [
+        ("pi", "pi-m", "http://pi/v1"),
+        ("literature", "lit-m", "http://lit/v1"),
+    ],
+)
+async def test_direction_timeout_reports_the_calling_agents_model(
+    monkeypatch, agent_name, expected_model, expected_server
+):
+    monkeypatch.setattr(
+        "backend.agents.literature.direction_novelty.llm_timeout_seconds",
+        lambda value=None: float(value or 0.01),
+    )
+
+    class _DirectionAgent(DirectionNoveltyMixin):
+        model = "lit-m"
+        llm_client = SimpleNamespace(base_url="http://lit/v1")
+        _provider = SimpleNamespace(
+            get_model=lambda name: "pi-m" if name == "pi" else "",
+            get_llm_client=lambda name: SimpleNamespace(
+                base_url="http://pi/v1"
+            )
+            if name == "pi"
+            else None,
+        )
+
+    state = AnalysisState(user_id="known-failure", current_round=2)
+    seen = []
+
+    async def slow():
+        await asyncio.sleep(0.05)
+        return "late"
+
+    async def intervene(error, _node_name, analysis_state, **_kwargs):
+        seen.append(error)
+        return "skip"
+
+    agent = _DirectionAgent()
+    result = await agent._direction_llm_call_with_intervention(
+        slow,
+        (),
+        {},
+        state=state,
+        phase="exploration",
+        intervention_fn=intervene,
+        timeout_seconds=0.01,
+        agent_name=agent_name,
+    )
+
+    assert result is None
+    assert seen
+    assert (seen[0].model, seen[0].llm_server) == (
+        expected_model,
+        expected_server,
+    )

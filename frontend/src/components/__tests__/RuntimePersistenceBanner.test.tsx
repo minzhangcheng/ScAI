@@ -82,4 +82,36 @@ describe('Runtime persistence disclosure', () => {
     expect(screen.getByRole('status')).toHaveTextContent('已回滚的计划步骤：')
     expect(screen.getByRole('status')).toHaveTextContent('r01-stage2 · Score the cells')
   })
+
+  it('shows that later decisions were rolled back when decisions_kept is false', () => {
+    const record: RuntimePersistenceRecord = {
+      coherence: 'current',
+      pair_restore: { restored_revision: 44, decisions_kept: false },
+    }
+    const { rerender } = render(
+      <RuntimePersistenceBanner record={record} sessionStatus="running" />,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'This save point is in an earlier stage, so decisions made after it were rolled back too.',
+    )
+    rerender(<RuntimePersistenceBanner record={record} sessionStatus="running" isZh />)
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '该保存点位于更早的阶段，之后做出的决定也一并回滚。',
+    )
+    for (const decisions_kept of [true, undefined]) {
+      rerender(
+        <RuntimePersistenceBanner
+          record={{
+            coherence: 'current',
+            pair_restore: { restored_revision: 44, decisions_kept },
+          }}
+          sessionStatus="running"
+          isZh
+        />,
+      )
+      expect(screen.getByRole('status')).not.toHaveTextContent(
+        '该保存点位于更早的阶段，之后做出的决定也一并回滚。',
+      )
+    }
+  })
 })

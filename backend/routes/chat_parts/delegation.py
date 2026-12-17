@@ -69,13 +69,18 @@ CHAT_TEARDOWN_WAIT_SECONDS = 300.0
 BIO_DELEGATION_BLOCKED_MESSAGE = (
     "Bioinformatics analysis is available after the main workflow has fully finished."
 )
+_FINISHED_WORKFLOW_STATUSES = frozenset({
+    TaskStatus.COMPLETED,
+    TaskStatus.FAILED,
+    TaskStatus.STOPPED,
+})
 
 
 def bio_delegation_block_reason(session_id: str, state: AnalysisState) -> Optional[str]:
     """Explain why Chat must not hand work to the bioinformatics agent right now."""
     if session_id not in workflows:
         return None
-    if state.status == TaskStatus.COMPLETED:
+    if state.status in _FINISHED_WORKFLOW_STATUSES:
         return None
     return BIO_DELEGATION_BLOCKED_MESSAGE
 

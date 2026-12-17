@@ -21,6 +21,7 @@ from ...services.plan_book import (
 )
 from ...services import plan_runtime
 from ...services.plan_runtime import change_revision_count
+from ...utils.agent_identity import resolve_agent_model_identity
 from .plan_end_check import merge_executor_results, run_end_of_run_check
 
 
@@ -330,32 +331,9 @@ def _agent_model_identity(self, agent_name: str) -> tuple[str, str]:
     agent = getattr(self, f"{agent_name}_agent", None)
     if provider is None:
         provider = getattr(agent, "_provider", None)
-    model = ""
-    client = None
-    if provider is not None:
-        try:
-            model = str(provider.get_model(agent_name) or "").strip()
-        except Exception:
-            model = ""
-        if not model:
-            return "", ""
-        try:
-            client = provider.get_llm_client(agent_name)
-        except Exception:
-            client = None
-    if not model and agent is not None:
-        try:
-            model = str(getattr(agent, "model", "") or "").strip()
-        except Exception:
-            model = ""
-        if not model:
-            return "", ""
-    if client is None and agent is not None:
-        try:
-            client = getattr(agent, "llm_client", None)
-        except Exception:
-            client = None
-    return model, str(getattr(client, "base_url", "") or "")
+    return resolve_agent_model_identity(
+        agent_name, provider=provider, agent=agent
+    )
 
 
 async def _release_known_failed_request(self, analysis_state, attempt_id: str) -> None:

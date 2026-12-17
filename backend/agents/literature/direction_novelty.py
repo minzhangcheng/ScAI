@@ -10,6 +10,7 @@ import json
 import logging
 import time
 from ...utils.llm_client import UpstreamExhaustedError
+from ...utils.agent_identity import resolve_agent_model_identity
 from ...utils.llm_client_parts.retry import llm_timeout_seconds
 
 
@@ -1082,16 +1083,16 @@ Respond ONLY with valid JSON (no markdown, no code fences):
                         result = await asyncio.wait_for(result, timeout=current_timeout)
                     return result
                 except asyncio.TimeoutError as exc:
-                    client = getattr(self, "llm_client", None)
-                    try:
-                        model = str(getattr(self, "model", "") or "")
-                    except Exception:
-                        model = ""
+                    model, llm_server = resolve_agent_model_identity(
+                        agent_name,
+                        provider=getattr(self, "_provider", None),
+                        agent=self if agent_name == "literature" else None,
+                    )
                     raise UpstreamExhaustedError(
                         f"Direction literature {agent_name} call timed out after {current_timeout:g}s",
                         agent_name=agent_name,
                         model=model,
-                        llm_server=str(getattr(client, "base_url", "") or ""),
+                        llm_server=llm_server,
                         failure_kind="timeout",
                     ) from exc
                 finally:
@@ -1657,9 +1658,10 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                         )
                     ]
                     checkpoint.extractions.extend(extractions)
-                    execution.extracted_pmids = list(
-                        dict.fromkeys([*execution.extracted_pmids, *batch_pmids])
-                    )
+                    if not batch_limits:
+                        execution.extracted_pmids = list(
+                            dict.fromkeys([*execution.extracted_pmids, *batch_pmids])
+                        )
                     limits.extend(batch_limits)
                     self._save_direction_checkpoint(state, checkpoint)
                 for limitation in limits:

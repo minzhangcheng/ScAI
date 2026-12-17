@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+from copy import deepcopy
 from contextlib import closing
+from dataclasses import dataclass
 
 from backend.models.schemas import AnalysisState
 from backend.utils.checkpoint import DurableJsonPlusSerializer
@@ -21,6 +23,77 @@ _CURRENT_CONTROLS = (
     "custom_temperatures", "agent_server_configs", "agent_vision_settings",
     "literature_config",
 )
+
+#: Choices the user made. A checkpoint only moves at graph-node boundaries, so
+#: decisions taken inside a long node are newer than it. They stay with the
+#: live session while the checkpoint and the session are in the same stage.
+_RECOVER_DECISION_FIELDS = (
+    "annotation_state", "annotation_record",
+    "plan_docs", "active_plan_key", "execution_plan_key",
+    "user_chosen_direction", "user_chosen_directions",
+    "current_round_direction", "directions_queue",
+    "active_direction_batch", "direction_selection_records",
+    "final_report_requested",
+    "species", "species_resolved", "species_input_info",
+)
+
+#: User input and its visible history never live in the kernel namespace, so
+#: rolling the runtime back cannot delete them. They always come from the live
+#: session; pending input must survive too, or the user's queued intervention
+#: would vanish before the restored graph consumes it.
+_RECOVER_USER_INPUT_FIELDS = (
+    "chat_messages", "chat_analysis_reviews",
+    "realtime_messages", "data_files",
+    "human_messages", "pending_human_input", "pending_uploaded_files",
+)
+
+
+@dataclass(frozen=True)
+class RecoverMerge:
+    """The state Recover should save, and what it reopened and disclosed."""
+
+    state: AnalysisState
+    rolled_back_steps: list[dict]
+    decisions_kept: bool
+
+
+def same_recover_stage(current: AnalysisState, paired: AnalysisState) -> bool:
+    """Whether the session is still in the stage its checkpoint captured."""
+    return (
+        current.current_round == paired.current_round
+        and current.analysis_phase == paired.analysis_phase
+        and current.integration_cycle == paired.integration_cycle
+    )
+
+
+def merge_recover_state(
+    current: AnalysisState, paired: AnalysisState, *, revision: int,
+) -> RecoverMerge:
+    """Build the state to save when recovering to ``revision``'s pair.
+
+    Progress follows the paired checkpoint: the restored kernel, executor and
+    graph position never ran the newer round, code history or figures, so the
+    session must not keep them. User input always comes from the live session.
+    Decisions do too, but only while both states are in the same stage; plan
+    steps ticked after the checkpoint return to pending. Neither argument is
+    modified.
+    """
+    merged = paired.model_copy(deep=True)
+    for name in _RECOVER_USER_INPUT_FIELDS:
+        setattr(merged, name, deepcopy(getattr(current, name)))
+    decisions_kept = same_recover_stage(current, paired)
+    rolled_back_steps: list[dict] = []
+    if decisions_kept:
+        for name in _RECOVER_DECISION_FIELDS:
+            setattr(merged, name, deepcopy(getattr(current, name)))
+        rolled_back_steps = roll_back_unexecuted_steps(
+            merged, paired, revision=revision,
+        )
+    return RecoverMerge(
+        state=merged,
+        rolled_back_steps=rolled_back_steps,
+        decisions_kept=decisions_kept,
+    )
 
 
 def _read_pair_state(current: AnalysisState, revision: int) -> AnalysisState | None:

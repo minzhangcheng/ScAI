@@ -25,6 +25,9 @@ export interface RuntimePersistenceRecord {
       step?: number | null
       text?: string | null
     }> | null
+    /** False when the save point belongs to an earlier stage, so decisions
+        taken after it were rolled back with the runtime. */
+    decisions_kept?: boolean | null
   } | null
 }
 
@@ -103,6 +106,13 @@ export function RuntimePersistenceBanner({
             ? '分析在那次保存之后中断了。运行时已从该保存点恢复，其后的工作没有落盘，无法找回。'
             : 'The analysis was interrupted after that save. The runtime was restored from it, and the work done afterwards never reached disk and cannot be recovered.'}
         </p>
+        {pairRestore.decisions_kept === false && (
+          <p className="text-xs mt-0.5">
+            {isZh
+              ? '该保存点位于更早的阶段，之后做出的决定也一并回滚。'
+              : 'This save point is in an earlier stage, so decisions made after it were rolled back too.'}
+          </p>
+        )}
         {resumedFrom && (
           <p className="text-xs mt-0.5 opacity-80">
             {isZh ? `继续自：${resumedFrom}` : `Resumed from: ${resumedFrom}`}

@@ -916,6 +916,39 @@ async def pause(
                 _pause_runtime_save(self, analysis_state),
                 name=f"pause-runtime-save:{self.session_id}",
             )
+            self._pause_runtime_save_task = task
+            loop = asyncio.get_running_loop()
+
+            def _on_pause_runtime_save_done(finished: asyncio.Task) -> None:
+                if getattr(self, "_pause_runtime_save_task", None) is finished:
+                    self._pause_runtime_save_task = None
+                if finished.cancelled():
+                    logger.info(
+                        "[%s] Background pause runtime save cancelled",
+                        self.session_id,
+                    )
+                    return
+                exc = finished.exception()
+                if exc is not None:
+                    logger.warning(
+                        "[%s] Background pause runtime save failed: %r",
+                        self.session_id,
+                        exc,
+                    )
+                else:
+                    logger.info(
+                        "[%s] Background pause runtime save finished "
+                        "(committed=%s)",
+                        self.session_id,
+                        finished.result(),
+                    )
+                finished_callback = getattr(self, "state_callback", None)
+                if finished_callback is not None:
+                    loop.create_task(
+                        finished_callback(analysis_state, force=True)
+                    )
+
+            task.add_done_callback(_on_pause_runtime_save_done)
             done, _ = await asyncio.wait(
                 {task}, timeout=PAUSE_RUNTIME_SAVE_WAIT_SECONDS,
             )
@@ -931,39 +964,6 @@ async def pause(
                     runtime_save = "failed"
             else:
                 runtime_save = "pending"
-                self._pause_runtime_save_task = task
-                loop = asyncio.get_running_loop()
-
-                def _on_pause_runtime_save_done(finished: asyncio.Task) -> None:
-                    if getattr(self, "_pause_runtime_save_task", None) is finished:
-                        self._pause_runtime_save_task = None
-                    if finished.cancelled():
-                        logger.info(
-                            "[%s] Background pause runtime save cancelled",
-                            self.session_id,
-                        )
-                        return
-                    exc = finished.exception()
-                    if exc is not None:
-                        logger.warning(
-                            "[%s] Background pause runtime save failed: %r",
-                            self.session_id,
-                            exc,
-                        )
-                    else:
-                        logger.info(
-                            "[%s] Background pause runtime save finished "
-                            "(committed=%s)",
-                            self.session_id,
-                            finished.result(),
-                        )
-                    finished_callback = getattr(self, "state_callback", None)
-                    if finished_callback is not None:
-                        loop.create_task(
-                            finished_callback(analysis_state, force=True)
-                        )
-
-                task.add_done_callback(_on_pause_runtime_save_done)
                 phase = getattr(
                     getattr(self, "sandbox", None), "_save_phase", "unknown",
                 )
