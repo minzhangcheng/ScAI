@@ -26,7 +26,7 @@ export interface RuntimePersistenceRecord {
       text?: string | null
     }> | null
     /** False when the save point belongs to an earlier stage, so decisions
-        taken after it were rolled back with the runtime. */
+        and unprocessed input made after it were rolled back with the runtime. */
     decisions_kept?: boolean | null
   } | null
 }
@@ -109,8 +109,8 @@ export function RuntimePersistenceBanner({
         {pairRestore.decisions_kept === false && (
           <p className="text-xs mt-0.5">
             {isZh
-              ? '该保存点位于更早的阶段，之后做出的决定也一并回滚。'
-              : 'This save point is in an earlier stage, so decisions made after it were rolled back too.'}
+              ? '该保存点位于更早的阶段，之后做出的决定和尚未处理的输入也一并回滚。'
+              : 'This save point is in an earlier stage, so decisions and unprocessed input made after it were rolled back too.'}
           </p>
         )}
         {resumedFrom && (

@@ -27,6 +27,8 @@ _CURRENT_CONTROLS = (
 #: Choices the user made. A checkpoint only moves at graph-node boundaries, so
 #: decisions taken inside a long node are newer than it. They stay with the
 #: live session while the checkpoint and the session are in the same stage.
+#: Pending human input and its uploads answer one gate, so across stages they
+#: roll back with the paired state; uploaded files still live in ``data_files``.
 _RECOVER_DECISION_FIELDS = (
     "annotation_state", "annotation_record",
     "plan_docs", "active_plan_key", "execution_plan_key",
@@ -35,16 +37,18 @@ _RECOVER_DECISION_FIELDS = (
     "active_direction_batch", "direction_selection_records",
     "final_report_requested",
     "species", "species_resolved", "species_input_info",
+    "pending_human_input", "pending_uploaded_files",
 )
 
 #: User input and its visible history never live in the kernel namespace, so
 #: rolling the runtime back cannot delete them. They always come from the live
-#: session; pending input must survive too, or the user's queued intervention
-#: would vanish before the restored graph consumes it.
+#: session. Chat plan documents are kept with them: they pair with
+#: ``chat_analysis_reviews``, so
+#: ``_carry_chat_plans`` brings them back regardless of the recover stage.
 _RECOVER_USER_INPUT_FIELDS = (
     "chat_messages", "chat_analysis_reviews",
     "realtime_messages", "data_files",
-    "human_messages", "pending_human_input", "pending_uploaded_files",
+    "human_messages",
 )
 
 
@@ -73,27 +77,51 @@ def merge_recover_state(
 
     Progress follows the paired checkpoint: the restored kernel, executor and
     graph position never ran the newer round, code history or figures, so the
-    session must not keep them. User input always comes from the live session.
-    Decisions do too, but only while both states are in the same stage; plan
-    steps ticked after the checkpoint return to pending. Neither argument is
-    modified.
+    session must not keep them. User input always comes from the live session,
+    and so do Chat plan documents because they pair with the kept Chat review
+    records. Decisions do too, but only while both states are in the same
+    stage; plan steps ticked after the checkpoint return to pending. Neither
+    argument is modified.
     """
     merged = paired.model_copy(deep=True)
     for name in _RECOVER_USER_INPUT_FIELDS:
         setattr(merged, name, deepcopy(getattr(current, name)))
+    _carry_chat_plans(merged, current)
     decisions_kept = same_recover_stage(current, paired)
-    rolled_back_steps: list[dict] = []
     if decisions_kept:
         for name in _RECOVER_DECISION_FIELDS:
             setattr(merged, name, deepcopy(getattr(current, name)))
-        rolled_back_steps = roll_back_unexecuted_steps(
-            merged, paired, revision=revision,
-        )
+    rolled_back_steps = roll_back_unexecuted_steps(
+        merged, paired, revision=revision,
+    )
     return RecoverMerge(
         state=merged,
         rolled_back_steps=rolled_back_steps,
         decisions_kept=decisions_kept,
     )
+
+
+def _carry_chat_plans(merged: AnalysisState, current: AnalysisState) -> None:
+    """Bring the live session's Chat plan documents into ``merged``.
+
+    Chat plans pair with the Chat review records kept from the live session, so
+    they follow them regardless of the recover stage. A paired plan with the
+    same key is replaced in place, a plan absent from the pairing is appended
+    in live-session order, and a paired plan the live session no longer has is
+    left alone.
+    """
+    current_chat = {
+        doc.key: doc for doc in current.plan_docs if doc.stage == "chat"
+    }
+    carried: set[str] = set()
+    for index, doc in enumerate(merged.plan_docs):
+        if doc.stage == "chat" and doc.key in current_chat:
+            merged.plan_docs[index] = deepcopy(current_chat[doc.key])
+            carried.add(doc.key)
+    for doc in current.plan_docs:
+        if doc.stage == "chat" and doc.key not in carried:
+            merged.plan_docs.append(deepcopy(doc))
+            carried.add(doc.key)
 
 
 def _read_pair_state(current: AnalysisState, revision: int) -> AnalysisState | None:

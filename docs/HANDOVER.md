@@ -5,7 +5,7 @@ maintaining ScAI. Release history is in [CHANGELOG.md](CHANGELOG.md). For setup,
 usage, and operations, see the [README](../README.md), [User Guide](user-guide.md),
 and [Administrator Manual](admin-manual.md).
 
-**Version**: 0.69.26 · **Last updated**: 2026-12-17
+**Version**: 0.69.27 · **Last updated**: 2026-12-17
 
 ## Architecture and source map
 
@@ -225,21 +225,24 @@ Recover starts from the paired checkpoint state (`merge_recover_state` in
 fields — including `current_round`, `round_results`, `code_history`,
 `analysis_log`, and `publication_figures` — match the restored kernel and graph
 position. `_RECOVER_USER_INPUT_FIELDS` (`chat_messages`,
-`chat_analysis_reviews`, `realtime_messages`, `data_files`, `human_messages`,
-and the pending human input/upload fields) always comes from the live session,
-because user input and its visible history are not part of the kernel
-namespace. `_RECOVER_DECISION_FIELDS`
-(annotation state and record, plan documents and active/execution keys, direction
-selections and records, `final_report_requested`, and species fields) come from
-the live session only when `same_recover_stage` holds for `current_round`,
-`analysis_phase`, and `integration_cycle`. In that same stage, plan steps ticked
-after the saved revision are reopened with a
+`chat_analysis_reviews`, `realtime_messages`, `data_files`, `human_messages`)
+always comes from the live session, because user input and its visible history
+are not part of the kernel namespace. `chat`-stage plan documents always come
+from the live session, because they pair with `chat_analysis_reviews`; Chat steps
+ticked after the saved revision are reopened in either case.
+`_RECOVER_DECISION_FIELDS` (annotation state and record, plan documents and
+active/execution keys, direction selections and records,
+`final_report_requested`, species fields, and pending human input and uploads)
+come from the live session only when `same_recover_stage` holds for
+`current_round`, `analysis_phase`, and `integration_cycle`. In that same stage,
+plan steps ticked after the saved revision are reopened with a
 `Rolled back on recover (runtime revision N)` line and listed in
 `pair_restore.rolled_back_steps`. When the save point is in an earlier stage, all
-decisions follow the pair, no steps are reopened, and
+decisions follow the pair, only Chat plan steps can be reopened, and
 `pair_restore.decisions_kept` is false; the runtime banner then explains that
-decisions made after the save point were rolled back too. The merged state is
-saved and its plan files re-rendered before the paired runtime is restored.
+decisions and unprocessed input made after the save point were rolled back too.
+The merged state is saved and its plan files re-rendered before the paired
+runtime is restored.
 
 A failed save keeps the previous committed generation and reports the failure
 without parking the analysis on a new gate. Unsupported values are named in

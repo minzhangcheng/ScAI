@@ -9,13 +9,13 @@ restored kernel lets a later node run with a round the old kernel never saw.
 Only two groups come from the live session:
 
 * user input (chat and realtime history, chat review records, uploaded files,
-  and queued or recorded human interventions) never lives in the kernel
+  and recorded human interventions) never lives in the kernel
   namespace, so a rollback cannot delete it;
 * decisions (annotation confirmation, plans and their approvals, directions,
-  report requests, species) made inside a long graph node never reached the
-  checkpoint.  They are kept only while the checkpoint and the session are in
-  the same round, phase and integration cycle; plan steps ticked after the
-  checkpoint are reopened.
+  queued human input, report requests, species) made inside a long graph node
+  never reached the checkpoint.  They are kept only while the checkpoint and
+  the session are in the same round, phase and integration cycle; plan steps
+  ticked after the checkpoint are reopened.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from unittest.mock import ANY
 import pytest
 
 from backend.config import ensure_session_dirs, get_session_plans, get_session_states
-from backend.constants import VERSION
+from backend.constants import PI_DECIDE_SIGNAL, VERSION
 from backend.models.schema_parts.session import AnnotationConfirmationState
 from backend.models.schemas import (
     AnalysisPhase,
@@ -38,7 +38,7 @@ from backend.models.schemas import (
     PublicationFigure,
     TaskStatus,
 )
-from backend.services import plan_book
+from backend.services import chat_plans, plan_book
 from backend.services.generation_pair_state import (
     merge_recover_state,
     read_generation_pair_state,
@@ -235,6 +235,103 @@ def test_cross_round_recover_restores_paired_progress_and_keeps_history():
     assert [m["content"] for m in merge.state.chat_messages] == ["old", "new"]
     assert paired.current_round == 1
     assert len(paired.data_files) == 1
+
+
+def test_cross_stage_recover_keeps_chat_plans_and_their_next_key():
+    """Chat plans are Chat history: they pair with the kept chat review records."""
+    paired = AnalysisState(id="recover-chat", user_id="owner", current_round=1)
+    chat_plans.open_chat_plan(
+        paired, chat_plans.chat_plan_markdown(["Inspect the clusters"], request="clusters"),
+    )  # chat-001, still open at the save point
+    current = paired.model_copy(deep=True)
+    current.current_round = 3
+    workflow_doc = plan_book.create_plan_doc(
+        current, round_number=3, stage="stage2", markdown="- Score the cells\n",
+    )
+    first = plan_book.get_plan_doc(current, "chat-001")
+    plan_book.tick(first, 1, "done", "Clusters inspected")
+    plan_book.finish(first)
+    second = chat_plans.open_chat_plan(
+        current, chat_plans.chat_plan_markdown(["Plot the markers"], request="markers"),
+    )
+    plan_book.tick(second, 1, "done", "Markers plotted")
+    plan_book.finish(second)
+    current.chat_analysis_reviews = [
+        {"id": "chat_review_1", "plan_key": "chat-001"},
+        {"id": "chat_review_2", "plan_key": "chat-002"},
+    ]
+
+    merge = merge_recover_state(current, paired, revision=57)
+
+    assert merge.decisions_kept is False
+    assert [doc.key for doc in merge.state.plan_docs] == ["chat-001", "chat-002"]
+    assert plan_book.get_plan_doc(merge.state, workflow_doc.key) is None
+    assert plan_book.get_plan_doc(merge.state, "chat-001").status == "finished"
+    assert plan_book.get_plan_doc(merge.state, "chat-002").status == "finished"
+    assert merge.rolled_back_steps == []
+    keys = {doc.key for doc in merge.state.plan_docs}
+    assert {r["plan_key"] for r in merge.state.chat_analysis_reviews} <= keys
+    assert plan_book.next_plan_key(merge.state, round_number=1, stage="chat") == "chat-003"
+    # Neither input changes.
+    assert [doc.key for doc in paired.plan_docs] == ["chat-001"]
+    assert plan_book.get_plan_doc(paired, "chat-001").status == "approved"
+
+
+def test_cross_stage_recover_reopens_chat_steps_the_restored_kernel_never_ran():
+    paired = AnalysisState(id="recover-chat-open", user_id="owner", current_round=1)
+    current = paired.model_copy(deep=True)
+    current.current_round = 3
+    doc = chat_plans.open_chat_plan(
+        current,
+        chat_plans.chat_plan_markdown(["Plot the markers", "Summarise"], request="markers"),
+    )
+    plan_book.tick(doc, 1, "done", "Markers plotted")
+
+    merge = merge_recover_state(current, paired, revision=57)
+
+    assert merge.decisions_kept is False
+    assert merge.rolled_back_steps == [
+        {"plan_key": "chat-001", "step": 1, "text": "Plot the markers"},
+    ]
+    kept = plan_book.get_plan_doc(merge.state, "chat-001")
+    assert not plan_book.parse_steps(kept.markdown)[0].checked
+    assert "Rolled back on recover (runtime revision 57)" in kept.markdown
+    assert plan_book.parse_steps(doc.markdown)[0].checked  # current untouched
+
+
+def test_cross_stage_recover_drops_queued_input_with_the_later_decisions():
+    """Queued input answers one gate; an earlier stage must not consume it."""
+    paired = AnalysisState(id="recover-pending", user_id="owner", current_round=1)
+    paired.pending_human_input = PI_DECIDE_SIGNAL
+    current = paired.model_copy(deep=True)
+    current.current_round = 3
+    current.directions_queue = [{"direction": "T-cell exhaustion", "notes": ""}]
+    current.pending_human_input = json.dumps(["T-cell exhaustion"])
+    current.pending_uploaded_files = [
+        {"filename": "notes.txt", "file_path": "/uploads/notes.txt"},
+    ]
+    current.data_files = [
+        DataFile(
+            id="file-notes", filename="notes.txt", file_path="/uploads/notes.txt",
+            section="sequencing", data_type="scrnaseq",
+        ),
+    ]
+    current.human_messages = [{
+        "timestamp": "2026-12-17T10:00:00", "message": "T-cell exhaustion",
+        "target_agent": None, "uploaded_files": [],
+    }]
+
+    merge = merge_recover_state(current, paired, revision=57)
+
+    assert merge.decisions_kept is False
+    # The pending answer follows the save point, together with the directions.
+    assert merge.state.pending_human_input == PI_DECIDE_SIGNAL
+    assert merge.state.pending_uploaded_files == []
+    assert merge.state.directions_queue == []
+    # The uploaded file and the visible record stay.
+    assert [f.id for f in merge.state.data_files] == ["file-notes"]
+    assert merge.state.human_messages == current.human_messages
+    assert current.pending_human_input == json.dumps(["T-cell exhaustion"])
 
 
 def test_same_stage_recover_keeps_recorded_human_interventions_and_chat_reviews():

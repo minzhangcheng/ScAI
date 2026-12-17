@@ -92,11 +92,11 @@ describe('Runtime persistence disclosure', () => {
       <RuntimePersistenceBanner record={record} sessionStatus="running" />,
     )
     expect(screen.getByRole('status')).toHaveTextContent(
-      'This save point is in an earlier stage, so decisions made after it were rolled back too.',
+      'This save point is in an earlier stage, so decisions and unprocessed input made after it were rolled back too.',
     )
     rerender(<RuntimePersistenceBanner record={record} sessionStatus="running" isZh />)
     expect(screen.getByRole('status')).toHaveTextContent(
-      '该保存点位于更早的阶段，之后做出的决定也一并回滚。',
+      '该保存点位于更早的阶段，之后做出的决定和尚未处理的输入也一并回滚。',
     )
     for (const decisions_kept of [true, undefined]) {
       rerender(
@@ -110,7 +110,7 @@ describe('Runtime persistence disclosure', () => {
         />,
       )
       expect(screen.getByRole('status')).not.toHaveTextContent(
-        '该保存点位于更早的阶段，之后做出的决定也一并回滚。',
+        '该保存点位于更早的阶段，之后做出的决定和尚未处理的输入也一并回滚。',
       )
     }
   })
