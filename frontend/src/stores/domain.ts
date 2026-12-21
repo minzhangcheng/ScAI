@@ -280,6 +280,8 @@ export interface Session {
   stateVersion?: number
   /** Projection of the host-owned NotebookState persistence lifecycle. */
   runtimePersistence?: Record<string, unknown>
+  /** Server-provided absolute deadline for the active human-in-the-loop gate. */
+  gateDeadlineAt?: string | null
   // Species inference state
   species?: string
   speciesResolved?: boolean

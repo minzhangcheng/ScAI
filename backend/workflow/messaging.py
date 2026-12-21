@@ -85,6 +85,11 @@ class MessagingMixin:
                     "llm_failure_info": analysis_state.llm_failure_info,
                     "agent_disabled_info": analysis_state.agent_disabled_info,
                     "species_input_info": analysis_state.species_input_info,
+                    "gate_deadline_at": (
+                        analysis_state.gate_deadline_at.isoformat()
+                        if analysis_state.gate_deadline_at
+                        else None
+                    ),
                     "snapshot_failure": analysis_state.snapshot_failure,
                     "snapshot_transaction": analysis_state.snapshot_transaction,
                     "runtime_persistence": dict(

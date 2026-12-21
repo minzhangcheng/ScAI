@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from backend.models.schemas import AnalysisState
+from backend.services.annotation_history import annotation_states
 
 
 async def generate_report_staged(
@@ -433,8 +434,9 @@ async def _assemble_report(
                     "confirmed": ca.user_confirmed,
                     "confidence": ca.confidence,
                 }
-                for ca in report_state.annotation_state.cluster_annotations
-            ] if report_state.annotation_state and report_state.annotation_state.cluster_annotations else [],
+                for ann in annotation_states(report_state)
+                for ca in (ann.cluster_annotations or [])
+            ],
             "direction_selection": bindings.build_direction_selection_history(report_state),
         },
         "related_reports": related_reports,

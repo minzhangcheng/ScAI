@@ -19,6 +19,39 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def _direction_key(direction: object) -> str:
+    """Normalize a direction for queue/result identity comparisons."""
+    return " ".join(str(direction or "").split()).casefold()
+
+
+def _discard_executed_directions(analysis_state) -> int:
+    """Drop queued directions that already have a round result.
+
+    A direction stays at the head of ``directions_queue`` while its round is
+    running and is normally popped at the next successful round entry.  An
+    integration gate can leave that executed entry behind, though; it must not
+    be mistaken for a newly pending direction when the next round starts.
+    """
+    queue = analysis_state.directions_queue
+    if not queue:
+        return 0
+    executed = {
+        _direction_key(getattr(result, "direction", ""))
+        for result in analysis_state.round_results
+    }
+    executed.discard("")
+    if not executed:
+        return 0
+    kept = [
+        item for item in queue
+        if _direction_key(item.get("direction", "")) not in executed
+    ]
+    dropped = len(queue) - len(kept)
+    if dropped:
+        analysis_state.directions_queue = kept
+    return dropped
+
+
 class InitializeMixin:
     """Mixin providing round-initialization method. Composed into SingleCellAnalysisWorkflow."""
 
@@ -31,6 +64,14 @@ class InitializeMixin:
         # is lineage, never round arithmetic: a semantic direction action that
         # routes through check_convergence must initialize the next round.
         preserve_restore = bool(state.get("_preserve_round_on_initialize", False))
+        if not preserve_restore:
+            discarded = _discard_executed_directions(analysis_state)
+            if discarded:
+                logger.info(
+                    f"[{self.session_id}] Discarded {discarded} already-executed "
+                    f"direction(s) from the round queue "
+                    f"(remaining queue: {len(analysis_state.directions_queue)})"
+                )
         # P1-1: commit the previously peeked direction. If current_round_direction
         # matches the head of the queue, the prior round completed successfully
         # (otherwise LangGraph would have replayed from checkpoint without

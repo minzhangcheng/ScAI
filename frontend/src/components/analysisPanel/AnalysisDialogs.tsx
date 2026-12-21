@@ -61,6 +61,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           proportionDimension={annotationData.proportion_dimension || 'group'}
           language={language}
           countdownSeconds={roundWaitSeconds}
+          deadlineAt={currentSession.gateDeadlineAt}
           onConfirm={handleConfirmAnnotations}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'annotation')}
           isSupplementaryRunning={isSupplementaryRunning}
@@ -78,6 +79,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           round={planReviewData.round || currentSession.currentRound || 1}
           stage={planReviewData.stage || 'full'}
           countdownSeconds={planReviewData.wait_seconds != null ? planReviewData.wait_seconds : roundWaitSeconds}
+          deadlineAt={currentSession.gateDeadlineAt}
           onApprove={handlePlanApprove}
           onSkip={handlePlanSkip}
           onModify={handlePlanModify}
@@ -93,6 +95,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           detailedReportUrl={withReportBranch(explorationReportData.detailed_report_url || '', currentSession.restoreBranchId) || undefined}
           language={language}
           countdownSeconds={roundWaitSeconds}
+          deadlineAt={currentSession.gateDeadlineAt}
           onChooseDirections={handleChooseDirections}
           onLetPiDecide={handleLetPiDecide}
           onRequestSupplementary={(text) => handleSupplementaryAnalysis(text, 'direction')}
@@ -109,6 +112,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
           onFinalize={finalizeFromIntegration}
           onLetPiDecide={handleLetPiDecideIntegration}
           countdownSeconds={roundWaitSeconds}
+          deadlineAt={currentSession?.gateDeadlineAt}
           language={language}
           reportUrl={withReportBranch(integrationGateData.html_url || '', currentSession?.restoreBranchId) || undefined}
           onClose={() => setShowIntegrationGateDialog(false)}
@@ -135,6 +139,7 @@ export function AnalysisDialogs({ controller }: AnalysisDialogsProps) {
             ) : undefined}
           language={language}
           countdownSeconds={roundWaitSeconds}
+          deadlineAt={currentSession.gateDeadlineAt}
           treatmentGroups={currentSession.treatmentGroups || []}
           onSend={handleDialogSend}
           onSkip={handleDialogSkip}

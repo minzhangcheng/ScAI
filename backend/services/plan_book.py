@@ -9,12 +9,18 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from backend.config import get_session_plans
-from backend.models.schemas import AnalysisState, PlanDoc, PlanDocStage, PlanRevision
+from backend.models.schemas import (
+    AnalysisState,
+    PlanDoc,
+    PlanDocStage,
+    PlanRevision,
+    PlanStepTick,
+)
 from backend.utils.files import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -839,6 +845,9 @@ def tick(
     lines.insert(end, result)
     doc.markdown = _join_markdown(lines)
     doc.status = "executing"
+    doc.step_ticks.append(
+        PlanStepTick(step=step, at=at.astimezone(timezone.utc))
+    )
     return next(view for view in parse_steps(doc.markdown) if view.number == step)
 
 
@@ -908,6 +917,7 @@ def reopen(
     lines[start] = re.sub(r"^- \[[xX]\]", "- [ ]", lines[start], count=1)
     lines.insert(end, f"  - Rolled back on recover (runtime revision {revision})")
     doc.markdown = _join_markdown(lines)
+    doc.step_ticks = [tick for tick in doc.step_ticks if tick.step != step]
     return next(view for view in parse_steps(doc.markdown) if view.number == step)
 
 

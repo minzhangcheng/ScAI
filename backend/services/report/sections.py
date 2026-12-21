@@ -10,6 +10,10 @@ from backend.services.report.interaction_records import (
 )
 from backend.services.reproducibility import KEY_PACKAGES, REPRODUCIBILITY_DIR_NAME
 from backend.services.report.quality import build_quality_disclosures
+from backend.services.annotation_history import (
+    annotation_partition_label,
+    annotation_states,
+)
 from backend.utils.direction_payload import (
     build_direction_projection_block,
     collect_direction_projections,
@@ -541,7 +545,10 @@ Biochemistry: {json.dumps(findings['biochemistry'][:5], ensure_ascii=False)}
         # ── 6. User Interaction History ─────────────────────────────
         interaction_html = ""
         annotation_items = ""
-        if state.annotation_state and state.annotation_state.cluster_annotations:
+        annotation_partitions = [
+            ann for ann in annotation_states(state) if ann.cluster_annotations
+        ]
+        if annotation_partitions:
             ann_title = "Cell Annotation Decisions"
             lbl_cluster = "Cluster"
             lbl_ct = "Cell Type"
@@ -549,17 +556,22 @@ Biochemistry: {json.dumps(findings['biochemistry'][:5], ensure_ascii=False)}
             lbl_confirmed = "Confirmed"
             lbl_conf = "Confidence"
             ann_rows = ""
-            for ca in state.annotation_state.cluster_annotations:
-                override = esc(ca.user_override or "-") if ca.user_override else "-"
-                confirmed = "✓" if ca.user_confirmed else "-"
-                ann_rows += (
-                    f"<tr><td>{esc(ca.cluster_id)}</td><td>{esc(ca.cell_type)}</td>"
-                    f"<td>{override}</td><td>{confirmed}</td><td>{esc(ca.confidence)}</td></tr>\n"
-                )
+            multiple_partitions = len(annotation_partitions) > 1
+            for index, ann in enumerate(annotation_partitions):
+                label = annotation_partition_label(ann) or f"partition {index + 1}"
+                for ca in ann.cluster_annotations:
+                    override = esc(ca.user_override or "-") if ca.user_override else "-"
+                    confirmed = "✓" if ca.user_confirmed else "-"
+                    partition_cell = f"<td>{esc(label)}</td>" if multiple_partitions else ""
+                    ann_rows += (
+                        f"<tr>{partition_cell}<td>{esc(ca.cluster_id)}</td><td>{esc(ca.cell_type)}</td>"
+                        f"<td>{override}</td><td>{confirmed}</td><td>{esc(ca.confidence)}</td></tr>\n"
+                    )
+            partition_header = "<th>Partition</th>" if multiple_partitions else ""
             annotation_items = f"""
             <h4>{ann_title}</h4>
             <table>
-                <thead><tr><th>{lbl_cluster}</th><th>{lbl_ct}</th><th>{lbl_override}</th><th>{lbl_confirmed}</th><th>{lbl_conf}</th></tr></thead>
+                <thead><tr>{partition_header}<th>{lbl_cluster}</th><th>{lbl_ct}</th><th>{lbl_override}</th><th>{lbl_confirmed}</th><th>{lbl_conf}</th></tr></thead>
                 <tbody>{ann_rows}</tbody>
             </table>
             """

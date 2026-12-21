@@ -15,7 +15,7 @@ from ...constants import LlmFailureAction
 from ...models.schemas import AgentType, TaskStatus
 from ...services import plan_book, plan_runtime
 from ...utils.llm_client import UpstreamExhaustedError
-from ..helpers import WorkflowTerminatedError, wait_with_skip_time
+from ..helpers import WorkflowTerminatedError, set_gate_deadline, wait_with_skip_time
 from .shared import resolve_plan_review_wait
 from .text_dialogue import has_pending_revision
 
@@ -137,6 +137,7 @@ async def _wait_for_review_action(self, state, analysis_state, doc) -> str:
         )
 
         self._set_status(analysis_state, TaskStatus.WAITING_PLAN_REVIEW)
+        set_gate_deadline(analysis_state, wait_seconds)
         await self._send_state_sync(analysis_state, "plan_review")
 
         # Save and reset the action before clearing the event to close the race
@@ -151,6 +152,7 @@ async def _wait_for_review_action(self, state, analysis_state, doc) -> str:
                 wait_seconds,
                 self.session_id,
                 "plan_review",
+                deadline_at=analysis_state.gate_deadline_at,
             )
             if not signaled:
                 self._plan_review_action = {"action": "skip", "user_input": ""}

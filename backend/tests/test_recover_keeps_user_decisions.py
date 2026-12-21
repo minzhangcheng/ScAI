@@ -23,6 +23,7 @@ import json
 import shutil
 import sqlite3
 import uuid
+from datetime import datetime, timezone
 from unittest.mock import ANY
 
 import pytest
@@ -191,6 +192,88 @@ async def test_same_round_recover_keeps_decisions_and_restores_runtime_records()
     assert "- [x] 1. Score the cells" in stored_stage2.markdown
 
 
+def test_same_stage_recover_keeps_a_step_ticked_before_the_save():
+    paired = AnalysisState(id="recover-before-save", user_id="owner", current_round=1)
+    current = paired.model_copy(deep=True)
+    current.runtime_persistence = {
+        "last_saved_at": "2026-12-17T16:22:00+00:00",
+    }
+    doc = plan_book.create_plan_doc(
+        current, round_number=1, stage="stage2",
+        markdown="# Stage 2\n\n## Steps\n1. Score the cells\n",
+    )
+    plan_book.approve(
+        doc, by=["pi"], at=datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc),
+    )
+    plan_book.tick(
+        doc, 1, "done", "Scored before the save",
+        at=datetime(2026, 12, 17, 16, 4, tzinfo=timezone.utc),
+    )
+
+    merge = merge_recover_state(current, paired, revision=57)
+
+    kept = plan_book.get_plan_doc(merge.state, "r01-stage2")
+    assert kept is not None
+    assert plan_book.parse_steps(kept.markdown)[0].checked
+    assert "Rolled back on recover" not in kept.markdown
+    assert merge.rolled_back_steps == []
+
+
+def test_same_stage_recover_reopens_a_step_ticked_after_the_save():
+    paired = AnalysisState(id="recover-after-save", user_id="owner", current_round=1)
+    current = paired.model_copy(deep=True)
+    current.runtime_persistence = {
+        "last_saved_at": "2026-12-17T16:22:00+00:00",
+    }
+    doc = plan_book.create_plan_doc(
+        current, round_number=1, stage="stage2",
+        markdown="# Stage 2\n\n## Steps\n1. Score the cells\n",
+    )
+    plan_book.approve(
+        doc, by=["pi"], at=datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc),
+    )
+    plan_book.tick(
+        doc, 1, "done", "Scored after the save",
+        at=datetime(2026, 12, 17, 16, 23, tzinfo=timezone.utc),
+    )
+
+    merge = merge_recover_state(current, paired, revision=57)
+
+    kept = plan_book.get_plan_doc(merge.state, "r01-stage2")
+    assert not plan_book.parse_steps(kept.markdown)[0].checked
+    assert "Rolled back on recover (runtime revision 57)" in kept.markdown
+    assert merge.rolled_back_steps == [
+        {"plan_key": "r01-stage2", "step": 1, "text": "Score the cells"},
+    ]
+
+
+def test_same_stage_recover_rolls_back_a_legacy_plan_without_tick_history():
+    paired = AnalysisState(id="recover-legacy", user_id="owner", current_round=1)
+    current = paired.model_copy(deep=True)
+    current.runtime_persistence = {
+        "last_saved_at": "2026-12-17T16:22:00+00:00",
+    }
+    doc = plan_book.create_plan_doc(
+        current, round_number=1, stage="stage2",
+        markdown="# Stage 2\n\n## Steps\n1. Score the cells\n",
+    )
+    plan_book.approve(
+        doc, by=["pi"], at=datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc),
+    )
+    plan_book.tick(
+        doc, 1, "done", "Scored",
+        at=datetime(2026, 12, 17, 16, 4, tzinfo=timezone.utc),
+    )
+    # A plan saved before this release has no structured tick history.
+    doc.step_ticks = []
+
+    merge = merge_recover_state(current, paired, revision=57)
+
+    kept = plan_book.get_plan_doc(merge.state, "r01-stage2")
+    assert not plan_book.parse_steps(kept.markdown)[0].checked
+    assert "Rolled back on recover (runtime revision 57)" in kept.markdown
+
+
 def test_cross_round_recover_restores_paired_progress_and_keeps_history():
     session_id = f"recover-{uuid.uuid4().hex[:8]}"
     paired = AnalysisState(
@@ -281,11 +364,18 @@ def test_cross_stage_recover_reopens_chat_steps_the_restored_kernel_never_ran():
     paired = AnalysisState(id="recover-chat-open", user_id="owner", current_round=1)
     current = paired.model_copy(deep=True)
     current.current_round = 3
+    current.runtime_persistence = {
+        "last_saved_at": "2099-01-01T00:00:00+00:00",
+    }
+    paired.runtime_persistence = dict(current.runtime_persistence)
     doc = chat_plans.open_chat_plan(
         current,
         chat_plans.chat_plan_markdown(["Plot the markers", "Summarise"], request="markers"),
     )
-    plan_book.tick(doc, 1, "done", "Markers plotted")
+    plan_book.tick(
+        doc, 1, "done", "Markers plotted",
+        at=datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc),
+    )
 
     merge = merge_recover_state(current, paired, revision=57)
 
@@ -470,6 +560,8 @@ async def test_recover_route_applies_merge_and_records_flag(monkeypatch):
         lifecycle, "require_session_ownership", AsyncMock(return_value=current),
     )
     monkeypatch.setattr(lifecycle, "assert_recovery_clear", lambda *a, **k: None)
+    sent = AsyncMock(return_value=True)
+    monkeypatch.setattr(lifecycle, "send_analysis_json", sent)
 
     await lifecycle.run_analysis(
         session_id, SimpleNamespace(state=SimpleNamespace(user_id="u1")),
@@ -495,6 +587,15 @@ async def test_recover_route_applies_merge_and_records_flag(monkeypatch):
         encoding="utf-8",
     )
     assert "Rolled back on recover (runtime revision 44)" in rendered
+    plan_events = [
+        call.args[1]
+        for call in sent.await_args_list
+        if len(call.args) > 1 and call.args[1].get("type") == "plan_updated"
+    ]
+    assert len(plan_events) == 1
+    assert plan_events[0]["content"]["key"] == "r01-stage2"
+    assert plan_events[0]["content"]["change"] == "rolled_back"
+    assert plan_events[0]["content"]["done"] == 0
 
 
 @pytest.mark.asyncio
@@ -532,3 +633,35 @@ async def test_recover_keeps_work_inside_a_finished_plan():
     assert kept is not None
     assert kept.status == "finished"
     assert "- [x] 1. Annotate the clusters" in kept.markdown
+
+
+@pytest.mark.asyncio
+async def test_generation_pair_read_round_trips_step_ticks():
+    session_id = f"recover-{uuid.uuid4().hex[:8]}"
+    ensure_session_dirs(session_id)
+
+    state = AnalysisState(id=session_id, user_id="owner", current_round=1)
+    state.status = TaskStatus.RUNNING
+    doc = plan_book.create_plan_doc(
+        state, round_number=1, stage="stage2",
+        markdown="# Stage 2\n\n## Steps\n1. Score the cells\n",
+    )
+    plan_book.approve(
+        doc, by=["pi"], at=datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc),
+    )
+    plan_book.tick(
+        doc, 1, "done", "Scored",
+        at=datetime(2026, 12, 17, 16, 4, tzinfo=timezone.utc),
+    )
+    _write_checkpoint(session_id, state, 1)
+    await async_save_session(session_id, state, force=True)
+    _capture_pair(session_id, 57)
+    sessions.pop(session_id, None)
+    workflows.pop(session_id, None)
+    live = await ensure_session_loaded(session_id)
+    assert live is not None
+
+    paired = await read_generation_pair_state(live, revision=57)
+
+    assert paired is not None
+    assert paired.plan_docs[0].step_ticks == state.plan_docs[0].step_ticks

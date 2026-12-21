@@ -109,6 +109,7 @@ export interface SessionLoadResponse {
   runtime_persistence?: Record<string, unknown>
   round_wait_seconds?: number
   waiting_input_started_at?: string
+  gate_deadline_at?: string | null
   agent_errors?: RawAgentError[]
   messages?: RawMessage[]
   species?: string
@@ -487,6 +488,7 @@ export interface SessionListItem {
   updated_at?: string
   waiting_input_started_at?: string
   round_wait_seconds?: number
+  gate_deadline_at?: string | null
   has_pathology?: boolean
   has_sequencing?: boolean
   has_biochemistry?: boolean

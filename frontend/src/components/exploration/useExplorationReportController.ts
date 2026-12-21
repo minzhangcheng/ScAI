@@ -127,6 +127,7 @@ export interface ExplorationReportDialogProps {
   detailedReportUrl?: string
   language: Language
   countdownSeconds: number  // -1=manual, 0=no wait, >0=countdown
+  deadlineAt?: string | null
   onChooseDirections: (directions: SelectedDirection[]) => Promise<void>
   onLetPiDecide: () => Promise<void>
   onRequestSupplementary: (requestText: string) => Promise<void>
@@ -141,6 +142,7 @@ export function useExplorationReportController({
   detailedReportUrl,
   language,
   countdownSeconds,
+  deadlineAt,
   onChooseDirections,
   onLetPiDecide,
   onRequestSupplementary,
@@ -173,6 +175,7 @@ export function useExplorationReportController({
   }, [onLetPiDecide])
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
+    deadlineAt,
     onExpire: handlePiDecide,
   })
   const toggleCandidate = (index: number) => {

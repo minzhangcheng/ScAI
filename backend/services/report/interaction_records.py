@@ -337,6 +337,7 @@ def render_annotation_record_html(rec: AnnotationRecord) -> str:
                    + (f" ({'/'.join(rec.proportion_group_labels)})"
                       if rec.proportion_group_labels else ""))
     rows = []
+    show_partition = any(bool(getattr(c, "partition", "")) for c in rec.clusters)
     for c in rec.clusters:
         if c.user_override:
             type_cell = (f"<span style='font-weight:600;color:#7c3aed'>{_esc(c.final_cell_type)}</span>"
@@ -363,10 +364,14 @@ def render_annotation_record_html(rec: AnnotationRecord) -> str:
             if getattr(c, "n_cells_known", False)
             else "Unknown"
         )
-        rows.append(f"<tr><td style='font-family:monospace'>{_esc(c.cluster_id)}</td>"
+        partition_cell = (
+            f"<td>{_esc(getattr(c, 'partition', ''))}</td>" if show_partition else ""
+        )
+        rows.append(f"<tr>{partition_cell}<td style='font-family:monospace'>{_esc(c.cluster_id)}</td>"
                     f"<td>{type_cell}{detail}</td><td>{_conf_badge(c.confidence)}</td>"
                     f"<td>{_esc(cell_count)}</td><td>{_esc(prop)}</td></tr>")
-    table = (f"<table><thead><tr><th>Cluster</th><th>Cell Type</th>"
+    partition_header = "<th>Partition</th>" if show_partition else ""
+    table = (f"<table><thead><tr>{partition_header}<th>Cluster</th><th>Cell Type</th>"
              f"<th>Confidence</th><th>Cell Count</th><th>{_esc(prop_header)}</th></tr></thead>"
              f"<tbody>{''.join(rows)}</tbody></table>")
     body = head + table

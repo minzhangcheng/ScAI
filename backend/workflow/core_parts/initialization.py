@@ -10,6 +10,7 @@ def bind_facade(facade) -> None:
 
 def _set_status(state: AnalysisState, status: TaskStatus):
     state.status = status
+    state.gate_deadline_at = None
     if status in (TaskStatus.WAITING_INPUT, TaskStatus.WAITING_SPECIES_INPUT):
         state.waiting_input_started_at = datetime.now()
     else:

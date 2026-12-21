@@ -23,6 +23,7 @@ export interface PlanReviewDialogProps {
   round: number
   stage: string
   countdownSeconds: number
+  deadlineAt?: string | null
   onApprove: () => Promise<void>
   onSkip: () => Promise<void>
   onModify: (userInput: string) => Promise<void>
@@ -36,6 +37,7 @@ export function usePlanReviewController({
   round,
   stage,
   countdownSeconds,
+  deadlineAt,
   onApprove,
   onSkip,
   onModify,
@@ -62,6 +64,7 @@ export function usePlanReviewController({
     : 'no-plan'
   const { timeRemaining: countdown, isPaused, pause, resume, hasCountdown } = useCountdownTimer({
     countdownSeconds,
+    deadlineAt,
     onExpire: handleAutoSkip,
     resetKey: `${open}-${countdownSeconds}-${planFingerprint}`,
   })

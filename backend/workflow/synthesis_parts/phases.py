@@ -6,6 +6,7 @@ from backend.services.round_snapshots.gates import round_boundary_gate
 from backend.services.round_snapshots.writer import capture_decision_snapshot
 from backend.utils.bioinformatics_evidence import render_evidence_briefs
 from backend.utils.formatting import truncate_for_llm
+from ..helpers import set_gate_deadline
 
 
 _PATHOLOGY_IMAGE_PROJECTION_LIMIT = 20
@@ -674,6 +675,8 @@ async def finalize_synthesis(self, ctx):
         analysis_state,
         TaskStatus.RUNNING if no_wait else TaskStatus.WAITING_INPUT,
     )
+    if not no_wait:
+        set_gate_deadline(analysis_state, analysis_state.round_wait_seconds)
 
     max_rounds = analysis_state.max_rounds if analysis_state.max_rounds > 0 else self.config.max_rounds
     is_last_round = analysis_state.current_round >= max_rounds
@@ -808,6 +811,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
         else:
             signaled = await wait_with_skip_time(
                 self._continue_event, wait_seconds, self.session_id, "integration_gate",
+                deadline_at=analysis_state.gate_deadline_at,
             )
             if not signaled:
                 analysis_state.user_chosen_direction = PI_DECIDE_SIGNAL
@@ -874,6 +878,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
     else:
         if analysis_state.status != TaskStatus.WAITING_INPUT:
             self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+            set_gate_deadline(analysis_state, wait_seconds)
             await self._send_state_sync(analysis_state, "waiting_input")
 
         # P0-6: Do NOT clear _continue_event here. It was already cleared in
@@ -886,6 +891,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 wait_seconds,
                 self.session_id,
                 GATE_DIRECTION_SELECTION if is_direction_gate else GATE_ROUND_WAIT,
+                deadline_at=analysis_state.gate_deadline_at,
             )
             if not signaled:
                 # Auto-skip on timeout
@@ -947,6 +953,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                     await self._send_message("error", f"Report regeneration failed: {e}", AgentType.PI)
 
                 self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+                set_gate_deadline(analysis_state, wait_seconds)
                 await self._send_state_sync(analysis_state, "waiting_input")
                 continue
             elif self._supplementary_queue and self._supplementary_queue[0][1] == "round":
@@ -957,6 +964,7 @@ async def _wait_for_user_input(self, state: WorkflowState) -> WorkflowState:
                 await self._run_supplementary_analysis(analysis_state, req, "round")
 
                 self._set_status(analysis_state, TaskStatus.WAITING_INPUT)
+                set_gate_deadline(analysis_state, wait_seconds)
                 await self._send_state_sync(analysis_state, "waiting_input")
                 continue
             else:

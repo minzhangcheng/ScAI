@@ -11,6 +11,7 @@ import logging
 # Configure logger
 logger = logging.getLogger(__name__)
 from ...models.schemas import AnalysisState, RoundResult
+from ...services.annotation_history import annotation_states
 from ...utils.llm_client import UpstreamExhaustedError
 
 from .planning_response import (
@@ -283,7 +284,7 @@ User's request for additional analysis:
 Current analysis state:
 - Round: {state.current_round}
 - Phase: {state.analysis_phase}
-- Clusters annotated: {len(state.annotation_state.cluster_annotations) if state.annotation_state else 0}
+- Clusters annotated: {sum(len(ann.cluster_annotations or []) for ann in annotation_states(state))}
 {round_context}
 
 Based on the user's request, plan specific supplementary analysis tasks.

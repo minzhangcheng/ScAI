@@ -148,6 +148,7 @@ class DirectionSelectionRecord(BaseModel):
 class AnnotationClusterEntry(BaseModel):
     """One cluster's final annotation state at confirm time."""
     cluster_id: str = ""
+    partition: str = ""
     original_cell_type: str = ""
     final_cell_type: str = ""
     user_override: bool = False

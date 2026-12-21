@@ -92,11 +92,22 @@ def _direction_budget(state) -> int:
         return 0
 
 
+def _integration_direction_budget(state) -> int:
+    """The session's integration-gate PI direction cap (2 unless overridden)."""
+    value = getattr(state, "max_directions_per_integration", 2)
+    if value is None:
+        value = 2
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 2
+
+
 def _is_promoted_prerequisite(direction) -> bool:
     return bool(isinstance(direction, dict) and str(direction.get("prerequisite_for") or "").strip())
 
 
-def _selected_directions_within_budget(selection_decision, state=None):
+def _selected_directions_within_budget(selection_decision, state=None, *, limit=None):
     """Split a PI gate's selection into what runs now and what waits.
 
     Returns ``(committed, deferred)``. With no cap configured -- the default --
@@ -121,7 +132,10 @@ def _selected_directions_within_budget(selection_decision, state=None):
     instruction rather than a proposal and is installed unbudgeted.
     """
     selected = _selected_directions_from_decision(selection_decision)
-    limit = _direction_budget(state)
+    if limit is None:
+        limit = _direction_budget(state)
+    else:
+        limit = max(0, int(limit))
     if limit <= 0 or len(selected) <= limit:
         return list(selected), []
 

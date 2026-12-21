@@ -373,6 +373,8 @@ export function transformLoadResponse(data: SessionLoadResponse): TransformedLoa
         : undefined,
     ),
     ...opt('analysisPhase', data.analysis_phase),
+    ...('gate_deadline_at' in data
+      ? { gateDeadlineAt: data.gate_deadline_at ?? undefined } : {}),
     ...opt('species', data.species),
     ...opt('speciesResolved', data.species_resolved),
     ...opt('speciesGenesValidated', data.species_genes_validated),

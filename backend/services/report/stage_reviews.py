@@ -6,6 +6,7 @@ import logging
 
 from backend.models.schema_parts.round_report import StageReviewReport
 from backend.models.schema_parts.session import DetailedReportSegment
+from backend.services.annotation_history import annotation_states
 from .round_chapters import assemble_round_chapter
 from .decision_reviews import decision_artifact_catalog
 from .variants_parts.detailed import _render_saved_chapter, render_detailed_report_document
@@ -57,14 +58,17 @@ async def build_stage_review(state, pi_agent, stage, *, summary="", annotations=
     catalog = decision_artifact_catalog(state)
     annotation_data = [item.model_dump(mode="json") for item in annotations]
     summary = summary or (round_result.pi_summary if round_result else "")
+    annotation_confirmations = [
+        ann.model_dump(mode="json") for ann in annotation_states(state)
+    ]
     context = {
         "summary": summary,
         "candidate_annotations": annotation_data,
         "candidate_preview_note": (annotation_preview or {}).get("note"),
         "annotation_validation": validation,
         "analysis_log": state.analysis_log,
-        "annotation_confirmation": (state.annotation_state.model_dump(mode="json")
-                                    if stage == "stage2" and state.annotation_state else None),
+        "annotation_confirmation": (annotation_confirmations
+                                    if stage == "stage2" and annotation_confirmations else None),
         "bioinformatics_result": (graph_state or {}).get("bioinformatics_result"),
         "exploration_report": (state.exploration_report.model_dump(mode="json")
                                if stage == "stage2" and state.exploration_report else None),

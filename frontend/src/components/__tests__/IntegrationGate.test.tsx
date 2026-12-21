@@ -67,4 +67,17 @@ describe('IntegrationGatePanel', () => {
     fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true })
     expect(checkboxes[1]).toHaveFocus()
   })
+
+  it('tells the user each direction takes about one full round', () => {
+    const { unmount } = render(<IntegrationGatePanel cycle={1} candidates={candidates}
+      onSubmit={async () => {}} onFinalize={async () => {}} onLetPiDecide={async () => {}}
+      onClose={() => {}} countdownSeconds={-1} language="en" open />)
+    expect(screen.getByText('Each direction takes about one full round.')).toBeInTheDocument()
+
+    unmount()
+    render(<IntegrationGatePanel cycle={1} candidates={candidates}
+      onSubmit={async () => {}} onFinalize={async () => {}} onLetPiDecide={async () => {}}
+      onClose={() => {}} countdownSeconds={-1} language="zh" open />)
+    expect(screen.getByText('每个方向约一整轮分析。')).toBeInTheDocument()
+  })
 })

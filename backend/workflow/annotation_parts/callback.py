@@ -6,6 +6,8 @@ import time
 
 from ...utils.llm_client import UpstreamExhaustedError
 from ...agents.literature.research import literature_technical_failure
+from ...services.annotation_history import prepare_annotation_partition
+from ..helpers import set_gate_deadline
 
 #: What the model reads when a restored session resumes into this tool call.
 #: The call it made has no result yet -- the user is looking at the dialog --
@@ -102,19 +104,14 @@ async def begin_annotation(
         )
     state = self._current_analysis_state
 
-    # Early exit: if annotations were already confirmed, return cached results
-    if state.annotation_state and state.annotation_state.confirmed:
-        saved_source = getattr(state.annotation_state, "annotation_source", None)
-        if annotation_source and (
-            not saved_source or not saved_source.get("partition_digest")
-            or saved_source.get("partition_digest") != annotation_source.get("partition_digest")
-        ):
-            return {"status": "error", "annotations": {}, "error":
-                    "The confirmed annotations have no matching source partition identity. "
-                    "Keep the historical confirmation and request an explicit annotation revision for this source."}
+    # Early exit: reuse a confirmation for this source partition.  A different
+    # partition archives the active confirmation (see prepare_annotation_partition)
+    # and falls through to the normal gate instead of failing the tool call.
+    matched_annotation = prepare_annotation_partition(state, annotation_source)
+    if matched_annotation is not None:
         logger.info(f"[{self.session_id}] Annotation already confirmed, returning cached annotations")
         cached_annotations = {}
-        for ca in state.annotation_state.cluster_annotations:
+        for ca in matched_annotation.cluster_annotations:
             cached_annotations[ca.cluster_id] = {
                 "cell_type": ca.user_override or ca.cell_type,
                 "subtypes": ca.subtypes,
@@ -128,7 +125,7 @@ async def begin_annotation(
             }
         return {
             "annotations": cached_annotations,
-            "tissue_summary": state.annotation_state.tissue_summary or "",
+            "tissue_summary": matched_annotation.tissue_summary or "",
             "already_confirmed": True,
         }
 
@@ -454,6 +451,7 @@ async def review_and_confirm_annotations(
             )
 
             self._set_status(state, TaskStatus.WAITING_ANNOTATION)
+            set_gate_deadline(state, state.round_wait_seconds)
             await self._send_state_sync(state, "annotation_confirmation")
 
             # Part B hook B, after the pending state is published and before
@@ -466,7 +464,9 @@ async def review_and_confirm_annotations(
                 state.round_wait_seconds,
                 self.session_id,
                 "annotation_confirmation",
+                deadline_at=state.gate_deadline_at,
             )
+            state.gate_deadline_at = None
             if not signaled:
                 # Auto-skip: accept PI annotations as-is, mark as confirmed
                 if state.annotation_state:

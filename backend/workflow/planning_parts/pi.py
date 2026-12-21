@@ -347,7 +347,9 @@ async def build_pi_instructions(self, ctx, state):
                         analysis_state.multi_direction_correlation or "",
                     )
                     selected_dirs, deferred_dirs = _selected_directions_within_budget(
-                        selection_decision, analysis_state
+                        selection_decision,
+                        analysis_state,
+                        limit=_integration_direction_budget(analysis_state),
                     )
 
                     # Close or create the integration pi_decide record.
@@ -379,7 +381,7 @@ async def build_pi_instructions(self, ctx, state):
                     _rec.selection_rationale = note_deferred_directions(
                         _selection_rationale(selection_decision),
                         deferred_dirs,
-                        _direction_budget(analysis_state),
+                        _integration_direction_budget(analysis_state),
                     )
                     _rec.decision_outcome = _decision_outcome(
                         selection_decision, selected_dirs, _rec.selection_rationale

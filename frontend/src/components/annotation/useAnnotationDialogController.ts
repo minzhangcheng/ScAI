@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { Language } from '../../i18n/translations'
+import { useCountdownTimer } from '../../hooks/useCountdownTimer'
 
 export interface AnnotationCitation {
   pmid: string
@@ -53,6 +54,7 @@ export interface AnnotationConfirmationDialogProps {
   proportionDimension?: string
   language: Language
   countdownSeconds: number  // countdown for high-confidence auto-confirm
+  deadlineAt?: string | null
   onConfirm: (annotations: Array<{ cluster_id: string; user_override?: string; user_confirmed: boolean }>) => Promise<void>
   onRequestSupplementary: (requestText: string) => Promise<void>
   onClose: () => void
@@ -74,6 +76,7 @@ export function useAnnotationDialogController({
   proportionDimension = 'group',
   language,
   countdownSeconds,
+  deadlineAt,
   onConfirm,
   onRequestSupplementary,
   onClose,
@@ -83,10 +86,8 @@ export function useAnnotationDialogController({
   const [showSupplementaryInput, setShowSupplementaryInput] = useState(false)
   const [editingCluster, setEditingCluster] = useState<string | null>(null)
   const [editValue, setEditValue] = useState('')
-  const [countdown, setCountdown] = useState(countdownSeconds > 0 ? countdownSeconds : 0)
   const [submitting, setSubmitting] = useState(false)
   const [expandedClusters, setExpandedClusters] = useState<Set<string>>(new Set())
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const annotationKey = JSON.stringify({
     labels: proportionGroupLabels,
     dimension: proportionDimension,
@@ -118,28 +119,23 @@ export function useAnnotationDialogController({
   }, [annotations, onConfirm])
   const confirmAllRef = useRef(handleConfirmAll)
   useEffect(() => { confirmAllRef.current = handleConfirmAll }, [handleConfirmAll])
+  const [countdownStopped, setCountdownStopped] = useState(false)
   useEffect(() => {
-    if (countdownSeconds <= 0 || hasLowConfidence) return
-    intervalRef.current = setInterval(() => {
-      setCountdown(prev => {
-        if (prev <= 1) {
-          if (intervalRef.current) clearInterval(intervalRef.current)
-          confirmAllRef.current()
-          return 0
-        }
-        return prev - 1
-      })
-    }, 1000)
-    return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current)
-    }
-  }, [countdownSeconds, hasLowConfidence])
+    setCountdownStopped(false)
+  }, [countdownSeconds, deadlineAt, annotationKey])
+  const countdownActive = countdownSeconds > 0 && !hasLowConfidence && !countdownStopped
+  const { timeRemaining: countdown } = useCountdownTimer({
+    countdownSeconds: countdownActive ? countdownSeconds : 0,
+    deadlineAt: countdownActive ? deadlineAt : undefined,
+    onExpire: () => {
+      if (hasLowConfidence || countdownStopped) return
+      setCountdownStopped(true)
+      confirmAllRef.current()
+    },
+    resetKey: annotationKey,
+  })
   const stopCountdown = () => {
-    setCountdown(0)
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current)
-      intervalRef.current = null
-    }
+    setCountdownStopped(true)
   }
   const handleEdit = (clusterId: string, currentType: string) => {
     stopCountdown()

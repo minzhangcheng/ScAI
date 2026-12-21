@@ -14,6 +14,7 @@ async def mark_gate_action_received(state) -> None:
     """Leave a user-facing wait state once its action has been accepted."""
     state.status = TaskStatus.RUNNING
     state.waiting_input_started_at = None
+    state.gate_deadline_at = None
     await state.increment_version()
 
 
@@ -32,6 +33,11 @@ async def send_gate_action_received(
             "status": state.status.value,
             "current_round": state.current_round,
             "analysis_phase": state.analysis_phase,
+            "gate_deadline_at": (
+                state.gate_deadline_at.isoformat()
+                if getattr(state, "gate_deadline_at", None)
+                else None
+            ),
             "timestamp": state.last_sync_timestamp.isoformat(),
         },
         "timestamp": datetime.now().isoformat(),

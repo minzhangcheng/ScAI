@@ -67,6 +67,18 @@ describe('transformLoadResponse', () => {
     expect(result.sessionUpdates.integratedReport).toBeUndefined()
   })
 
+  it('maps the server gate deadline and omits it when the server did not send one', () => {
+    const deadline = '2026-12-21T05:10:00Z'
+    const withDeadline = transformLoadResponse({
+      ...MINIMAL_RESPONSE,
+      gate_deadline_at: deadline,
+    })
+    expect(withDeadline.sessionUpdates.gateDeadlineAt).toBe(deadline)
+
+    const withoutDeadline = transformLoadResponse(MINIMAL_RESPONSE)
+    expect(withoutDeadline.sessionUpdates).not.toHaveProperty('gateDeadlineAt')
+  })
+
   it('transforms publication_figures and publication_tables', () => {
     const data: SessionLoadResponse = {
       ...MINIMAL_RESPONSE,

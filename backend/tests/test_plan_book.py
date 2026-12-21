@@ -1,11 +1,11 @@
 """PlanDoc model and PlanBook service (simplify-plan-execute, 0.69.0)."""
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
 from backend.config import get_session_dir, get_session_plans
-from backend.models.schemas import AnalysisState, PlanDoc, PlanRevision
+from backend.models.schemas import AnalysisState, PlanDoc, PlanRevision, PlanStepTick
 from backend.services import plan_book as pb
 
 T0 = datetime(2026, 12, 11, 10, 40)
@@ -36,6 +36,17 @@ def test_legacy_session_json_without_plan_docs_loads():
         "retired_field_from_an_old_version": {"x": 1},
     })
     assert state.plan_docs == [] and state.active_plan_key is None
+
+
+def test_legacy_session_json_plan_doc_without_step_ticks_loads():
+    state = AnalysisState(**{
+        "id": "legacy", "user_id": "u", "name": "old", "scai_version": "0.69.28",
+        "plan_docs": [{
+            "key": "r01-stage1", "round_number": 1, "stage": "stage1",
+            "status": "approved", "markdown": "## Steps\n- [ ] 1. QC\n",
+        }],
+    })
+    assert state.plan_docs[0].step_ticks == []
 
 
 DRAFT = """# Round 2 · Direction: CD8 T-cell exhaustion trajectory
@@ -168,6 +179,26 @@ def test_tick_appends_one_result_line_and_freezes_step():
         "- [x] 2. Re-cluster CD8 T cells",
         "  - **Done** · 10:52 · cells 14–17 — 7 subclusters; C3 high in PDCD1")
     assert doc.status == "executing" and pb.progress(doc) == (1, 3)
+
+
+def test_tick_records_full_utc_step_timestamp():
+    state, doc = _approved()
+    at = datetime(2026, 12, 11, 10, 52, tzinfo=timezone.utc)
+    pb.tick(doc, 2, "done", "7 subclusters", at=at)
+    assert doc.step_ticks == [PlanStepTick(step=2, at=at)]
+    assert "**Done** · 10:52" in doc.markdown
+
+
+def test_reopen_clears_only_that_steps_tick_history():
+    state, doc = _approved()
+    t1 = datetime(2026, 12, 11, 10, 52, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 11, 11, 15, tzinfo=timezone.utc)
+    pb.tick(doc, 1, "partial", "first", at=t1)
+    pb.tick(doc, 1, "done", "second", at=t2)
+    pb.tick(doc, 2, "done", "other", at=t1)
+    pb.reopen(doc, 1, revision=57)
+    assert doc.step_ticks == [PlanStepTick(step=2, at=t1)]
+    assert [s.checked for s in pb.parse_steps(doc.markdown)] == [False, True, False]
 
 
 @pytest.mark.parametrize("cells,expected", [

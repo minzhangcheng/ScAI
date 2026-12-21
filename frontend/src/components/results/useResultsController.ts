@@ -469,12 +469,6 @@ export function useResultsController() {
     }
   }, [])
 
-  useEffect(() => {
-    if (currentSession?.status === 'completed') {
-      void loadReport()
-    }
-  }, [currentSession?.status, ownerKey, loadReport])
-
   const toggleRound = useCallback((key: string) => {
     setOwnedState(previous => {
       // Capture the rendered owner as part of the callback. A toggle retained
@@ -505,8 +499,8 @@ export function useResultsController() {
       ]
   const curatedCount = publicationFigures.filter(f => curatedKeys.has(figureKey(f))).length
   const downloadReport = () => {
-    if (!report?.final_summary) return
-    const content = `# ${currentSession?.name}\n\n${report.final_summary}`
+    if (!currentSession?.finalSummary) return
+    const content = `# ${currentSession?.name}\n\n${currentSession.finalSummary}`
     const blob = new Blob([content], { type: 'text/markdown' })
     downloadBlob(blob, `${currentSession?.name || 'report'}.md`)
   }

@@ -1,11 +1,48 @@
 """Lifecycle run resume action owners."""
 from __future__ import annotations
 
-from backend.models.schemas import TaskStatus
+from datetime import datetime
+
+from backend.models.schemas import AgentType, TaskStatus
 
 _OWNED_NAMES = frozenset({'resume_analysis', '_pause_analysis_locked', '_resume_analysis_locked', 'run_analysis', '_run_analysis_locked', 'stop_analysis', 'pause_analysis', '_stop_analysis_locked'})
 
 bindings = None
+
+
+async def _announce_recovered_plans(
+    session_id: str, state, rolled_back_steps: list[dict],
+) -> None:
+    """Refresh plan panels after Recover reopened executed plan steps."""
+    from backend.services import plan_book
+
+    keys: list[str] = []
+    for entry in rolled_back_steps:
+        key = str(entry.get("plan_key") or "")
+        if key and key not in keys:
+            keys.append(key)
+    for key in keys:
+        doc = plan_book.get_plan_doc(state, key)
+        if doc is None:
+            continue
+        try:
+            delivered = await send_analysis_json(session_id, {
+                "type": "plan_updated",
+                "agent": AgentType.PI.value,
+                "content": plan_book.plan_doc_event(doc, "rolled_back"),
+                "timestamp": datetime.now().isoformat(),
+            })
+        except Exception:
+            logger.warning(
+                "[%s] Could not publish the recovered plan %s",
+                session_id, key, exc_info=True,
+            )
+            continue
+        if not delivered:
+            logger.warning(
+                "[%s] Recovered plan %s was not delivered",
+                session_id, key,
+            )
 
 
 def bind_facade(facade) -> None:
@@ -126,6 +163,10 @@ async def _run_analysis_locked(session_id: str, user_id: str):
                     logger.warning(
                         "[%s] Could not render plan files after recover",
                         session_id, exc_info=True,
+                    )
+                if merge.rolled_back_steps:
+                    await _announce_recovered_plans(
+                        session_id, state, merge.rolled_back_steps,
                     )
                 restored = restore_generation_pair(
                     session_id,

@@ -10,6 +10,10 @@ import logging
 # Configure logger
 logger = logging.getLogger(__name__)
 from ...models.schemas import AnalysisState
+from ...services.annotation_history import (
+    annotation_partition_label,
+    annotation_states,
+)
 from ..literature.shared import ANNOTATION_REVIEW_MAX_CHARS, normalize_candidate_celltype
 
 from .shared import (  # noqa: F401
@@ -910,11 +914,19 @@ Return a JSON object with this EXACT structure:
         }
 
     def _format_cluster_annotation_summary(self, state) -> str:
-        if not (state.annotation_state and state.annotation_state.cluster_annotations):
-            return "No annotation data"
-        lines = [
-            f"- Cluster {ca.cluster_id}: {ca.cell_type} "
-            f"[confidence: {ca.confidence}] markers: {', '.join(ca.key_markers[:10])}"
-            for ca in state.annotation_state.cluster_annotations
+        partitions = [
+            ann for ann in annotation_states(state) if ann.cluster_annotations
         ]
+        if not partitions:
+            return "No annotation data"
+        lines = []
+        for index, ann in enumerate(partitions):
+            if len(partitions) > 1:
+                label = annotation_partition_label(ann) or f"partition {index + 1}"
+                lines.append(f"### {label}")
+            lines.extend(
+                f"- Cluster {ca.cluster_id}: {ca.cell_type} "
+                f"[confidence: {ca.confidence}] markers: {', '.join(ca.key_markers[:10])}"
+                for ca in ann.cluster_annotations
+            )
         return "\n".join(lines)

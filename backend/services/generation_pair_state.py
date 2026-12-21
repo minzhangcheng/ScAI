@@ -7,8 +7,9 @@ import sqlite3
 from copy import deepcopy
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
-from backend.models.schemas import AnalysisState
+from backend.models.schemas import AnalysisState, PlanDoc
 from backend.utils.checkpoint import DurableJsonPlusSerializer
 
 logger = logging.getLogger(__name__)
@@ -18,7 +19,8 @@ logger = logging.getLogger(__name__)
 _CURRENT_CONTROLS = (
     "name", "lifecycle_generation", "state_version", "last_sync_timestamp",
     "max_rounds", "original_max_rounds", "round_wait_seconds",
-    "max_directions_per_gate", "plan_review_wait_seconds", "auto_approve_plans",
+    "max_directions_per_gate", "max_directions_per_integration",
+    "plan_review_wait_seconds", "auto_approve_plans",
     "max_integration_cycles", "custom_prompts", "custom_models",
     "custom_temperatures", "agent_server_configs", "agent_vision_settings",
     "literature_config",
@@ -30,7 +32,7 @@ _CURRENT_CONTROLS = (
 #: Pending human input and its uploads answer one gate, so across stages they
 #: roll back with the paired state; uploaded files still live in ``data_files``.
 _RECOVER_DECISION_FIELDS = (
-    "annotation_state", "annotation_record",
+    "annotation_state", "annotation_history", "annotation_record",
     "plan_docs", "active_plan_key", "execution_plan_key",
     "user_chosen_direction", "user_chosen_directions",
     "current_round_direction", "directions_queue",
@@ -93,6 +95,12 @@ def merge_recover_state(
             setattr(merged, name, deepcopy(getattr(current, name)))
     rolled_back_steps = roll_back_unexecuted_steps(
         merged, paired, revision=revision,
+        # Across stages the restored kernel belongs to an earlier round: the
+        # later work is reopened even when its tick preceded the last save.
+        saved_at=(
+            _last_saved_at(current.runtime_persistence)
+            if decisions_kept else None
+        ),
     )
     return RecoverMerge(
         state=merged,
@@ -175,8 +183,45 @@ async def read_generation_pair_state(
     return await asyncio.to_thread(_read_pair_state, current, revision)
 
 
+def _last_saved_at(runtime_persistence: dict | None) -> datetime | None:
+    raw = (runtime_persistence or {}).get("last_saved_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _utc(value: datetime) -> datetime:
+    """Normalize a tick or save timestamp for comparison.
+
+    Today's records carry an offset; older naive records were written in the
+    process's local zone, so interpret them there instead of assuming UTC.
+    """
+    if value.tzinfo is None:
+        value = value.astimezone()
+    return value.astimezone(timezone.utc)
+
+
+def _ticked_before_save(
+    doc: PlanDoc, step_number: int, saved_at: datetime | None,
+) -> bool:
+    if saved_at is None:
+        return False
+    tick_times = [
+        tick.at for tick in doc.step_ticks if tick.step == step_number
+    ]
+    if not tick_times:
+        return False
+    # The earliest tick is the one that first checked this step. A later
+    # re-tick adds detail but must not make pre-save execution look new.
+    return min(_utc(value) for value in tick_times) <= _utc(saved_at)
+
+
 def roll_back_unexecuted_steps(
     current: AnalysisState, paired: AnalysisState, *, revision: int,
+    saved_at: datetime | None = None,
 ) -> list[dict]:
     """Reopen plan steps that the paired runtime revision never executed.
 
@@ -185,8 +230,12 @@ def roll_back_unexecuted_steps(
     annotation confirmation, plan approvals and plan finishes -- are newer
     than that revision.  A step ticked after the revision, however, records
     work the restored kernel never did, so it returns to pending and the plan
-    explains why.  Finished plans are left alone: finishing is itself a
-    decision, and reopening its steps would contradict the plan's own record.
+    explains why.  A step whose full tick timestamp is at or before the
+    runtime's ``last_saved_at`` was already executed before the saved kernel
+    snapshot; it stays checked even when the paired graph checkpoint never saw
+    the tick.  Older records without tick history keep the paired comparison.
+    Finished plans are left alone: finishing is itself a decision, and
+    reopening its steps would contradict the plan's own record.
 
     Returns the steps that were reopened, in document order, for the
     disclosure banner.
@@ -207,6 +256,8 @@ def roll_back_unexecuted_steps(
         reopened_any = False
         for view in plan_book.parse_steps(doc.markdown):
             if not view.checked or view.number in seen:
+                continue
+            if _ticked_before_save(doc, view.number, saved_at):
                 continue
             reopened = plan_book.reopen(doc, view.number, revision=revision)
             rolled_back.append({

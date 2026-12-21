@@ -9,19 +9,34 @@ import { useState, useEffect, useRef } from 'react'
  */
 export function useCountdownTimer({
   countdownSeconds,
+  deadlineAt,
   onExpire,
   resetKey,
 }: {
   countdownSeconds: number
+  /** Server-provided absolute deadline. Takes priority over a local countdown. */
+  deadlineAt?: string | null
   onExpire?: () => void
   resetKey?: string
 }) {
   const hasCountdown = countdownSeconds > 0
+  const serverDeadlineMs = deadlineAt ? Date.parse(deadlineAt) : Number.NaN
+  const hasServerDeadline = Number.isFinite(serverDeadlineMs)
+  const remainingFromDeadline = () => {
+    if (!hasServerDeadline) return countdownSeconds
+    return Math.max(0, Math.ceil((serverDeadlineMs - Date.now()) / 1000))
+  }
 
-  const [timeRemaining, setTimeRemaining] = useState(hasCountdown ? countdownSeconds : 0)
+  const [timeRemaining, setTimeRemaining] = useState(
+    hasCountdown ? remainingFromDeadline() : 0,
+  )
   const [isPaused, setIsPaused] = useState(false)
 
-  const deadlineRef = useRef(hasCountdown ? Date.now() + countdownSeconds * 1000 : 0)
+  const deadlineRef = useRef(
+    hasCountdown
+      ? hasServerDeadline ? serverDeadlineMs : Date.now() + countdownSeconds * 1000
+      : 0,
+  )
   const pausedAtRef = useRef<number | null>(null) // timestamp when paused, null if running
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const expiredRef = useRef(false) // prevent firing onExpire multiple times
@@ -31,16 +46,26 @@ export function useCountdownTimer({
   // Reset state when countdownSeconds changes (e.g., new round)
   useEffect(() => {
     const active = countdownSeconds > 0
-    deadlineRef.current = active ? Date.now() + countdownSeconds * 1000 : 0
+    const parsed = deadlineAt ? Date.parse(deadlineAt) : Number.NaN
+    const serverDeadline = Number.isFinite(parsed) ? parsed : Number.NaN
+    deadlineRef.current = active
+      ? Number.isFinite(serverDeadline)
+        ? serverDeadline
+        : Date.now() + countdownSeconds * 1000
+      : 0
     pausedAtRef.current = null
     expiredRef.current = false
-    setTimeRemaining(active ? countdownSeconds : 0)
+    setTimeRemaining(active
+      ? Number.isFinite(serverDeadline)
+        ? Math.max(0, Math.ceil((serverDeadline - Date.now()) / 1000))
+        : countdownSeconds
+      : 0)
     setIsPaused(false)
     if (intervalRef.current) {
       clearInterval(intervalRef.current)
       intervalRef.current = null
     }
-  }, [countdownSeconds, resetKey])
+  }, [countdownSeconds, deadlineAt, resetKey])
 
   // Handle pause/resume: shift deadline when pausing/resuming
   useEffect(() => {
@@ -71,7 +96,7 @@ export function useCountdownTimer({
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
-  }, [hasCountdown])
+  }, [hasCountdown, countdownSeconds, deadlineAt, resetKey])
 
   // Auto-proceed when timer reaches 0
   useEffect(() => {

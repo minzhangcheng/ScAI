@@ -185,6 +185,9 @@ function handleStateSync(data: any, context: MessageHandlerContext): void {
     ) {
       sessionUpdate.runtimePersistence = syncContent.runtime_persistence
     }
+    if ('gate_deadline_at' in syncContent) {
+      sessionUpdate.gateDeadlineAt = syncContent.gate_deadline_at ?? undefined
+    }
     if (Object.keys(sessionUpdate).length > 0) {
       useAppStore.getState().updateSession(sessionUpdate)
     }

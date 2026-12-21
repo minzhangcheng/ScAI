@@ -119,6 +119,52 @@ describe('state_sync with a partial payload', () => {
     expect(state.stateVersion).toBe(8)
   })
 
+  it('applies, retains on a partial sync, and clears gate_deadline_at', async () => {
+    const { result } = renderHook(() => useWebSocket())
+
+    await act(async () => {
+      result.current.connect()
+    })
+
+    const ws = wsInstances[wsInstances.length - 1]
+    const deadline = '2026-12-21T05:10:00Z'
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'state_sync',
+          change_type: 'plan_review',
+          version: 8,
+          status: 'waiting_plan_review',
+          gate_deadline_at: deadline,
+        }),
+      } as MessageEvent)
+    })
+    expect(useAppStore.getState().currentSession?.gateDeadlineAt).toBe(deadline)
+
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'state_sync',
+          change_type: 'runtime_persistence_committed',
+        }),
+      } as MessageEvent)
+    })
+    expect(useAppStore.getState().currentSession?.gateDeadlineAt).toBe(deadline)
+
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'state_sync',
+          change_type: 'plan_review_received',
+          version: 9,
+          status: 'running',
+          gate_deadline_at: null,
+        }),
+      } as MessageEvent)
+    })
+    expect(useAppStore.getState().currentSession?.gateDeadlineAt).toBeUndefined()
+  })
+
   it.each([undefined, 'annotation_tool_failure'])('retains failure kind %s from state sync and clears it on skip', async (failureKind) => {
     const { result } = renderHook(() => useWebSocket())
 

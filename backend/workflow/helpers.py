@@ -6,7 +6,7 @@ import logging
 import random
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from ..models.schemas import AgentRoundCache, AgentType, AnalysisState
@@ -66,6 +66,7 @@ async def wait_with_skip_time(
     wait_seconds: int,
     session_id: str,
     gate_name: str,
+    deadline_at: Optional[datetime] = None,
 ) -> bool:
     """Unified HITL wait gate honoring user-configured `round_wait_seconds`.
 
@@ -74,6 +75,9 @@ async def wait_with_skip_time(
        0  no-wait → return immediately as if timed out
       >0  countdown → wait `wait_seconds + 60` seconds (60s buffer for client lag),
                      then return as timed out
+
+    When ``deadline_at`` is provided for a countdown gate, the absolute
+    server deadline wins over a fresh ``wait_seconds + 60`` window.
 
     Returns:
         True  if the event was signaled (user responded)
@@ -88,6 +92,15 @@ async def wait_with_skip_time(
         logger.info(f"[{session_id}] {gate_name}: manual mode, waiting indefinitely")
         deadline = None
         timeout = None
+    elif deadline_at is not None:
+        timeout = wait_seconds + 60
+        server_deadline = _as_utc(deadline_at)
+        remaining_seconds = (server_deadline - _utcnow()).total_seconds()
+        logger.info(
+            f"[{session_id}] {gate_name}: waiting until {server_deadline.isoformat()} "
+            f"(skip time {wait_seconds}s + 60s buffer)"
+        )
+        deadline = loop.time() + remaining_seconds
     else:
         timeout = wait_seconds + 60
         logger.info(f"[{session_id}] {gate_name}: waiting up to {timeout}s (skip time {wait_seconds}s + 60s buffer)")
@@ -107,6 +120,27 @@ async def wait_with_skip_time(
     except asyncio.TimeoutError:
         logger.warning(f"[{session_id}] {gate_name}: timed out after {timeout}s, auto-skipping")
         return False
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Interpret legacy naive timestamps in the local zone, then normalize."""
+    if value.tzinfo is None:
+        value = value.astimezone()
+    return value.astimezone(timezone.utc)
+
+
+def set_gate_deadline(analysis_state: AnalysisState, wait_seconds: int) -> Optional[datetime]:
+    """Arm one visible countdown gate with the server's absolute deadline."""
+    if wait_seconds <= 0:
+        analysis_state.gate_deadline_at = None
+        return None
+    deadline = _utcnow() + timedelta(seconds=wait_seconds + 60)
+    analysis_state.gate_deadline_at = deadline
+    return deadline
 
 
 def reset_unattended_gate_budget(workflow, node_name: str) -> None:

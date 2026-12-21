@@ -9,6 +9,7 @@ from ..models.schemas import (
     AnalysisPhase, AnalysisState, SelectionEntry, DirectionSelectionRecord,
     AnnotationRecord, AnnotationClusterEntry,
 )
+from .annotation_history import annotation_partition_label, annotation_states
 
 
 def get_or_open_direction_record(
@@ -110,11 +111,20 @@ def build_annotation_record(
     state: AnalysisState, *, auto_confirmed: bool,
 ) -> AnnotationRecord:
     ann = state.annotation_state
+    partitions = [
+        item for item in annotation_states(state)
+        if bool(item.confirmed)
+    ]
+    if not partitions and ann is not None:
+        partitions = [ann]
+    multiple = len(partitions) > 1
     clusters: List[AnnotationClusterEntry] = []
-    if ann:
-        for ca in ann.cluster_annotations:
+    for index, partition in enumerate(partitions):
+        label = annotation_partition_label(partition) or f"partition {index + 1}"
+        for ca in partition.cluster_annotations:
             clusters.append(AnnotationClusterEntry(
                 cluster_id=ca.cluster_id,
+                partition=label if multiple else "",
                 original_cell_type=ca.cell_type,
                 final_cell_type=(ca.user_override or ca.cell_type),
                 user_override=bool(ca.user_override),

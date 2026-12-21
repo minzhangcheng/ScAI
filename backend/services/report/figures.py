@@ -26,6 +26,10 @@ from backend.services.report.figure_discovery import (
     prepare_discovered_figures,
     publication_figure_metadata,
 )
+from backend.services.annotation_history import (
+    annotation_partition_label,
+    annotation_states,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -603,18 +607,36 @@ class FiguresMixin:
         2. analysis_log annotate_clusters steps
         3. bioinformatics findings (regex fallback)
         """
-        # Source 1: annotation_state (confirmed annotations from human-in-the-loop dialog)
-        if state.annotation_state and state.annotation_state.cluster_annotations:
-            for ca in state.annotation_state.cluster_annotations:
-                cell_type = ca.user_override or ca.cell_type
-                self.cluster_annotations[ca.cluster_id] = {
-                    "cell_type": cell_type,
-                    "n_cells": getattr(ca, "n_cells", 0) or 0,
-                    "confidence": ca.confidence,
-                    "key_markers": ca.key_markers if ca.key_markers else [],
-                    "evidence": ca.evidence or "",
-                }
-            logger.info(f"Extracted {len(self.cluster_annotations)} cluster annotations from annotation_state")
+        # Source 1: every confirmed annotation partition (archived + active).
+        # Different AnnData partitions commonly reuse numeric cluster ids, so
+        # disambiguate those keys by partition label while keeping the legacy
+        # bare cluster id for single-partition sessions.
+        partitions = [ann for ann in annotation_states(state) if ann.cluster_annotations]
+        if partitions:
+            cluster_counts: Dict[str, int] = {}
+            for ann in partitions:
+                for ca in ann.cluster_annotations:
+                    cluster_counts[ca.cluster_id] = cluster_counts.get(ca.cluster_id, 0) + 1
+            for index, ann in enumerate(partitions):
+                label = annotation_partition_label(ann) or f"partition {index + 1}"
+                for ca in ann.cluster_annotations:
+                    cell_type = ca.user_override or ca.cell_type
+                    cluster_key = ca.cluster_id
+                    if cluster_counts[cluster_key] > 1:
+                        cluster_key = f"{label}:{ca.cluster_id}"
+                    if cluster_key in self.cluster_annotations:
+                        cluster_key = f"{cluster_key} ({index + 1})"
+                    self.cluster_annotations[cluster_key] = {
+                        "cell_type": cell_type,
+                        "n_cells": getattr(ca, "n_cells", 0) or 0,
+                        "confidence": ca.confidence,
+                        "key_markers": ca.key_markers if ca.key_markers else [],
+                        "evidence": ca.evidence or "",
+                    }
+            logger.info(
+                f"Extracted {len(self.cluster_annotations)} cluster annotations from "
+                f"{len(partitions)} annotation partition(s)"
+            )
             return
 
         # Source 2: analysis_log annotate_clusters steps

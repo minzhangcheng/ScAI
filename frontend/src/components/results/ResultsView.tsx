@@ -6,6 +6,7 @@ import { useCallback, useEffect, useState } from 'react'
 
 import { resultIdentityKey } from '../../utils/roundKey'
 import { reportPreviewRoute, reportPreviewRouteFromUrl } from '../../utils/reportPreview'
+import { MarkdownContent } from '../MarkdownContent'
 import { DownloadButtons, FigureGallery, GraphicAbstract, IntegratedReport } from '../analysis'
 import type { ResultsController } from './useResultsController'
 
@@ -276,6 +277,9 @@ export function ResultsView({ controller }: ResultsViewProps) {
     graphicAbstract, integratedReport, language, loadReport, loading,
     orderedFigures, publicationFigures, publicationTables, t, toggleRound,
   } = controller
+  const roundResults = currentSession?.roundResults ?? []
+  const plannedRoundCount = roundResults.filter(round => round.phase !== 'integration').length
+  const integrationRoundCount = roundResults.filter(round => round.phase === 'integration').length
   const [targetReportNumber, setTargetReportNumber] = useState<number | null>(null)
   const [targetRequestId, setTargetRequestId] = useState(0)
   const requestFigureReference = useCallback((number: number) => {
@@ -357,15 +361,20 @@ export function ResultsView({ controller }: ResultsViewProps) {
         </div>
       )}
       {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
           <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">{t('analysisResults')}</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            {t('completedRounds', { n: currentSession.roundResults?.length || 0 })}
+            {t('completedRounds', { n: plannedRoundCount })}
           </p>
+          {integrationRoundCount > 0 && (
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+              {t('integrationRoundsIncluded', { n: integrationRoundCount })}
+            </p>
+          )}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           {explorationReportRoute && (
             <a
               href={explorationReportRoute}
@@ -412,6 +421,16 @@ export function ResultsView({ controller }: ResultsViewProps) {
           )}
         </div>
       </div>
+      {currentSession.finalSummary && (
+        <div className="bg-gradient-to-br from-accent-50 dark:from-accent-950/40 to-accent-100 dark:to-accent-900/40 border border-accent-200 dark:border-accent-800 rounded-2xl p-6">
+          <h3 className="font-display font-semibold text-accent-900 dark:text-accent-200 mb-3">
+            {t('finalReport')}
+          </h3>
+          <div className="text-slate-700 dark:text-slate-200">
+            <MarkdownContent content={currentSession.finalSummary} />
+          </div>
+        </div>
+      )}
       {/* Loading indicator */}
       {loading && (
         <div className="flex items-center justify-center py-4">

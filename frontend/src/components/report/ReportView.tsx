@@ -72,15 +72,15 @@ export function ReportView({ controller }: ReportViewProps) {
 
       {/* Header */}
       <div className="p-4 border-b border-slate-200 bg-white">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <FileText className="w-6 h-6 text-accent-600" />
             <h2 className="font-display text-xl font-semibold text-slate-900">
               {language === 'zh' ? '详细研究报告' : 'Detailed Research Report'}
             </h2>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {report && (report.status === 'completed' || report.status === 'partial') && (
               <>
                 {(preview?.has_html || preview?.report || report) && (

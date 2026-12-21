@@ -302,6 +302,7 @@ export const en = {
     // Results Panel
     analysisResults: 'Analysis Results',
     completedRounds: 'Completed {n} analysis rounds',
+    integrationRoundsIncluded: 'Includes {n} integration rounds',
     downloadReport: 'Download Report',
     finalReport: 'Brief Analysis Result',
     roundDetails: 'Round Details',
@@ -438,6 +439,7 @@ export const en = {
     integrationGateFinalize: 'Write Report',
     integrationGateSelectRequired: 'Select at least one research direction.',
     integrationGateActionFailed: 'Action failed: {message}',
+    integrationGateRoundHint: 'Each direction takes about one full round.',
 
     // Species input dialog
     speciesInputTitle: 'Species Information',

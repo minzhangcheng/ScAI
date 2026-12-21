@@ -27,6 +27,19 @@ class PlanRevision(BaseModel):
     added_pending: str = ""
 
 
+class PlanStepTick(BaseModel):
+    """One full timestamp for a plan step tick.
+
+    The Markdown projection only keeps ``HH:MM``.  Recover needs the full
+    instant to tell steps completed before the last saved runtime from steps
+    completed after it, even when the paired graph checkpoint lagged behind
+    the live session's plan book.
+    """
+
+    step: int
+    at: datetime
+
+
 class PlanDoc(BaseModel):
     key: str
     round_number: int
@@ -36,6 +49,8 @@ class PlanDoc(BaseModel):
     status: PlanDocStatus = "draft"
     markdown: str
     revisions: List[PlanRevision] = Field(default_factory=list)
+    #: Full tick timestamps; host-internal and never exposed in plan payloads.
+    step_ticks: List[PlanStepTick] = Field(default_factory=list)
     planning_notes: List[Dict[str, Any]] = Field(default_factory=list)
     adata_source: AdataSourceSelection = Field(default_factory=AdataSourceSelection)
     created_at: datetime = Field(default_factory=datetime.now)

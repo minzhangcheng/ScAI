@@ -302,6 +302,7 @@ export const zh = {
     // Results Panel
     analysisResults: '分析结果',
     completedRounds: '共完成 {n} 轮分析',
+    integrationRoundsIncluded: '含 {n} 次集成',
     downloadReport: '下载报告',
     finalReport: '简要分析结果',
     roundDetails: '各轮次详情',
@@ -438,6 +439,7 @@ export const zh = {
     integrationGateFinalize: '进入报告撰写',
     integrationGateSelectRequired: '请至少选择一个研究方向。',
     integrationGateActionFailed: '操作失败：{message}',
+    integrationGateRoundHint: '每个方向约一整轮分析。',
 
     // Species input dialog
     speciesInputTitle: '物种信息',

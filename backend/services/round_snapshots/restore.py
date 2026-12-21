@@ -621,6 +621,7 @@ def _arm(state, capsule: dict, source_session_id: str, snapshot: str, channels: 
     state.status = TaskStatus(capsule["restored_status"])
     state.wait_input_reason = None
     state.waiting_input_started_at = datetime.now(timezone.utc)
+    state.gate_deadline_at = None
     state.runtime_restore_status = "complete"
     state.runtime_restore_warning = None
     state.runtime_recompute_pending = False

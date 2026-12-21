@@ -21,12 +21,17 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ROUND_WAIT_SECONDS: int = 300
 
-# How many directions one PI-decide gate may commit to at once. Both gates
-# extend max_rounds by exactly the number of directions selected, so an
+# How many directions the Round-1 PI-decide gate may commit to at once. A
+# gate extends max_rounds by exactly the number of directions selected, so an
 # ambitious selection multiplies a run's wall clock with nobody having chosen
-# that trade. 0 means no ceiling, which is the shipped default: how long a run
-# may grow is the operator's call, not a constant's.
+# that trade. 0 means no ceiling, which is the shipped default for Round 1:
+# how long a run may grow is the operator's call, not a constant's.
 DEFAULT_MAX_DIRECTIONS_PER_GATE: int = 0
+
+# The integration gate repeatedly re-enters analysis, so an unbounded PI pick
+# there can silently multiply the run. Its default ceiling is explicit; 0
+# disables it.
+DEFAULT_MAX_DIRECTIONS_PER_INTEGRATION: int = 2
 
 # Sequencing data type constants
 DATA_TYPE_SCRNASEQ = "scRNA-seq"
@@ -114,6 +119,7 @@ from .schema_parts.plan_doc import (  # noqa: F401
     PlanDocStage,
     PlanDocStatus,
     PlanRevision,
+    PlanStepTick,
 )
 from .schema_parts.outputs import (  # noqa: F401
     ExplorationReport,
@@ -182,15 +188,18 @@ class AnalysisState(BaseModel):
     original_max_rounds: Optional[int] = Field(default=None)  # Preserved during stop to avoid clobbering max_rounds
     round_wait_seconds: int = DEFAULT_ROUND_WAIT_SECONDS  # Countdown seconds between rounds (-1=manual, 0=no wait)
     max_directions_per_gate: int = DEFAULT_MAX_DIRECTIONS_PER_GATE  # 0 = no ceiling
+    max_directions_per_integration: int = DEFAULT_MAX_DIRECTIONS_PER_INTEGRATION  # 0 = no ceiling
     plan_review_wait_seconds: int = -1
     auto_approve_plans: bool = False
     allow_partial_report: bool = False
     partial_report_requested_at: Optional[datetime] = None
     waiting_input_started_at: Optional[datetime] = None
+    gate_deadline_at: Optional[datetime] = None
 
     # Two-phase workflow state
     analysis_phase: AnalysisPhase = AnalysisPhase.EXPLORATION
     annotation_state: Optional[AnnotationConfirmationState] = None
+    annotation_history: List[AnnotationConfirmationState] = Field(default_factory=list)
     exploration_report: Optional[ExplorationReport] = None
     user_chosen_direction: Optional[str] = None  # User's chosen direction for innovation phase (backward compat)
     current_round_direction: str = ""  # Active direction for current innovation round (preserved after user_chosen_direction is consumed)
@@ -199,6 +208,20 @@ class AnalysisState(BaseModel):
     @classmethod
     def _coerce_none_round_direction(cls, v):
         return "" if v is None else v
+
+    def annotation_states(self) -> List[AnnotationConfirmationState]:
+        """Every annotation partition, archived first and active last."""
+        from ..services.annotation_history import annotation_states
+
+        return annotation_states(self)
+
+    def confirmed_annotation_for(
+        self, partition_digest: Optional[str],
+    ) -> Optional[AnnotationConfirmationState]:
+        """Current confirmation first, then archived confirmations."""
+        from ..services.annotation_history import confirmed_annotation_for
+
+        return confirmed_annotation_for(self, partition_digest)
 
     # Multi-direction workflow
     user_chosen_directions: List[Dict[str, Any]] = Field(default_factory=list)
@@ -516,7 +539,9 @@ class AnalysisState(BaseModel):
         "max_rounds": "max_rounds",
         "round_wait_seconds": "round_wait_seconds",
         "max_directions_per_gate": "max_directions_per_gate",
+        "max_directions_per_integration": "max_directions_per_integration",
         "waiting_input_started_at": "waiting_input_started_at",
+        "gate_deadline_at": "gate_deadline_at",
         "created_at": "created_at",
         "updated_at": "updated_at",
         "initial_instruction": "initial_instruction",

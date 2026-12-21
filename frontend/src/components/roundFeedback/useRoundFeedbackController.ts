@@ -25,6 +25,7 @@ export interface RoundFeedbackDialogProps {
   reportUrl?: string
   language: Language
   countdownSeconds: number  // -1=manual skip only, 0=no wait (auto-skip), positive=countdown
+  deadlineAt?: string | null
   treatmentGroups: TreatmentGroup[]
   onSend: (message: string, files: UploadedFileWithAgent[]) => Promise<void>
   onSkip: () => Promise<void>
@@ -41,6 +42,7 @@ export function useRoundFeedbackController({
   reportUrl,
   language,
   countdownSeconds,
+  deadlineAt,
   treatmentGroups,
   onSend,
   onSkip,
@@ -64,6 +66,7 @@ export function useRoundFeedbackController({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { timeRemaining, isPaused, pause, resume, hasCountdown } = useCountdownTimer({
     countdownSeconds,
+    deadlineAt,
   })
   const [openDropdownIndex, setOpenDropdownIndex] = useState<number | null>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)

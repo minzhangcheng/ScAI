@@ -18,6 +18,7 @@ export interface IntegrationGatePanelProps {
   onFinalize: () => Promise<void>
   onLetPiDecide: () => Promise<void>
   countdownSeconds: number  // -1=manual, 0=no-wait, >0=countdown
+  deadlineAt?: string | null
   language: string
   reportUrl?: string | null
   onClose: () => void
@@ -31,6 +32,7 @@ export function IntegrationGatePanel({
   onFinalize,
   onLetPiDecide,
   countdownSeconds,
+  deadlineAt,
   language,
   reportUrl,
   onClose,
@@ -96,6 +98,7 @@ export function IntegrationGatePanel({
   }
   const { timeRemaining, hasCountdown } = useCountdownTimer({
     countdownSeconds,
+    deadlineAt,
     onExpire: handleAutoDecide,
     resetKey: `${cycle}-${candidateKey}`,
   })
@@ -196,6 +199,9 @@ export function IntegrationGatePanel({
               {t('integrationGateCountdown')} {timerDisplay}
             </div>
           )}
+          <p className="text-sm text-slate-600 dark:text-slate-300">
+            {t('integrationGateRoundHint')}
+          </p>
           {actionError && (
             <ErrorBanner message={actionError} onDismiss={() => setActionError(null)} />
           )}

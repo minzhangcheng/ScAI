@@ -8,20 +8,20 @@ import { StageReviewReportDownload } from '../report/StageReviewReportDownload'
 import { SupplementaryAnalysisModal } from '../SupplementaryAnalysisModal'
 import type { ExplorationReportController } from './useExplorationReportController'
 
-function ScoreBadge({ text }: { text?: string }) {
+function ScoreBadge({ text, risk = false }: { text?: string; risk?: boolean }) {
   if (!text) return <span className="text-xs text-slate-400">N/A</span>
   const lower = text.toLowerCase()
   let score = ''
   let colorClasses = ''
   if (lower.startsWith('high')) {
     score = 'High'
-    colorClasses = 'bg-emerald-100 text-emerald-700'
+    colorClasses = risk ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'
   } else if (lower.startsWith('medium')) {
     score = 'Medium'
     colorClasses = 'bg-amber-100 text-amber-700'
   } else if (lower.startsWith('low')) {
     score = 'Low'
-    colorClasses = 'bg-red-100 text-red-700'
+    colorClasses = risk ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'
   } else {
     score = text.substring(0, 15)
     colorClasses = 'bg-slate-100 text-slate-600'
@@ -124,7 +124,7 @@ function DirectionCandidates({ controller }: ExplorationReportViewProps) {
                             <span className="text-xs text-slate-500 ml-1">{isZh ? '生物学合理性' : 'Plausibility'}:</span>
                             <ScoreBadge text={c.biological_plausibility} />
                             <span className="text-xs text-slate-500 ml-1">{isZh ? '伪影风险' : 'Artifact risk'}:</span>
-                            <ScoreBadge text={c.artifact_risk} />
+                            <ScoreBadge text={c.artifact_risk} risk />
                           </div>
                           {/* Show rationale when selected */}
                           {isSelected && (

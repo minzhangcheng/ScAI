@@ -82,6 +82,7 @@ class TestAnalysisStateApiDictRoundTrip:
         assert isinstance(api["plan_docs"], list)
         assert [item["key"] for item in api["plan_docs"]] == ["r01-stage1"]
         assert (api["plan_docs"][0]["done"], api["plan_docs"][0]["total"]) == (0, 1)
+        assert "step_ticks" not in api["plan_docs"][0]
         assert api["active_plan_key"] == "r01-stage1"
 
     def test_state_with_nested_lists_api_dict_is_json_serializable(self):

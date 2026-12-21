@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Set
 from uuid import uuid4
 
 from backend.services import plan_runtime
+from backend.services.annotation_history import annotation_states
 from backend.services.cohort_identity import active_cohort_identity
 from backend.services.sample_design import (
     infer_execution_modalities,
@@ -487,7 +488,12 @@ async def run_supplementary_tasks(
 
     source = dict(source_context or {})
     if not source and not getattr(plan_runtime.execution_plan(state), "adata_source_preparation_id", None):
-        source = dict(getattr(getattr(state, "annotation_state", None), "annotation_source", None) or {})
+        source = {}
+        for ann in reversed(annotation_states(state)):
+            candidate = getattr(ann, "annotation_source", None)
+            if candidate:
+                source = dict(candidate)
+                break
     metadata = await agent.resolve_analysis_source_metadata(
         source, require_cluster_key=False,
     )

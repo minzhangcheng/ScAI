@@ -142,6 +142,11 @@ async def _send_restore_state_sync(websocket, state, session_id: str) -> None:
         "restore_resume_gate": getattr(state, "restore_resume_gate", None),
         "restore_branch_id": branch_id,
         "restore_branch_label": getattr(state, "restore_branch_label", None) or "",
+        "gate_deadline_at": (
+            state.gate_deadline_at.isoformat()
+            if getattr(state, "gate_deadline_at", None)
+            else None
+        ),
     }
     try:
         message = {
@@ -198,6 +203,11 @@ async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> No
         "llm_failure_info": getattr(state, "llm_failure_info", None),
         "agent_disabled_info": getattr(state, "agent_disabled_info", None),
         "species_input_info": getattr(state, "species_input_info", None),
+        "gate_deadline_at": (
+            state.gate_deadline_at.isoformat()
+            if getattr(state, "gate_deadline_at", None)
+            else None
+        ),
     }
     try:
         message = {
