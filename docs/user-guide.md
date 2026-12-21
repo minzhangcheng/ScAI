@@ -165,7 +165,7 @@ If an upstream model provider returns an error, a connection fails, or a model p
 
 ![Model failure details and recovery actions](images/error_processing.png)
 
-Check the **Agent**, **Model**, and **LLM Server**, then expand **Error Details** to identify the cause. The screenshot shows an incomplete plan JSON response; provider availability, credentials, and output-format problems require different corrections. The dialog title can vary with the failure type, for example **LLM Call Failed** or **Invalid Model Output**.
+Check the **Agent**, **Model**, and **LLM Server**, then expand **Error Details** to identify the cause. The screenshot shows an example **LLM Call Failed** dialog; provider availability, credentials, and model or endpoint configuration problems require different corrections from unusable model output. The dialog title can vary with the failure type, for example **LLM Call Failed** or **Invalid Model Output**.
 
 Choose the appropriate action from those offered:
 
@@ -199,6 +199,8 @@ Choose one of three actions:
 Plan Review includes a countdown. The pause control stops the timer displayed in the browser but does not reliably extend the server-side waiting deadline. If the deadline expires without an action, ScAI uses the dialog's automatic skip behavior. Use manual wait, and respond before the deadline, when the plan contains decisions that require expert review.
 
 During and after execution, the Analysis Plan panel shows the current plan with ticked steps. Use **Download plan (.md)** for the current plan or **Download all plans (.zip)** for every plan of this branch. The final report lists the same plan files and a merged analysis record under Related Reports & Downloads. Chat requests that run a new bioinformatics analysis also get their own plan (chat-001, chat-002, …); the panel shows it while the Chat analysis runs and returns to the analysis plan when it finishes, and it is included in the plan downloads and the analysis record. Supplementary analyses requested from a round likewise record a plan (supp-001, supp-002, …), shown in the panel while the request runs.
+
+![Analysis Plan panel showing a Chat analysis plan with ticked steps](images/plan-panel.png)
 
 ### Confirm cell annotations
 
@@ -295,6 +297,8 @@ Snapshots are not part of an export, and they are never created on request — e
 ## Review Results and Reports
 
 Open **Results** to inspect completed outputs, figures, summaries, and direction-specific findings.
+
+The page opens with the Brief Analysis Result and the integrated report; the figure gallery appears below them. The Results header counts only planned analysis rounds and lists integration rounds separately.
 
 ![Results workspace with analysis outputs](images/result.png)
 
