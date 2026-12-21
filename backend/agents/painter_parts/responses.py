@@ -1,6 +1,8 @@
 """Painter response image extraction and download helpers."""
 from __future__ import annotations
 
+from backend.utils.image_utils import decode_image_base64
+
 
 def bind_facade(facade) -> None:
     globals().update(
@@ -107,7 +109,7 @@ def _extract_image_from_response(self, response) -> str:
 
                 if len(content) > 100 and not content.startswith("{"):
                     try:
-                        base64.b64decode(content[:100])
+                        decode_image_base64(content)
                         return content
                     except Exception:
                         pass

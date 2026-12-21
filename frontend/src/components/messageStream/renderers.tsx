@@ -33,6 +33,171 @@ function TruncatedText({ text, limit, className, language }: { text: string; lim
   )
 }
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {}
+}
+
+function textValue(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  return ''
+}
+
+function compactText(value: unknown, limit = 160): string {
+  const text = textValue(value).replace(/\s+/g, ' ').trim()
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text
+}
+
+function joinSummary(parts: string[]): string {
+  return parts.filter(part => part.length > 0).join(' · ')
+}
+
+function humanizeStructuredKey(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, character => character.toUpperCase())
+}
+
+/**
+ * One-line description of a structured event. This is the default-message
+ * presentation; the full payload stays available in collapsed Details and
+ * must never be serialized as raw JSON into the chat stream.
+ */
+export function summarizeStructured(
+  type: string,
+  content: unknown,
+  language: 'zh' | 'en' = 'en',
+): string {
+  const data = asRecord(content)
+  const zh = language === 'zh'
+  if (type === 'plan_review') {
+    const plan = asRecord(data.plan)
+    const revision = plan.is_revision === true ? (zh ? '修订版' : 'revision') : ''
+    return joinSummary([
+      zh ? '计划审阅' : 'Plan review',
+      compactText(plan.key ?? data.plan_key ?? data.key, 80),
+      compactText(plan.status, 40),
+      compactText(plan.stage ?? data.stage, 40),
+      revision,
+    ])
+  }
+  if (type === 'plan_approved') {
+    return joinSummary([
+      zh ? '计划已批准' : 'Plan approved',
+      compactText(data.plan_key ?? data.key, 80),
+      compactText(data.action, 40),
+    ])
+  }
+  if (type === 'round_summary') {
+    const round = textValue(data.round)
+    const base = round
+      ? (zh ? `第 ${round} 轮摘要` : `Round ${round} summary`)
+      : (zh ? '轮次摘要' : 'Round summary')
+    const phase = compactText(data.phase, 40)
+    return joinSummary([
+      base,
+      compactText(data.summary, 120),
+      phase ? (zh ? `阶段 ${phase}` : phase) : '',
+    ])
+  }
+  if (type === 'integration_complete') {
+    const cycle = textValue(data.cycle)
+    return joinSummary([
+      zh ? '整合完成' : 'Integration complete',
+      cycle ? (zh ? `第 ${cycle} 轮整合` : `Cycle ${cycle}`) : '',
+      compactText(data.reason, 120),
+    ])
+  }
+  if (type === 'detailed_report') {
+    const counts = [
+      typeof data.sections_count === 'number'
+        ? (zh ? `${data.sections_count} 个章节` : `${data.sections_count} sections`)
+        : '',
+      typeof data.figures_count === 'number'
+        ? (zh ? `${data.figures_count} 张图` : `${data.figures_count} figures`)
+        : '',
+    ]
+    return joinSummary([
+      zh ? '详细报告' : 'Detailed report',
+      compactText(data.title, 100),
+      compactText(data.status, 30),
+      ...counts,
+    ])
+  }
+  const summary = compactText(data.summary ?? data.message ?? data.reason ?? data.title, 120)
+  return joinSummary([humanizeStructuredKey(type || 'message'), summary])
+}
+
+function StructuredFieldValue({ value }: { value: unknown }) {
+  if (value === null || value === undefined || value === '') {
+    return <span className="text-slate-400">—</span>
+  }
+  if (typeof value === 'string') {
+    const display = value.length > 2000 ? `${value.slice(0, 2000)}…` : value
+    return <span className="whitespace-pre-wrap break-words">{display}</span>
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return <>{String(value)}</>
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return <span className="text-slate-400">—</span>
+    return (
+      <ul className="space-y-0.5">
+        {value.slice(0, 20).map((entry, index) => (
+          <li key={index}>• <StructuredFieldValue value={entry} /></li>
+        ))}
+        {value.length > 20 && <li>+{value.length - 20}</li>}
+      </ul>
+    )
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+    if (entries.length === 0) return <span className="text-slate-400">—</span>
+    return (
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5">
+        {entries.map(([key, entry]) => (
+          <div key={key} className="contents">
+            <dt className="text-slate-500 dark:text-slate-400">{humanizeStructuredKey(key)}</dt>
+            <dd className="min-w-0"><StructuredFieldValue value={entry} /></dd>
+          </div>
+        ))}
+      </dl>
+    )
+  }
+  return <>{String(value)}</>
+}
+
+function StructuredMessageDetails({
+  type,
+  content,
+  language,
+}: {
+  type: string
+  content: unknown
+  language: 'zh' | 'en'
+}) {
+  return (
+    <div className="text-sm text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 rounded-lg p-3">
+      <div className="font-medium text-slate-700 dark:text-slate-200">
+        {summarizeStructured(type, content, language)}
+      </div>
+      <details className="mt-2">
+        <summary className="cursor-pointer text-xs font-medium text-slate-500 dark:text-slate-400 select-none">
+          {language === 'zh' ? '详情' : 'Details'}
+        </summary>
+        <div className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+          <StructuredFieldValue value={content} />
+        </div>
+      </details>
+    </div>
+  )
+}
+
 function renderBasicMessage(context: MessageRenderContext): ReactNode | undefined {
   const { message, language, expanded, setExpanded, isDark, bgColor } = context
   switch (message.type) {
@@ -709,9 +874,11 @@ function renderLegacyMessage(context: MessageRenderContext): ReactNode | undefin
           )
         }
         return (
-          <pre className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 rounded-lg p-3 overflow-x-auto">
-            {JSON.stringify(message.content, null, 2)}
-          </pre>
+          <StructuredMessageDetails
+            type={message.type}
+            content={message.content}
+            language={language}
+          />
         )
     }
 }

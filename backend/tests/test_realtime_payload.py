@@ -253,3 +253,31 @@ def test_plan_updated_is_not_persisted_into_durable_history():
         state.realtime_messages[-1].content["index"]
         == _DURABLE_REALTIME_MESSAGE_LIMIT + 2
     )
+
+
+@pytest.mark.parametrize(
+    "message_type",
+    ["state_sync", "snapshot_listing_changed", "message_history"],
+)
+def test_transport_events_are_not_persisted_into_durable_history(
+    message_type,
+):
+    """Runtime transport events are live projections, not chat messages.
+
+    Older sessions may already carry them, but new saves must not add raw
+    JSON state/runtime payloads or reconnect history pages to the chat stream.
+    """
+    state = AnalysisState(id=f"durable-{message_type}", user_id="owner")
+    state.realtime_messages = [_message(1)]
+
+    transport_event = WebSocketMessage(
+        type=message_type,
+        content={
+            "change_type": "runtime_persistence_committed",
+            "version": 42,
+            "messages": [{"id": "old-message", "content": "history page"}],
+        },
+    )
+    append_durable_realtime_message(state, transport_event)
+
+    assert [message.id for message in state.realtime_messages] == ["m-01"]

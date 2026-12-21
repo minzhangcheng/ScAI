@@ -167,4 +167,37 @@ describe('realtime history pagination', () => {
     expect(failure.mock.calls[0][0]).toBeInstanceOf(RealtimeHistoryIncompleteError)
     expect(failure.mock.calls[0][0].retryable).toBe(true)
   })
+
+  it('drops runtime transport events when merging restored history', async () => {
+    const { mergeRealtimeMessages } = await import('../api/realtimeHistory')
+    mergeRealtimeMessages([
+      rawMessage(1),
+      {
+        id: 'sync',
+        type: 'state_sync',
+        content: { change_type: 'runtime_persistence_committed', version: 42 },
+        timestamp: '2026-08-10T00:00:02Z',
+      },
+      {
+        id: 'snapshot-listing',
+        type: 'snapshot_listing_changed',
+        content: { change_type: 'snapshot_created', snapshot_id: 'r01' },
+        timestamp: '2026-08-10T00:00:03Z',
+      },
+      {
+        id: 'history-page',
+        type: 'message_history',
+        content: { messages: [rawMessage(2)], has_more: false },
+        timestamp: '2026-08-10T00:00:04Z',
+      },
+      {
+        id: 'plan-projection',
+        type: 'plan_updated',
+        content: { key: 'r01-stage1', change: 'approved', markdown: '# Plan' },
+        timestamp: '2026-08-10T00:00:05Z',
+      },
+    ])
+
+    expect(useAppStore.getState().messages.map(item => item.id)).toEqual(['m-01'])
+  })
 })

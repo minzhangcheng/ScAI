@@ -228,6 +228,29 @@ def _synthesis_evidence_text(value: Any, *, limit: int) -> str:
     )
 
 
+def _literature_reference_lines(references: Any) -> str:
+    """List every literature reference by PMID and title without a length cap."""
+    if not isinstance(references, list):
+        return ""
+    lines = []
+    for reference in references:
+        if not isinstance(reference, dict):
+            continue
+        pmid = str(reference.get("pmid") or "").strip()
+        title = " ".join(str(reference.get("title") or "").split())
+        if not pmid and not title:
+            continue
+        parts = []
+        if pmid:
+            parts.append(f"PMID {pmid}")
+        if title:
+            parts.append(title)
+        lines.append("- " + " — ".join(parts))
+    if not lines:
+        return ""
+    return "Literature References (PMID/title):\n" + "\n".join(lines) + "\n"
+
+
 def _build_execution_context(result: Dict[str, Any]) -> str:
     """Expose executor records that are not part of the top-level findings."""
     from ...utils.bioinformatics_evidence import render_evidence_briefs
@@ -392,6 +415,7 @@ def _build_synthesis_prompt(
                 parts.append(execution_context)
         else:
             # Extract the most useful content from agent result
+            is_literature = str(agent_name).lower() == "literature"
             summary = result.get("synthesis", result.get("report", result.get("summary", "")))
             if isinstance(summary, dict):
                 summary = json.dumps(summary, ensure_ascii=False, indent=2)
@@ -404,11 +428,15 @@ def _build_synthesis_prompt(
             if summary:
                 agent_text += (
                     "Summary:\n"
-                    + _synthesis_evidence_text(str(summary), limit=6000)
+                    + _synthesis_evidence_text(
+                        str(summary), limit=24000 if is_literature else 6000,
+                    )
                     + "\n"
                 )
             if findings_text:
                 agent_text += f"Key Findings:\n{findings_text}\n"
+            if is_literature:
+                agent_text += _literature_reference_lines(result.get("references"))
             execution_context = _build_execution_context(result)
             if execution_context:
                 agent_text += f"\n{execution_context}\n"
@@ -542,9 +570,10 @@ async def _execute_chat_agent_inner(
             state_runtime_coherence,
         )
 
+        coherence = state_runtime_coherence(state)
         if is_forward_resume_blocked(
             getattr(state, "runtime_restore_status", "complete"),
-            coherence=state_runtime_coherence(state),
+            coherence=coherence,
         ):
             # The workflow refuses to run forward on a kernel that does not match
             # the state (lifecycle resume and workflow.run/resume all check this).
@@ -552,13 +581,22 @@ async def _execute_chat_agent_inner(
             # sandbox with nothing in it while the delegation prompt asserts every
             # earlier result is still loaded, so the agent burns steps discovering
             # that `adata` is undefined.
-            warning = (
-                "This session's kernel runtime is unavailable (it was restored or "
-                "imported without in-memory state), so bioinformatics analysis "
-                "cannot run from chat -- there are no variables from the earlier "
-                "run to build on. Use Re-run to recompute the analysis from the "
-                "session's data files first."
-            )
+            if coherence == "stale":
+                warning = (
+                    "This session's most recent runtime save failed, so its "
+                    "in-memory state is behind the saved session and "
+                    "bioinformatics analysis cannot continue from chat. Use "
+                    "Recover to return to the last successful save, then try "
+                    "again."
+                )
+            else:
+                warning = (
+                    "This session's kernel runtime is unavailable (it was restored or "
+                    "imported without in-memory state), so bioinformatics analysis "
+                    "cannot run from chat -- there are no variables from the earlier "
+                    "run to build on. Use Re-run to recompute the analysis from the "
+                    "session's data files first."
+                )
             await _send_agent_msg("error", warning, agent_type)
             return (
                 {

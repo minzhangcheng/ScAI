@@ -144,6 +144,7 @@ export const zh = {
     graphicAbstract: '图形摘要',
     graphicAbstractTextMode: '图形摘要 (文字模式)',
     graphicAbstractGenerated: '图形摘要生成',
+    graphicAbstractUnavailable: '图形摘要图片暂不可用',
     integratedReport: '整合报告',
     integratedReportGenerated: '整合报告生成',
     downloadPDF: '下载 PDF',

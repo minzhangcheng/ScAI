@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { API_BASE } from '../../constants/api'
 import { useAppStore, GraphicAbstract as GraphicAbstractType } from '../../stores/appStore'
 import { useTranslation } from '../../i18n/translations'
 import {
   Download,
+  FileImage,
   ZoomIn,
   X,
   Sparkles
@@ -23,6 +24,7 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
   const { language } = useAppStore()
   const { t } = useTranslation(language)
   const [showModal, setShowModal] = useState(false)
+  const [imageFailed, setImageFailed] = useState(false)
 
   const isTextMode = !!graphicAbstract?.isTextMode || !!graphicAbstract?.textDiagram
   const imageB64 = normalizeImageBase64(graphicAbstract?.imageBase64)
@@ -35,6 +37,10 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
   )
   const imageSource = imageB64 ? base64ToDataUri(imageB64) : (objectUrl || '')
   const textDiagram = graphicAbstract?.textDiagram || ''
+
+  useEffect(() => {
+    setImageFailed(false)
+  }, [imageSource])
 
   if (!imageSource && !textDiagram) {
     return null
@@ -94,24 +100,36 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
           </div>
         ) : (
         <div
-          className="publication-canvas relative cursor-pointer group"
-          onClick={() => setShowModal(true)}
+          className={`publication-canvas relative group${imageFailed ? '' : ' cursor-pointer'}`}
+          onClick={() => {
+            if (!imageFailed) setShowModal(true)
+          }}
         >
-          <img
-            src={imageSource}
-            alt="Graphic Abstract"
-            className="w-full h-auto max-h-96 object-contain"
-          />
-
-          {/* Zoom overlay */}
-          <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-            <div className="flex items-center gap-2 text-white bg-black/50 px-4 py-2 rounded-full">
-              <ZoomIn className="w-5 h-5" />
-              <span className="text-sm font-medium">
-                {t('clickToEnlarge')}
-              </span>
+          {imageFailed ? (
+            <div className="w-full h-48 flex flex-col items-center justify-center gap-2 px-3 text-center text-slate-400">
+              <FileImage className="w-10 h-10" />
+              <span className="text-sm">{t('graphicAbstractUnavailable')}</span>
             </div>
-          </div>
+          ) : (
+            <>
+              <img
+                src={imageSource}
+                alt="Graphic Abstract"
+                className="w-full h-auto max-h-96 object-contain"
+                onError={() => setImageFailed(true)}
+              />
+
+              {/* Zoom overlay */}
+              <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                <div className="flex items-center gap-2 text-white bg-black/50 px-4 py-2 rounded-full">
+                  <ZoomIn className="w-5 h-5" />
+                  <span className="text-sm font-medium">
+                    {t('clickToEnlarge')}
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
         </div>
         )}
 
@@ -131,13 +149,15 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
               </p>
             </div>
 
-            <button
-              onClick={isTextMode ? downloadTextDiagram : () => void downloadImage()}
-              className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-lg transition-colors shrink-0"
-            >
-              <Download className="w-4 h-4" />
-              {isTextMode ? t('downloadText') : t('downloadHD')}
-            </button>
+            {(isTextMode || !imageFailed) && (
+              <button
+                onClick={isTextMode ? downloadTextDiagram : () => void downloadImage()}
+                className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-lg transition-colors shrink-0"
+              >
+                <Download className="w-4 h-4" />
+                {isTextMode ? t('downloadText') : t('downloadHD')}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -166,24 +186,34 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
                 {textDiagram}
               </pre>
             ) : (
-              <img
-                src={imageSource}
-                alt="Graphic Abstract"
-                className="publication-canvas max-w-full max-h-[85vh] object-contain rounded-lg shadow-2xl"
-              />
+              imageFailed ? (
+                <div className="w-full h-64 flex flex-col items-center justify-center gap-2 px-3 text-center text-slate-400">
+                  <FileImage className="w-12 h-12" />
+                  <span className="text-sm">{t('graphicAbstractUnavailable')}</span>
+                </div>
+              ) : (
+                <img
+                  src={imageSource}
+                  alt="Graphic Abstract"
+                  className="publication-canvas max-w-full max-h-[85vh] object-contain rounded-lg shadow-2xl"
+                  onError={() => setImageFailed(true)}
+                />
+              )
             )}
 
             {/* Bottom bar */}
             <div className="absolute -bottom-14 left-0 right-0 flex items-center justify-center gap-4">
-              <button
-                onClick={isTextMode ? downloadTextDiagram : () => void downloadImage()}
-                className="flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg transition-colors"
-              >
-                <Download className="w-4 h-4" />
-                {isTextMode
-                  ? t('downloadText')
-                  : t('downloadHD')}
-              </button>
+              {(isTextMode || !imageFailed) && (
+                <button
+                  onClick={isTextMode ? downloadTextDiagram : () => void downloadImage()}
+                  className="flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  {isTextMode
+                    ? t('downloadText')
+                    : t('downloadHD')}
+                </button>
+              )}
             </div>
           </div>
         </div>

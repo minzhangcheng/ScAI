@@ -29,6 +29,7 @@ COPY --from=frontend-build --chown=scai:scai \
     /build/frontend/dist /app/frontend/dist
 
 ENV SCAI_FRONTEND_DIST=/app/frontend/dist
+ENV PYTHONFAULTHANDLER=1
 
 RUN chmod +x docker-entrypoint.sh
 

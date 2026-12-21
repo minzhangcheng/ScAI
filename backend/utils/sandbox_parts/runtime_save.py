@@ -792,7 +792,10 @@ def _scai_is_own_definition(_o):
     # bootstrap recreates them on every start, and `open` is the write guard, so
     # carrying it lets a restore reinstate the saved generation's guard over the
     # fresh one.
-    if getattr(_o, "_scai_bootstrap_owned", False):
+    try:
+        if getattr(_o, "_scai_bootstrap_owned", False):
+            return False
+    except Exception:
         return False
     #
     # The kind test has to come first. An *instance* of a __main__ class also

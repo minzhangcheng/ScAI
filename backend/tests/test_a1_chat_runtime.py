@@ -277,3 +277,52 @@ async def test_no_chat_plan_without_bioinformatics_run(monkeypatch, path):
         assert result["error"] == "runtime_unavailable"
 
     assert state.plan_docs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("coherence", "restore_status", "expected"),
+    [
+        (
+            "stale",
+            "complete",
+            "most recent runtime save failed",
+        ),
+        (
+            "unavailable",
+            "unavailable",
+            "restored or imported without in-memory state",
+        ),
+    ],
+)
+async def test_chat_delegation_error_explains_stale_runtime_separately(
+    monkeypatch, coherence, restore_status, expected,
+):
+    state = SimpleNamespace(
+        id="chat-stale-wording",
+        user_id="owner",
+        runtime_restore_status=restore_status,
+    )
+    message_callback = AsyncMock()
+    monkeypatch.setattr(
+        delegation, "resolve_config_for_user",
+        AsyncMock(return_value=SimpleNamespace(api=None)),
+    )
+    monkeypatch.setattr(
+        delegation, "AgentSettingsProvider",
+        lambda *_args, **_kwargs: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        runtime_apply, "state_runtime_coherence", lambda _state: coherence,
+    )
+
+    result, _extra = await delegation._execute_chat_agent_inner(
+        "chat-stale-wording", state, "bioinformatics", "Do it", None,
+        message_callback, [],
+    )
+
+    assert result["error"] == "runtime_unavailable"
+    assert expected in result["summary"]
+    message = message_callback.await_args.args[0]
+    assert message.type == "error"
+    assert expected in message.content

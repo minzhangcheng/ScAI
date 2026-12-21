@@ -163,6 +163,8 @@ def _warn_about_unrecovered_journals() -> None:
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown events."""
     setup_logging()
+    from backend.utils.faulthandler_log import enable_faulthandler_log
+    enable_faulthandler_log()
     from backend.utils.auth import get_db
     db = await get_db()
     logger.info(f"Auth database initialized at {db.path}")

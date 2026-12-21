@@ -316,8 +316,8 @@ docker build -t ghcr.io/minzhangcheng/scai:latest .
 ```
 
 ```bash
-./build.sh --version 0.69.27
-./build.sh --version 0.69.27 --push
+./build.sh --version 0.69.28
+./build.sh --version 0.69.28 --push
 ```
 
 如果未指定 `--version`，辅助脚本使用 `git describe --tags --abbrev=0` 返回的最新 Git 标签；如果不存在标签，则使用 `latest`。`--push` 会将两个标签推送到 `ghcr.io/minzhangcheng/scai`；使用前请先向该注册表进行 Docker 身份验证。该辅助脚本不接受注册表、镜像名称、平台或构建参数 flags。
@@ -723,6 +723,7 @@ python3 session_manager.py --url http://localhost:3000 --api-key '<API_KEY>' \
 | 症状                         | 检查与纠正操作                                                                                                                                                                       |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 容器持续不健康               | 运行`docker logs scai`；检查 `/data/logs/scai.log`；验证依赖项安装、磁盘空间、DNS/提供商访问，并在容器内使用 `curl` 访问后端健康端点。                                         |
+| 容器因原生崩溃退出（例如状态 139） | 检查 `/data/logs/faulthandler.log`；该文件记录崩溃瞬间（SIGSEGV、SIGABRT 或其他解释器致命错误）所有线程的 Python 堆栈，用于诊断。 |
 | 前端可打开但 API 调用失败    | 生产模式下检查单一进程并运行 `curl http://127.0.0.1:3000/api/health`；开发模式下检查后端端口与 Vite 代理变量。同时查看浏览器/服务器日志。 |
 | 直接启动提示实例正在运行     | 读取`.scai.pid` 并验证每个 PID。在专用主机上运行 `./stop.sh`；在共享主机上仅停止已验证的 PID。只有全部记录的服务均已停止时才能删除 PID 文件。                                    |
 | 地址已被占用                 | 使用`lsof -i:<PORT>`，识别所有者，仅停止目标进程，或选择 `--port`/开发模式的 `--backport`。`stop.sh` 会清理已记录的自定义端口，但也可能终止占用这些端口的无关进程。 |

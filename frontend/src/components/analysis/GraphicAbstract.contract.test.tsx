@@ -89,4 +89,22 @@ describe('GraphicAbstract contract', () => {
       'graphic_abstract.jpg',
     )
   })
+
+  it('shows a placeholder and hides Download HD when the image fails to load', () => {
+    render(
+      <GraphicAbstract
+        graphicAbstract={{
+          id: 'ga-broken',
+          prompt: 'Summary',
+          imageBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+          createdAt: '2026-08-28T00:00:00Z',
+        }}
+      />,
+    )
+
+    fireEvent.error(screen.getByAltText('Graphic Abstract'))
+
+    expect(screen.getByText('Graphic abstract image unavailable')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Download HD' })).not.toBeInTheDocument()
+  })
 })

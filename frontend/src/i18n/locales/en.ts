@@ -144,6 +144,7 @@ export const en = {
     graphicAbstract: 'Graphic Abstract',
     graphicAbstractTextMode: 'Graphic Abstract (Text Mode)',
     graphicAbstractGenerated: 'Graphic Abstract Generated',
+    graphicAbstractUnavailable: 'Graphic abstract image unavailable',
     integratedReport: 'Integrated Report',
     integratedReportGenerated: 'Integrated Report Generated',
     downloadPDF: 'Download PDF',

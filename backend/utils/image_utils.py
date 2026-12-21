@@ -72,6 +72,32 @@ def image_to_base64(image: Image.Image, format: str = "PNG") -> str:
     return base64.b64encode(buffer.getvalue()).decode('utf-8')
 
 
+def decode_image_base64(data: str) -> bytes:
+    """Decode and verify a base64-encoded raster image.
+
+    Whitespace from wrapped transport payloads is ignored before strict base64
+    decoding. Any valid Pillow image format (PNG, JPEG, WebP, ...) is accepted;
+    text, SVG markup, truncated bytes, and corrupt images raise ValueError.
+    """
+    if not isinstance(data, str):
+        raise ValueError("image payload is not a base64 string")
+    compact = "".join(data.split())
+    if not compact:
+        raise ValueError("image payload is empty")
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except Exception as exc:
+        raise ValueError("image payload is not valid base64") from exc
+    if not raw:
+        raise ValueError("image payload decoded to no bytes")
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            image.verify()
+    except Exception as exc:
+        raise ValueError("image payload is not a valid image") from exc
+    return raw
+
+
 def is_blank_tile(image: Image.Image, threshold: float = 0.95) -> bool:
     """
     Check if a tile is mostly blank/white

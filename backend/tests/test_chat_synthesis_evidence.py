@@ -49,3 +49,27 @@ def test_synthesis_preserves_failed_attempts_stop_status_and_historical_scores(
     if result["findings"]:
         assert result["findings"][0] in prompt
     assert result["status"] == status
+
+
+def test_literature_synthesis_keeps_all_pmids_and_uses_larger_summary_limit():
+    summary = "Literature report. " + ("A" * 24000)
+    references = [
+        {"pmid": f"{index:08d}", "title": f"Study {index}"}
+        for index in range(120)
+    ]
+    result = {
+        "status": "completed",
+        "success": True,
+        "report": summary,
+        "findings": ["A focused finding."],
+        "references": references,
+    }
+
+    prompt = _build_synthesis_prompt("Review the literature", {}, {"literature": result})
+
+    assert summary[:24000] in prompt
+    assert summary[:24001] not in prompt
+    assert "Evidence truncated: 19 characters omitted" in prompt
+    for reference in references:
+        assert f"PMID {reference['pmid']}" in prompt
+        assert reference["title"] in prompt

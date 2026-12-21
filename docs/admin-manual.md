@@ -358,8 +358,8 @@ The release helper always builds both the selected tag and `latest`:
 ```
 
 ```bash
-./build.sh --version 0.69.27
-./build.sh --version 0.69.27 --push
+./build.sh --version 0.69.28
+./build.sh --version 0.69.28 --push
 ```
 
 Without `--version`, the helper uses the newest Git tag returned by `git describe --tags --abbrev=0`, or `latest` if none exists. `--push` pushes both tags to `ghcr.io/minzhangcheng/scai`; authenticate Docker to that registry before using it. The helper does not accept registry, image-name, platform, or build-argument flags.
@@ -828,6 +828,7 @@ python3 session_manager.py --url http://localhost:3000 --api-key '<API_KEY>' \
 | Symptom | Checks and corrective action |
 |---|---|
 | Container remains unhealthy | Run `docker logs scai`; inspect `/data/logs/scai.log`; verify dependency installation, disk space, DNS/provider access, and `curl` to backend health inside the container. |
+| Container exits with a native crash (for example status 139) | Inspect `/data/logs/faulthandler.log`; it records the Python stack of every thread at the crash (SIGSEGV, SIGABRT, or another fatal interpreter error) for diagnosis. |
 | Frontend opens but API calls fail | In production, check the single process and `curl http://127.0.0.1:3000/api/health`; in development, check the backend port and Vite proxy variables. Review browser/server logs. |
 | Direct startup says instance is running | Read `.scai.pid` and verify each PID. On a dedicated host, run `./stop.sh`; on a shared host, stop only verified PIDs. Remove the PID file only if all recorded services are gone. |
 | Address already in use | Use `lsof -i:<PORT>`, identify ownership, stop only the intended process, or choose `--port`/development `--backport`. `stop.sh` cleans the recorded custom ports but can kill an unrelated occupant of them. |

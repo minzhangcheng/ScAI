@@ -161,6 +161,32 @@ async def test_real_kernel_save_restore_round_trip(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_real_kernel_save_survives_object_getattr_keyerror(tmp_path):
+    """Ownership probing must not fail when __getattr__ raises a non-AttributeError."""
+    from backend.utils.sandbox import LocalJupyterSandbox
+
+    sb = LocalJupyterSandbox(
+        session_id="test-getattr-keyerror",
+        state_dir=str(tmp_path / "states"),
+        working_dir=str(tmp_path / "workspace"),
+        timeout=60,
+    )
+    await sb.start()
+    try:
+        created = await sb.execute(
+            "class ExplodingAttr:\n"
+            "    def __getattr__(self, name):\n"
+            "        raise KeyError(name)\n"
+            "exploding = ExplodingAttr()\n"
+            "print(type(exploding).__name__)"
+        )
+        assert created.success, created.error
+        assert await sb.save_session()
+    finally:
+        await sb.stop()
+
+
+@pytest.mark.asyncio
 async def test_real_kernel_backed_anndata_materializes_with_aliases_or_fails_closed(
     tmp_path,
 ):

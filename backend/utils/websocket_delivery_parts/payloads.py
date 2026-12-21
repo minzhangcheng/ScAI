@@ -271,10 +271,16 @@ def strip_realtime_media_blob_references(message: Any) -> Any:
         for key, value in message.items()
     }
 
-# Live projections rebuilt from api_plan_docs on load; persisting them would
-# leak raw JSON into the chat history on reconnect and duplicate the plan
-# markdown in session state, so they never enter the durable history.
-_DURABLE_REALTIME_EXCLUDED_TYPES = frozenset({"plan_updated"})
+# Live projections rebuilt on load (plan markdown, state sync, snapshot
+# listings) and reconnect pages are transport events, not chat messages.
+# Persisting them would leak raw JSON into history on reconnect, duplicate
+# plan markdown in session state, or replay history pages into the stream.
+_DURABLE_REALTIME_EXCLUDED_TYPES = frozenset({
+    "plan_updated",
+    "state_sync",
+    "snapshot_listing_changed",
+    "message_history",
+})
 
 def append_durable_realtime_message(target: Any, message: Any) -> None:
     """Append a detached binary-free message under the shared history cap."""

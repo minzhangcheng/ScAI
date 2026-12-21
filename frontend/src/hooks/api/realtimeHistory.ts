@@ -10,6 +10,14 @@ export const INITIAL_REALTIME_MESSAGE_PAGE_SIZE = 100
 export const RECONNECT_REALTIME_MESSAGE_PAGE_SIZE = 20
 export const REALTIME_MESSAGE_PAGE_SIZE = RECONNECT_REALTIME_MESSAGE_PAGE_SIZE
 
+/** Transport/runtime projections belong in their dedicated channels, not chat. */
+const EXCLUDED_REALTIME_MESSAGE_TYPES = new Set([
+  'plan_updated',
+  'state_sync',
+  'snapshot_listing_changed',
+  'message_history',
+])
+
 interface HistoryOptions {
   signal?: AbortSignal
   ownsResponse?: () => boolean
@@ -69,7 +77,9 @@ function yieldForPagePaint(): Promise<void> {
 
 /** Merge page/live arrivals without replacing the store array unnecessarily. */
 export function mergeRealtimeMessages(incoming: Array<RawMessage | Message>): number {
-  const transformed = incoming.map(message => transformRawMessage(message as RawMessage))
+  const transformed = incoming
+    .filter(message => !EXCLUDED_REALTIME_MESSAGE_TYPES.has(message.type ?? ''))
+    .map(message => transformRawMessage(message as RawMessage))
   let added = 0
   useAppStore.setState(state => {
     const existingIds = new Set(state.messages.map(message => message.id))
