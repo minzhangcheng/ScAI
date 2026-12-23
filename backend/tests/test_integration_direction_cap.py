@@ -107,3 +107,37 @@ async def test_pi_selecting_five_integration_directions_enqueues_only_two():
     ]
     assert "Direction 3" in record.selection_rationale
     assert "cap of 2" in record.selection_rationale
+
+
+@pytest.mark.asyncio
+async def test_zero_integration_cap_enqueues_all_five_directions():
+    planning_pi.bind_facade(planning_facade)
+    state = _state()
+    state.max_directions_per_integration = 0
+    ctx = {
+        "analysis_state": state,
+        "adjusted_instructions": None,
+        "human_guidance": None,
+    }
+
+    await planning_pi.build_pi_instructions(_Node(), ctx, {"new_data_files": []})
+
+    directions = [item["direction"] for item in state.user_chosen_directions]
+    assert directions == [
+        "Direction 1",
+        "Direction 2",
+        "Direction 3",
+        "Direction 4",
+        "Direction 5",
+    ]
+    assert state.directions_queue == [
+        {"direction": "Direction 2"},
+        {"direction": "Direction 3"},
+        {"direction": "Direction 4"},
+        {"direction": "Direction 5"},
+    ]
+    assert state.current_round_direction == "Direction 1"
+    assert state.max_rounds == 8
+    record = state.direction_selection_records[-1]
+    assert [item["direction"] for item in record.pi_selected] == directions
+    assert state.integration_gate_candidates == []

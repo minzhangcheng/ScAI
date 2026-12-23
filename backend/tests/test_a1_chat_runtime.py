@@ -286,7 +286,7 @@ async def test_no_chat_plan_without_bioinformatics_run(monkeypatch, path):
         (
             "stale",
             "complete",
-            "most recent runtime save failed",
+            "last saved runtime is behind this analysis",
         ),
         (
             "unavailable",
@@ -323,6 +323,10 @@ async def test_chat_delegation_error_explains_stale_runtime_separately(
 
     assert result["error"] == "runtime_unavailable"
     assert expected in result["summary"]
+    if coherence == "stale":
+        assert "in-memory state is behind" not in result["summary"]
+        assert "most recent save failed" in result["summary"]
+        assert "Use Recover" in result["summary"]
     message = message_callback.await_args.args[0]
     assert message.type == "error"
     assert expected in message.content

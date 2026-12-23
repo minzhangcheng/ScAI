@@ -35,7 +35,6 @@ describe('Task 11 header wrapping', () => {
       graphicAbstract: null,
       integratedReport: null,
       language: 'en',
-      loading: false,
       orderedFigures: [],
       publicationFigures: [],
       publicationTables: [],

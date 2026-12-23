@@ -6,7 +6,6 @@ import { useCallback, useEffect, useState } from 'react'
 
 import { resultIdentityKey } from '../../utils/roundKey'
 import { reportPreviewRoute, reportPreviewRouteFromUrl } from '../../utils/reportPreview'
-import { MarkdownContent } from '../MarkdownContent'
 import { DownloadButtons, FigureGallery, GraphicAbstract, IntegratedReport } from '../analysis'
 import type { ResultsController } from './useResultsController'
 
@@ -273,8 +272,8 @@ interface ResultsViewProps {
 
 export function ResultsView({ controller }: ResultsViewProps) {
   const {
-    currentSession, curatedCount, downloadReport, error, expandedRounds,
-    graphicAbstract, integratedReport, language, loadReport, loading,
+    currentSession, curatedCount, downloadReport, expandedRounds,
+    graphicAbstract, integratedReport, language,
     orderedFigures, publicationFigures, publicationTables, t, toggleRound,
   } = controller
   const roundResults = currentSession?.roundResults ?? []
@@ -338,28 +337,6 @@ export function ResultsView({ controller }: ResultsViewProps) {
 
   return (
     <div className="space-y-6">
-      {error && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
-        >
-          <span>
-            {language === 'zh'
-              ? `报告加载失败：${error}`
-              : `Failed to load the report: ${error}`}
-          </span>
-          <button
-            type="button"
-            onClick={() => void loadReport()}
-            disabled={loading}
-            className="rounded-lg bg-red-600 px-3 py-1.5 font-medium text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {loading
-              ? (language === 'zh' ? '重试中…' : 'Retrying…')
-              : (language === 'zh' ? '重试' : 'Retry')}
-          </button>
-        </div>
-      )}
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
@@ -421,24 +398,6 @@ export function ResultsView({ controller }: ResultsViewProps) {
           )}
         </div>
       </div>
-      {currentSession.finalSummary && (
-        <div className="bg-gradient-to-br from-accent-50 dark:from-accent-950/40 to-accent-100 dark:to-accent-900/40 border border-accent-200 dark:border-accent-800 rounded-2xl p-6">
-          <h3 className="font-display font-semibold text-accent-900 dark:text-accent-200 mb-3">
-            {t('finalReport')}
-          </h3>
-          <div className="text-slate-700 dark:text-slate-200">
-            <MarkdownContent content={currentSession.finalSummary} />
-          </div>
-        </div>
-      )}
-      {/* Loading indicator */}
-      {loading && (
-        <div className="flex items-center justify-center py-4">
-          <div className="w-5 h-5 border-2 border-accent-600 border-t-transparent rounded-full animate-spin" />
-          <span className="ml-2 text-sm text-slate-500 dark:text-slate-400">{language === 'zh' ? '加载报告中...' : 'Loading report...'}</span>
-        </div>
-      )}
-
       {/* Publication Outputs — graphic abstract, then the report, then the figures */}
       {(currentSession.status === 'completed' || publicationFigures.length > 0) && (
         <div className="space-y-4">

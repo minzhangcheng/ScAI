@@ -204,7 +204,7 @@ During and after execution, the Analysis Plan panel shows the current plan with 
 
 ### Confirm cell annotations
 
-For single-cell workflows, ScAI pauses at **Cell Annotation Confirmation** before using labels downstream. Bulk-only sessions skip this gate and do not record cell annotations.
+For single-cell workflows, ScAI pauses at **Cell Annotation Confirmation** before using labels downstream. Bulk-only sessions skip this gate and do not record cell annotations. If a new dataset partition (for example, another sample group) is encountered later, the confirmation gate opens again for that partition.
 
 ![Cell Annotation Confirmation table](images/cell-annot.png)
 
@@ -269,6 +269,8 @@ Select **View Integration Report** when available to review the synthesis before
 - **Write Report**: finalize the current analysis and proceed to reporting.
 - **Let PI Decide**: ask the PI to decide whether to continue or finalize.
 
+With **Let PI Decide**, the integration gate picks at most two directions by default. Change this cap through `POST`/`GET /api/session/{id}/max-directions-per-integration`; 0 means unlimited.
+
 If the integration countdown expires, the PI-decision path is used. Treat cross-direction links as hypotheses unless the data and external evidence establish otherwise.
 
 ### Go back to an earlier decision
@@ -298,7 +300,7 @@ Snapshots are not part of an export, and they are never created on request — e
 
 Open **Results** to inspect completed outputs, figures, summaries, and direction-specific findings.
 
-The page opens with the Brief Analysis Result and the integrated report; the figure gallery appears below them. The Results header counts only planned analysis rounds and lists integration rounds separately.
+The Results header counts only planned analysis rounds and lists integration rounds separately.
 
 ![Results workspace with analysis outputs](images/result.png)
 
@@ -311,9 +313,9 @@ Review results from evidence to interpretation:
 5. Compare claims across agents and note disagreements or missing evidence.
 6. Revisit the approved plan and human decisions when interpreting why an analysis was performed.
 
-The brief summary provides a compact synthesis of the question, approach, and main findings. Use it for orientation, then trace important statements back to detailed results and figures.
+Results opens with the integrated report. Use **Download Report** to save the brief analysis summary as a Markdown file, then trace important statements back to detailed results and figures.
 
-![Brief result summary](images/result-brief-summary.png)
+![Integrated report at the top of Results](images/result-brief-summary.png)
 
 If configured, the graphic abstract provides a visual synopsis. Check every label and depicted relationship; a generated illustration can simplify, overstate, or misrepresent the evidence.
 

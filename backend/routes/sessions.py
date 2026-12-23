@@ -257,10 +257,16 @@ async def load_session(session_id: str, request: Request):
     """Load a session by ID (from memory or disk)"""
     user_id = getattr(request.state, "user_id", "")
     state = await require_session_read_ownership(session_id=session_id, user_id=user_id)
-    return state.to_api_dict(
+    payload = state.to_api_dict(
         strip_message_base64=_strip_message_base64,
         include_messages=False,
     )
+    # A gate deadline is only live while a workflow owns the gate. Loaded
+    # from disk without a workflow, an old deadline would arm the client
+    # countdown and let it auto-decide before the HITL hold resync arrives.
+    if session_id not in workflows:
+        payload["gate_deadline_at"] = None
+    return payload
 
 
 @router.get("/session/{session_id}/messages")

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { useSession } from '../../hooks/useApi'
 import { useTranslation } from '../../i18n/translations'
 import {
   useAppStore,
@@ -31,7 +30,6 @@ interface IntegratedReportContent {
 
 interface OwnedResultsState {
   ownerKey: string | null
-  report: any
   publicationFigures: PublicationFigure[]
   publicationTables: PublicationTable[]
   integratedReport: string | null
@@ -41,9 +39,6 @@ interface OwnedResultsState {
   graphicAbstract: GraphicAbstractType | null
   curatedKeys: Set<string>
   expandedRounds: Set<string>
-  loading: boolean
-  error: string | null
-  reportRequestGeneration: number
 }
 
 // Registered revisions may deliberately share a display name. Report binding
@@ -209,7 +204,6 @@ function makeOwnedState(
   const bound = reportBoundFigures(session)
   return {
     ownerKey,
-    report: null,
     publicationFigures: bound.figures,
     publicationTables: session?.publicationTables ?? [],
     integratedReport: session?.integratedReport ?? null,
@@ -219,9 +213,6 @@ function makeOwnedState(
     graphicAbstract: session?.graphicAbstract ?? null,
     curatedKeys: bound.curatedKeys,
     expandedRounds: new Set<string>(),
-    loading: false,
-    error: null,
-    reportRequestGeneration: 0,
   }
 }
 
@@ -356,19 +347,15 @@ function mergeOwnerArtifacts(
 
 export function useResultsController() {
   const { currentSession, messages, language } = useAppStore()
-  const { getReport } = useSession()
   const { t } = useTranslation(language)
   const ownerKey = chatOwnerKey(currentSession?.id, currentSession?.restoreBranchId)
   const [ownedState, setOwnedState] = useState<OwnedResultsState>(
     () => makeOwnedState(ownerKey, currentSession),
   )
-  const requestGenerationRef = useRef(0)
   const ownerKeyRef = useRef(ownerKey)
   ownerKeyRef.current = ownerKey
   const previousOwnerRef = useRef(ownerKey)
   const previousSessionRef = useRef(currentSession)
-  const getReportRef = useRef(getReport)
-  getReportRef.current = getReport
 
   // A branch-only `updateSession` changes the owner key but leaves the prior
   // branch's artifact arrays on the session object by reference. Those values
@@ -426,49 +413,6 @@ export function useResultsController() {
     })
   }, [ownerKey, currentSession, messages, carriedOldArtifacts])
 
-  const loadReport = useCallback(async () => {
-    const requestOwnerKey = ownerKeyRef.current
-    if (!requestOwnerKey) return
-    const generation = requestGenerationRef.current + 1
-    requestGenerationRef.current = generation
-    setOwnedState(previous => {
-      const base = previous.ownerKey === requestOwnerKey
-        ? previous
-        : makeOwnedState(requestOwnerKey, null)
-      return {
-        ...base,
-        loading: true,
-        error: null,
-        reportRequestGeneration: generation,
-      }
-    })
-    try {
-      const data = await getReportRef.current()
-      setOwnedState(previous => (
-        previous.ownerKey === requestOwnerKey
-        && previous.reportRequestGeneration === generation
-          ? { ...previous, report: data, loading: false, error: null }
-          : previous
-      ))
-    } catch (e) {
-      const message = e instanceof Error ? e.message : 'Failed to load report'
-      setOwnedState(previous => (
-        previous.ownerKey === requestOwnerKey
-        && previous.reportRequestGeneration === generation
-          ? { ...previous, loading: false, error: message }
-          : previous
-      ))
-      console.error('Failed to load report:', e)
-    } finally {
-      setOwnedState(previous => (
-        previous.ownerKey === requestOwnerKey
-        && previous.reportRequestGeneration === generation
-          ? { ...previous, loading: false }
-          : previous
-      ))
-    }
-  }, [])
-
   const toggleRound = useCallback((key: string) => {
     setOwnedState(previous => {
       // Capture the rendered owner as part of the callback. A toggle retained
@@ -486,9 +430,8 @@ export function useResultsController() {
   }, [ownerKey])
 
   const {
-    curatedKeys, error, expandedRounds, graphicAbstract, integratedReport,
-    integratedReportPublication, loading,
-    publicationFigures, publicationTables, report,
+    curatedKeys, expandedRounds, graphicAbstract, integratedReport,
+    integratedReportPublication, publicationFigures, publicationTables,
   } = visibleState
 
   const orderedFigures = curatedKeys.size === 0
@@ -505,10 +448,10 @@ export function useResultsController() {
     downloadBlob(blob, `${currentSession?.name || 'report'}.md`)
   }
   return {
-    currentSession, curatedCount, downloadReport, error, expandedRounds,
-    graphicAbstract, integratedReport, language, loadReport, loading,
+    currentSession, curatedCount, downloadReport, expandedRounds,
+    graphicAbstract, integratedReport, language,
     integratedReportPublication,
-    orderedFigures, publicationFigures, publicationTables, report, t,
+    orderedFigures, publicationFigures, publicationTables, t,
     toggleRound,
   }
 }

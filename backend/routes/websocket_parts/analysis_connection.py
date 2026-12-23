@@ -156,6 +156,10 @@ async def _handle_existing_or_held_connection(
     if state.status in (TaskStatus.WAITING_ANNOTATION, TaskStatus.WAITING_INPUT):
         logger.info(f"[{session_id}] HITL-hold: status={state.status.value}, waiting for user action")
         await _discard_captured_initializing()
+        # No active workflow owns this gate anymore (e.g. after process
+        # restart or snapshot restore), so a persisted deadline would make the
+        # frontend auto-decide immediately. Clear it before resending state.
+        state.gate_deadline_at = None
         try:
             await _resend_wait_input_state_sync(connection_ref, state, session_id)
             # Hold connection until user action triggers close

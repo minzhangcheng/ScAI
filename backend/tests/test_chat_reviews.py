@@ -242,6 +242,7 @@ async def test_chat_corrections_preserve_evidence_and_share_budget(
     assert all(call.kwargs["resume_from_checkpoint"] is False for call in calls)
     assert all(call.kwargs["plan_doc_key"] == "chat-001" for call in calls)
     assert [row["id"] for row in result["code_history"]] == [f"e-{i}" for i in range(len(used))]
+    assert result["attempt_execution_ids"] == [f"e-{i}" for i in range(len(used))]
     assert len(result["analysis_log"]) == len(used)
     assert result["findings"] == [f"finding-{len(used) - 1}"]
     assert result["status"] == "completed"

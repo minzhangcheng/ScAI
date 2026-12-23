@@ -482,6 +482,18 @@
     ]
   ],
   [
+    "/api/session/{session_id}/max-directions-per-integration",
+    [
+      "GET"
+    ]
+  ],
+  [
+    "/api/session/{session_id}/max-directions-per-integration",
+    [
+      "POST"
+    ]
+  ],
+  [
     "/api/session/{session_id}/max-rounds",
     [
       "GET"

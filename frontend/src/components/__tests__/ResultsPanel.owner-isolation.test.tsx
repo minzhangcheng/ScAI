@@ -7,20 +7,10 @@
  * must expose no old-owner artifact even before a synchronization effect runs.
  */
 import { renderHook, act } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 
 import { useResultsController } from '../results/useResultsController'
 import { useAppStore, type Session, type PublicationFigure } from '../../stores/appStore'
-
-const mocks = vi.hoisted(() => ({
-  getReport: vi.fn(),
-}))
-
-vi.mock('../../hooks/useApi', () => ({
-  apiFetch: vi.fn(),
-  generateId: () => 'test-id',
-  useSession: () => ({ getReport: mocks.getReport }),
-}))
 
 function figure(name: string): PublicationFigure {
   return {
@@ -59,8 +49,6 @@ function session(
 
 describe('Results artifacts are owner-isolated', () => {
   beforeEach(() => {
-    mocks.getReport.mockReset()
-    mocks.getReport.mockResolvedValue(null)
     useAppStore.setState({ messages: [], language: 'en' } as any)
   })
 
@@ -110,36 +98,6 @@ describe('Results artifacts are owner-isolated', () => {
     rerender()
 
     expect(result.current.publicationFigures).toEqual([])
-    expect(result.current.report).toBeNull()
-  })
-
-  it('ignores a late source report response after the owner changed', async () => {
-    let resolveReport: ((value: unknown) => void) | undefined
-    mocks.getReport.mockImplementation(() => new Promise(resolve => {
-      resolveReport = resolve
-    }))
-
-    useAppStore.setState({
-      currentSession: session('source-session', { status: 'completed' }),
-      messages: [],
-    } as any)
-    const { result } = renderHook(() => useResultsController())
-
-    act(() => {
-      useAppStore.setState({
-        currentSession: session('child-session', { status: 'waiting_input' }),
-        messages: [],
-      } as any)
-    })
-
-    await act(async () => {
-      resolveReport?.({ final_summary: 'SOURCE-ONLY', generated_at: 'x' })
-      await Promise.resolve()
-    })
-
-    expect(result.current.report).toBeNull()
-    expect(result.current.loading).toBe(false)
-    expect(result.current.error).toBeNull()
   })
 
   it('clears messages in the same store transaction as an owner change', () => {

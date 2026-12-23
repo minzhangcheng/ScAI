@@ -19,6 +19,7 @@ from backend.models.schemas import (
     AnalysisState,
     APIResponse,
     DEFAULT_MAX_DIRECTIONS_PER_GATE,
+    DEFAULT_MAX_DIRECTIONS_PER_INTEGRATION,
     DEFAULT_ROUND_WAIT_SECONDS,
 )
 from backend.services.agent_default_secrets import (
@@ -324,6 +325,12 @@ class MaxDirectionsPerGateRequest(BaseModel):
     )
 
 
+class MaxDirectionsPerIntegrationRequest(BaseModel):
+    max_directions_per_integration: int = Field(
+        ge=0, le=10, default=DEFAULT_MAX_DIRECTIONS_PER_INTEGRATION
+    )
+
+
 @router.post("/session/{session_id}/prompts")
 async def update_prompts(session_id: str, request: Request, body: PromptUpdateRequest):
     """Update agent prompts"""
@@ -501,9 +508,42 @@ async def update_max_directions_per_gate(
 @router.get("/session/{session_id}/max-directions-per-gate")
 async def get_max_directions_per_gate(session_id: str, request: Request):
     """Get the current per-gate direction cap (0 = no cap)."""
+    validate_session_id(session_id)
     user_id = getattr(request.state, "user_id", "")
     state = await require_session_ownership(session_id=session_id, user_id=user_id)
     return {"max_directions_per_gate": state.max_directions_per_gate}
+
+
+@router.post("/session/{session_id}/max-directions-per-integration")
+async def update_max_directions_per_integration(
+    session_id: str, request: Request, body: MaxDirectionsPerIntegrationRequest
+):
+    """Cap how many directions one integration PI-decide gate may commit to (0 = no cap)."""
+    validate_session_id(session_id)
+    user_id = getattr(request.state, "user_id", "")
+    async with get_session_lock(session_id):
+        state = await require_session_ownership(session_id=session_id, user_id=user_id)
+        state.max_directions_per_integration = body.max_directions_per_integration
+        await update_session_cache(session_id, state)
+        await async_save_session(session_id, state)
+
+    limit = body.max_directions_per_integration
+    return APIResponse(
+        success=True,
+        message=(
+            "Integration direction cap removed" if limit == 0
+            else f"Integration direction cap updated to {limit}"
+        ),
+    )
+
+
+@router.get("/session/{session_id}/max-directions-per-integration")
+async def get_max_directions_per_integration(session_id: str, request: Request):
+    """Get the current integration-gate direction cap (0 = no cap)."""
+    validate_session_id(session_id)
+    user_id = getattr(request.state, "user_id", "")
+    state = await require_session_ownership(session_id=session_id, user_id=user_id)
+    return {"max_directions_per_integration": state.max_directions_per_integration}
 
 
 @router.post("/session/{session_id}/round-wait")

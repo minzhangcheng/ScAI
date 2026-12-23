@@ -276,6 +276,15 @@ async def run_reviewed_analysis(
             merged = dict(current)
             for key in ("code_history", "analysis_log"):
                 merged[key] = _merge_records(result.get(key), current.get(key))
+            merged_attempt_ids = []
+            for prior_cycle in record["cycles"]:
+                for execution_id in prior_cycle.get("execution_ids") or []:
+                    if execution_id not in merged_attempt_ids:
+                        merged_attempt_ids.append(execution_id)
+            if merged_attempt_ids:
+                merged["attempt_execution_ids"] = merged_attempt_ids
+            else:
+                merged.pop("attempt_execution_ids", None)
             result = merged
             result["figures"] = collect_figures(scopes)
             result["figure_review_records"] = [

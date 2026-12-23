@@ -73,11 +73,11 @@ async def wait_with_skip_time(
     Semantics (same as round-wait):
       -1  manual  → block forever for the event
        0  no-wait → return immediately as if timed out
-      >0  countdown → wait `wait_seconds + 60` seconds (60s buffer for client lag),
-                     then return as timed out
+      >0  countdown → wait `wait_seconds + 60` seconds (60s server buffer after
+                     the visible countdown), then return as timed out
 
-    When ``deadline_at`` is provided for a countdown gate, the absolute
-    server deadline wins over a fresh ``wait_seconds + 60`` window.
+    When ``deadline_at`` is provided for a countdown gate, that visible absolute
+    deadline wins over a fresh window and the server still adds its 60s buffer.
 
     Returns:
         True  if the event was signaled (user responded)
@@ -94,7 +94,7 @@ async def wait_with_skip_time(
         timeout = None
     elif deadline_at is not None:
         timeout = wait_seconds + 60
-        server_deadline = _as_utc(deadline_at)
+        server_deadline = _as_utc(deadline_at) + timedelta(seconds=60)
         remaining_seconds = (server_deadline - _utcnow()).total_seconds()
         logger.info(
             f"[{session_id}] {gate_name}: waiting until {server_deadline.isoformat()} "
@@ -138,7 +138,7 @@ def set_gate_deadline(analysis_state: AnalysisState, wait_seconds: int) -> Optio
     if wait_seconds <= 0:
         analysis_state.gate_deadline_at = None
         return None
-    deadline = _utcnow() + timedelta(seconds=wait_seconds + 60)
+    deadline = _utcnow() + timedelta(seconds=wait_seconds)
     analysis_state.gate_deadline_at = deadline
     return deadline
 

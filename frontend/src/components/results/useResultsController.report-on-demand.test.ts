@@ -48,7 +48,7 @@ describe('Results report loading', () => {
     } as any)
   })
 
-  it('renders results without fetching the report and downloads the summary on demand', async () => {
+  it('downloads the summary without fetching the report or exposing report-loading state', async () => {
     const { result } = renderHook(() => useResultsController())
 
     await act(async () => {
@@ -56,7 +56,10 @@ describe('Results report loading', () => {
     })
 
     expect(mocks.getReport).not.toHaveBeenCalled()
-    expect(result.current.loading).toBe(false)
+    expect(result.current).not.toHaveProperty('loadReport')
+    expect(result.current).not.toHaveProperty('loading')
+    expect(result.current).not.toHaveProperty('error')
+    expect(result.current).not.toHaveProperty('report')
 
     await act(async () => {
       result.current.downloadReport()

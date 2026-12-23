@@ -45,7 +45,6 @@ function renderResults(language: Language, roundResults: ReturnType<typeof round
     graphicAbstract: null,
     integratedReport: null,
     language,
-    loading: false,
     orderedFigures: [],
     publicationFigures: [],
     publicationTables: [],

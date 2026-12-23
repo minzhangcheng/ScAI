@@ -191,6 +191,7 @@ async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> No
     change_type = (
         "llm_failure" if reason == "marker_db_missing" else reason
     )
+    workflow_holds_gate = session_id in getattr(bindings, "workflows", {})
     payload = {
         "change_type": change_type,
         "version": getattr(state, "state_version", 0),
@@ -205,7 +206,7 @@ async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> No
         "species_input_info": getattr(state, "species_input_info", None),
         "gate_deadline_at": (
             state.gate_deadline_at.isoformat()
-            if getattr(state, "gate_deadline_at", None)
+            if workflow_holds_gate and getattr(state, "gate_deadline_at", None)
             else None
         ),
     }

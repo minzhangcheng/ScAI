@@ -162,3 +162,38 @@ class TestCleanup:
         assert provider._cleanup_complete is True
 
 # --- BaseAgent integration tests ---
+
+
+class TestBudgetTextDispatch:
+    @pytest.mark.asyncio
+    async def test_completion_reserve_sizes_the_prompt_without_capping_output(
+        self, provider, monkeypatch,
+    ):
+        from backend.utils.context_budget import resolve_ceiling
+
+        monkeypatch.setattr(provider, "get_context_window", lambda _agent: 8192)
+        messages = [{"role": "user", "content": "x" * 15_000}]
+
+        dispatch = await provider.budget_text_dispatch(
+            "pi", messages, max_tokens=None, completion_reserve=2048,
+        )
+
+        assert dispatch.report.ceiling == resolve_ceiling(8192, completion_reserve=2048)
+        assert dispatch.report.fits is True
+        assert dispatch.messages == messages
+        assert dispatch.max_tokens is None
+
+    @pytest.mark.asyncio
+    async def test_max_tokens_still_sizes_the_prompt_without_completion_reserve(
+        self, provider, monkeypatch,
+    ):
+        from backend.utils.context_budget import resolve_ceiling
+
+        monkeypatch.setattr(provider, "get_context_window", lambda _agent: 65536)
+
+        dispatch = await provider.budget_text_dispatch(
+            "pi", [{"role": "user", "content": "hello"}], max_tokens=4096,
+        )
+
+        assert dispatch.report.ceiling == resolve_ceiling(65536, completion_reserve=4096)
+        assert dispatch.max_tokens == 4096

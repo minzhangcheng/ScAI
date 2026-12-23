@@ -23,6 +23,27 @@ describe('useCountdownTimer', () => {
     expect(result.current.timeRemaining).toBe(355)
   })
 
+  it('shows five minutes for a 300 s deadline and expires before the server buffer', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-21T05:00:00Z'))
+    const deadlineAt = new Date(Date.now() + 300_000).toISOString()
+    const onExpire = vi.fn()
+
+    const { result } = renderHook(() => useCountdownTimer({
+      countdownSeconds: 300,
+      deadlineAt,
+      onExpire,
+    }))
+
+    expect(result.current.timeRemaining).toBe(300)
+    act(() => { vi.advanceTimersByTime(299_000) })
+    expect(result.current.timeRemaining).toBe(1)
+    expect(onExpire).not.toHaveBeenCalled()
+    act(() => { vi.advanceTimersByTime(1_000) })
+    expect(result.current.timeRemaining).toBe(0)
+    expect(onExpire).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps the server deadline when the page is reopened', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-21T05:00:00Z'))

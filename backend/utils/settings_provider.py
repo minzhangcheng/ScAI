@@ -232,6 +232,7 @@ class AgentSettingsProvider:
         messages: Sequence[Mapping[str, Any]],
         *,
         max_tokens: Optional[int] = None,
+        completion_reserve: Optional[int] = None,
         budget_factor: float = 1.0,
         anchor_count: int = 1,
         summarize=None,
@@ -244,6 +245,7 @@ class AgentSettingsProvider:
                 agent_name,
                 messages,
                 max_tokens=max_tokens,
+                completion_reserve=completion_reserve,
                 budget_factor=budget_factor,
                 anchor_count=anchor_count,
                 summarize=summarize,
@@ -267,12 +269,18 @@ class AgentSettingsProvider:
         messages: Sequence[Mapping[str, Any]],
         *,
         max_tokens: Optional[int] = None,
+        completion_reserve: Optional[int] = None,
         budget_factor: float = 1.0,
         anchor_count: int = 1,
         summarize=None,
         declare: bool = True,
     ) -> BudgetedTextDispatch:
-        """Apply the shared budget and record non-blocking technical facts."""
+        """Apply the shared budget and record non-blocking technical facts.
+
+        ``completion_reserve`` sizes the prompt ceiling without becoming an
+        API output cap; when omitted, ``max_tokens`` (or the shared default)
+        is reserved as before.
+        """
 
         from backend.utils.context_budget import (
             CompactionAction,
@@ -298,7 +306,9 @@ class AgentSettingsProvider:
             prepared,
             context_window=context_window,
             agent_label=agent_name,
-            completion_reserve=max_tokens,
+            completion_reserve=(
+                completion_reserve if completion_reserve is not None else max_tokens
+            ),
             budget_factor=budget_factor,
             anchor_count=anchor_count,
             summarize=summarize,

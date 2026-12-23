@@ -163,7 +163,10 @@ def _install_delegation_stubs(monkeypatch, state, executed):
         lambda current_state, msg: current_state.chat_messages.append(msg) or True,
     )
     monkeypatch.setattr(delegation_flow, "_build_chat_context", lambda _state: ("", []))
-    monkeypatch.setattr(delegation_flow, "_build_synthesis_prompt", lambda *_args: "prompt")
+    monkeypatch.setattr(
+        delegation_flow, "_build_synthesis_prompt",
+        lambda *_args, **_kwargs: "prompt",
+    )
     monkeypatch.setattr(delegation_flow, "AgentSettingsProvider", _Provider)
     monkeypatch.setattr(delegation_flow, "_execute_chat_agent", execute_agent)
 
@@ -238,3 +241,43 @@ async def test_bio_delegation_rejected_when_teardown_times_out(monkeypatch):
     errors = [content for msg_type, content in sent if msg_type == "chat_error"]
     assert len(errors) == 1
     assert "still saving" in errors[0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_synthesis_dispatch_uses_the_synthesis_completion_reserve(monkeypatch):
+    from backend.utils.context_budget import resolve_ceiling
+
+    state = AnalysisState(id="chat-synthesis-reserve", user_id="owner")
+    state.status = TaskStatus.COMPLETED
+    state.chat_messages = [{"role": "user", "content": "please run it"}]
+    sessions[state.id] = state
+    workflows.pop(state.id, None)
+    executed = []
+    _sent, manager, config = _install_delegation_stubs(monkeypatch, state, executed)
+    dispatches = []
+    prompt_budgets = []
+
+    class _SmallWindowProvider(_Provider):
+        def get_context_window(self, _agent_name):
+            return 8192
+
+        async def budget_text_dispatch(self, *_args, **kwargs):
+            dispatches.append(kwargs)
+            return SimpleNamespace(messages=[], max_tokens=kwargs.get("max_tokens"))
+
+    def build_prompt(*_args, char_budget=None, **_kwargs):
+        prompt_budgets.append(char_budget)
+        return "prompt"
+
+    monkeypatch.setattr(delegation_flow, "AgentSettingsProvider", _SmallWindowProvider)
+    monkeypatch.setattr(delegation_flow, "_build_synthesis_prompt", build_prompt)
+
+    try:
+        await asyncio.wait_for(_call_delegation_success(state, manager, config), 5)
+    finally:
+        sessions.pop(state.id, None)
+
+    assert prompt_budgets == [resolve_ceiling(8192, completion_reserve=2048) * 3]
+    assert len(dispatches) == 1
+    assert dispatches[0]["completion_reserve"] == 2048
+    assert dispatches[0]["max_tokens"] is None

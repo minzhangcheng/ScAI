@@ -1,6 +1,8 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
 
 from backend.config import SystemConfig
 from backend.models.api_requests import (
@@ -192,3 +194,73 @@ async def test_save_tracks_effective_gateway(monkeypatch, server_only, old_key, 
         assert {key: entry[key] for key in adaptive} == adaptive
         assert entry["default_context_window"] == 96000
     assert entry.get("context_window") == (64000 if server_only or not switched else None)
+
+
+@pytest.mark.asyncio
+async def test_integration_direction_cap_post_route_updates_and_reads(monkeypatch):
+    session_id = "route-integration-cap-test"
+    state = _state(session_id)
+    sessions[session_id] = state
+    monkeypatch.setattr(
+        session_config,
+        "require_session_ownership",
+        AsyncMock(return_value=state),
+    )
+    save_mock = AsyncMock()
+    cache_mock = AsyncMock()
+    monkeypatch.setattr(session_config, "async_save_session", save_mock)
+    monkeypatch.setattr(session_config, "update_session_cache", cache_mock)
+
+    try:
+        response = await session_config.update_max_directions_per_integration(
+            session_id,
+            _Request(),
+            session_config.MaxDirectionsPerIntegrationRequest(
+                max_directions_per_integration=0
+            ),
+        )
+        current = await session_config.get_max_directions_per_integration(
+            session_id, _Request()
+        )
+    finally:
+        sessions.pop(session_id, None)
+
+    assert state.max_directions_per_integration == 0
+    assert response.success is True
+    assert response.message == "Integration direction cap removed"
+    cache_mock.assert_awaited_once_with(session_id, state)
+    save_mock.assert_awaited_once_with(session_id, state)
+    assert current == {"max_directions_per_integration": 0}
+
+
+@pytest.mark.parametrize("value", [-1, 11])
+def test_integration_direction_cap_request_is_limited_to_ten(value):
+    with pytest.raises(ValidationError):
+        session_config.MaxDirectionsPerIntegrationRequest(
+            max_directions_per_integration=value
+        )
+
+
+def test_integration_direction_cap_uses_session_config_post_get_routes():
+    from backend.main import app
+
+    paths = app.openapi()["paths"]
+    legacy = "/api/session/{session_id}/config/max-directions-per-integration"
+    standard = "/api/session/{session_id}/max-directions-per-integration"
+    assert legacy not in paths
+    assert set(paths[standard]) == {"get", "post"}
+    assert "put" not in paths[standard]
+
+
+@pytest.mark.parametrize(
+    "getter_name",
+    ["get_max_directions_per_gate", "get_max_directions_per_integration"],
+)
+@pytest.mark.asyncio
+async def test_direction_cap_getters_validate_session_id(monkeypatch, getter_name):
+    ownership = AsyncMock()
+    monkeypatch.setattr(session_config, "require_session_ownership", ownership)
+    with pytest.raises(HTTPException) as exc_info:
+        await getattr(session_config, getter_name)("../bad", _Request())
+    assert exc_info.value.status_code == 400
+    ownership.assert_not_awaited()

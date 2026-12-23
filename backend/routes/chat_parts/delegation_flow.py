@@ -11,6 +11,48 @@ def bind_facade(facade) -> None:
 
 
 _DELEGATION_STOP = object()
+_FALLBACK_SYNTHESIS_CONTEXT_WINDOW = 262_144
+
+
+def _pi_context_window(provider) -> int | None:
+    """Return the PI context window, or None when it is unknown."""
+    from backend.config import PI_AGENT_NAME
+
+    try:
+        window = provider.get_context_window(PI_AGENT_NAME)
+    except Exception:
+        return None
+    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+        return None
+    return window
+
+
+def _synthesis_completion_reserve(window: int) -> int:
+    """Reserve at most a quarter of the PI window for the synthesis answer.
+
+    The shared 16k completion reserve would consume almost all of a small
+    local PI window and leave the prompt a few characters. Windows of 64k and
+    above keep the shared reserve unchanged.
+    """
+    from backend.utils.context_budget import DEFAULT_COMPLETION_RESERVE
+
+    return min(DEFAULT_COMPLETION_RESERVE, window // 4)
+
+
+def _synthesis_char_budget(provider) -> int:
+    """Size the PI synthesis prompt from its context window in characters."""
+    from backend.utils.context_budget import resolve_ceiling
+
+    fallback = resolve_ceiling(_FALLBACK_SYNTHESIS_CONTEXT_WINDOW) * 3
+    window = _pi_context_window(provider)
+    if window is None:
+        return fallback
+    try:
+        return resolve_ceiling(
+            window, completion_reserve=_synthesis_completion_reserve(window),
+        ) * 3
+    except Exception:
+        return fallback
 
 
 async def _execute_delegation_success(
@@ -175,19 +217,26 @@ async def _execute_delegation_success(
         "status": "synthesizing", "message": "PI synthesizing results...",
     })
 
+    delegation_provider = AgentSettingsProvider(state, config, global_client=llm_manager.openrouter, session_id=session_id)
     synthesis_prompt = _build_synthesis_prompt(
         user_message,
         delegation,
         agent_results,
+        char_budget=_synthesis_char_budget(delegation_provider),
     )
-    delegation_provider = AgentSettingsProvider(state, config, global_client=llm_manager.openrouter, session_id=session_id)
     pi_model = delegation_provider.get_model(PI_AGENT_NAME)
     pi_temp = delegation_provider.get_temperature(PI_AGENT_NAME)
 
+    synthesis_window = _pi_context_window(delegation_provider)
     dispatch = await delegation_provider.budget_text_dispatch(
         PI_AGENT_NAME,
         [{"role": "user", "content": synthesis_prompt}],
         max_tokens=NO_OUTPUT_TOKEN_CAP,
+        completion_reserve=(
+            _synthesis_completion_reserve(synthesis_window)
+            if synthesis_window is not None
+            else None
+        ),
     )
     pi_response = await llm_manager.openrouter.chat(
         model=pi_model,
