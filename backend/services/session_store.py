@@ -65,15 +65,18 @@ class _SessionSaver:
         self.saving = False
         self.last_status: Optional[TaskStatus] = None
 
-    def mark_status(self, state: AnalysisState) -> bool:
-        """Record the state's status; report whether it entered a forced one."""
+    def enters_forced_status(self, state: AnalysisState) -> bool:
+        """Whether this state's status would enter a forced-save status."""
         status = getattr(state, "status", None)
-        entered = (
+        return (
             status in _FORCE_SAVE_STATUSES
             and self.last_status not in _FORCE_SAVE_STATUSES
         )
+
+    def record_status(self, state: AnalysisState) -> None:
+        """Record the status only after its durable write has succeeded."""
+        status = getattr(state, "status", None)
         self.last_status = status
-        return entered
 
     def refill_pending(self, state: AnalysisState) -> None:
         if self.pending_state is None:
@@ -92,6 +95,17 @@ def _saver_for(session_id: str) -> _SessionSaver:
         saver = _SessionSaver()
         _SESSION_SAVERS[session_id] = saver
     return saver
+
+
+def discard_session_saver(session_id: str) -> None:
+    """Drop a deleted/evicted session's saver and cancel any sleeping write."""
+    saver = _SESSION_SAVERS.pop(session_id, None)
+    if saver is None:
+        return
+    saver.pending_state = None
+    task = saver.task
+    if task is not None and not task.done() and not saver.saving:
+        task.cancel()
 
 # Session-level recovery block when AnalysisState cannot be loaded for display.
 # Checked by assert_recovery_clear(session_id=...) as a fail-closed fallback.
@@ -459,9 +473,9 @@ async def _persist_dump_under_lifecycle(
 
     dumped = _durable_state_dump(state, session_id=session_id)
     saver = _saver_for(session_id)
-    saver.last_status = getattr(state, "status", None)
     async with get_lifecycle_lock(session_id):
         await run_in_owned_thread(_externalize_and_write, session_id, dumped)
+        saver.record_status(state)
         _discard_trailing_save_state(session_id)
 
 
@@ -471,7 +485,7 @@ def save_session_to_disk(session_id: str, state: AnalysisState) -> None:
         session_id,
         _durable_state_dump(state, session_id=session_id),
     )
-    _saver_for(session_id).last_status = getattr(state, "status", None)
+    _saver_for(session_id).record_status(state)
     _discard_trailing_save_state(session_id)
 
 
@@ -485,7 +499,7 @@ async def _async_save_session_under_lifecycle(
 
     assert_generation_writable(session_id, state)
     saver = _saver_for(session_id)
-    if saver.mark_status(state):
+    if saver.enters_forced_status(state):
         force = True
     now = time.monotonic()
     if not force:
@@ -503,6 +517,7 @@ async def _async_save_session_under_lifecycle(
     # racing with in-place mutation); offload the blob writes + JSON write.
     dumped = _durable_state_dump(state, session_id=session_id)
     await run_in_owned_thread(_externalize_and_write, session_id, dumped)
+    saver.record_status(state)
     _discard_trailing_save_state(session_id)
 
 

@@ -124,13 +124,21 @@ def prompt_char_budget(
 
 
 def validated_context_window(provider: Any, agent_name: str) -> Optional[int]:
-    """Return the provider's usable context window, or None when unset/invalid."""
+    """Return the provider's usable context window, or None when unset/invalid.
+
+    The window must exceed the framing reserve shared with ``ContextBudget``,
+    otherwise downstream budgeting would reject it.
+    """
 
     try:
         window = provider.get_context_window(agent_name)
     except Exception:
         return None
-    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+    if (
+        not isinstance(window, int)
+        or isinstance(window, bool)
+        or window <= FRAMING_RESERVE_TOKENS
+    ):
         return None
     return window
 

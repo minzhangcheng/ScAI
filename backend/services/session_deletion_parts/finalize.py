@@ -190,6 +190,8 @@ def cleanup_failed_import_generation(session_id: str, *, bindings) -> bool:
         _binding_sessions.pop(session_id, None)
         _binding_session_access_times.pop(session_id, None)
         _binding_last_save_times.pop(session_id, None)
+        from backend.services.session_store import discard_session_saver
+        discard_session_saver(session_id)
         _binding_release_session_lock_slot(session_id)
         if not _binding_complete_tombstone_cleanup(
             session_id, owner_id, generation,
@@ -441,6 +443,8 @@ async def _tombstone_detach_and_publish(session_id: str, state, owner_id: str, *
             _binding_report_websockets.pop(session_id, None)
             _binding_session_access_times.pop(session_id, None)
             _binding_last_save_times.pop(session_id, None)
+            from backend.services.session_store import discard_session_saver
+            discard_session_saver(session_id)
 
         async with _binding_chat_task_lock:
             chat_sandbox = _binding_chat_sandboxes.pop(session_id, None)

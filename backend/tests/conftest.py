@@ -14,11 +14,19 @@ import pytest_asyncio  # noqa: E402
 @pytest.fixture(autouse=True)
 def _isolate_registries():
     """Keep the process-wide session and workflow registries test-local."""
-    from backend.state import sessions, workflows
+    from backend.services import session_store
+    from backend.state import last_save_times, sessions, workflows
 
+    def clear_savers() -> None:
+        for session_id in list(session_store._SESSION_SAVERS):
+            session_store.discard_session_saver(session_id)
+        last_save_times.clear()
+
+    clear_savers()
     sessions.clear()
     workflows.clear()
     yield
+    clear_savers()
     sessions.clear()
     workflows.clear()
 

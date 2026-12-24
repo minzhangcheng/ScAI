@@ -575,19 +575,32 @@ def _fit_prompt_to_budget(prompt: str, char_budget: int) -> str:
 class _PromptItem:
     """One budgetable prompt evidence section."""
 
-    __slots__ = ("key", "priority", "allocate", "text")
+    __slots__ = ("key", "priority", "allocate", "omission_note", "text")
 
-    def __init__(self, key: str, priority: int, allocate: Callable[[int], str]) -> None:
+    def __init__(
+        self,
+        key: str,
+        priority: int,
+        allocate: Callable[[int], str],
+        omission_note: str = "",
+    ) -> None:
         self.key = key
         self.priority = priority
         self.allocate = allocate
+        self.omission_note = omission_note
         self.text = ""
+
+
+def _omitted_section_note(label: str) -> str:
+    return f"Prompt budget: {label} omitted to fit the prompt budget."
 
 
 def _fit_rendered(
     render: Callable[[int], str],
     full_limit: int,
     remaining: int,
+    *,
+    omission_note: str = "",
 ) -> str:
     """Render at its full limit, shrinking only when the remainder is tight."""
     if remaining <= 0:
@@ -606,7 +619,9 @@ def _fit_rendered(
         text = render(limit)
         if len(text) <= remaining:
             return text
-    return text[:remaining] if text else ""
+    if omission_note and len(omission_note) <= remaining:
+        return omission_note
+    return ""
 
 
 def _evidence_item(
@@ -617,14 +632,18 @@ def _evidence_item(
     full_limit: int,
     prefix: str = "",
     suffix: str = "",
+    omission_label: str = "",
 ) -> _PromptItem:
+    note = _omitted_section_note(omission_label) if omission_label else ""
+
     def allocate(remaining: int) -> str:
         return _fit_rendered(
             lambda limit: prefix + _synthesis_evidence_text(raw, limit=limit) + suffix,
             full_limit,
             remaining,
+            omission_note=note,
         )
-    return _PromptItem(key, priority, allocate)
+    return _PromptItem(key, priority, allocate, note)
 
 
 def _source_text_item(
@@ -633,12 +652,18 @@ def _source_text_item(
     text: str,
     *,
     prefix: str = "",
+    omission_label: str = "",
 ) -> _PromptItem:
     source = prefix + text
+    note = _omitted_section_note(omission_label) if omission_label else ""
 
     def allocate(remaining: int) -> str:
-        return source[:remaining] if len(source) > remaining else source
-    return _PromptItem(key, priority, allocate)
+        if remaining <= 0:
+            return ""
+        if len(source) <= remaining:
+            return source
+        return note if note and len(note) <= remaining else ""
+    return _PromptItem(key, priority, allocate, note)
 
 
 def _drop_only_item(
@@ -655,7 +680,7 @@ def _drop_only_item(
         if len(full) <= remaining:
             return full
         return omission_note if len(omission_note) <= remaining else ""
-    return _PromptItem(key, priority, allocate)
+    return _PromptItem(key, priority, allocate, omission_note)
 
 
 def _omission_notes(code_omitted: int, output_omitted: int) -> str:
@@ -676,6 +701,7 @@ def _omission_notes(code_omitted: int, output_omitted: int) -> str:
 def _executions_item(model: _ExecutionModel, priority: int) -> _PromptItem:
     has_code = any(execution.get("code") not in (None, "") for execution in model.executions)
     has_output = any(execution.get("output") not in (None, "") for execution in model.executions)
+    note = _omitted_section_note("execution records")
 
     def render_variant(include_code: bool, include_output: bool, limit: int) -> str:
         executions, code_omitted, output_omitted = _execution_records_for_prompt(
@@ -712,9 +738,10 @@ def _executions_item(model: _ExecutionModel, priority: int) -> _PromptItem:
             lambda limit: render_variant(False, False, limit),
             _EXECUTION_EVIDENCE_LIMIT,
             remaining,
+            omission_note=note,
         )
 
-    return _PromptItem("executions", priority, allocate)
+    return _PromptItem("executions", priority, allocate, note)
 
 
 def _execution_items_for_model(model: _ExecutionModel) -> List[_PromptItem]:
@@ -722,6 +749,7 @@ def _execution_items_for_model(model: _ExecutionModel) -> List[_PromptItem]:
     if model.brief:
         items.append(_evidence_item(
             "brief", 95, model.brief, full_limit=max(1, len(model.brief)),
+            omission_label="evidence brief",
         ))
     if model.outcome:
         outcome_text = json.dumps(model.outcome, ensure_ascii=False, indent=2)
@@ -729,24 +757,28 @@ def _execution_items_for_model(model: _ExecutionModel) -> List[_PromptItem]:
             "outcome", 95, outcome_text,
             full_limit=len(outcome_text),
             prefix="Delegate execution outcome (reported by the executor):\n",
+            omission_label="delegate execution outcome",
         ))
     if model.chat_plan is not None:
         items.append(_evidence_item(
             "chat_plan", 60, model.chat_plan.get("markdown") or "",
             full_limit=6000,
             prefix=f"Chat plan {model.chat_plan.get('key')} (ticked steps and results):\n",
+            omission_label="chat plan",
         ))
     for key, title, value in model.review_sections:
         items.append(_evidence_item(
             f"review:{key}", 60, value,
             full_limit=_REVIEW_EVIDENCE_LIMIT,
             prefix=title + ":\n",
+            omission_label=title,
         ))
     if model.errors:
         items.append(_evidence_item(
             "errors", 80, model.errors,
             full_limit=16_000,
             prefix="Executor tool/code errors (attempt records; later recovery is possible):\n",
+            omission_label="executor tool/code errors",
         ))
     if model.figure_attempts:
         items.append(_drop_only_item(
@@ -764,15 +796,20 @@ def _execution_items_for_model(model: _ExecutionModel) -> List[_PromptItem]:
             "figures", 75, figures_text,
             full_limit=len(figures_text),
             prefix="Figure artifacts returned for this delegation:\n",
+            omission_label="figure artifacts",
         ))
     if model.summaries:
         items.append(_evidence_item(
             "summaries", 80, model.summaries,
             full_limit=16_000,
             prefix="Executor report summaries (agent-authored):\n",
+            omission_label="executor report summaries",
         ))
     if model.scope_note:
-        items.append(_source_text_item("scope_note", 100, model.scope_note))
+        items.append(_source_text_item(
+            "scope_note", 100, model.scope_note,
+            omission_label="execution scope note",
+        ))
     if model.executions:
         items.append(_executions_item(model, 85))
     if model.score_definitions:
@@ -783,6 +820,7 @@ def _execution_items_for_model(model: _ExecutionModel) -> List[_PromptItem]:
                 "Registered score definitions (session-wide structured method records; "
                 "may predate this delegation):\n"
             ),
+            omission_label="registered score definitions",
         ))
     if model.has_records:
         availability = (
@@ -791,7 +829,10 @@ def _execution_items_for_model(model: _ExecutionModel) -> List[_PromptItem]:
             f"{len(model.score_definitions)} score definitions. "
             "Absent records do not establish how a computation was performed."
         )
-        items.append(_source_text_item("availability", 5, availability))
+        items.append(_source_text_item(
+            "availability", 5, availability,
+            omission_label="record availability",
+        ))
     return items
 
 
@@ -847,6 +888,7 @@ def _build_bounded_synthesis_prompt(
                     f"{agent_name}:summary", 90, str(summary),
                     full_limit=24000 if is_literature else 6000,
                     prefix="Summary:\n", suffix="\n",
+                    omission_label=f"summary for {agent_name} agent",
                 )
                 agent_slots.append(summary_item)
                 items.append(summary_item)
@@ -863,6 +905,7 @@ def _build_bounded_synthesis_prompt(
                 fallback = _source_text_item(
                     f"{agent_name}:fallback", 70,
                     json.dumps(result, ensure_ascii=False, indent=2),
+                    omission_label=f"fallback result for {agent_name} agent",
                 )
                 agent_slots.append(fallback)
                 items.append(fallback)
@@ -880,11 +923,17 @@ def _build_bounded_synthesis_prompt(
         return _fit_prompt_to_budget(fixed_prompt, char_budget)
 
     remaining = char_budget - base_length
-    for item in sorted(items, key=lambda entry: entry.priority, reverse=True):
-        if remaining <= 0:
-            item.text = ""
-            continue
-        item.text = item.allocate(remaining)
+    ordered = sorted(items, key=lambda entry: entry.priority, reverse=True)
+    notes_after = sum(len(item.omission_note) for item in ordered if item.omission_note)
+    for item in ordered:
+        note = item.omission_note
+        if note:
+            notes_after -= len(note)
+        allowance = remaining - notes_after
+        text = item.allocate(allowance) if allowance > 0 else ""
+        if not text and note and len(note) <= allowance:
+            text = note
+        item.text = text
         remaining -= len(item.text)
     prompt = "\n".join(
         slot if isinstance(slot, str) else slot.text for slot in slots

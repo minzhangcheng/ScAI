@@ -12,7 +12,10 @@ from backend.config import (
     CLEANUP_INTERVAL, EXPORT_TEMP_PREFIXES, IMPORT_JOB_TTL, MAX_CACHED_SESSIONS,
     PREPARED_EXPORT_TTL, SESSION_CACHE_TTL, UPLOAD_TEMP_DIR,
 )
-from backend.services.session_store import _async_save_session_under_lifecycle
+from backend.services.session_store import (
+    _async_save_session_under_lifecycle,
+    discard_session_saver,
+)
 from backend.services.export_lifecycle import (
     EXPORT_OWNERSHIP_MARKER_SUFFIX,
     cleanup_export_record,
@@ -162,6 +165,7 @@ async def _evict_single_session(
                     sessions.pop(session_id, None)
                     session_access_times.pop(session_id, None)
                     last_save_times.pop(session_id, None)
+                    discard_session_saver(session_id)
                 report_websockets.pop(session_id, None)
                 # Keep the per-session mutation lock: eviction is not deletion,
                 # and dropping it lets a concurrent route create a second lock.

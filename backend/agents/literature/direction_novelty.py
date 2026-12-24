@@ -1064,6 +1064,7 @@ Respond ONLY with valid JSON (no markdown, no code fences):
         intervention_fn: Optional[Callable[..., Any]],
         timeout_seconds: Optional[float] = None,
         pause_deadlines_fn: Optional[Callable[[float], None]] = None,
+        pause_waits_fn: Optional[Callable[[float, float], None]] = None,
         failure_fn: Optional[Callable[[UpstreamExhaustedError], None]] = None,
         agent_name: str = "pi",
     ) -> Any:
@@ -1095,8 +1096,11 @@ Respond ONLY with valid JSON (no markdown, no code fences):
                         failure_kind="timeout",
                     ) from exc
                 finally:
-                    if pause_deadlines_fn is not None:
-                        pause_deadlines_fn(max(0.0, time.monotonic() - started))
+                    ended = time.monotonic()
+                    if pause_waits_fn is not None:
+                        pause_waits_fn(started, ended)
+                    elif pause_deadlines_fn is not None:
+                        pause_deadlines_fn(max(0.0, ended - started))
             except UpstreamExhaustedError as error:
                 if failure_fn is not None:
                     failure_fn(error)
@@ -1109,8 +1113,11 @@ Respond ONLY with valid JSON (no markdown, no code fences):
                 )
                 paused_at = time.monotonic()
                 action = await intervention_fn(error, intervention_node, state)
-                if pause_deadlines_fn is not None:
-                    pause_deadlines_fn(max(0.0, time.monotonic() - paused_at))
+                paused_until = time.monotonic()
+                if pause_waits_fn is not None:
+                    pause_waits_fn(paused_at, paused_until)
+                elif pause_deadlines_fn is not None:
+                    pause_deadlines_fn(max(0.0, paused_until - paused_at))
                 action_name = str(getattr(action, "value", action)).lower()
                 if "retry" in action_name:
                     continue
@@ -1639,6 +1646,24 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                     for start in range(0, len(remaining_articles), DIRECTION_EXTRACTION_BATCH)
                 ]
                 if batch_groups:
+                    wait_intervals: List[Tuple[float, float]] = []
+
+                    def record_wait(started_at: float, ended_at: float) -> None:
+                        if ended_at > started_at:
+                            wait_intervals.append((started_at, ended_at))
+
+                    def excluded_wait_seconds() -> float:
+                        total = 0.0
+                        cursor: Optional[float] = None
+                        for interval_start, interval_end in sorted(wait_intervals):
+                            if cursor is None or interval_start > cursor:
+                                total += interval_end - interval_start
+                                cursor = interval_end
+                            elif interval_end > cursor:
+                                total += interval_end - cursor
+                                cursor = interval_end
+                        return max(0.0, total)
+
                     semaphore = asyncio.Semaphore(DIRECTION_EXTRACTION_CONCURRENCY)
                     failed: List[Optional[Exception]] = [None]
 
@@ -1663,7 +1688,8 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                                     (candidate, task, batch_articles), {},
                                     state=state, phase=checkpoint.phase,
                                     intervention_fn=None,
-                                    pause_deadlines_fn=pause_deadlines_fn,
+                                    pause_deadlines_fn=None,
+                                    pause_waits_fn=record_wait,
                                     agent_name="literature",
                                 )
                             except Exception as exc:
@@ -1678,12 +1704,16 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                     ]
                     cancelled = False
                     try:
-                        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                        for batch_task in tasks:
-                            batch_task.cancel()
-                        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                        try:
+                            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                            for batch_task in tasks:
+                                batch_task.cancel()
+                            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                    finally:
+                        if pause_deadlines_fn is not None:
+                            pause_deadlines_fn(excluded_wait_seconds())
                     first_error: Optional[BaseException] = None
                     for outcome in outcomes:
                         if isinstance(outcome, BaseException):
