@@ -265,6 +265,25 @@ def test_synthesis_hard_cap_preserves_head_and_instructions():
     assert "[Prompt truncated to fit the context budget.]" in prompt
 
 
+def test_synthesis_prompt_service_is_the_shared_implementation():
+    from backend.routes.chat_parts import delegation
+    from backend.services import chat_synthesis_prompt
+
+    assert delegation._build_synthesis_prompt is chat_synthesis_prompt._build_synthesis_prompt
+    assert delegation._build_execution_context is chat_synthesis_prompt._build_execution_context
+    assert delegation._build_synthesis_prompt_with_options is (
+        chat_synthesis_prompt._build_synthesis_prompt_with_options
+    )
+
+    class SmallWindowProvider:
+        def get_context_window(self, _agent_name):
+            return 4096
+
+    assert delegation_flow._synthesis_char_budget(SmallWindowProvider()) == int(
+        resolve_ceiling(4096, completion_reserve=1024) * 3.0
+    )
+
+
 def test_synthesis_hard_cap_keeps_instructions_when_request_exceeds_budget():
     result = {
         "status": "completed",

@@ -35,6 +35,8 @@ PI_DIRECTION_REVIEW_RESERVE_SECONDS = 90.0
 # Each extraction request carries at most this many articles so one slow
 # model call cannot force the whole task back through every article.
 DIRECTION_EXTRACTION_BATCH = 6
+# Bounded parallel extraction batches per task; each batch is one model call.
+DIRECTION_EXTRACTION_CONCURRENCY = 2
 from ...models.schemas import (
     AnalysisState,
     DirectionSearchQuery,
@@ -960,19 +962,16 @@ Respond ONLY with valid JSON (no markdown, no code fences):
         ).hexdigest()[:20]
         round_number = int(getattr(state, "current_round", 0) or 0) if state is not None else 0
         cycle = int(getattr(state, "integration_cycle", 0) or 0) if state is not None else 0
-        legacy = (
-            f"{phase}:{round_number}:{cycle}:" + ",".join(ids) +
-            f":{question_hash}:{PI_DIRECTION_SEARCH_POLICY_VERSION}"
-        )
+        prefix = f"{phase}:{round_number}:{cycle}:"
+        suffix = f":{question_hash}:{PI_DIRECTION_SEARCH_POLICY_VERSION}"
+        ids_text = ",".join(ids)
+        legacy = prefix + ids_text + suffix
         if len(legacy) <= 300:
             return legacy
         # A wide candidate list must not outgrow the checkpoint model. The
         # full ids stay in candidate_ids, so resume validation is unchanged.
-        digest = hashlib.sha256(",".join(ids).encode()).hexdigest()[:16]
-        return (
-            f"{phase}:{round_number}:{cycle}:" + f"ids-{digest}" +
-            f":{question_hash}:{PI_DIRECTION_SEARCH_POLICY_VERSION}"
-        )
+        digest = hashlib.sha256(ids_text.encode()).hexdigest()[:16]
+        return f"{prefix}ids-{digest}{suffix}"
 
     @staticmethod
     def _checkpoint_store(state: Optional[AnalysisState]) -> Optional[Dict[str, Any]]:
@@ -1125,6 +1124,10 @@ Respond ONLY with valid JSON (no markdown, no code fences):
                 raise
 
     @staticmethod
+    def _article_pmid(article: Dict[str, Any]) -> str:
+        return str(article.get("pmid") or article.get("pubmed_id") or "").strip()
+
+    @staticmethod
     def _direction_article_from_raw(
         article: Dict[str, Any],
         *,
@@ -1132,7 +1135,7 @@ Respond ONLY with valid JSON (no markdown, no code fences):
         task_id: str,
         query: str,
     ) -> DirectionArticleInventory:
-        pmid = str(article.get("pmid") or article.get("pubmed_id") or "").strip()
+        pmid = DirectionNoveltyMixin._article_pmid(article)
         title = str(article.get("title") or "")
         return DirectionArticleInventory(
             pmid=pmid,
@@ -1190,7 +1193,7 @@ Respond ONLY with valid JSON (no markdown, no code fences):
             return [], []
         article_payload = [
             {
-                "pmid": str(a.get("pmid") or a.get("pubmed_id") or ""),
+                "pmid": self._article_pmid(a),
                 "title": str(a.get("title") or ""),
                 "abstract": str(a.get("abstract") or "")[:5000],
             }
@@ -1225,7 +1228,7 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                 "Literature extraction returned no items for retained articles; raw inventory retained."
             ]
         by_pmid = {
-            str(a.get("pmid") or a.get("pubmed_id") or ""): a for a in articles
+            self._article_pmid(a): a for a in articles
         }
         output: List[DirectionLiteratureExtraction] = []
         limitations: List[str] = []
@@ -1601,9 +1604,8 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                 execution.total_hit_count = None
             seen_pmids: set[str] = set()
             raw_pmids = [
-                str(a.get("pmid") or a.get("pubmed_id") or "")
-                for a in articles
-                if str(a.get("pmid") or a.get("pubmed_id") or "")
+                pmid for a in articles
+                if (pmid := self._article_pmid(a))
             ]
             if not resume_extraction:
                 execution.duplicate_count = max(0, len(raw_pmids) - len(set(raw_pmids)))
@@ -1623,7 +1625,7 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                 seen_extraction_pmids: set[str] = set()
                 remaining_articles: List[Dict[str, Any]] = []
                 for article in articles:
-                    pmid = str(article.get("pmid") or article.get("pubmed_id") or "")
+                    pmid = self._article_pmid(article)
                     if pmid and pmid in seen_extraction_pmids:
                         continue
                     if pmid:
@@ -1631,39 +1633,87 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                         if pmid in completed_pmids:
                             continue
                     remaining_articles.append(article)
-                limits = []
-                for start in range(0, len(remaining_articles), DIRECTION_EXTRACTION_BATCH):
-                    batch_articles = remaining_articles[
-                        start:start + DIRECTION_EXTRACTION_BATCH
+                limits: List[str] = []
+                batch_groups = [
+                    remaining_articles[start:start + DIRECTION_EXTRACTION_BATCH]
+                    for start in range(0, len(remaining_articles), DIRECTION_EXTRACTION_BATCH)
+                ]
+                if batch_groups:
+                    semaphore = asyncio.Semaphore(DIRECTION_EXTRACTION_CONCURRENCY)
+                    failed: List[Optional[Exception]] = [None]
+
+                    async def extract_batch(batch_articles):
+                        batch_pmids = [
+                            pmid for article in batch_articles
+                            if (pmid := self._article_pmid(article))
+                        ]
+                        async with semaphore:
+                            if failed[0] is not None:
+                                return batch_pmids, [], [], None, True
+                            if time.monotonic() >= deadline:
+                                error = UpstreamExhaustedError(
+                                    "Direction literature extraction exceeded the candidate deadline",
+                                    agent_name="literature", failure_kind="timeout",
+                                )
+                                failed[0] = error
+                                return batch_pmids, [], [], error, False
+                            try:
+                                extractions, batch_limits = await self._direction_llm_call_with_intervention(
+                                    self._extract_direction_search_articles,
+                                    (candidate, task, batch_articles), {},
+                                    state=state, phase=checkpoint.phase,
+                                    intervention_fn=None,
+                                    pause_deadlines_fn=pause_deadlines_fn,
+                                    agent_name="literature",
+                                )
+                            except Exception as exc:
+                                if failed[0] is None:
+                                    failed[0] = exc
+                                return batch_pmids, [], [], exc, False
+                        return batch_pmids, extractions, batch_limits, None, False
+
+                    tasks = [
+                        asyncio.create_task(extract_batch(batch_articles))
+                        for batch_articles in batch_groups
                     ]
-                    batch_pmids = [
-                        str(article.get("pmid") or article.get("pubmed_id") or "")
-                        for article in batch_articles
-                        if str(article.get("pmid") or article.get("pubmed_id") or "")
-                    ]
-                    extractions, batch_limits = await self._direction_llm_call_with_intervention(
-                        self._extract_direction_search_articles,
-                        (candidate, task, batch_articles), {},
-                        state=state, phase=checkpoint.phase,
-                        intervention_fn=None,
-                        pause_deadlines_fn=pause_deadlines_fn,
-                        agent_name="literature",
-                    )
-                    batch_pmid_set = set(batch_pmids)
-                    checkpoint.extractions = [
-                        item for item in checkpoint.extractions
-                        if not (
-                            task.task_id in item.task_ids
-                            and item.pmid in batch_pmid_set
-                        )
-                    ]
-                    checkpoint.extractions.extend(extractions)
-                    if not batch_limits:
-                        execution.extracted_pmids = list(
-                            dict.fromkeys([*execution.extracted_pmids, *batch_pmids])
-                        )
-                    limits.extend(batch_limits)
-                    self._save_direction_checkpoint(state, checkpoint)
+                    cancelled = False
+                    try:
+                        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        for batch_task in tasks:
+                            batch_task.cancel()
+                        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                    first_error: Optional[BaseException] = None
+                    for outcome in outcomes:
+                        if isinstance(outcome, BaseException):
+                            first_error = outcome
+                            break
+                        batch_pmids, extractions, batch_limits, batch_error, skipped = outcome
+                        if batch_error is not None:
+                            first_error = batch_error
+                            break
+                        if skipped:
+                            first_error = failed[0]
+                            break
+                        batch_pmid_set = set(batch_pmids)
+                        checkpoint.extractions = [
+                            item for item in checkpoint.extractions
+                            if not (
+                                task.task_id in item.task_ids
+                                and item.pmid in batch_pmid_set
+                            )
+                        ]
+                        checkpoint.extractions.extend(extractions)
+                        if not batch_limits:
+                            execution.extracted_pmids = list(
+                                dict.fromkeys([*execution.extracted_pmids, *batch_pmids])
+                            )
+                        limits.extend(batch_limits)
+                    if cancelled:
+                        raise asyncio.CancelledError()
+                    if first_error is not None:
+                        raise first_error
                 for limitation in limits:
                     self._add_direction_limitation(
                         checkpoint, task.direction_id, limitation

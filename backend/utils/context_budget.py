@@ -19,6 +19,7 @@ from backend.utils.formatting import truncate_for_llm
 logger = logging.getLogger(__name__)
 
 CHARS_PER_TOKEN: float = 3.5
+PROMPT_CHARS_PER_TOKEN: float = 3.0
 FRAMING_RESERVE_TOKENS: int = 512
 DEFAULT_COMPLETION_RESERVE: int = 16_384
 RECENT_PROTECT: int = 6
@@ -107,6 +108,31 @@ def resolve_ceiling(
         completion_reserve=completion_reserve,
         budget_factor=budget_factor,
     ).prompt_ceiling
+
+
+def prompt_char_budget(
+    context_window: int,
+    completion_reserve: int = DEFAULT_COMPLETION_RESERVE,
+) -> int:
+    """Return the character allowance for a prompt at this context window."""
+
+    return int(
+        resolve_ceiling(
+            context_window, completion_reserve=completion_reserve,
+        ) * PROMPT_CHARS_PER_TOKEN
+    )
+
+
+def validated_context_window(provider: Any, agent_name: str) -> Optional[int]:
+    """Return the provider's usable context window, or None when unset/invalid."""
+
+    try:
+        window = provider.get_context_window(agent_name)
+    except Exception:
+        return None
+    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+        return None
+    return window
 
 
 @dataclass(frozen=True)

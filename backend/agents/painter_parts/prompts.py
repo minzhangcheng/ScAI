@@ -14,12 +14,14 @@ import re
 from dataclasses import dataclass
 from typing import Any, List, Sequence, Tuple
 
+from backend.utils.context_budget import PROMPT_CHARS_PER_TOKEN
+
 from .evidence_context import build_graphic_evidence_context
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_INPUT_TOKENS = 30_000
-CHARS_PER_TOKEN = 3
+CHARS_PER_TOKEN = PROMPT_CHARS_PER_TOKEN
 REVISION_IMAGE_TOKEN_ALLOWANCE = 300
 
 

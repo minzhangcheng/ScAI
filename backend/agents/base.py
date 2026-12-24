@@ -114,11 +114,10 @@ class BaseAgent(ABC):
         return str(label) if label is not None else "unknown"
 
     def _resolve_context_window(self) -> int:
-        try:
-            value = self._provider.get_context_window(self._agent_label())
-        except Exception:
-            value = None
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 8_192:
+        from ..utils.context_budget import validated_context_window
+
+        value = validated_context_window(self._provider, self._agent_label())
+        if value is not None:
             return value
         # Context budgeting is observational and must not make a dispatch fail
         # when a legacy/test provider does not implement the new setting yet.

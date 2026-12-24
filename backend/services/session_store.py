@@ -54,12 +54,44 @@ _FORCE_SAVE_STATUSES = frozenset({
     TaskStatus.GENERATING_REPORT, TaskStatus.PAUSED, TaskStatus.STOPPED,
 })
 
+class _SessionSaver:
+    """Per-session write state: one pending state and at most one writer task."""
+
+    __slots__ = ("pending_state", "task", "saving", "last_status")
+
+    def __init__(self) -> None:
+        self.pending_state: Optional[AnalysisState] = None
+        self.task: Optional[asyncio.Task] = None
+        self.saving = False
+        self.last_status: Optional[TaskStatus] = None
+
+    def mark_status(self, state: AnalysisState) -> bool:
+        """Record the state's status; report whether it entered a forced one."""
+        status = getattr(state, "status", None)
+        entered = (
+            status in _FORCE_SAVE_STATUSES
+            and self.last_status not in _FORCE_SAVE_STATUSES
+        )
+        self.last_status = status
+        return entered
+
+    def refill_pending(self, state: AnalysisState) -> None:
+        if self.pending_state is None:
+            self.pending_state = state
+
+
 # Throttled saves remember the newest state and write it once the interval
 # elapses, so a quiet session can never keep a gate/terminal status only in
-# memory. One pending task per session; later calls only refresh the state.
-_TRAILING_SAVE_TASKS: Dict[str, asyncio.Task] = {}
-_TRAILING_SAVE_STATES: Dict[str, AnalysisState] = {}
-_TRAILING_SAVE_SAVING: set[str] = set()
+# memory. One saver per session; later calls only refresh the pending state.
+_SESSION_SAVERS: Dict[str, _SessionSaver] = {}
+
+
+def _saver_for(session_id: str) -> _SessionSaver:
+    saver = _SESSION_SAVERS.get(session_id)
+    if saver is None:
+        saver = _SessionSaver()
+        _SESSION_SAVERS[session_id] = saver
+    return saver
 
 # Session-level recovery block when AnalysisState cannot be loaded for display.
 # Checked by assert_recovery_clear(session_id=...) as a fail-closed fallback.
@@ -426,6 +458,8 @@ async def _persist_dump_under_lifecycle(
     from backend.services.session_lifecycle import get_lifecycle_lock
 
     dumped = _durable_state_dump(state, session_id=session_id)
+    saver = _saver_for(session_id)
+    saver.last_status = getattr(state, "status", None)
     async with get_lifecycle_lock(session_id):
         await run_in_owned_thread(_externalize_and_write, session_id, dumped)
         _discard_trailing_save_state(session_id)
@@ -437,6 +471,7 @@ def save_session_to_disk(session_id: str, state: AnalysisState) -> None:
         session_id,
         _durable_state_dump(state, session_id=session_id),
     )
+    _saver_for(session_id).last_status = getattr(state, "status", None)
     _discard_trailing_save_state(session_id)
 
 
@@ -449,7 +484,8 @@ async def _async_save_session_under_lifecycle(
     from backend.services.session_lifecycle import assert_generation_writable
 
     assert_generation_writable(session_id, state)
-    if not force and hasattr(state, "status") and state.status in _FORCE_SAVE_STATUSES:
+    saver = _saver_for(session_id)
+    if saver.mark_status(state):
         force = True
     now = time.monotonic()
     if not force:
@@ -477,12 +513,15 @@ def _discard_trailing_save_state(session_id: str) -> None:
     helper, the lifecycle file lock), so the pending state it removes cannot
     be replaced by a newer throttled schedule in the meantime.
     """
-    _TRAILING_SAVE_STATES.pop(session_id, None)
-    task = _TRAILING_SAVE_TASKS.get(session_id)
+    saver = _SESSION_SAVERS.get(session_id)
+    if saver is None:
+        return
+    saver.pending_state = None
+    task = saver.task
     if (
         task is not None
         and not task.done()
-        and session_id not in _TRAILING_SAVE_SAVING
+        and not saver.saving
     ):
         task.cancel()
 
@@ -493,100 +532,112 @@ def _schedule_trailing_save(
     delay: float,
 ) -> None:
     """Remember ``state`` and flush it once the throttle interval elapses."""
-    _TRAILING_SAVE_STATES[session_id] = state
-    existing = _TRAILING_SAVE_TASKS.get(session_id)
+    saver = _saver_for(session_id)
+    saver.pending_state = state
+    existing = saver.task
     if existing is not None and not existing.done():
         return
-    if existing is not None:
-        _TRAILING_SAVE_TASKS.pop(session_id, None)
-    task = asyncio.create_task(_flush_trailing_save(session_id, max(delay, 0.0)))
-    _TRAILING_SAVE_TASKS[session_id] = task
+    saver.task = asyncio.create_task(
+        _flush_trailing_save(session_id, max(delay, 0.0))
+    )
+
+
+async def _flush_pending_save(session_id: str, *, failure_message: str) -> None:
+    """Write one session's pending state under its lifecycle lock.
+
+    Shared by the trailing-save task and the shutdown/test flush. A failed
+    write puts the state back only when no newer state has replaced it.
+    """
+    from backend.services.session_lifecycle import get_lifecycle_lock
+
+    saver = _saver_for(session_id)
+    try:
+        async with get_lifecycle_lock(session_id):
+            # Read the pending state only now that no durable write can
+            # interleave: a newer schedule may have replaced it while we
+            # waited for the lock.
+            state = saver.pending_state
+            saver.pending_state = None
+            if state is None or session_id not in last_save_times:
+                return
+            try:
+                await _async_save_session_under_lifecycle(
+                    session_id, state, force=True
+                )
+            except Exception:
+                if session_id in last_save_times:
+                    saver.refill_pending(state)
+                raise
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning(failure_message, session_id, exc_info=True)
 
 
 async def _flush_trailing_save(session_id: str, delay: float) -> None:
-    from backend.services.session_lifecycle import get_lifecycle_lock
-
+    saver = _saver_for(session_id)
     task = asyncio.current_task()
     try:
         await asyncio.sleep(delay)
         if session_id not in last_save_times:
             # Session was deleted or evicted while we were waiting.
-            _TRAILING_SAVE_STATES.pop(session_id, None)
+            saver.pending_state = None
             return
-        _TRAILING_SAVE_SAVING.add(session_id)
+        saver.saving = True
         try:
-            async with get_lifecycle_lock(session_id):
-                # Read the pending state only now that no durable write can
-                # interleave: a newer schedule may have replaced it while we
-                # waited for the lock.
-                state = _TRAILING_SAVE_STATES.pop(session_id, None)
-                if state is None or session_id not in last_save_times:
-                    return
-                try:
-                    await _async_save_session_under_lifecycle(
-                        session_id, state, force=True
-                    )
-                except Exception:
-                    if session_id in last_save_times:
-                        _TRAILING_SAVE_STATES.setdefault(session_id, state)
-                    raise
+            await _flush_pending_save(
+                session_id, failure_message="Trailing save failed for %s"
+            )
         finally:
-            _TRAILING_SAVE_SAVING.discard(session_id)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.warning("Trailing save failed for %s", session_id, exc_info=True)
+            saver.saving = False
     finally:
-        if _TRAILING_SAVE_TASKS.get(session_id) is task:
-            _TRAILING_SAVE_TASKS.pop(session_id, None)
+        if saver.task is task:
+            saver.task = None
 
 
 async def flush_trailing_saves() -> None:
     """Write every throttled-but-pending state; called on shutdown and in tests."""
-    from backend.services.session_lifecycle import get_lifecycle_lock
-
     attempted: set[str] = set()
     while True:
         sleeping = [
-            task
-            for session_id, task in _TRAILING_SAVE_TASKS.items()
-            if session_id not in _TRAILING_SAVE_SAVING and not task.done()
+            saver.task
+            for saver in _SESSION_SAVERS.values()
+            if saver.task is not None
+            and not saver.task.done()
+            and not saver.saving
         ]
         for task in sleeping:
             task.cancel()
         if sleeping:
             await asyncio.gather(*sleeping, return_exceptions=True)
         active = [
-            task
-            for session_id, task in _TRAILING_SAVE_TASKS.items()
-            if session_id in _TRAILING_SAVE_SAVING and not task.done()
+            saver.task
+            for saver in _SESSION_SAVERS.values()
+            if saver.task is not None and saver.saving and not saver.task.done()
         ]
         if active:
             await asyncio.gather(*active, return_exceptions=True)
         pending_sessions = [
             session_id
-            for session_id in list(_TRAILING_SAVE_STATES)
-            if session_id not in attempted
+            for session_id, saver in _SESSION_SAVERS.items()
+            if saver.pending_state is not None and session_id not in attempted
         ]
         if not pending_sessions:
             break
-        for session_id in pending_sessions:
-            attempted.add(session_id)
-            try:
-                async with get_lifecycle_lock(session_id):
-                    state = _TRAILING_SAVE_STATES.pop(session_id, None)
-                    if state is None or session_id not in last_save_times:
-                        continue
-                    await _async_save_session_under_lifecycle(
-                        session_id, state, force=True
-                    )
-            except Exception:
-                logger.warning(
-                    "Shutdown flush failed for %s", session_id, exc_info=True
+        attempted.update(pending_sessions)
+        await asyncio.gather(
+            *(
+                _flush_pending_save(
+                    session_id,
+                    failure_message="Shutdown flush failed for %s",
                 )
-    for session_id, task in list(_TRAILING_SAVE_TASKS.items()):
-        if task.done():
-            _TRAILING_SAVE_TASKS.pop(session_id, None)
+                for session_id in pending_sessions
+            ),
+            return_exceptions=True,
+        )
+    for saver in _SESSION_SAVERS.values():
+        if saver.task is not None and saver.task.done():
+            saver.task = None
 
 
 async def async_save_session(session_id: str, state: AnalysisState, force: bool = False) -> None:

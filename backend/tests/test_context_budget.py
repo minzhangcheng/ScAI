@@ -74,3 +74,43 @@ def test_reasoning_echo_triggers_compaction_without_mutating_history():
             if message.get("role") == "assistant":
                 assert message["reasoning_content"] == "r" * 7_000
         assert tool_calls_are_paired(history)
+
+
+def test_prompt_char_budget_and_validated_window_share_one_floor():
+    from types import SimpleNamespace
+
+    from backend.agents.base import BaseAgent
+    from backend.config import DEFAULT_AGENT_CONTEXT_WINDOW, PI_AGENT_NAME
+    from backend.utils.context_budget import (
+        PROMPT_CHARS_PER_TOKEN,
+        prompt_char_budget,
+        resolve_ceiling,
+        validated_context_window,
+    )
+
+    assert PROMPT_CHARS_PER_TOKEN == 3.0
+    assert prompt_char_budget(4096, completion_reserve=1024) == int(
+        resolve_ceiling(4096, completion_reserve=1024) * 3.0
+    )
+    assert prompt_char_budget(65_536) == resolve_ceiling(65_536) * 3
+
+    provider = SimpleNamespace(get_context_window=lambda _name: 4096)
+    assert validated_context_window(provider, PI_AGENT_NAME) == 4096
+    for value in (0, -1, True, "4096", None):
+        bad = SimpleNamespace(get_context_window=lambda _name, value=value: value)
+        assert validated_context_window(bad, PI_AGENT_NAME) is None
+    exploding = SimpleNamespace(
+        get_context_window=lambda _name: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    assert validated_context_window(exploding, PI_AGENT_NAME) is None
+
+    class StubAgent:
+        def __init__(self, value):
+            self._provider = SimpleNamespace(get_context_window=lambda _name: value)
+
+        def _agent_label(self):
+            return "pi"
+
+    assert BaseAgent._resolve_context_window(StubAgent(4096)) == 4096
+    assert BaseAgent._resolve_context_window(StubAgent(0)) == DEFAULT_AGENT_CONTEXT_WINDOW
+    assert BaseAgent._resolve_context_window(StubAgent(True)) == DEFAULT_AGENT_CONTEXT_WINDOW

@@ -1,6 +1,8 @@
 """Phases for _run_chat_delegation."""
 from __future__ import annotations
 
+import asyncio
+
 from backend.constants import NO_OUTPUT_TOKEN_CAP
 from .attachments import resolve_figure_references
 
@@ -17,14 +19,9 @@ _FALLBACK_SYNTHESIS_CONTEXT_WINDOW = 262_144
 def _pi_context_window(provider) -> int | None:
     """Return the PI context window, or None when it is unknown."""
     from backend.config import PI_AGENT_NAME
+    from backend.utils.context_budget import validated_context_window
 
-    try:
-        window = provider.get_context_window(PI_AGENT_NAME)
-    except Exception:
-        return None
-    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
-        return None
-    return window
+    return validated_context_window(provider, PI_AGENT_NAME)
 
 
 def _synthesis_completion_reserve(window: int) -> int:
@@ -39,18 +36,22 @@ def _synthesis_completion_reserve(window: int) -> int:
     return min(DEFAULT_COMPLETION_RESERVE, window // 4)
 
 
-def _synthesis_char_budget(provider) -> int:
-    """Size the PI synthesis prompt from its context window in characters."""
-    from backend.utils.context_budget import resolve_ceiling
+_UNSET = object()
 
-    fallback = resolve_ceiling(_FALLBACK_SYNTHESIS_CONTEXT_WINDOW) * 3
-    window = _pi_context_window(provider)
+
+def _synthesis_char_budget(provider, *, window=_UNSET) -> int:
+    """Size the PI synthesis prompt from its context window in characters."""
+    from backend.utils.context_budget import prompt_char_budget
+
+    fallback = prompt_char_budget(_FALLBACK_SYNTHESIS_CONTEXT_WINDOW)
+    if window is _UNSET:
+        window = _pi_context_window(provider)
     if window is None:
         return fallback
     try:
-        return resolve_ceiling(
+        return prompt_char_budget(
             window, completion_reserve=_synthesis_completion_reserve(window),
-        ) * 3
+        )
     except Exception:
         return fallback
 
@@ -218,16 +219,19 @@ async def _execute_delegation_success(
     })
 
     delegation_provider = AgentSettingsProvider(state, config, global_client=llm_manager.openrouter, session_id=session_id)
-    synthesis_prompt = _build_synthesis_prompt(
+    synthesis_window = _pi_context_window(delegation_provider)
+    synthesis_prompt = await asyncio.to_thread(
+        _build_synthesis_prompt,
         user_message,
         delegation,
         agent_results,
-        char_budget=_synthesis_char_budget(delegation_provider),
+        char_budget=_synthesis_char_budget(
+            delegation_provider, window=synthesis_window,
+        ),
     )
     pi_model = delegation_provider.get_model(PI_AGENT_NAME)
     pi_temp = delegation_provider.get_temperature(PI_AGENT_NAME)
 
-    synthesis_window = _pi_context_window(delegation_provider)
     dispatch = await delegation_provider.budget_text_dispatch(
         PI_AGENT_NAME,
         [{"role": "user", "content": synthesis_prompt}],

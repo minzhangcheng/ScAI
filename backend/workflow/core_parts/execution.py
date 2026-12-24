@@ -935,6 +935,10 @@ async def pause(
                         self.session_id,
                         finished.result(),
                     )
+
+            def _resave_after_runtime_save(finished: asyncio.Task) -> None:
+                if finished.cancelled():
+                    return
                 finished_callback = getattr(self, "state_callback", None)
                 if finished_callback is not None:
                     loop.create_task(
@@ -942,9 +946,14 @@ async def pause(
                     )
 
             task.add_done_callback(_on_pause_runtime_save_done)
-            done, _ = await asyncio.wait(
-                {task}, timeout=PAUSE_RUNTIME_SAVE_WAIT_SECONDS,
-            )
+            try:
+                done, _ = await asyncio.wait(
+                    {task}, timeout=PAUSE_RUNTIME_SAVE_WAIT_SECONDS,
+                )
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.add_done_callback(_resave_after_runtime_save)
+                raise
             if task in done:
                 if task.cancelled() or task.exception() is not None:
                     runtime_save = "failed"
@@ -952,6 +961,7 @@ async def pause(
                     runtime_save = "completed" if task.result() else "failed"
             else:
                 runtime_save = "pending"
+                task.add_done_callback(_resave_after_runtime_save)
                 phase = getattr(
                     getattr(self, "sandbox", None), "_save_phase", "unknown",
                 )

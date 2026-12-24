@@ -113,16 +113,20 @@ async def test_pause_runtime_save_within_wait_reports_completed(monkeypatch):
         sync_runtime_persistence_state=lambda analysis_state: {"status": "committed"},
         notebook_state=SimpleNamespace(save=MagicMock()),
     )
-    workflow = _make_workflow(state, sandbox, AsyncMock())
+    callback = AsyncMock()
+    workflow = _make_workflow(state, sandbox, callback)
     monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 5.0)
 
     result = await asyncio.wait_for(
         workflow.pause(sid, analysis_state=state), 2
     )
+    for _ in range(20):
+        await asyncio.sleep(0)
 
     assert result["runtime_save"] == "completed"
     assert _pause_background_task(sid) is None
     assert not hasattr(workflow, "_pause_runtime_save_task")
+    assert callback.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -223,7 +227,8 @@ async def test_failed_pause_runtime_save_is_reported_once(monkeypatch, caplog):
 
     monkeypatch.setattr(execution, "_pause_runtime_save", explode)
     monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 5.0)
-    workflow = _make_workflow(state, sandbox, AsyncMock())
+    callback = AsyncMock()
+    workflow = _make_workflow(state, sandbox, callback)
 
     with caplog.at_level(logging.WARNING):
         result = await asyncio.wait_for(
@@ -236,6 +241,7 @@ async def test_failed_pause_runtime_save_is_reported_once(monkeypatch, caplog):
     assert "Background pause runtime save failed" in caplog.text
     assert "Pause runtime save raised" not in caplog.text
     assert _pause_background_task(sid) is None
+    assert callback.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -257,7 +263,8 @@ async def test_pending_pause_runtime_save_persists_latest_state_when_finished(
             sid, analysis_state, force=kwargs.get("force", False)
         )
 
-    workflow = _make_workflow(state, sandbox, AsyncMock(side_effect=persist))
+    callback = AsyncMock(side_effect=persist)
+    workflow = _make_workflow(state, sandbox, callback)
     monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 0.1)
 
     result = await asyncio.wait_for(workflow.pause(sid, analysis_state=state), 2)
@@ -282,5 +289,6 @@ async def test_pending_pause_runtime_save_persists_latest_state_when_finished(
         assert loaded is not None
         assert loaded.name == "Latest after runtime save"
         assert loaded.status is TaskStatus.PAUSED
+        assert callback.await_count == 2
     finally:
         await _cancel_pause_task(workflow)

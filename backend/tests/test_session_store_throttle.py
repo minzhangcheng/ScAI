@@ -1,5 +1,7 @@
 """Throttled saves must never lose the newest state (D10/D8)."""
 import asyncio
+import logging
+import time
 
 import pytest
 import pytest_asyncio
@@ -66,7 +68,7 @@ async def test_trailing_save_skipped_after_session_deleted(monkeypatch):
     loaded = session_store.load_session_from_disk(sid)
     assert loaded is not None
     assert loaded.name == "before"
-    assert sid not in session_store._TRAILING_SAVE_TASKS
+    assert session_store._saver_for(sid).task is None
 
 
 @pytest.mark.asyncio
@@ -86,7 +88,8 @@ async def test_flush_trailing_saves_writes_pending_state_on_shutdown(monkeypatch
     loaded = session_store.load_session_from_disk(sid)
     assert loaded is not None
     assert loaded.name == "after"
-    assert session_store._TRAILING_SAVE_TASKS == {}
+    assert session_store._saver_for(sid).task is None
+    assert session_store._saver_for(sid).pending_state is None
 
 
 @pytest.mark.asyncio
@@ -110,8 +113,8 @@ async def test_forced_save_clears_stale_pending_trailing_save(monkeypatch):
     loaded = session_store.load_session_from_disk(sid)
     assert loaded is not None
     assert loaded.name == "replacement"
-    assert sid not in session_store._TRAILING_SAVE_STATES
-    assert sid not in session_store._TRAILING_SAVE_TASKS
+    assert session_store._saver_for(sid).pending_state is None
+    assert session_store._saver_for(sid).task is None
 
 
 @pytest.mark.asyncio
@@ -135,11 +138,11 @@ async def test_trailing_flush_reads_pending_state_after_waiting_for_lock(monkeyp
         await asyncio.sleep(0.05)
         latest = _make_state(sid, "latest")
         latest.status = TaskStatus.RUNNING
-        session_store._TRAILING_SAVE_STATES[sid] = latest
+        session_store._saver_for(sid).pending_state = latest
     finally:
         lock.release()
 
-    task = session_store._TRAILING_SAVE_TASKS.get(sid)
+    task = session_store._saver_for(sid).task
     if task is not None:
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
     await session_store.flush_trailing_saves()
@@ -171,7 +174,7 @@ async def test_shutdown_flush_reads_pending_state_after_waiting_for_lock(monkeyp
         await asyncio.sleep(0.05)
         latest = _make_state(sid, "latest")
         latest.status = TaskStatus.RUNNING
-        session_store._TRAILING_SAVE_STATES[sid] = latest
+        session_store._saver_for(sid).pending_state = latest
     finally:
         lock.release()
     await asyncio.wait_for(flushing, 2)
@@ -179,3 +182,112 @@ async def test_shutdown_flush_reads_pending_state_after_waiting_for_lock(monkeyp
     loaded = session_store.load_session_from_disk(sid)
     assert loaded is not None
     assert loaded.name == "latest"
+
+
+@pytest.mark.asyncio
+async def test_entering_forced_status_saves_immediately_then_throttles(monkeypatch):
+    sid = "throttle-forced-entry"
+    ensure_session_dirs(sid)
+    monkeypatch.setattr(session_store, "_MIN_SAVE_INTERVAL", 5.0)
+    state = _make_state(sid, "running")
+    state.status = TaskStatus.RUNNING
+    await session_store.async_save_session(sid, state, force=True)
+
+    state.name = "waiting"
+    state.status = TaskStatus.WAITING_INPUT
+    await session_store.async_save_session(sid, state)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "waiting"
+
+    state.name = "later"
+    await session_store.async_save_session(sid, state)
+    still = session_store.load_session_from_disk(sid)
+    assert still is not None and still.name == "waiting"
+
+    await session_store.flush_trailing_saves()
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "later"
+
+
+@pytest.mark.asyncio
+async def test_throttled_saves_merge_latest_state(monkeypatch):
+    sid = "throttle-merge-latest"
+    ensure_session_dirs(sid)
+    monkeypatch.setattr(session_store, "_MIN_SAVE_INTERVAL", 5.0)
+    initial = _make_state(sid, "initial")
+    initial.status = TaskStatus.RUNNING
+    await session_store.async_save_session(sid, initial, force=True)
+    old = _make_state(sid, "old")
+    old.status = TaskStatus.RUNNING
+    await session_store.async_save_session(sid, old)
+    latest = _make_state(sid, "latest")
+    latest.status = TaskStatus.RUNNING
+    await session_store.async_save_session(sid, latest)
+
+    await session_store.flush_trailing_saves()
+
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "latest"
+
+
+@pytest.mark.asyncio
+async def test_flush_trailing_saves_runs_sessions_concurrently(monkeypatch):
+    a, b = "throttle-flush-concurrent-a", "throttle-flush-concurrent-b"
+    for sid in (a, b):
+        ensure_session_dirs(sid)
+        last_save_times[sid] = time.monotonic()
+    a_started, b_finished, release = (
+        asyncio.Event(), asyncio.Event(), asyncio.Event()
+    )
+    real_run = session_store.run_in_owned_thread
+
+    async def fake_run(fn, sid, *args, **kwargs):
+        if sid == a:
+            a_started.set()
+            await release.wait()
+        result = await real_run(fn, sid, *args, **kwargs)
+        if sid == b:
+            b_finished.set()
+        return result
+
+    monkeypatch.setattr(session_store, "run_in_owned_thread", fake_run)
+    session_store._schedule_trailing_save(a, _make_state(a, "a-after"), 30.0)
+    session_store._schedule_trailing_save(b, _make_state(b, "b-after"), 30.0)
+
+    flushing = asyncio.create_task(session_store.flush_trailing_saves())
+    try:
+        await asyncio.wait_for(b_finished.wait(), 0.5)
+        assert a_started.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(flushing, 2)
+
+    for sid, name in ((a, "a-after"), (b, "b-after")):
+        loaded = session_store.load_session_from_disk(sid)
+        assert loaded is not None and loaded.name == name
+
+
+@pytest.mark.asyncio
+async def test_shutdown_flush_refills_pending_state_after_failure(
+    monkeypatch, caplog
+):
+    sid = "throttle-flush-failure-refill"
+    ensure_session_dirs(sid)
+    last_save_times[sid] = time.monotonic()
+    real_run = session_store.run_in_owned_thread
+
+    async def failing_run(fn, _sid, *args, **kwargs):
+        raise RuntimeError("disk busy")
+
+    monkeypatch.setattr(session_store, "run_in_owned_thread", failing_run)
+    session_store._schedule_trailing_save(sid, _make_state(sid, "after"), 30.0)
+
+    with caplog.at_level(logging.WARNING):
+        await session_store.flush_trailing_saves()
+    assert "Shutdown flush failed for" in caplog.text
+
+    monkeypatch.setattr(session_store, "run_in_owned_thread", real_run)
+    await session_store.flush_trailing_saves()
+
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "after"
