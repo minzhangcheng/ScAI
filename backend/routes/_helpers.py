@@ -33,11 +33,9 @@ async def send_gate_action_received(
             "status": state.status.value,
             "current_round": state.current_round,
             "analysis_phase": state.analysis_phase,
-            "gate_deadline_at": (
-                state.gate_deadline_at.isoformat()
-                if getattr(state, "gate_deadline_at", None)
-                else None
-            ),
+            # Every caller first marks the gate action as received, which
+            # clears the pending deadline, so the published value is None.
+            "gate_deadline_at": None,
             "timestamp": state.last_sync_timestamp.isoformat(),
         },
         "timestamp": datetime.now().isoformat(),

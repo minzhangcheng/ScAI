@@ -12,7 +12,7 @@ import {
 vi.mock('../../hooks/useApi', () => ({
   apiFetch: vi.fn(),
   generateId: () => 'test-id',
-  useSession: () => ({ getReport: vi.fn().mockResolvedValue(null) }),
+  useSession: () => ({}),
 }))
 
 function figure(id: string, name = 'Shared panel'): PublicationFigure {

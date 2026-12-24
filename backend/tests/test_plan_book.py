@@ -201,6 +201,28 @@ def test_reopen_clears_only_that_steps_tick_history():
     assert [s.checked for s in pb.parse_steps(doc.markdown)] == [False, True, False]
 
 
+def test_reopen_rejects_other_states_and_missing_steps():
+    state = AnalysisState(user_id="u")
+    doc = pb.create_plan_doc(
+        state, round_number=1, stage="stage1", markdown="1. QC", at=T0,
+    )
+    with pytest.raises(
+        pb.PlanBookError,
+        match="only an in-progress plan's steps can be reopened",
+    ):
+        pb.reopen(doc, 1, revision=57)
+
+    pb.approve(doc, by=["pi"], at=T0)
+    with pytest.raises(
+        pb.PlanBookError, match="Step 9 does not exist in plan"
+    ):
+        pb.reopen(doc, 9, revision=57)
+
+    view = pb.reopen(doc, 1, revision=57)
+    assert not view.checked and view.number == 1
+    assert "Rolled back on recover" not in doc.markdown
+
+
 @pytest.mark.parametrize("cells,expected", [
     ([18], "  - **Partial** · 10:52 · cell 18 — s"),
     ([15, 12, 13, 13], "  - **Partial** · 10:52 · cells 12–13, 15 — s"),
@@ -419,6 +441,20 @@ def test_render_errors_are_logged_not_raised(tmp_path, caplog):
     blocker.write_text("a file where the directory should be")
     pb.render_plan_files(blocker, state)
     assert "Could not render plan files" in caplog.text
+
+
+def test_try_render_session_plan_files_warns_instead_of_raising(monkeypatch, caplog):
+    state, _ = _approved()
+
+    def boom(session_id, state):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(pb, "render_session_plan_files", boom)
+
+    pb.try_render_session_plan_files("plan-book-test", state)
+
+    assert "Failed to render plan files for session plan-book-test" in caplog.text
+    assert any(record.levelname == "WARNING" for record in caplog.records)
 
 
 def test_render_session_plan_files_uses_session_plans_dir():

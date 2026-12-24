@@ -112,16 +112,6 @@ def _stale_persistence(committed: int, current: int) -> dict:
         "last_attempt_revision": committed,
     }
 
-
-@pytest.fixture(autouse=True)
-def _isolate_registries():
-    sessions.clear()
-    workflows.clear()
-    yield
-    sessions.clear()
-    workflows.clear()
-
-
 @pytest.mark.asyncio
 async def test_same_round_recover_keeps_decisions_and_restores_runtime_records():
     """A long node hides decisions; only the steps it ticked still roll back."""
@@ -596,6 +586,38 @@ async def test_recover_route_applies_merge_and_records_flag(monkeypatch):
     assert plan_events[0]["content"]["key"] == "r01-stage2"
     assert plan_events[0]["content"]["change"] == "rolled_back"
     assert plan_events[0]["content"]["done"] == 0
+
+
+@pytest.mark.asyncio
+async def test_announce_recovered_plans_dedupes_plan_keys(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from backend.routes.lifecycle_parts import run_resume
+    from backend.services import plan_book
+
+    state = AnalysisState(user_id="u")
+    doc = plan_book.create_plan_doc(
+        state, round_number=1, stage="stage2",
+        markdown="1. Score the cells",
+    )
+    plan_book.approve(doc, by=["pi", "user"])
+    plan_book.tick(doc, 1, "done", "Scored every cell")
+    sent = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        run_resume, "send_analysis_json", sent, raising=False,
+    )
+
+    await run_resume._announce_recovered_plans("recover-dedupe", state, [
+        {"plan_key": doc.key, "step": 1, "text": "Score the cells"},
+        {"plan_key": "", "step": 2, "text": "ignored"},
+        {"plan_key": doc.key, "step": 1, "text": "Score the cells"},
+    ])
+
+    assert sent.await_count == 1
+    payload = sent.await_args.args[1]
+    assert payload["type"] == "plan_updated"
+    assert payload["content"]["key"] == doc.key
+    assert payload["content"]["change"] == "rolled_back"
 
 
 @pytest.mark.asyncio

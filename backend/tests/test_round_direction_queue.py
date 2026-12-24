@@ -125,3 +125,21 @@ async def test_unexecuted_current_direction_is_still_consumed_at_round_entry():
     assert state.directions_queue == [{"direction": following}]
     assert state.current_round_direction == ""
     assert state.current_round == 9
+
+@pytest.mark.asyncio
+async def test_executed_direction_match_shares_canonical_direction_key():
+    # A11: queue cleanup must use normalize_direction_key (lower) rather than
+    # the old casefold() copy. Non-ASCII case pairs such as "Straße" and
+    # "STRASSE" are therefore distinct directions.
+    executed = "Straße"
+    variant = "STRASSE"
+    fresh = "What drives Kupffer cell expansion?"
+    state = _state(
+        round_results=[RoundResult(round_number=8, direction=executed)],
+        queue=[{"direction": variant}, {"direction": fresh}],
+        current_round_direction=executed,
+    )
+
+    await _Harness().initialize(state)
+
+    assert state.directions_queue == [{"direction": variant}, {"direction": fresh}]

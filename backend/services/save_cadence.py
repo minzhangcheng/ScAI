@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from typing import Final, Literal
 
+from backend.utils.time_utils import parse_iso_datetime
+
 SaveReason = Literal[
     "round_boundary", "step_boundary", "closing", "decision_boundary",
 ]
@@ -81,26 +83,18 @@ def last_committed_epoch(sandbox) -> float | None:
     save. Erring toward one extra save costs minutes; erring the other way
     silently extends the exposure window.
     """
-    from datetime import datetime
-
     notebook = getattr(sandbox, "notebook_state", None)
     record = getattr(notebook, "runtime_persistence", None)
     if not isinstance(record, dict):
         return None
-    raw = record.get("last_saved_at")
-    if not isinstance(raw, str) or not raw:
+    parsed = parse_iso_datetime(record.get("last_saved_at"))
+    if parsed is None:
         return None
-    try:
-        # No timezone branch on purpose. `fromisoformat` returns an aware value
-        # for the offset-bearing strings written today, and `.timestamp()` is
-        # then exact. For a naive string written by an older build it returns a
-        # naive value that `.timestamp()` resolves in this process's zone --
-        # which is the zone it was written in, since the writer was this same
-        # container. Reinterpreting those as UTC would move the floor on every
-        # deployment that does not run UTC.
-        return datetime.fromisoformat(raw).timestamp()
-    except ValueError:
-        return None
+    # `.timestamp()` resolves a naive value in this process's zone -- the zone
+    # the older build wrote it in -- while offset-bearing strings are exact.
+    # Reinterpreting naive values as UTC would move the floor on deployments
+    # that do not run UTC.
+    return parsed.timestamp()
 
 
 def runtime_save_due(sandbox, reason: SaveReason | str) -> bool:

@@ -124,3 +124,21 @@ def test_save_boundary_policy(reason, committed, elapsed, floor, expected):
         reason=reason, last_committed_at=committed,
         now=elapsed, floor_minutes=floor,
     ) is expected
+
+
+def test_last_committed_epoch_reads_parseable_iso_or_none():
+    from datetime import datetime
+
+    from backend.services.save_cadence import last_committed_epoch
+
+    aware = "2026-01-02T03:04:05+00:00"
+    assert last_committed_epoch(_Sandbox(last_saved_at=aware)) == (
+        datetime.fromisoformat(aware).timestamp()
+    )
+    naive = "2026-01-02T03:04:05"
+    assert last_committed_epoch(_Sandbox(last_saved_at=naive)) == (
+        datetime.fromisoformat(naive).timestamp()
+    )
+    assert last_committed_epoch(_Sandbox(last_saved_at="not-a-timestamp")) is None
+    assert last_committed_epoch(_Sandbox(last_saved_at="")) is None
+    assert last_committed_epoch(_Sandbox(last_saved_at=None)) is None

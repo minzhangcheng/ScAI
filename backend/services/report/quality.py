@@ -4,7 +4,7 @@ from __future__ import annotations
 import html as html_module
 from typing import Any, Dict, Iterable, List, Optional
 
-from backend.services.annotation_history import annotation_states
+from backend.services.annotation_history import labeled_partitions
 from backend.utils.formatting import normalize_text_list
 
 
@@ -188,17 +188,14 @@ def _round_disclosures(state: Any) -> tuple[List[Dict[str, Any]], List[str], Lis
 def _annotation_disclosure(state: Any) -> tuple[Dict[str, Any], List[str], List[str]]:
     record = _value(state, "annotation_record", None)
     annotation_state = _value(state, "annotation_state", None)
-    partitions = [
-        ann for ann in annotation_states(state)
-        if _value(ann, "cluster_annotations", None)
-    ]
+    partitions = labeled_partitions(state)
     if partitions:
         clusters = [
             cluster
-            for ann in partitions
+            for _label, ann in partitions
             for cluster in (_value(ann, "cluster_annotations", None) or [])
         ]
-        latest = partitions[-1]
+        latest = partitions[-1][1]
     else:
         source = record or annotation_state
         clusters = list(_value(source, "clusters", None) or [])
@@ -211,13 +208,9 @@ def _annotation_disclosure(state: Any) -> tuple[Dict[str, Any], List[str], List[
             "auto_confirmed" if bool(_value(record, "auto_confirmed", False))
             else "user_confirmed"
         )
-    elif partitions and all(bool(_value(ann, "confirmed", False)) for ann in partitions):
+    elif partitions and all(bool(_value(ann, "confirmed", False)) for _label, ann in partitions):
         confirmation_status = "confirmed_without_record"
-    elif clusters and partitions:
-        confirmation_status = "pending"
-    elif clusters and bool(_value(annotation_state, "confirmed", False)):
-        confirmation_status = "confirmed_without_record"
-    elif clusters:
+    elif partitions:
         confirmation_status = "pending"
     else:
         confirmation_status = "not_applicable"

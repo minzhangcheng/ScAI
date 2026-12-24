@@ -16,11 +16,10 @@ async def _announce_recovered_plans(
     """Refresh plan panels after Recover reopened executed plan steps."""
     from backend.services import plan_book
 
-    keys: list[str] = []
-    for entry in rolled_back_steps:
-        key = str(entry.get("plan_key") or "")
-        if key and key not in keys:
-            keys.append(key)
+    deduped = dict.fromkeys(
+        str(entry.get("plan_key") or "") for entry in rolled_back_steps
+    )
+    keys: list[str] = [key for key in deduped if key]
     for key in keys:
         doc = plan_book.get_plan_doc(state, key)
         if doc is None:
@@ -155,15 +154,9 @@ async def _run_analysis_locked(session_id: str, user_id: str):
                 # can declare the pair current. Both WebSocket routing and
                 # resume's aupdate_state then see the current plan and results.
                 await bindings.async_save_session(session_id, state, force=True)
-                try:
-                    from backend.services import plan_book
+                from backend.services import plan_book
 
-                    plan_book.render_session_plan_files(session_id, state)
-                except Exception:
-                    logger.warning(
-                        "[%s] Could not render plan files after recover",
-                        session_id, exc_info=True,
-                    )
+                plan_book.try_render_session_plan_files(session_id, state)
                 if merge.rolled_back_steps:
                     await _announce_recovered_plans(
                         session_id, state, merge.rolled_back_steps,

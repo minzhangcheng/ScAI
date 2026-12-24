@@ -99,6 +99,16 @@ def test_pre_0_69_22_branch_falls_back_to_source_lineage():
     assert pb.visible_lineages(state) == ("restore-x", "main")
 
 
+def test_visible_lineages_dedupes_own_and_ancestors_in_order():
+    state = AnalysisState(user_id="u")
+    state.restore_branch_id = "restore-b"
+    state.plan_ancestor_lineages = [
+        "restore-a", "main", "restore-a", "restore-b",
+    ]
+
+    assert pb.visible_lineages(state) == ("restore-b", "restore-a", "main")
+
+
 def test_other_lineage_download_does_not_inherit():
     state = AnalysisState(user_id="u")
     _doc(state, "r01-main", at=T0)

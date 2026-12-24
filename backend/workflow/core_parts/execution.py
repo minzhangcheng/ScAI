@@ -754,25 +754,22 @@ async def resume(
 
 async def _watch_pause_runtime_save(self, owner: asyncio.Task) -> None:
     """Periodically report which runtime-save stage a slow pause is in."""
-    try:
-        while not owner.done():
-            await asyncio.sleep(60.0)
-            if owner.done():
-                return
-            sandbox = getattr(self, "sandbox", None)
-            phase = getattr(sandbox, "_save_phase", "unknown")
-            started = getattr(sandbox, "_save_phase_started", None)
-            elapsed = (
-                0.0 if started is None else max(0.0, time.monotonic() - started)
-            )
-            logger.warning(
-                "[%s] Pause runtime save still running: phase=%s elapsed=%.0fs",
-                self.session_id,
-                phase,
-                elapsed,
-            )
-    except asyncio.CancelledError:
-        raise
+    while True:
+        done, _ = await asyncio.wait({owner}, timeout=60.0)
+        if done:
+            return
+        sandbox = getattr(self, "sandbox", None)
+        phase = getattr(sandbox, "_save_phase", "unknown")
+        started = getattr(sandbox, "_save_phase_started", None)
+        elapsed = (
+            0.0 if started is None else max(0.0, time.monotonic() - started)
+        )
+        logger.warning(
+            "[%s] Pause runtime save still running: phase=%s elapsed=%.0fs",
+            self.session_id,
+            phase,
+            elapsed,
+        )
 
 
 async def _pause_runtime_save(self, analysis_state: AnalysisState) -> bool:
@@ -894,7 +891,6 @@ async def pause(
         # is exposed; otherwise the cleared cooperative gate leaves a durable
         # RUNNING session that can never advance.
         self._set_status(analysis_state, TaskStatus.PAUSED)
-        self._pause_runtime_save_task = None
 
         # Persist the PAUSED status immediately: the runtime save below may take
         # minutes (dill export, digest, workspace commit) and a restart must
@@ -916,12 +912,9 @@ async def pause(
                 _pause_runtime_save(self, analysis_state),
                 name=f"pause-runtime-save:{self.session_id}",
             )
-            self._pause_runtime_save_task = task
             loop = asyncio.get_running_loop()
 
             def _on_pause_runtime_save_done(finished: asyncio.Task) -> None:
-                if getattr(self, "_pause_runtime_save_task", None) is finished:
-                    self._pause_runtime_save_task = None
                 if finished.cancelled():
                     logger.info(
                         "[%s] Background pause runtime save cancelled",
@@ -953,15 +946,10 @@ async def pause(
                 {task}, timeout=PAUSE_RUNTIME_SAVE_WAIT_SECONDS,
             )
             if task in done:
-                try:
-                    runtime_save = "completed" if task.result() else "failed"
-                except Exception:
-                    logger.warning(
-                        "[%s] Pause runtime save raised",
-                        self.session_id,
-                        exc_info=True,
-                    )
+                if task.cancelled() or task.exception() is not None:
                     runtime_save = "failed"
+                else:
+                    runtime_save = "completed" if task.result() else "failed"
             else:
                 runtime_save = "pending"
                 phase = getattr(

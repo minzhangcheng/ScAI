@@ -76,27 +76,6 @@ def _artifact_value(artifact: Any, key: str, default: Any=None, *, bindings) -> 
         return artifact.get(key, default)
     return getattr(artifact, key, default)
 
-def _image_bytes_are_decodable(payload: bytes, *, min_width: int=1, min_height: int=1, max_pixels: int | None=None, bindings) -> bool:
-    """Require both container verification and a complete pixel decode."""
-    Image = getattr(bindings, 'Image')
-    io = getattr(bindings, 'io')
-    if not payload:
-        return False
-    try:
-        with Image.open(io.BytesIO(payload)) as image:
-            if max_pixels is not None and image.width * image.height > max_pixels:
-                return False
-            image.verify()
-        # ``verify`` checks the container but deliberately does not decode the
-        # pixels. Reopen and load so truncated/corrupt image data is rejected.
-        with Image.open(io.BytesIO(payload)) as image:
-            if max_pixels is not None and image.width * image.height > max_pixels:
-                return False
-            image.load()
-            return image.width >= min_width and image.height >= min_height
-    except Exception:
-        return False
-
 def _read_regular_file_nofollow(path: Any, *, bindings) -> bytes | None:
     """Read one stable regular file without following any path component.
 

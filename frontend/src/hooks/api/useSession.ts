@@ -40,7 +40,6 @@ export function useSession() {
     continueRound: analysis.continueRound,
     stopAnalysis: analysis.stopAnalysis,
     exportState: analysis.exportState,
-    getReport: analysis.getReport,
     updateSession,
   }
 }

@@ -209,20 +209,6 @@ class AnalysisState(BaseModel):
     def _coerce_none_round_direction(cls, v):
         return "" if v is None else v
 
-    def annotation_states(self) -> List[AnnotationConfirmationState]:
-        """Every annotation partition, archived first and active last."""
-        from ..services.annotation_history import annotation_states
-
-        return annotation_states(self)
-
-    def confirmed_annotation_for(
-        self, partition_digest: Optional[str],
-    ) -> Optional[AnnotationConfirmationState]:
-        """Current confirmation first, then archived confirmations."""
-        from ..services.annotation_history import confirmed_annotation_for
-
-        return confirmed_annotation_for(self, partition_digest)
-
     # Multi-direction workflow
     user_chosen_directions: List[Dict[str, Any]] = Field(default_factory=list)
     # Each dict: {"direction": str, "notes": str, "is_custom": bool, "candidate_index": int|None}

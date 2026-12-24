@@ -80,6 +80,47 @@ def test_round_one_and_integration_budgets_are_independent():
     ]
 
 
+def test_direction_budget_helpers_merge_defaults_and_explicit_overrides():
+    from types import SimpleNamespace
+
+    from backend.models.schemas import DEFAULT_MAX_DIRECTIONS_PER_INTEGRATION
+
+    state = AnalysisState(user_id="cap")
+    assert DEFAULT_MAX_DIRECTIONS_PER_INTEGRATION == 2
+    assert planning_shared._direction_budget(state) == 0
+    assert planning_shared._integration_direction_budget(state) == 2
+
+    state.max_directions_per_gate = 0
+    state.max_directions_per_integration = 0
+    assert planning_shared._direction_budget(state) == 0
+    assert planning_shared._integration_direction_budget(state) == 0
+
+    state.max_directions_per_gate = 4
+    state.max_directions_per_integration = 5
+    assert planning_shared._direction_budget(state) == 4
+    assert planning_shared._integration_direction_budget(state) == 5
+
+    missing = SimpleNamespace()
+    assert planning_shared._direction_budget(missing) == 0
+    assert planning_shared._integration_direction_budget(missing) == 2
+    assert planning_shared._direction_budget(
+        SimpleNamespace(max_directions_per_integration=3),
+        "max_directions_per_integration", 2,
+    ) == 3
+    assert planning_shared._direction_budget(
+        SimpleNamespace(max_directions_per_integration=None),
+        "max_directions_per_integration", 2,
+    ) == 2
+    assert planning_shared._direction_budget(
+        SimpleNamespace(max_directions_per_integration="bad"),
+        "max_directions_per_integration", 2,
+    ) == 2
+    assert planning_shared._direction_budget(
+        SimpleNamespace(max_directions_per_integration=-3),
+        "max_directions_per_integration", 2,
+    ) == 0
+
+
 @pytest.mark.asyncio
 async def test_pi_selecting_five_integration_directions_enqueues_only_two():
     planning_pi.bind_facade(planning_facade)

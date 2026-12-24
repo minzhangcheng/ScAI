@@ -1,6 +1,8 @@
 """WebSocket state sync owners."""
 from __future__ import annotations
 
+from backend.utils.gate_deadline import format_gate_deadline
+
 _OWNED_NAMES = frozenset({'_in_integration_loop', '_serialize_realtime_messages', '_send_restore_state_sync', '_preserve_realtime_stream', 'should_resume_workflow', '_resend_wait_input_state_sync', '_needs_report_only', '_session_workflow_activity'})
 
 bindings = None
@@ -142,10 +144,8 @@ async def _send_restore_state_sync(websocket, state, session_id: str) -> None:
         "restore_resume_gate": getattr(state, "restore_resume_gate", None),
         "restore_branch_id": branch_id,
         "restore_branch_label": getattr(state, "restore_branch_label", None) or "",
-        "gate_deadline_at": (
-            state.gate_deadline_at.isoformat()
-            if getattr(state, "gate_deadline_at", None)
-            else None
+        "gate_deadline_at": format_gate_deadline(
+            getattr(state, "gate_deadline_at", None)
         ),
     }
     try:
@@ -205,8 +205,8 @@ async def _resend_wait_input_state_sync(websocket, state, session_id: str) -> No
         "agent_disabled_info": getattr(state, "agent_disabled_info", None),
         "species_input_info": getattr(state, "species_input_info", None),
         "gate_deadline_at": (
-            state.gate_deadline_at.isoformat()
-            if workflow_holds_gate and getattr(state, "gate_deadline_at", None)
+            format_gate_deadline(getattr(state, "gate_deadline_at", None))
+            if workflow_holds_gate
             else None
         ),
     }

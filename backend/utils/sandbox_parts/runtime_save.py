@@ -53,29 +53,6 @@ def _nonnegative_finite(value: Any, *, maximum: float = _MAX_SAVE_PHASE_SECONDS)
     return number
 
 
-def _record_save_phase(sandbox, phase: str) -> None:
-    """Record the current host-side save stage for pause diagnostics.
-
-    The stage is read by the pause watchdog and by slow-pause warnings; it is
-    purely observational and never affects the generation transaction.
-    """
-    now = time.monotonic()
-    previous = getattr(sandbox, "_save_phase", None)
-    started = getattr(sandbox, "_save_phase_started", None)
-    if previous and started is not None and previous != phase:
-        logger.info(
-            "[%s] Runtime save phase %s finished in %.1fs",
-            sandbox.session_id,
-            previous,
-            max(0.0, now - started),
-        )
-    sandbox._save_phase = phase
-    sandbox._save_phase_started = now
-    logger.info(
-        "[%s] Runtime save phase %s started", sandbox.session_id, phase,
-    )
-
-
 class SavePhaseRecorder:
     """In-memory, fixed-key phase durations for one successful save.
 
@@ -84,9 +61,22 @@ class SavePhaseRecorder:
     names and non-finite or negative values are discarded, never persisted.
     """
 
-    def __init__(self):
+    def __init__(self, sandbox=None):
         self._seconds: dict[str, float] = {}
         self._bytes: dict[str, int] = {}
+        self._sandbox = sandbox
+
+    def enter_phase(self, phase: str) -> None:
+        """Mark the current host-side save stage for pause diagnostics.
+
+        The stage is read by the pause watchdog and by slow-pause warnings; it
+        is purely observational and never affects the generation transaction.
+        """
+        now = time.monotonic()
+        sandbox = self._sandbox
+        if sandbox is not None:
+            sandbox._save_phase = phase
+            sandbox._save_phase_started = now
 
     def add(self, name: str, seconds: Any, *, bytes_written: Any = None) -> None:
         key = str(name)
@@ -1087,9 +1077,9 @@ async def _execute_save(
     from backend.config import get_session_workspace
 
     started = time.monotonic()
-    phase_recorder = SavePhaseRecorder()
     sandbox = context.sandbox
-    _record_save_phase(sandbox, "dump")
+    phase_recorder = SavePhaseRecorder(sandbox)
+    phase_recorder.enter_phase("dump")
     result = await sandbox._execute_unlocked(
         save_code,
         records_history=False,
@@ -1217,8 +1207,7 @@ async def _execute_save(
                 sandbox.session_id,
                 states_dir=sandbox.notebook_state.state_dir,
             )
-            _record_save_phase(sandbox, "digest")
-            _digest_started = time.monotonic()
+            phase_recorder.enter_phase("digest")
             try:
                 target_digest = await bindings._run_durable_host_operation(
                     lambda: bindings._sha256_file(staged_path),
@@ -1232,11 +1221,6 @@ async def _execute_save(
                     f"{type(exc).__name__}."
                 )
                 raise
-            finally:
-                phase_recorder.add(
-                    "staged_digest_hmac",
-                    time.monotonic() - _digest_started,
-                )
 
         # The sidecar manifest recorded which names the pkl is authoritative
         # for. A1's runtime_manifest.json carries exactly that in saved_names,
@@ -1349,7 +1333,7 @@ async def _execute_save(
                 else:
                     commit_outcome["completed"] = True
 
-            _record_save_phase(sandbox, "commit")
+            phase_recorder.enter_phase("commit")
             await bindings._run_durable_host_operation(
                 _commit_on_host,
                 session_id=sandbox.session_id,
@@ -1398,7 +1382,7 @@ async def _execute_save(
                     exc_info=True,
                 )
             bindings.logger.info("Session saved successfully")
-            _record_save_phase(sandbox, "publish")
+            phase_recorder.enter_phase("publish")
             await _publish_committed_projection(sandbox, bindings=bindings)
         except BaseException as exc:
             worker_error = commit_outcome.get("error")
@@ -1445,5 +1429,5 @@ async def _execute_save(
         sandbox._restore_failed_at_revision = None
         sandbox._restore_failed_globals = None
 
-    _record_save_phase(sandbox, "done")
+    phase_recorder.enter_phase("done")
     return True

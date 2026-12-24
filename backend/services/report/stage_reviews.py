@@ -58,17 +58,18 @@ async def build_stage_review(state, pi_agent, stage, *, summary="", annotations=
     catalog = decision_artifact_catalog(state)
     annotation_data = [item.model_dump(mode="json") for item in annotations]
     summary = summary or (round_result.pi_summary if round_result else "")
-    annotation_confirmations = [
-        ann.model_dump(mode="json") for ann in annotation_states(state)
-    ]
+    annotation_confirmation = None
+    if stage == "stage2":
+        annotation_confirmation = [
+            ann.model_dump(mode="json") for ann in annotation_states(state)
+        ] or None
     context = {
         "summary": summary,
         "candidate_annotations": annotation_data,
         "candidate_preview_note": (annotation_preview or {}).get("note"),
         "annotation_validation": validation,
         "analysis_log": state.analysis_log,
-        "annotation_confirmation": (annotation_confirmations
-                                    if stage == "stage2" and annotation_confirmations else None),
+        "annotation_confirmation": annotation_confirmation,
         "bioinformatics_result": (graph_state or {}).get("bioinformatics_result"),
         "exploration_report": (state.exploration_report.model_dump(mode="json")
                                if stage == "stage2" and state.exploration_report else None),

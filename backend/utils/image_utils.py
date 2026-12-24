@@ -72,12 +72,11 @@ def image_to_base64(image: Image.Image, format: str = "PNG") -> str:
     return base64.b64encode(buffer.getvalue()).decode('utf-8')
 
 
-def decode_image_base64(data: str) -> bytes:
-    """Decode and verify a base64-encoded raster image.
+def decode_base64_image_payload(data: str) -> bytes:
+    """Strictly base64-decode image text without interpreting the image bytes.
 
-    Whitespace from wrapped transport payloads is ignored before strict base64
-    decoding. Any valid Pillow image format (PNG, JPEG, WebP, ...) is accepted;
-    text, SVG markup, truncated bytes, and corrupt images raise ValueError.
+    Whitespace from wrapped transport payloads is ignored. Text, empty
+    payloads, and malformed base64 raise ValueError.
     """
     if not isinstance(data, str):
         raise ValueError("image payload is not a base64 string")
@@ -90,11 +89,76 @@ def decode_image_base64(data: str) -> bytes:
         raise ValueError("image payload is not valid base64") from exc
     if not raw:
         raise ValueError("image payload decoded to no bytes")
+    return raw
+
+
+def load_validated_image(
+    payload: bytes,
+    *,
+    min_width: int = 1,
+    min_height: int = 1,
+    max_pixels: int | None = None,
+) -> Image.Image:
+    """Fully decode image bytes into a Pillow image after container verification.
+
+    ``Image.verify`` checks the container but deliberately does not decode the
+    pixels, so truncated or corrupt data can pass it. This verifies the
+    container, then reopens and loads every pixel so the result is a complete,
+    in-memory image. Invalid bytes raise ValueError.
+    """
+    if not payload:
+        raise ValueError("image payload decoded to no bytes")
     try:
-        with Image.open(io.BytesIO(raw)) as image:
+        with Image.open(io.BytesIO(payload)) as image:
+            if max_pixels is not None and image.width * image.height > max_pixels:
+                raise ValueError("image pixel count exceeds the allowed limit")
             image.verify()
+        with Image.open(io.BytesIO(payload)) as image:
+            if max_pixels is not None and image.width * image.height > max_pixels:
+                raise ValueError("image pixel count exceeds the allowed limit")
+            image.load()
+            if image.width < min_width or image.height < min_height:
+                raise ValueError("image dimensions are below the required minimum")
+            return image.copy()
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError("image payload is not a valid image") from exc
+
+
+def image_bytes_are_decodable(
+    payload: bytes,
+    *,
+    min_width: int = 1,
+    min_height: int = 1,
+    max_pixels: int | None = None,
+) -> bool:
+    """Whether image bytes verify and fully decode within the size limits."""
+    try:
+        load_validated_image(
+            payload,
+            min_width=min_width,
+            min_height=min_height,
+            max_pixels=max_pixels,
+        )
+    except ValueError:
+        return False
+    return True
+
+
+class ValidatedImageBase64(str):
+    """Base64 image text already checked by ``decode_image_base64``."""
+
+
+def decode_image_base64(data: str) -> bytes:
+    """Decode a base64-encoded raster image and require a complete pixel decode.
+
+    Whitespace from wrapped transport payloads is ignored before strict base64
+    decoding. Any valid Pillow image format (PNG, JPEG, WebP, ...) is accepted;
+    text, SVG markup, truncated bytes, and corrupt images raise ValueError.
+    """
+    raw = decode_base64_image_payload(data)
+    load_validated_image(raw)
     return raw
 
 
@@ -323,7 +387,7 @@ def save_graphic_abstract_image(image_base64: str, figures_dir) -> Optional[str]
     figures_dir = Path(figures_dir)
     figures_dir.mkdir(parents=True, exist_ok=True)
     out_path = figures_dir / "graphic_abstract.jpg"
-    img = Image.open(io.BytesIO(base64.b64decode(image_base64)))
+    img = load_validated_image(decode_base64_image_payload(image_base64))
     if img.mode in ("RGBA", "P"):
         bg = Image.new("RGB", img.size, (255, 255, 255))
         bg.paste(img, mask=img.split()[-1] if img.mode == "RGBA" else None)

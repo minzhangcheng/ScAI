@@ -488,7 +488,6 @@ export interface SessionListItem {
   updated_at?: string
   waiting_input_started_at?: string
   round_wait_seconds?: number
-  gate_deadline_at?: string | null
   has_pathology?: boolean
   has_sequencing?: boolean
   has_biochemistry?: boolean

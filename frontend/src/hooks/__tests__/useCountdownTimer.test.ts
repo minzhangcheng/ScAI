@@ -1,7 +1,46 @@
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { useCountdownTimer } from '../useCountdownTimer'
+import { resolveDeadline, useCountdownTimer } from '../useCountdownTimer'
+
+describe('resolveDeadline', () => {
+  const now = Date.parse('2026-12-21T05:00:00Z')
+
+  it('prefers a valid server deadline and rounds partial seconds up', () => {
+    const deadlineAt = new Date(now + 1_200).toISOString()
+    expect(resolveDeadline(deadlineAt, 300, now)).toEqual({
+      deadlineMs: now + 1_200,
+      remainingSeconds: 2,
+    })
+  })
+
+  it('keeps an expired server deadline at zero remaining', () => {
+    const deadlineAt = new Date(now - 1_000).toISOString()
+    expect(resolveDeadline(deadlineAt, 300, now)).toEqual({
+      deadlineMs: now - 1_000,
+      remainingSeconds: 0,
+    })
+  })
+
+  it('falls back to the local countdown for missing or unreadable deadlines', () => {
+    expect(resolveDeadline(null, 5, now)).toEqual({
+      deadlineMs: now + 5_000,
+      remainingSeconds: 5,
+    })
+    expect(resolveDeadline('not-a-timestamp', 5, now)).toEqual({
+      deadlineMs: now + 5_000,
+      remainingSeconds: 5,
+    })
+  })
+
+  it('returns zero for a non-positive countdown', () => {
+    const deadlineAt = new Date(now + 5_000).toISOString()
+    expect(resolveDeadline(deadlineAt, 0, now)).toEqual({
+      deadlineMs: 0,
+      remainingSeconds: 0,
+    })
+  })
+})
 
 describe('useCountdownTimer', () => {
   afterEach(() => {

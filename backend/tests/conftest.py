@@ -7,7 +7,20 @@ import os
 # defensive default for standalone imports of this module.
 os.environ.setdefault("SCAI_DATA_DIR", "/tmp/scai_test_data")
 
+import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_registries():
+    """Keep the process-wide session and workflow registries test-local."""
+    from backend.state import sessions, workflows
+
+    sessions.clear()
+    workflows.clear()
+    yield
+    sessions.clear()
+    workflows.clear()
 
 
 @pytest_asyncio.fixture

@@ -10,7 +10,8 @@ from ..models.schemas import (
     PlanDoc,
     WebSocketMessage,
 )
-from ..services.plan_book import plan_doc_event, render_session_plan_files
+from ..services.plan_book import plan_doc_event, try_render_session_plan_files
+from ..utils.gate_deadline import format_gate_deadline
 
 if TYPE_CHECKING:
     pass
@@ -85,10 +86,8 @@ class MessagingMixin:
                     "llm_failure_info": analysis_state.llm_failure_info,
                     "agent_disabled_info": analysis_state.agent_disabled_info,
                     "species_input_info": analysis_state.species_input_info,
-                    "gate_deadline_at": (
-                        analysis_state.gate_deadline_at.isoformat()
-                        if analysis_state.gate_deadline_at
-                        else None
+                    "gate_deadline_at": format_gate_deadline(
+                        analysis_state.gate_deadline_at
                     ),
                     "snapshot_failure": analysis_state.snapshot_failure,
                     "snapshot_transaction": analysis_state.snapshot_transaction,
@@ -129,10 +128,7 @@ class MessagingMixin:
         only logged: publishing an observer update must never fail the plan
         mutation that triggered it.
         """
-        try:
-            render_session_plan_files(self.session_id, analysis_state)
-        except Exception:
-            logger.exception(f"[{self.session_id}] Failed to render plan files")
+        try_render_session_plan_files(self.session_id, analysis_state)
         try:
             await self._send_message(
                 "plan_updated", plan_doc_event(doc, change), AgentType.PI

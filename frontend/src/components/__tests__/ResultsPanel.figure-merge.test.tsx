@@ -20,7 +20,7 @@ import { useAppStore, type Session, type PublicationFigure } from '../../stores/
 vi.mock('../../hooks/useApi', () => ({
   apiFetch: vi.fn(),
   generateId: () => 'test-id',
-  useSession: () => ({ getReport: vi.fn().mockResolvedValue(null) }),
+  useSession: () => ({}),
 }))
 
 function figure(name: string, overrides: Partial<PublicationFigure> = {}): PublicationFigure {

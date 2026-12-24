@@ -1,5 +1,6 @@
 """Pause must persist PAUSED before its runtime save finishes (D8)."""
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -42,6 +43,17 @@ def _make_workflow(state, sandbox, state_callback=None):
     return workflow
 
 
+def _pause_background_task(sid: str):
+    return next(
+        (
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == f"pause-runtime-save:{sid}"
+        ),
+        None,
+    )
+
+
 def _hanging_sandbox(never: asyncio.Event):
     async def hanging_save():
         await never.wait()
@@ -55,7 +67,7 @@ def _hanging_sandbox(never: asyncio.Event):
 
 
 async def _cancel_pause_task(workflow):
-    task = getattr(workflow, "_pause_runtime_save_task", None)
+    task = _pause_background_task(workflow.session_id)
     if task is not None:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -86,7 +98,8 @@ async def test_pause_persists_paused_before_runtime_save_finishes(monkeypatch):
             status is TaskStatus.PAUSED and kwargs.get("force") is True
             for status, kwargs in calls
         ), calls
-        assert workflow._pause_runtime_save_task is not None
+        assert _pause_background_task(sid) is not None
+        assert not hasattr(workflow, "_pause_runtime_save_task")
     finally:
         await _cancel_pause_task(workflow)
 
@@ -108,7 +121,8 @@ async def test_pause_runtime_save_within_wait_reports_completed(monkeypatch):
     )
 
     assert result["runtime_save"] == "completed"
-    assert workflow._pause_runtime_save_task is None
+    assert _pause_background_task(sid) is None
+    assert not hasattr(workflow, "_pause_runtime_save_task")
 
 
 @pytest.mark.asyncio
@@ -131,7 +145,7 @@ async def test_cancelled_pause_keeps_background_save_tracked(monkeypatch):
         pause_task.cancel()
         await asyncio.gather(pause_task, return_exceptions=True)
 
-        background = workflow._pause_runtime_save_task
+        background = _pause_background_task(sid)
         assert background is not None
         assert not background.done()
         calls_before_completion = len(calls)
@@ -147,7 +161,7 @@ async def test_cancelled_pause_keeps_background_save_tracked(monkeypatch):
         status, kwargs = calls[-1]
         assert status is TaskStatus.PAUSED
         assert kwargs.get("force") is True
-        assert workflow._pause_runtime_save_task is None
+        assert _pause_background_task(sid) is None
     finally:
         if not pause_task.done():
             pause_task.cancel()
@@ -175,16 +189,53 @@ async def test_resume_while_pause_runtime_save_pending_does_not_deadlock(monkeyp
         )
         assert workflow._pause_event.is_set()
         assert resumed is not None
-        assert workflow._pause_runtime_save_task is not None
+        assert _pause_background_task(sid) is not None
     finally:
         await _cancel_pause_task(workflow)
 
 
-def test_record_save_phase_tracks_current_phase():
+def test_record_save_phase_tracks_current_phase_without_logging(caplog):
     sandbox = SimpleNamespace(session_id="phase-session")
-    runtime_save._record_save_phase(sandbox, "digest")
+    recorder = runtime_save.SavePhaseRecorder(sandbox)
+    with caplog.at_level(
+        logging.INFO, logger="backend.utils.sandbox_parts.runtime_save"
+    ):
+        recorder.enter_phase("digest")
     assert sandbox._save_phase == "digest"
     assert isinstance(sandbox._save_phase_started, float)
+    assert "Runtime save phase" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_pause_runtime_save_is_reported_once(monkeypatch, caplog):
+    sid = "pause-runtime-save-failure"
+    state = _make_state(sid)
+    sandbox = SimpleNamespace(
+        save_session=AsyncMock(return_value=True),
+        sync_runtime_persistence_state=lambda analysis_state: {
+            "status": "committed"
+        },
+        notebook_state=SimpleNamespace(save=MagicMock()),
+    )
+
+    async def explode(workflow, analysis_state):
+        raise RuntimeError("runtime save exploded")
+
+    monkeypatch.setattr(execution, "_pause_runtime_save", explode)
+    monkeypatch.setattr(execution, "PAUSE_RUNTIME_SAVE_WAIT_SECONDS", 5.0)
+    workflow = _make_workflow(state, sandbox, AsyncMock())
+
+    with caplog.at_level(logging.WARNING):
+        result = await asyncio.wait_for(
+            workflow.pause(sid, analysis_state=state), 2
+        )
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+    assert result["runtime_save"] == "failed"
+    assert "Background pause runtime save failed" in caplog.text
+    assert "Pause runtime save raised" not in caplog.text
+    assert _pause_background_task(sid) is None
 
 
 @pytest.mark.asyncio
@@ -216,7 +267,7 @@ async def test_pending_pause_runtime_save_persists_latest_state_when_finished(
         assert paused is not None
         assert paused.status is TaskStatus.PAUSED
 
-        background = workflow._pause_runtime_save_task
+        background = _pause_background_task(sid)
         assert background is not None
         state.name = "Latest after runtime save"
         never.set()

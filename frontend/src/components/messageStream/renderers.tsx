@@ -68,7 +68,7 @@ function humanizeStructuredKey(key: string): string {
  * presentation; the full payload stays available in collapsed Details and
  * must never be serialized as raw JSON into the chat stream.
  */
-export function summarizeStructured(
+function summarizeStructured(
   type: string,
   content: unknown,
   language: 'zh' | 'en' = 'en',
@@ -133,7 +133,10 @@ export function summarizeStructured(
   return joinSummary([humanizeStructuredKey(type || 'message'), summary])
 }
 
-function StructuredFieldValue({ value }: { value: unknown }) {
+const MAX_STRUCTURED_DEPTH = 8
+const MAX_STRUCTURED_OBJECT_ENTRIES = 50
+
+function StructuredFieldValue({ value, depth = 0 }: { value: unknown; depth?: number }) {
   if (value === null || value === undefined || value === '') {
     return <span className="text-slate-400">—</span>
   }
@@ -144,12 +147,15 @@ function StructuredFieldValue({ value }: { value: unknown }) {
   if (typeof value === 'number' || typeof value === 'boolean') {
     return <>{String(value)}</>
   }
+  if (depth >= MAX_STRUCTURED_DEPTH) {
+    return <span className="text-slate-400">…</span>
+  }
   if (Array.isArray(value)) {
     if (value.length === 0) return <span className="text-slate-400">—</span>
     return (
       <ul className="space-y-0.5">
         {value.slice(0, 20).map((entry, index) => (
-          <li key={index}>• <StructuredFieldValue value={entry} /></li>
+          <li key={index}>• <StructuredFieldValue value={entry} depth={depth + 1} /></li>
         ))}
         {value.length > 20 && <li>+{value.length - 20}</li>}
       </ul>
@@ -158,14 +164,23 @@ function StructuredFieldValue({ value }: { value: unknown }) {
   if (typeof value === 'object') {
     const entries = Object.entries(value as Record<string, unknown>)
     if (entries.length === 0) return <span className="text-slate-400">—</span>
+    const visibleEntries = entries.slice(0, MAX_STRUCTURED_OBJECT_ENTRIES)
     return (
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5">
-        {entries.map(([key, entry]) => (
+        {visibleEntries.map(([key, entry]) => (
           <div key={key} className="contents">
             <dt className="text-slate-500 dark:text-slate-400">{humanizeStructuredKey(key)}</dt>
-            <dd className="min-w-0"><StructuredFieldValue value={entry} /></dd>
+            <dd className="min-w-0">
+              <StructuredFieldValue value={entry} depth={depth + 1} />
+            </dd>
           </div>
         ))}
+        {entries.length > visibleEntries.length && (
+          <div className="contents">
+            <dt />
+            <dd>+{entries.length - visibleEntries.length}</dd>
+          </div>
+        )}
       </dl>
     )
   }
@@ -181,18 +196,27 @@ function StructuredMessageDetails({
   content: unknown
   language: 'zh' | 'en'
 }) {
+  const [expanded, setExpanded] = useState(false)
   return (
     <div className="text-sm text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 rounded-lg p-3">
       <div className="font-medium text-slate-700 dark:text-slate-200">
         {summarizeStructured(type, content, language)}
       </div>
-      <details className="mt-2">
-        <summary className="cursor-pointer text-xs font-medium text-slate-500 dark:text-slate-400 select-none">
+      <details className="mt-2" open={expanded}>
+        <summary
+          className="cursor-pointer text-xs font-medium text-slate-500 dark:text-slate-400 select-none"
+          onClick={(event) => {
+            event.preventDefault()
+            setExpanded(value => !value)
+          }}
+        >
           {language === 'zh' ? '详情' : 'Details'}
         </summary>
-        <div className="mt-2 text-xs text-slate-600 dark:text-slate-300">
-          <StructuredFieldValue value={content} />
-        </div>
+        {expanded && (
+          <div className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+            <StructuredFieldValue value={content} />
+          </div>
+        )}
       </details>
     </div>
   )

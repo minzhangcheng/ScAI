@@ -793,6 +793,32 @@ def finish_orphan_side_plans(state: AnalysisState) -> list[PlanDoc]:
     return finished
 
 
+def _require_plan_in_progress(doc: PlanDoc, reason: str) -> None:
+    """Reject step edits on plans whose execution is not active."""
+    if doc.status not in ("approved", "executing"):
+        raise PlanBookError(
+            f"Plan {doc.key} is {doc.status}; {reason}"
+        )
+
+
+def _step_view(doc: PlanDoc, step: int) -> PlanStepView:
+    """Return the parsed view of one step number from ``doc``."""
+    return next(
+        view for view in parse_steps(doc.markdown) if view.number == step
+    )
+
+
+def _locate_step(
+    doc: PlanDoc, lines: List[str], step: int
+) -> Optional[Tuple[int, int, re.Match[str]]]:
+    """Locate one step in already-split ``lines`` and return its range + match."""
+    for start, end in _step_line_ranges_in(lines):
+        match = _STEP_LINE_RE.match(lines[start])
+        if match is not None and int(match.group(2)) == step:
+            return start, end, match
+    return None
+
+
 def tick(
     doc: PlanDoc,
     step: int,
@@ -808,11 +834,10 @@ def tick(
     lines are never rewritten. The plan moves from ``approved`` to
     ``executing`` on the first tick.
     """
-    if doc.status not in ("approved", "executing"):
-        raise PlanBookError(
-            f"Plan {doc.key} is {doc.status}; steps can only be ticked on an "
-            "approved or executing plan."
-        )
+    _require_plan_in_progress(
+        doc,
+        "steps can only be ticked on an approved or executing plan.",
+    )
     if outcome not in _OUTCOME_LABELS:
         raise PlanBookError(
             f"Invalid outcome {outcome!r}; use 'done', 'partial' or 'failed'."
@@ -820,21 +845,15 @@ def tick(
 
     at = at or datetime.now()
     lines = _as_lines(doc.markdown)
-    ranges = _step_line_ranges_in(lines)
-    target: Optional[Tuple[int, int]] = None
-    for start, end in ranges:
-        match = _STEP_LINE_RE.match(lines[start])
-        if match is not None and int(match.group(2)) == step:
-            target = (start, end)
-            break
-    if target is None:
+    located = _locate_step(doc, lines, step)
+    if located is None:
         pending = [str(view.number) for view in parse_steps(doc.markdown) if not view.checked]
         raise PlanBookError(
             f"Step {step} does not exist in plan {doc.key}. "
             f"Pending steps: {', '.join(pending) or 'none'}."
         )
 
-    start, end = target
+    start, end, _ = located
     lines[start] = re.sub(r"^- \[ \]", "- [x]", lines[start], count=1)
     parts = [f"**{_OUTCOME_LABELS[outcome]}**", at.strftime("%H:%M")]
     if cells:
@@ -848,7 +867,7 @@ def tick(
     doc.step_ticks.append(
         PlanStepTick(step=step, at=at.astimezone(timezone.utc))
     )
-    return next(view for view in parse_steps(doc.markdown) if view.number == step)
+    return _step_view(doc, step)
 
 
 def finish(doc: PlanDoc, *, at: Optional[datetime] = None) -> None:
@@ -891,34 +910,24 @@ def reopen(
     revision describes work the restored kernel never did, so it is planned
     again; the reason is left on the step so the plan still explains itself.
     """
-    if doc.status not in ("approved", "executing"):
-        raise PlanBookError(
-            f"Plan {doc.key} is {doc.status}; only an in-progress plan's steps "
-            "can be reopened."
-        )
+    _require_plan_in_progress(
+        doc, "only an in-progress plan's steps can be reopened."
+    )
 
     lines = _as_lines(doc.markdown)
-    target: Optional[Tuple[int, int]] = None
-    for start, end in _step_line_ranges_in(lines):
-        match = _STEP_LINE_RE.match(lines[start])
-        if match is not None and int(match.group(2)) == step:
-            target = (start, end)
-            break
-    if target is None:
+    located = _locate_step(doc, lines, step)
+    if located is None:
         raise PlanBookError(f"Step {step} does not exist in plan {doc.key}.")
 
-    start, end = target
-    match = _STEP_LINE_RE.match(lines[start])
-    if match is None:  # defensive: step ranges only point at step lines
-        raise PlanBookError(f"Step {step} of plan {doc.key} is malformed.")
+    start, end, match = located
     if match.group(1).lower() != "x":
-        return next(view for view in parse_steps(doc.markdown) if view.number == step)
+        return _step_view(doc, step)
 
     lines[start] = re.sub(r"^- \[[xX]\]", "- [ ]", lines[start], count=1)
     lines.insert(end, f"  - Rolled back on recover (runtime revision {revision})")
     doc.markdown = _join_markdown(lines)
     doc.step_ticks = [tick for tick in doc.step_ticks if tick.step != step]
-    return next(view for view in parse_steps(doc.markdown) if view.number == step)
+    return _step_view(doc, step)
 
 
 def supersede(doc: PlanDoc) -> None:
@@ -1165,11 +1174,9 @@ def visible_lineages(
     ancestors = list(state.plan_ancestor_lineages or [])
     if not ancestors and state.restore_branch_id:
         ancestors = [state.restore_source_lineage_id or "main"]
-    ordered: List[str] = []
-    for lineage in (own, *ancestors):
-        if lineage and lineage not in ordered:
-            ordered.append(lineage)
-    return tuple(ordered)
+    return tuple(dict.fromkeys(
+        lineage for lineage in (own, *ancestors) if lineage
+    ))
 
 
 def adopt_plans_for_branch(
@@ -1184,10 +1191,9 @@ def adopt_plans_for_branch(
     ``branch_id`` so the previous lineage and ancestors are still readable.
     """
     prior_ancestors = visible_lineages(state)[1:]
-    ancestors: List[str] = [source_lineage_id]
-    for lineage in prior_ancestors:
-        if lineage != source_lineage_id and lineage not in ancestors:
-            ancestors.append(lineage)
+    ancestors: List[str] = list(dict.fromkeys(
+        (source_lineage_id, *prior_ancestors)
+    ))
     state.plan_ancestor_lineages = ancestors
     for doc in state.plan_docs:
         if (
@@ -1479,6 +1485,20 @@ def render_plan_files(plans_dir: Path, state: AnalysisState) -> None:
 def render_session_plan_files(session_id: str, state: AnalysisState) -> None:
     """Render the plan projections of ``state`` into ``session_id``'s plans dir."""
     render_plan_files(get_session_plans(session_id), state)
+
+
+def try_render_session_plan_files(session_id: str, state: AnalysisState) -> None:
+    """Render plan projections, warning instead of raising when the write fails.
+
+    Rendered files are projections of ``state``; a save, load, restore, or
+    broadcast must not fail because a projection could not be written.
+    """
+    try:
+        render_session_plan_files(session_id, state)
+    except Exception:
+        logger.warning(
+            "Failed to render plan files for session %s", session_id, exc_info=True
+        )
 
 
 # ---------------------------------------------------------------------------

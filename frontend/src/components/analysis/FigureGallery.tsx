@@ -6,6 +6,7 @@ import { FigureCard, getStatusColor, getStatusIcon, getStatusLabel } from './Fig
 import { useFigureGallery, type FigureGalleryProps } from './useFigureGallery'
 import { useAuthorizedObjectUrl } from '../../hooks/useAuthorizedObjectUrl'
 import { normalizeImageBase64 } from '../../utils/image'
+import { ImageUnavailable } from '../shared/ImageUnavailable'
 
 export function FigureGallery(props: FigureGalleryProps) {
   const controller = useFigureGallery(props)
@@ -149,14 +150,14 @@ export function FigureGallery(props: FigureGalleryProps) {
               ) : null}
               {/* Placeholder shown on API load error */}
               {!selectedBase64 && (
-                <div className="flex-col items-center justify-center gap-2 h-64 text-slate-400" style={{ display: 'none' }}>
-                  <FileImage className="w-16 h-16" />
-                  <span className="text-sm">
-                    {language === 'zh'
-                      ? '该报告版本中的图片暂不可用'
-                      : 'Image unavailable for this report version'}
-                  </span>
-                </div>
+                <ImageUnavailable
+                  className="flex-col items-center justify-center gap-2 h-64 text-slate-400"
+                  iconClassName="w-16 h-16"
+                  message={language === 'zh'
+                    ? '该报告版本中的图片暂不可用'
+                    : 'Image unavailable for this report version'}
+                  style={{ display: 'none' }}
+                />
               )}
             </div>
 

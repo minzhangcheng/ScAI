@@ -17,15 +17,6 @@ from backend.state import sessions, workflows
 BLOCKED = "Bioinformatics analysis is available after the main workflow has fully finished."
 
 
-@pytest.fixture(autouse=True)
-def _isolate_registries():
-    workflows.clear()
-    sessions.clear()
-    yield
-    workflows.clear()
-    sessions.clear()
-
-
 @pytest.mark.parametrize(
     "present,status,expected",
     [

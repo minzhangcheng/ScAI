@@ -136,12 +136,7 @@ export function useSessionAnalysis(store: SessionAnalysisStore) {
     downloadBlob(await response.blob(), `${store.currentSession.id}_export.tar.gz`)
   }, [store.currentSession])
 
-  const getReport = useCallback(async () => {
-    if (!store.currentSession) throw new Error('No active session')
-    return apiFetch<any>(`/session/${store.currentSession.id}/report`)
-  }, [store.currentSession])
-
   return {
-    startAnalysis, pauseAnalysis, resumeAnalysis, continueRound, stopAnalysis, exportState, getReport,
+    startAnalysis, pauseAnalysis, resumeAnalysis, continueRound, stopAnalysis, exportState,
   }
 }

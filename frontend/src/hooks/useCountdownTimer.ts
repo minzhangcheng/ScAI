@@ -1,5 +1,26 @@
 import { useState, useEffect, useRef } from 'react'
 
+export function resolveDeadline(
+  deadlineAt: string | null | undefined,
+  countdownSeconds: number,
+  now: number = Date.now(),
+): { deadlineMs: number; remainingSeconds: number } {
+  if (!(countdownSeconds > 0)) {
+    return { deadlineMs: 0, remainingSeconds: 0 }
+  }
+  const parsed = deadlineAt ? Date.parse(deadlineAt) : Number.NaN
+  if (Number.isFinite(parsed)) {
+    return {
+      deadlineMs: parsed,
+      remainingSeconds: Math.max(0, Math.ceil((parsed - now) / 1000)),
+    }
+  }
+  return {
+    deadlineMs: now + countdownSeconds * 1000,
+    remainingSeconds: countdownSeconds,
+  }
+}
+
 /**
  * Wall-clock countdown timer hook.
  *
@@ -20,23 +41,12 @@ export function useCountdownTimer({
   resetKey?: string
 }) {
   const hasCountdown = countdownSeconds > 0
-  const serverDeadlineMs = deadlineAt ? Date.parse(deadlineAt) : Number.NaN
-  const hasServerDeadline = Number.isFinite(serverDeadlineMs)
-  const remainingFromDeadline = () => {
-    if (!hasServerDeadline) return countdownSeconds
-    return Math.max(0, Math.ceil((serverDeadlineMs - Date.now()) / 1000))
-  }
+  const initialDeadline = resolveDeadline(deadlineAt, countdownSeconds)
 
-  const [timeRemaining, setTimeRemaining] = useState(
-    hasCountdown ? remainingFromDeadline() : 0,
-  )
+  const [timeRemaining, setTimeRemaining] = useState(initialDeadline.remainingSeconds)
   const [isPaused, setIsPaused] = useState(false)
 
-  const deadlineRef = useRef(
-    hasCountdown
-      ? hasServerDeadline ? serverDeadlineMs : Date.now() + countdownSeconds * 1000
-      : 0,
-  )
+  const deadlineRef = useRef(initialDeadline.deadlineMs)
   const pausedAtRef = useRef<number | null>(null) // timestamp when paused, null if running
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const expiredRef = useRef(false) // prevent firing onExpire multiple times
@@ -45,21 +55,11 @@ export function useCountdownTimer({
 
   // Reset state when countdownSeconds changes (e.g., new round)
   useEffect(() => {
-    const active = countdownSeconds > 0
-    const parsed = deadlineAt ? Date.parse(deadlineAt) : Number.NaN
-    const serverDeadline = Number.isFinite(parsed) ? parsed : Number.NaN
-    deadlineRef.current = active
-      ? Number.isFinite(serverDeadline)
-        ? serverDeadline
-        : Date.now() + countdownSeconds * 1000
-      : 0
+    const resolved = resolveDeadline(deadlineAt, countdownSeconds)
+    deadlineRef.current = resolved.deadlineMs
     pausedAtRef.current = null
     expiredRef.current = false
-    setTimeRemaining(active
-      ? Number.isFinite(serverDeadline)
-        ? Math.max(0, Math.ceil((serverDeadline - Date.now()) / 1000))
-        : countdownSeconds
-      : 0)
+    setTimeRemaining(resolved.remainingSeconds)
     setIsPaused(false)
     if (intervalRef.current) {
       clearInterval(intervalRef.current)

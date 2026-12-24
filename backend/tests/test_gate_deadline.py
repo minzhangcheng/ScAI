@@ -34,6 +34,54 @@ def test_gate_deadline_defaults_to_none_and_old_session_payload_loads():
     assert restored.gate_deadline_at is None
 
 
+def test_format_gate_deadline_serializes_none_naive_and_aware():
+    from backend.utils.gate_deadline import format_gate_deadline
+
+    aware = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+    naive = datetime(2026, 12, 21, 5, 0)
+    assert format_gate_deadline(aware) == aware.isoformat()
+    assert format_gate_deadline(naive) == naive.isoformat()
+    assert format_gate_deadline(None) is None
+
+
+@pytest.mark.asyncio
+async def test_send_gate_action_received_publishes_no_deadline(monkeypatch):
+    from backend.routes import _helpers
+
+    state = AnalysisState(user_id="test", status=TaskStatus.WAITING_INPUT)
+    state.gate_deadline_at = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+    sent = []
+
+    async def capture(session_id, payload):
+        sent.append((session_id, payload))
+
+    monkeypatch.setattr(_helpers, "send_analysis_json", capture)
+
+    await _helpers.mark_gate_action_received(state)
+    await _helpers.send_gate_action_received("session-1", state, "gate_action_received")
+
+    assert state.gate_deadline_at is None
+    assert sent == [
+        (
+            "session-1",
+            {
+                "type": "state_sync",
+                "agent": None,
+                "content": {
+                    "change_type": "gate_action_received",
+                    "version": state.state_version,
+                    "status": state.status.value,
+                    "current_round": state.current_round,
+                    "analysis_phase": state.analysis_phase,
+                    "gate_deadline_at": None,
+                    "timestamp": state.last_sync_timestamp.isoformat(),
+                },
+                "timestamp": sent[0][1]["timestamp"],
+            },
+        )
+    ]
+
+
 def test_gate_deadline_is_exposed_by_api_payload():
     deadline = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
     state = AnalysisState(user_id="test", status=TaskStatus.WAITING_PLAN_REVIEW)

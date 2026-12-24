@@ -8,7 +8,7 @@ reuses its confirmed result.
 """
 from __future__ import annotations
 
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from backend.models.schema_parts.session import AnnotationConfirmationState
 
@@ -42,8 +42,31 @@ def annotation_states(state: Any) -> List[AnnotationConfirmationState]:
     return [*list(history), *([current] if current is not None else [])]
 
 
-def confirmed_annotation_states(state: Any) -> List[AnnotationConfirmationState]:
-    return [ann for ann in annotation_states(state) if bool(_get(ann, "confirmed", False))]
+def labeled_partitions(
+    state: Any, *, confirmed_only: bool = False,
+) -> List[Tuple[str, AnnotationConfirmationState]]:
+    """Annotation partitions carrying cluster annotations, with display labels.
+
+    A partition is an ``annotation_state`` entry with at least one cluster
+    annotation (archived history first, active last); empty entries are
+    skipped.  Each ``(label, annotation)`` pair uses the partition's own label,
+    falling back to ``partition N`` (1-based among the returned entries).
+    ``confirmed_only`` additionally requires ``confirmed`` (interaction
+    records only show confirmed partitions).
+    """
+    partitions = [
+        ann
+        for ann in annotation_states(state)
+        if _get(ann, "cluster_annotations", None)
+        and (not confirmed_only or bool(_get(ann, "confirmed", False)))
+    ]
+    return [
+        (
+            annotation_partition_label(ann) or f"partition {index + 1}",
+            ann,
+        )
+        for index, ann in enumerate(partitions)
+    ]
 
 
 def confirmed_annotation_for(

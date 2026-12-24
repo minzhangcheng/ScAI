@@ -6,6 +6,7 @@ import { API_BASE } from '../../constants/api'
 import { useAuthorizedObjectUrl } from '../../hooks/useAuthorizedObjectUrl'
 import type { FigureReviewStatus, PublicationFigure } from '../../stores/appStore'
 import { normalizeImageBase64 } from '../../utils/image'
+import { ImageUnavailable } from '../shared/ImageUnavailable'
 
 export function getStatusIcon(status: FigureReviewStatus, diagnostic?: boolean, reviewUnavailable?: boolean) {
     if (reviewUnavailable && status === 'pending') {
@@ -122,14 +123,15 @@ export function FigureCard({
               ) : null}
               {/* Placeholder shown on API load error */}
               {!pngBase64 && (
-                <div className="w-full h-full flex-col items-center justify-center gap-2 px-3 text-center text-slate-400" style={{ display: 'none' }}>
-                  <FileImage className="w-12 h-12" />
-                  <span className="text-xs">
-                    {language === 'zh'
-                      ? '该报告版本中的图片暂不可用'
-                      : 'Image unavailable for this report version'}
-                  </span>
-                </div>
+                <ImageUnavailable
+                  className="w-full h-full flex-col items-center justify-center gap-2 px-3 text-center text-slate-400"
+                  iconClassName="w-12 h-12"
+                  messageClassName="text-xs"
+                  message={language === 'zh'
+                    ? '该报告版本中的图片暂不可用'
+                    : 'Image unavailable for this report version'}
+                  style={{ display: 'none' }}
+                />
               )}
 
               {/* Zoom overlay */}

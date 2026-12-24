@@ -1,7 +1,7 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 
-import { renderMessageContent, summarizeStructured } from '../renderers'
+import { renderMessageContent } from '../renderers'
 import type { MessageRenderContext } from '../types'
 
 const t = ((key: string) => key) as MessageRenderContext['t']
@@ -89,12 +89,38 @@ describe('structured message summaries', () => {
     expect(screen.getByText('Details')).toBeInTheDocument()
   })
 
-  it('builds a readable one-line summary for known structured events', () => {
-    expect(summarizeStructured('round_summary', { round: 4, summary: 'Clear result' }))
-      .toContain('Round 4')
-    expect(summarizeStructured('detailed_report', { title: 'Report title', status: 'completed' }))
-      .toContain('Report title')
-    expect(summarizeStructured('integration_complete', { cycle: 2, reason: 'Complete' }))
-      .not.toContain('{"')
+  it.each([
+    ['round_summary', { round: 4, summary: 'Clear result' }, 'Round 4'],
+    ['detailed_report', { title: 'Report title', status: 'completed' }, 'Report title'],
+    ['integration_complete', { cycle: 2, reason: 'Complete' }, 'Integration complete'],
+  ])('builds a readable one-line summary for %s', (type, content, expected) => {
+    const { container, unmount } = render(
+      <>{renderMessageContent(context(type, content))}</>,
+    )
+    expect(container.textContent).toContain(expected)
+    expect(container.textContent).not.toContain('{"')
+    unmount()
+  })
+
+  it('builds recursive details only on expand and caps object entries', () => {
+    const content: Record<string, unknown> = {
+      round: 1,
+      summary: 'summary',
+      nested: { hiddenValue: 'SECRET_VALUE' },
+    }
+    for (let index = 0; index < 55; index += 1) {
+      content[`field_${index}`] = index
+    }
+
+    render(
+      <>{renderMessageContent(context('round_summary', content))}</>,
+    )
+
+    expect(screen.queryByText('SECRET_VALUE')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('Details'))
+    expect(screen.getByText('SECRET_VALUE')).toBeInTheDocument()
+    expect(screen.getByText('+8')).toBeInTheDocument()
+    expect(screen.getByText('Field 46')).toBeInTheDocument()
+    expect(screen.queryByText('Field 47')).not.toBeInTheDocument()
   })
 })

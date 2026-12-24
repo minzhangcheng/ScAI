@@ -9,6 +9,7 @@ from ..services.plan_runtime import (
     execution_plan,
     retire_active_plan,
 )
+from .direction_coverage import normalize_direction_key
 from .retry import with_retry
 
 if TYPE_CHECKING:
@@ -17,11 +18,6 @@ else:
     WorkflowState = dict
 
 logger = logging.getLogger(__name__)
-
-
-def _direction_key(direction: object) -> str:
-    """Normalize a direction for queue/result identity comparisons."""
-    return " ".join(str(direction or "").split()).casefold()
 
 
 def _discard_executed_directions(analysis_state) -> int:
@@ -36,7 +32,8 @@ def _discard_executed_directions(analysis_state) -> int:
     if not queue:
         return 0
     executed = {
-        _direction_key(getattr(result, "direction", ""))
+        getattr(result, "direction_key", "")
+        or normalize_direction_key(getattr(result, "direction", ""))
         for result in analysis_state.round_results
     }
     executed.discard("")
@@ -44,7 +41,7 @@ def _discard_executed_directions(analysis_state) -> int:
         return 0
     kept = [
         item for item in queue
-        if _direction_key(item.get("direction", "")) not in executed
+        if normalize_direction_key(item.get("direction", "")) not in executed
     ]
     dropped = len(queue) - len(kept)
     if dropped:

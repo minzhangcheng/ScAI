@@ -7,10 +7,11 @@ import sqlite3
 from copy import deepcopy
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 
 from backend.models.schemas import AnalysisState, PlanDoc
 from backend.utils.checkpoint import DurableJsonPlusSerializer
+from backend.utils.time_utils import as_utc, parse_iso_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -184,24 +185,7 @@ async def read_generation_pair_state(
 
 
 def _last_saved_at(runtime_persistence: dict | None) -> datetime | None:
-    raw = (runtime_persistence or {}).get("last_saved_at")
-    if not isinstance(raw, str) or not raw:
-        return None
-    try:
-        return datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-
-
-def _utc(value: datetime) -> datetime:
-    """Normalize a tick or save timestamp for comparison.
-
-    Today's records carry an offset; older naive records were written in the
-    process's local zone, so interpret them there instead of assuming UTC.
-    """
-    if value.tzinfo is None:
-        value = value.astimezone()
-    return value.astimezone(timezone.utc)
+    return parse_iso_datetime((runtime_persistence or {}).get("last_saved_at"))
 
 
 def _ticked_before_save(
@@ -216,7 +200,7 @@ def _ticked_before_save(
         return False
     # The earliest tick is the one that first checked this step. A later
     # re-tick adds detail but must not make pre-save execution look new.
-    return min(_utc(value) for value in tick_times) <= _utc(saved_at)
+    return min(as_utc(value) for value in tick_times) <= as_utc(saved_at)
 
 
 def roll_back_unexecuted_steps(

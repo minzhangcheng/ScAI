@@ -23,6 +23,22 @@ def test_decode_image_base64_accepts_real_raster_images(fmt, mime):
     assert raw.startswith({"PNG": b"\x89PNG", "JPEG": b"\xff\xd8\xff", "WEBP": b"RIFF"}[fmt])
 
 
+@pytest.mark.parametrize(("fmt", "trim"), [("JPEG", 4), ("PNG", 20), ("WEBP", 4)])
+def test_decode_image_base64_rejects_truncated_image(fmt, trim):
+    raw = base64.b64decode(_image_b64(fmt, size=32))
+    truncated = base64.b64encode(raw[:-trim]).decode("ascii")
+    with pytest.raises(ValueError):
+        decode_image_base64(truncated)
+
+
+def test_shared_image_bytes_decoder_rejects_truncated_jpeg():
+    from backend.utils.image_utils import image_bytes_are_decodable
+
+    raw = base64.b64decode(_image_b64("JPEG", size=32))
+    assert image_bytes_are_decodable(raw) is True
+    assert image_bytes_are_decodable(raw[:-4]) is False
+
+
 def test_decode_image_base64_rejects_text():
     with pytest.raises(ValueError):
         decode_image_base64(

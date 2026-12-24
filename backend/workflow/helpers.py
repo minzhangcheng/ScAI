@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from ..models.schemas import AgentRoundCache, AgentType, AnalysisState
+from ..utils.time_utils import as_utc
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +95,7 @@ async def wait_with_skip_time(
         timeout = None
     elif deadline_at is not None:
         timeout = wait_seconds + 60
-        server_deadline = _as_utc(deadline_at) + timedelta(seconds=60)
+        server_deadline = as_utc(deadline_at) + timedelta(seconds=60)
         remaining_seconds = (server_deadline - _utcnow()).total_seconds()
         logger.info(
             f"[{session_id}] {gate_name}: waiting until {server_deadline.isoformat()} "
@@ -124,13 +125,6 @@ async def wait_with_skip_time(
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _as_utc(value: datetime) -> datetime:
-    """Interpret legacy naive timestamps in the local zone, then normalize."""
-    if value.tzinfo is None:
-        value = value.astimezone()
-    return value.astimezone(timezone.utc)
 
 
 def set_gate_deadline(analysis_state: AnalysisState, wait_seconds: int) -> Optional[datetime]:

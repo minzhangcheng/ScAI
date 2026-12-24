@@ -299,3 +299,52 @@ async def test_restore_finishes_side_plans_left_open_in_the_snapshot(captured):
     assert {
         doc.status for doc in persisted.plan_docs if doc.stage in ("chat", "supp")
     } == {"finished"}
+
+
+@pytest.mark.asyncio
+async def test_restore_renders_orphan_plan_files_once(captured, monkeypatch):
+    """The restore path renders plan projections exactly once."""
+    from backend.config import get_session_plans
+    from backend.services import plan_book
+
+    def _open_chat_plan(state):
+        plan_book.open_side_plan(state, "# C\n\n- A\n", stage="chat")
+
+    source, snapshot = await captured(prepare_state=_open_chat_plan)
+    real_render = plan_book.render_session_plan_files
+    calls = []
+
+    def counting_render(session_id, state):
+        calls.append(session_id)
+        real_render(session_id, state)
+
+    monkeypatch.setattr(plan_book, "render_session_plan_files", counting_render)
+    new_id = await restore_snapshot_into_new_session(
+        source_session_id=source, snapshot=snapshot, user_id=OWNER,
+    )
+
+    assert calls == [new_id]
+    assert any(path.suffix == ".md" for path in get_session_plans(new_id).iterdir())
+
+
+@pytest.mark.asyncio
+async def test_restore_survives_plan_rendering_failure(captured, monkeypatch, caplog):
+    """A failed plan projection must not abort a restore."""
+    from backend.services import plan_book
+    from backend.services.session_store import sessions
+
+    def _open_chat_plan(state):
+        plan_book.open_side_plan(state, "# C\n\n- A\n", stage="chat")
+
+    source, snapshot = await captured(prepare_state=_open_chat_plan)
+
+    def boom(session_id, state):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(plan_book, "render_session_plan_files", boom)
+    new_id = await restore_snapshot_into_new_session(
+        source_session_id=source, snapshot=snapshot, user_id=OWNER,
+    )
+
+    assert sessions.get(new_id) is not None
+    assert "Failed to render plan files for session" in caplog.text

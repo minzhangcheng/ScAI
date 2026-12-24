@@ -10,7 +10,7 @@ from backend.models.schemas import (
     ClusterAnnotation,
     RoundResult,
 )
-from backend.services.annotation_history import prepare_annotation_partition
+from backend.services.annotation_history import annotation_states, prepare_annotation_partition
 from backend.services.interaction_record_capture import build_annotation_record
 from backend.services.report.figures import FiguresMixin
 from backend.services.report.interaction_records import render_annotation_record_html
@@ -52,7 +52,54 @@ def test_legacy_annotation_state_without_history_loads():
     })
 
     assert state.annotation_history == []
-    assert state.annotation_states() == [state.annotation_state]
+    assert annotation_states(state) == [state.annotation_state]
+
+
+def test_labeled_partitions_filters_skips_and_falls_back_to_index_labels():
+    from backend.services.annotation_history import labeled_partitions
+
+    empty = AnnotationConfirmationState(confirmed=True)
+    labelled = _ann("a", "ctrl")
+    unconfirmed = AnnotationConfirmationState(
+        confirmed=False,
+        annotation_source={"partition_digest": "b", "adata_var": "ko"},
+        cluster_annotations=[ClusterAnnotation(cluster_id="1", cell_type="Type-ko",
+                                               key_markers=[], confidence="high")],
+    )
+    unlabeled_active = AnnotationConfirmationState(
+        confirmed=True,
+        cluster_annotations=[ClusterAnnotation(cluster_id="2", cell_type="Type-x",
+                                               key_markers=[], confidence="high")],
+    )
+    state = AnalysisState(
+        user_id="u",
+        annotation_history=[empty, labelled, unconfirmed],
+        annotation_state=unlabeled_active,
+    )
+
+    entries = labeled_partitions(state)
+
+    assert [(label, ann) for label, ann in entries] == [
+        ("ctrl", labelled), ("ko", unconfirmed), ("partition 3", unlabeled_active),
+    ]
+    confirmed_entries = labeled_partitions(state, confirmed_only=True)
+    assert [(label, ann) for label, ann in confirmed_entries] == [
+        ("ctrl", labelled), ("partition 2", unlabeled_active),
+    ]
+    assert len(confirmed_entries) > 1
+    assert labeled_partitions(AnalysisState(user_id="u")) == []
+
+
+def test_build_annotation_record_falls_back_to_unconfirmed_active_partition():
+    from backend.services.annotation_history import labeled_partitions
+
+    active = _ann("a", "ctrl")
+    active.confirmed = False
+    state = AnalysisState(user_id="u", annotation_state=active)
+
+    assert labeled_partitions(state, confirmed_only=True) == []
+    record = build_annotation_record(state, auto_confirmed=False)
+    assert [cluster.cluster_id for cluster in record.clusters] == ["0"]
 
 
 def test_prepare_annotation_partition_archives_previous_confirmation():
@@ -158,3 +205,26 @@ async def test_stage_review_context_includes_both_annotation_partitions(tmp_path
         item["annotation_source"]["partition_digest"]
         for item in context["annotation_confirmation"]
     ] == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_stage1_review_does_not_serialize_annotation_confirmations(tmp_path, monkeypatch):
+    from backend.services.report import stage_reviews
+    from backend.tests.test_round_report_chapters import _chapter, _state
+    from backend.tests.test_stage_review_reports import _pi
+
+    monkeypatch.setattr("backend.config.get_session_workspace", lambda _: tmp_path)
+    state = _state(tmp_path)
+    state.annotation_state = _ann("b", "ko")
+
+    def fail_on_stage1(_state):
+        raise AssertionError("stage1 review must not read annotation confirmations")
+
+    monkeypatch.setattr(stage_reviews, "annotation_states", fail_on_stage1)
+    result = RoundResult(round_number=1, report_chapter=_chapter(state))
+    pi = _pi(["baseline"])
+
+    await stage_reviews.build_stage_review(state, pi, "stage1", round_result=result)
+
+    context = pi.generate_stage_review_chapter.call_args.args[3]
+    assert context["annotation_confirmation"] is None

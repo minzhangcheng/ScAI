@@ -10,10 +10,7 @@ from backend.services.report.interaction_records import (
 )
 from backend.services.reproducibility import KEY_PACKAGES, REPRODUCIBILITY_DIR_NAME
 from backend.services.report.quality import build_quality_disclosures
-from backend.services.annotation_history import (
-    annotation_partition_label,
-    annotation_states,
-)
+from backend.services.annotation_history import labeled_partitions
 from backend.utils.direction_payload import (
     build_direction_projection_block,
     collect_direction_projections,
@@ -545,9 +542,7 @@ Biochemistry: {json.dumps(findings['biochemistry'][:5], ensure_ascii=False)}
         # ── 6. User Interaction History ─────────────────────────────
         interaction_html = ""
         annotation_items = ""
-        annotation_partitions = [
-            ann for ann in annotation_states(state) if ann.cluster_annotations
-        ]
+        annotation_partitions = labeled_partitions(state)
         if annotation_partitions:
             ann_title = "Cell Annotation Decisions"
             lbl_cluster = "Cluster"
@@ -557,8 +552,7 @@ Biochemistry: {json.dumps(findings['biochemistry'][:5], ensure_ascii=False)}
             lbl_conf = "Confidence"
             ann_rows = ""
             multiple_partitions = len(annotation_partitions) > 1
-            for index, ann in enumerate(annotation_partitions):
-                label = annotation_partition_label(ann) or f"partition {index + 1}"
+            for label, ann in annotation_partitions:
                 for ca in ann.cluster_annotations:
                     override = esc(ca.user_override or "-") if ca.user_override else "-"
                     confirmed = "✓" if ca.user_confirmed else "-"

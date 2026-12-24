@@ -26,10 +26,7 @@ from backend.services.report.figure_discovery import (
     prepare_discovered_figures,
     publication_figure_metadata,
 )
-from backend.services.annotation_history import (
-    annotation_partition_label,
-    annotation_states,
-)
+from backend.services.annotation_history import labeled_partitions
 
 logger = logging.getLogger(__name__)
 
@@ -611,14 +608,13 @@ class FiguresMixin:
         # Different AnnData partitions commonly reuse numeric cluster ids, so
         # disambiguate those keys by partition label while keeping the legacy
         # bare cluster id for single-partition sessions.
-        partitions = [ann for ann in annotation_states(state) if ann.cluster_annotations]
+        partitions = labeled_partitions(state)
         if partitions:
             cluster_counts: Dict[str, int] = {}
-            for ann in partitions:
+            for _, ann in partitions:
                 for ca in ann.cluster_annotations:
                     cluster_counts[ca.cluster_id] = cluster_counts.get(ca.cluster_id, 0) + 1
-            for index, ann in enumerate(partitions):
-                label = annotation_partition_label(ann) or f"partition {index + 1}"
+            for index, (label, ann) in enumerate(partitions):
                 for ca in ann.cluster_annotations:
                     cell_type = ca.user_override or ca.cell_type
                     cluster_key = ca.cluster_id

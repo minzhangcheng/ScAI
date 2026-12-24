@@ -27,7 +27,7 @@ import httpx
 from .base import BaseAgent, AgentConfig
 from ..models.schemas import AgentType, AnalysisState, GraphicAbstract
 from ..utils.llm_client import OpenAICompatibleClient
-from ..utils.image_utils import decode_image_base64
+from ..utils.image_utils import ValidatedImageBase64, decode_image_base64
 from ..utils.settings_provider import AgentSettingsProvider
 
 import sys
@@ -146,7 +146,8 @@ class PainterAgent(BaseAgent):
 
         # Call image generation via OpenRouter
         image_base64 = await self._generate_image(prompt)
-        decode_image_base64(image_base64)
+        if not isinstance(image_base64, ValidatedImageBase64):
+            decode_image_base64(image_base64)
 
         graphic_abstract = GraphicAbstract(
             prompt=prompt,
@@ -249,7 +250,8 @@ class PainterAgent(BaseAgent):
                     max_rounds=_REVISION_MAX_RETRY_ROUNDS,
                     total_timeout=_REVISION_TOTAL_TIMEOUT,
                 )
-                decode_image_base64(new_image)
+                if not isinstance(new_image, ValidatedImageBase64):
+                    decode_image_base64(new_image)
             logger.info(f"[{self.session_id}][Painter] Graphic abstract revision successful")
             return new_image
         except PainterPromptBudgetError:

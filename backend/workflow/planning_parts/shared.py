@@ -8,7 +8,13 @@ from html import escape as _html_escape
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ...constants import LlmFailureAction, PI_DECIDE_SIGNAL, WaitInputReason, StateSyncChangeType
-from ...models.schemas import AgentType, AnalysisPhase, AnalysisState, TaskStatus
+from ...models.schemas import (
+    DEFAULT_MAX_DIRECTIONS_PER_INTEGRATION,
+    AgentType,
+    AnalysisPhase,
+    AnalysisState,
+    TaskStatus,
+)
 from ...services import plan_runtime
 from ...services.interaction_record_capture import (
     find_open_integration_record,
@@ -84,23 +90,30 @@ def _declined_directions(selection_decision) -> list:
     return declined
 
 
-def _direction_budget(state) -> int:
-    """The session's per-gate direction cap; 0 (the default) means no cap."""
+def _direction_budget(
+    state, field: str = "max_directions_per_gate", default: int = 0,
+) -> int:
+    """The session's cap for one direction gate; 0 means no cap.
+
+    Missing, ``None``, or unparsable values fall back to ``default`` (the
+    model's documented default for that gate); negative values clamp to 0.
+    """
+    value = getattr(state, field, default)
+    if value is None:
+        value = default
     try:
-        return max(0, int(getattr(state, "max_directions_per_gate", 0) or 0))
+        return max(0, int(value))
     except (TypeError, ValueError):
-        return 0
+        return default
 
 
 def _integration_direction_budget(state) -> int:
     """The session's integration-gate PI direction cap (2 unless overridden)."""
-    value = getattr(state, "max_directions_per_integration", 2)
-    if value is None:
-        value = 2
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return 2
+    return _direction_budget(
+        state,
+        "max_directions_per_integration",
+        DEFAULT_MAX_DIRECTIONS_PER_INTEGRATION,
+    )
 
 
 def _is_promoted_prerequisite(direction) -> bool:
@@ -134,8 +147,6 @@ def _selected_directions_within_budget(selection_decision, state=None, *, limit=
     selected = _selected_directions_from_decision(selection_decision)
     if limit is None:
         limit = _direction_budget(state)
-    else:
-        limit = max(0, int(limit))
     if limit <= 0 or len(selected) <= limit:
         return list(selected), []
 

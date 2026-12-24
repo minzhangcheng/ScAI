@@ -40,10 +40,7 @@ async def _publish_plan(
     before the executor returns, and an unpersisted tick would come back as
     "Not run" after the restart's orphan sweep.
     """
-    try:
-        plan_book.render_session_plan_files(state.id, state)
-    except Exception:
-        logger.exception("[%s] Failed to render Chat plan files", state.id)
+    plan_book.try_render_session_plan_files(state.id, state)
     if change == "tick" and persist is not None:
         try:
             await persist()

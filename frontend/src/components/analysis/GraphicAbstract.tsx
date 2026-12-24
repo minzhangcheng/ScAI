@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { API_BASE } from '../../constants/api'
 import { useAppStore, GraphicAbstract as GraphicAbstractType } from '../../stores/appStore'
 import { useTranslation } from '../../i18n/translations'
 import {
   Download,
-  FileImage,
   ZoomIn,
   X,
   Sparkles
@@ -13,6 +12,7 @@ import { base64ToDataUri, detectBase64MimeType, normalizeImageBase64 } from '../
 import { downloadBlob, fetchAndDownload } from '../../utils/download'
 import { useAuthorizedObjectUrl } from '../../hooks/useAuthorizedObjectUrl'
 import { withReportBranch } from '../../utils/reportBranch'
+import { ImageUnavailable } from '../shared/ImageUnavailable'
 
 interface GraphicAbstractProps {
   branchId?: string | null
@@ -21,10 +21,10 @@ interface GraphicAbstractProps {
 }
 
 export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: GraphicAbstractProps) {
-  const { language } = useAppStore()
+  const language = useAppStore(s => s.language)
   const { t } = useTranslation(language)
   const [showModal, setShowModal] = useState(false)
-  const [imageFailed, setImageFailed] = useState(false)
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
 
   const isTextMode = !!graphicAbstract?.isTextMode || !!graphicAbstract?.textDiagram
   const imageB64 = normalizeImageBase64(graphicAbstract?.imageBase64)
@@ -35,12 +35,13 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
     imageB64 ? null : imageUrl,
     sessionId ? `${sessionId}|${branchId ?? ''}` : null,
   )
-  const imageSource = imageB64 ? base64ToDataUri(imageB64) : (objectUrl || '')
+  const imageSource = useMemo(
+    () => (imageB64 ? base64ToDataUri(imageB64) : (objectUrl || '')),
+    [imageB64, objectUrl],
+  )
   const textDiagram = graphicAbstract?.textDiagram || ''
-
-  useEffect(() => {
-    setImageFailed(false)
-  }, [imageSource])
+  const imageFailed = failedSrc !== null && failedSrc === imageSource
+  const showDownload = isTextMode || !imageFailed
 
   if (!imageSource && !textDiagram) {
     return null
@@ -106,17 +107,17 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
           }}
         >
           {imageFailed ? (
-            <div className="w-full h-48 flex flex-col items-center justify-center gap-2 px-3 text-center text-slate-400">
-              <FileImage className="w-10 h-10" />
-              <span className="text-sm">{t('graphicAbstractUnavailable')}</span>
-            </div>
+            <ImageUnavailable
+              className="w-full h-48 flex flex-col items-center justify-center gap-2 px-3 text-center text-slate-400"
+              message={t('graphicAbstractUnavailable')}
+            />
           ) : (
             <>
               <img
                 src={imageSource}
                 alt="Graphic Abstract"
                 className="w-full h-auto max-h-96 object-contain"
-                onError={() => setImageFailed(true)}
+                onError={() => setFailedSrc(imageSource)}
               />
 
               {/* Zoom overlay */}
@@ -149,7 +150,7 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
               </p>
             </div>
 
-            {(isTextMode || !imageFailed) && (
+            {showDownload && (
               <button
                 onClick={isTextMode ? downloadTextDiagram : () => void downloadImage()}
                 className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-lg transition-colors shrink-0"
@@ -187,23 +188,24 @@ export function GraphicAbstract({ branchId, graphicAbstract, sessionId }: Graphi
               </pre>
             ) : (
               imageFailed ? (
-                <div className="w-full h-64 flex flex-col items-center justify-center gap-2 px-3 text-center text-slate-400">
-                  <FileImage className="w-12 h-12" />
-                  <span className="text-sm">{t('graphicAbstractUnavailable')}</span>
-                </div>
+                <ImageUnavailable
+                  className="w-full h-64 flex flex-col items-center justify-center gap-2 px-3 text-center text-slate-400"
+                  iconClassName="w-12 h-12"
+                  message={t('graphicAbstractUnavailable')}
+                />
               ) : (
                 <img
                   src={imageSource}
                   alt="Graphic Abstract"
                   className="publication-canvas max-w-full max-h-[85vh] object-contain rounded-lg shadow-2xl"
-                  onError={() => setImageFailed(true)}
+                  onError={() => setFailedSrc(imageSource)}
                 />
               )
             )}
 
             {/* Bottom bar */}
             <div className="absolute -bottom-14 left-0 right-0 flex items-center justify-center gap-4">
-              {(isTextMode || !imageFailed) && (
+              {showDownload && (
                 <button
                   onClick={isTextMode ? downloadTextDiagram : () => void downloadImage()}
                   className="flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg transition-colors"

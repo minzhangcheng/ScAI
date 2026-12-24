@@ -6,13 +6,12 @@ import { useResultsController } from './useResultsController'
 
 const mocks = vi.hoisted(() => ({
   downloadBlob: vi.fn(),
-  getReport: vi.fn(),
 }))
 
 vi.mock('../../hooks/useApi', () => ({
   apiFetch: vi.fn(),
   generateId: () => 'test-id',
-  useSession: () => ({ getReport: mocks.getReport }),
+  useSession: () => ({}),
 }))
 
 vi.mock('../../utils/download', () => ({
@@ -40,7 +39,6 @@ function completedSession(overrides: Partial<Session> = {}): Session {
 describe('Results report loading', () => {
   beforeEach(() => {
     mocks.downloadBlob.mockReset()
-    mocks.getReport.mockReset()
     useAppStore.setState({
       currentSession: completedSession(),
       language: 'en',
@@ -55,7 +53,6 @@ describe('Results report loading', () => {
       await Promise.resolve()
     })
 
-    expect(mocks.getReport).not.toHaveBeenCalled()
     expect(result.current).not.toHaveProperty('loadReport')
     expect(result.current).not.toHaveProperty('loading')
     expect(result.current).not.toHaveProperty('error')
@@ -65,7 +62,6 @@ describe('Results report loading', () => {
       result.current.downloadReport()
     })
 
-    expect(mocks.getReport).not.toHaveBeenCalled()
     expect(mocks.downloadBlob).toHaveBeenCalledTimes(1)
     const [blob, filename] = mocks.downloadBlob.mock.calls[0] as [Blob, string]
     expect(filename).toBe('Completed session.md')

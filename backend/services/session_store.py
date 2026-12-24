@@ -611,15 +611,9 @@ def load_session_from_disk(session_id: str) -> Optional[AnalysisState]:
             if state.plan_docs:
                 # Rendered plan files are projections of the state, never its
                 # source; a failed projection must not fail the load.
-                try:
-                    from backend.services.plan_book import render_session_plan_files
+                from backend.services.plan_book import try_render_session_plan_files
 
-                    render_session_plan_files(session_id, state)
-                except Exception:
-                    logger.warning(
-                        f"Failed to render plan files for session {session_id}",
-                        exc_info=True,
-                    )
+                try_render_session_plan_files(session_id, state)
             refresh_runtime_persistence_projection(session_id, state)
             logger.info(f"Session {session_id} loaded from disk")
             return state
@@ -896,7 +890,7 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
     # cached sessions that may still be running.
     from backend.services.plan_book import (
         finish_orphan_side_plans,
-        render_session_plan_files,
+        try_render_session_plan_files,
     )
 
     _finished_side_plans = finish_orphan_side_plans(state)
@@ -907,13 +901,7 @@ async def ensure_session_loaded(session_id: str) -> Optional[AnalysisState]:
             f"previous process: "
             + ", ".join(doc.key for doc in _finished_side_plans)
         )
-        try:
-            render_session_plan_files(session_id, state)
-        except Exception:
-            logger.warning(
-                f"Failed to render plan files for session {session_id}",
-                exc_info=True,
-            )
+        try_render_session_plan_files(session_id, state)
 
     # Clear the blockers the retired snapshot subsystem left behind. Spec 4.6.
     from backend.services.legacy_state_sanitizer import sanitize_legacy_state

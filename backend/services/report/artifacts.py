@@ -19,6 +19,7 @@ from PIL import Image
 
 from backend.models.schemas import FigureReviewStatus
 from backend.services.figure_layout import blocking_violations
+from backend.utils.image_utils import image_bytes_are_decodable
 
 from . import artifact_selection, artifact_shared
 from .artifact_shared import (
@@ -93,7 +94,12 @@ def _image_bytes_are_decodable(
     max_pixels: int | None = None,
 ) -> bool:
     """Require both container verification and a complete pixel decode."""
-    return artifact_shared._image_bytes_are_decodable(payload, min_width=min_width, min_height=min_height, max_pixels=max_pixels, bindings=sys.modules[__name__])
+    return image_bytes_are_decodable(
+        payload,
+        min_width=min_width,
+        min_height=min_height,
+        max_pixels=max_pixels,
+    )
 
 
 

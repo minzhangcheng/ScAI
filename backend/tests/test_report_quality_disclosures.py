@@ -73,3 +73,32 @@ def test_technical_review_notice_ignores_retired_review_metadata():
 
     assert "axis labels small" in html
     assert "unit-test reason" not in html
+
+
+def test_annotation_confirmation_states_cover_pending_confirmed_and_recorded():
+    from backend.models.schemas import AnalysisState, ClusterAnnotation
+
+    from backend.models.schemas import AnnotationConfirmationState
+    from backend.services.interaction_record_capture import build_annotation_record
+
+    pending_ann = AnnotationConfirmationState(
+        confirmed=False,
+        annotation_source={"partition_digest": "a", "adata_var": "ctrl"},
+        cluster_annotations=[ClusterAnnotation(cluster_id="0", cell_type="T",
+                                               key_markers=["M"], confidence="high")],
+    )
+    pending_state = AnalysisState(user_id="u", annotation_state=pending_ann)
+    pending = build_quality_disclosures(pending_state)["annotation"]["confirmation"]
+    assert pending["status"] == "pending"
+
+    confirmed_ann = pending_ann.model_copy(deep=True)
+    confirmed_ann.confirmed = True
+    confirmed_state = AnalysisState(user_id="u", annotation_state=confirmed_ann)
+    assert build_quality_disclosures(confirmed_state)["annotation"]["confirmation"]["status"] == "confirmed_without_record"
+
+    recorded = confirmed_state.model_copy(deep=True)
+    recorded.annotation_record = build_annotation_record(recorded, auto_confirmed=True)
+    assert build_quality_disclosures(recorded)["annotation"]["confirmation"] == {
+        "status": "auto_confirmed", "auto_confirmed": True,
+    }
+    assert build_quality_disclosures(AnalysisState(user_id="u"))["annotation"]["confirmation"]["status"] == "not_applicable"

@@ -23,19 +23,16 @@ def resolve_agent_model_identity(
             client = provider.get_llm_client(agent_name)
         except Exception:
             client = None
+    agent_model_used = False
     if not model and agent is not None:
         try:
             model = str(getattr(agent, "model", "") or "").strip()
         except Exception:
             model = ""
-        if model:
-            try:
-                client = getattr(agent, "llm_client", None)
-            except Exception:
-                client = None
+        agent_model_used = bool(model)
     if not model:
         return "", ""
-    if client is None and agent is not None:
+    if agent is not None and (client is None or agent_model_used):
         try:
             client = getattr(agent, "llm_client", None)
         except Exception:

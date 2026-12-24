@@ -22,10 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 from ...models.schemas import AnalysisState
-from ...services.annotation_history import (
-    annotation_partition_label,
-    annotation_states,
-)
+from ...services.annotation_history import labeled_partitions
 from ...services.report.artifacts import (
     artifact_stems,
     eligible_artifacts,
@@ -144,11 +141,8 @@ class ReportHtmlMixin:
         """Build appendix metadata for the report."""
         # Build user interaction records
         cluster_annotations_data = []
-        annotation_partitions = [
-            ann for ann in annotation_states(state) if ann.cluster_annotations
-        ]
-        for index, ann in enumerate(annotation_partitions):
-            label = annotation_partition_label(ann) or f"partition {index + 1}"
+        annotation_partitions = labeled_partitions(state)
+        for label, ann in annotation_partitions:
             for ca in ann.cluster_annotations:
                 cluster_annotations_data.append({
                     "cluster_id": ca.cluster_id,

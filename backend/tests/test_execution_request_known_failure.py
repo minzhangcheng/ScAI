@@ -291,6 +291,30 @@ def test_resolve_agent_model_identity(
     ) == expected
 
 
+def test_resolve_agent_model_identity_survives_exploding_attributes():
+    from backend.utils.agent_identity import resolve_agent_model_identity
+
+    class _ExplodingAgent:
+        @property
+        def model(self):
+            raise RuntimeError("model exploded")
+
+        @property
+        def llm_client(self):
+            raise RuntimeError("client exploded")
+
+    provider = SimpleNamespace(
+        get_model=lambda _name: "pi-m",
+        get_llm_client=lambda _name: None,
+    )
+    assert resolve_agent_model_identity(
+        "bioinformatics", agent=_ExplodingAgent()
+    ) == ("", "")
+    assert resolve_agent_model_identity(
+        "bioinformatics", provider=provider, agent=_ExplodingAgent()
+    ) == ("pi-m", "")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("agent_name", "expected_model", "expected_server"),
