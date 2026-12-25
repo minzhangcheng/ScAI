@@ -609,6 +609,22 @@ class AnalysisState(BaseModel):
         """Check if scRNA-seq data is available"""
         return any(f.data_type == DATA_TYPE_SCRNASEQ for f in self.get_files_by_section("sequencing"))
 
+    def cell_annotation_applies(self) -> bool:
+        """Whether this session can run the cell annotation workflow.
+
+        Cell annotation needs single-cell observations. A session with bulk
+        RNA-seq and no single-cell data (or loom input) has no cells to
+        annotate, so the exploration-phase step does not apply to it.
+        """
+        if self.has_scrnaseq():
+            return True
+        if any(
+            f.data_type == "loom"
+            for f in self.get_files_by_section("sequencing")
+        ):
+            return True
+        return not self.has_bulk_rnaseq()
+
     def get_group_by_id(self, group_id: Optional[str]) -> Optional[TreatmentGroup]:
         """Lookup a treatment group by ID"""
         if group_id is None:

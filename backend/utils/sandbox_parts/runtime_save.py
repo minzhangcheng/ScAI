@@ -75,8 +75,20 @@ class SavePhaseRecorder:
         now = time.monotonic()
         sandbox = self._sandbox
         if sandbox is not None:
+            previous = getattr(sandbox, "_save_phase", None)
+            started = getattr(sandbox, "_save_phase_started", None)
+            if previous and started is not None and previous != phase:
+                logger.info(
+                    "[%s] Runtime save phase %s finished in %.1fs",
+                    sandbox.session_id,
+                    previous,
+                    max(0.0, now - started),
+                )
             sandbox._save_phase = phase
             sandbox._save_phase_started = now
+            logger.info(
+                "[%s] Runtime save phase %s started", sandbox.session_id, phase,
+            )
 
     def add(self, name: str, seconds: Any, *, bytes_written: Any = None) -> None:
         key = str(name)
@@ -1209,11 +1221,12 @@ async def _execute_save(
             )
             phase_recorder.enter_phase("digest")
             try:
-                target_digest = await bindings._run_durable_host_operation(
-                    lambda: bindings._sha256_file(staged_path),
-                    session_id=sandbox.session_id,
-                    description="runtime digest calculation",
-                )
+                with phase_recorder.measure("staged_digest_hmac"):
+                    target_digest = await bindings._run_durable_host_operation(
+                        lambda: bindings._sha256_file(staged_path),
+                        session_id=sandbox.session_id,
+                        description="runtime digest calculation",
+                    )
             except BaseException as exc:
                 _cleanup_unjournaled_products()
                 context.record_generation_failure(
@@ -1307,6 +1320,7 @@ async def _execute_save(
                                     sandbox, "_regular_save_fault_hook", None
                                 ),
                                 phase_recorder=phase_recorder,
+                                staged_digest=target_digest,
                             )
                         else:
                             # Compatibility for test doubles and pre-transaction

@@ -589,6 +589,7 @@ def _commit_pkl_transaction(
     pairing_session_id: str | None = None,
     workspace_root: Path | None = None,
     phase_recorder=None,
+    staged_digest: str | None = None,
 ) -> None:
     """Install a runtime generation with crash-recoverable commit semantics.
 
@@ -686,9 +687,12 @@ def _commit_pkl_transaction(
         phase_recorder, "previous_generation_backup", _descriptors_started,
     )
     journal_path = _regular_save_journal_path(live_pkl)
-    _digest_started = _phase_begin(phase_recorder)
-    target_digest = _sha256_file(staged_pkl)
-    _phase_record(phase_recorder, "staged_digest_hmac", _digest_started)
+    if staged_digest is None:
+        _digest_started = _phase_begin(phase_recorder)
+        target_digest = _sha256_file(staged_pkl)
+        _phase_record(phase_recorder, "staged_digest_hmac", _digest_started)
+    else:
+        target_digest = staged_digest
 
     staged_sig_owned = True
     prejournal_backups: List[Path] = []

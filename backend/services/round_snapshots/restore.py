@@ -925,7 +925,7 @@ async def restore_snapshot_into_new_session(
         # orphan hook.
         from backend.services import plan_book
 
-        _finished_side_plans = plan_book.finish_orphan_side_plans(state)
+        plan_book.finish_orphan_side_plans(state)
         await async_save_session(session_id, state, force=True)
         commit_import_generation(state)
         await update_session_cache(session_id, state)

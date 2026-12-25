@@ -442,3 +442,54 @@ async def test_direction_extraction_deadline_leaves_remaining_articles_resumable
     resumed = restored.task_executions[0]
     assert resumed.extracted_pmids == [str(index) for index in range(1, 21)]
     assert resumed.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_successful_batches_after_failed_batch_are_committed(monkeypatch):
+    agent = _agent()
+    task = _task()
+    checkpoint = _checkpoint()
+
+    async def search(query, max_results=20):
+        return _articles(12)
+
+    async def extract(candidate, task_arg, articles):
+        pmids = [str(article["pmid"]) for article in articles]
+        if pmids[0] == "1":
+            await asyncio.sleep(0.05)
+            raise UpstreamExhaustedError(
+                "batch timed out", agent_name="literature", failure_kind="timeout",
+            )
+        return [
+            DirectionLiteratureExtraction(
+                pmid=pmid, task_ids=[task_arg.task_id], finding=f"Finding {pmid}",
+            )
+            for pmid in pmids
+        ], []
+
+    monkeypatch.setattr(agent, "_pubmed_search", search)
+    monkeypatch.setattr(agent, "_extract_direction_search_articles", extract)
+
+    state = AnalysisState(user_id="u", initial_instruction="objective")
+    with pytest.raises(UpstreamExhaustedError):
+        await _run_task_with_state(agent, checkpoint, task, state)
+
+    execution = checkpoint.task_executions[0]
+    assert execution.extracted_pmids == [str(index) for index in range(7, 13)]
+    assert {item.pmid for item in checkpoint.extractions} == {
+        str(index) for index in range(7, 13)
+    }
+
+
+async def _run_task_with_state(agent, checkpoint, task, state):
+    await agent._execute_direction_task(
+        checkpoint,
+        task,
+        "gene a and gene b",
+        {"direction_id": "d1", "direction": "Direction"},
+        state,
+        deadline=time.monotonic() + 600,
+        batch="initial",
+        query_timeout_seconds=120,
+        plan_hash="plan-hash",
+    )

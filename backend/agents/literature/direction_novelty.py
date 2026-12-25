@@ -1717,15 +1717,18 @@ Keep every PMID you can assess. Literature labels are provisional and never dele
                     first_error: Optional[BaseException] = None
                     for outcome in outcomes:
                         if isinstance(outcome, BaseException):
-                            first_error = outcome
-                            break
+                            if first_error is None:
+                                first_error = outcome
+                            continue
                         batch_pmids, extractions, batch_limits, batch_error, skipped = outcome
                         if batch_error is not None:
-                            first_error = batch_error
-                            break
+                            if first_error is None:
+                                first_error = batch_error
+                            continue
                         if skipped:
-                            first_error = failed[0]
-                            break
+                            if first_error is None:
+                                first_error = failed[0]
+                            continue
                         batch_pmid_set = set(batch_pmids)
                         checkpoint.extractions = [
                             item for item in checkpoint.extractions

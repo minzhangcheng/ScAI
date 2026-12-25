@@ -271,9 +271,6 @@ def test_synthesis_prompt_service_is_the_shared_implementation():
 
     assert delegation._build_synthesis_prompt is chat_synthesis_prompt._build_synthesis_prompt
     assert delegation._build_execution_context is chat_synthesis_prompt._build_execution_context
-    assert delegation._build_synthesis_prompt_with_options is (
-        chat_synthesis_prompt._build_synthesis_prompt_with_options
-    )
 
     class SmallWindowProvider:
         def get_context_window(self, _agent_name):
@@ -301,3 +298,34 @@ def test_synthesis_hard_cap_keeps_instructions_when_request_exceeds_budget():
     assert "\n## Instructions\n" in prompt
     assert "Always respond in English" in prompt
     assert "[Prompt truncated to fit the context budget.]" in prompt
+
+
+def test_unbounded_prompt_matches_bounded_layout():
+    result = {
+        "status": "completed",
+        "success": True,
+        "code_history": [{
+            "id": "exec-layout",
+            "code": "render_layout_code()",
+            "output": "layout-output-marker",
+        }],
+        "figures": [{"name": "figure-one"}],
+        "findings": ["A key finding."],
+        "summary": "Summary text.",
+    }
+    prompt = _build_synthesis_prompt(
+        "Explain the markers", {}, {"bioinformatics": result},
+    )
+
+    for expected in (
+        "## User's Request",
+        "## Available Figure References",
+        "Key Findings:",
+        "## Instructions",
+        "render_layout_code()",
+        "layout-output-marker",
+    ):
+        assert expected in prompt
+    assert prompt == _build_synthesis_prompt(
+        "Explain the markers", {}, {"bioinformatics": result}, char_budget=10**9,
+    )

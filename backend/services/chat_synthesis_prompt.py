@@ -9,6 +9,7 @@ instead of rebuilding the whole prompt at several switches and scales.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -17,6 +18,7 @@ _EXECUTION_EVIDENCE_LIMIT = 60_000
 _FIGURE_ATTEMPTS_EVIDENCE_LIMIT = 16_000
 _REVIEW_EVIDENCE_LIMIT = 16_000
 _RECENT_EXECUTION_RECORDS = 40
+_UNBOUNDED_PROMPT_CHARS = sys.maxsize
 
 _EXECUTION_RECORDS_HEADER = (
     "Execution records returned by the delegate (including any restored "
@@ -74,10 +76,6 @@ def _synthesis_evidence_text(value: Any, *, limit: int) -> str:
         f"\n[Evidence truncated: {len(text) - limit} characters omitted. "
         "Missing details cannot be verified from this excerpt.]"
     )
-
-
-def _scaled_evidence_limit(limit: int, scale: float) -> int:
-    return max(128, int(limit * max(scale, 0.0001)))
 
 
 def _raw_execution_id(execution: Any) -> Any:
@@ -326,22 +324,14 @@ def _execution_records_for_prompt(
     return executions, code_omitted, output_omitted
 
 
-def _render_execution_context(
-    model: _ExecutionModel,
-    *,
-    include_code: bool = True,
-    include_output: bool = True,
-    include_figure_attempts: bool = True,
-    evidence_scale: float = 1.0,
-) -> str:
+def _render_execution_context(model: _ExecutionModel) -> str:
     """Render the full (unbudgeted) execution context for one result model."""
-    field_limit = _scaled_evidence_limit(_EXECUTION_FIELD_LIMIT, evidence_scale)
-    executions, code_omitted, output_omitted = _execution_records_for_prompt(
+    executions, _code_omitted, _output_omitted = _execution_records_for_prompt(
         model,
-        include_code=include_code,
-        include_output=include_output,
-        code_limit=field_limit,
-        output_limit=field_limit,
+        include_code=True,
+        include_output=True,
+        code_limit=_EXECUTION_FIELD_LIMIT,
+        output_limit=_EXECUTION_FIELD_LIMIT,
     )
     parts: List[str] = []
     if model.brief:
@@ -356,7 +346,7 @@ def _render_execution_context(
             f"Chat plan {model.chat_plan.get('key')} (ticked steps and results):\n"
             + _synthesis_evidence_text(
                 model.chat_plan.get("markdown") or "",
-                limit=_scaled_evidence_limit(6000, evidence_scale),
+                limit=6000,
             )
         )
     for _key, title, value in model.review_sections:
@@ -364,31 +354,21 @@ def _render_execution_context(
             title + ":\n"
             + _synthesis_evidence_text(
                 value,
-                limit=_scaled_evidence_limit(_REVIEW_EVIDENCE_LIMIT, evidence_scale),
+                limit=_REVIEW_EVIDENCE_LIMIT,
             )
         )
     if model.errors:
         parts.append(
             "Executor tool/code errors (attempt records; later recovery is possible):\n"
-            + _synthesis_evidence_text(
-                model.errors, limit=_scaled_evidence_limit(16_000, evidence_scale),
-            )
+            + _synthesis_evidence_text(model.errors, limit=16_000)
         )
-    if include_figure_attempts:
-        if model.figure_attempts:
-            parts.append(
-                "Publication figure tool attempts (including failed renders):\n"
-                + _synthesis_evidence_text(
-                    model.figure_attempts,
-                    limit=_scaled_evidence_limit(
-                        _FIGURE_ATTEMPTS_EVIDENCE_LIMIT, evidence_scale,
-                    ),
-                )
-            )
-    elif model.figure_attempts:
+    if model.figure_attempts:
         parts.append(
-            f"Prompt budget: {len(model.figure_attempts)} publication figure attempt "
-            "records omitted to fit the prompt budget."
+            "Publication figure tool attempts (including failed renders):\n"
+            + _synthesis_evidence_text(
+                model.figure_attempts,
+                limit=_FIGURE_ATTEMPTS_EVIDENCE_LIMIT,
+            )
         )
     if model.figures_present:
         parts.append(
@@ -398,40 +378,23 @@ def _render_execution_context(
     if model.summaries:
         parts.append(
             "Executor report summaries (agent-authored):\n"
-            + _synthesis_evidence_text(
-                model.summaries, limit=_scaled_evidence_limit(16_000, evidence_scale),
-            )
+            + _synthesis_evidence_text(model.summaries, limit=16_000)
         )
     if model.scope_note:
         parts.append(model.scope_note)
     if model.executions:
-        if not include_code and code_omitted:
-            parts.append(
-                f"Prompt budget: execution code omitted from {code_omitted} "
-                "execution records to fit the prompt budget."
-            )
-        if not include_output and output_omitted:
-            parts.append(
-                f"Prompt budget: execution output omitted from {output_omitted} "
-                "execution records to fit the prompt budget."
-            )
         parts.append(
             _EXECUTION_RECORDS_HEADER
             + _synthesis_evidence_text(
                 executions,
-                limit=_scaled_evidence_limit(
-                    _EXECUTION_EVIDENCE_LIMIT, evidence_scale,
-                ),
+                limit=_EXECUTION_EVIDENCE_LIMIT,
             )
         )
     if model.score_definitions:
         parts.append(
             "Registered score definitions (session-wide structured method records; "
             "may predate this delegation):\n"
-            + _synthesis_evidence_text(
-                model.score_definitions,
-                limit=_scaled_evidence_limit(16_000, evidence_scale),
-            )
+            + _synthesis_evidence_text(model.score_definitions, limit=16_000)
         )
     if model.has_records:
         parts.append(
@@ -443,109 +406,9 @@ def _render_execution_context(
     return "\n".join(parts)
 
 
-def _build_execution_context(
-    result: Dict[str, Any],
-    *,
-    include_code: bool = True,
-    include_output: bool = True,
-    include_figure_attempts: bool = True,
-    evidence_scale: float = 1.0,
-) -> str:
+def _build_execution_context(result: Dict[str, Any]) -> str:
     """Expose executor records that are not part of the top-level findings."""
-    return _render_execution_context(
-        _build_execution_model(result),
-        include_code=include_code,
-        include_output=include_output,
-        include_figure_attempts=include_figure_attempts,
-        evidence_scale=evidence_scale,
-    )
-
-
-def _build_synthesis_prompt_with_options(
-    user_message: str,
-    delegation: Dict[str, Any],
-    agent_results: Dict[str, Dict[str, Any]],
-    *,
-    include_execution_code: bool = True,
-    include_execution_output: bool = True,
-    include_figure_attempts: bool = True,
-    evidence_scale: float = 1.0,
-) -> str:
-    """Build the complete PI synthesis prompt from delegation results."""
-    parts = [
-        "You are the PI Agent. Synthesize the following agent results into a clear, "
-        "helpful response to the user's original request.",
-        f"\n## User's Request\n{user_message}",
-        f"\n## Delegation Plan\n{delegation.get('plan', '')}",
-    ]
-    figure_names = dict.fromkeys(
-        figure["name"]
-        for result in agent_results.values()
-        for figure in result.get("figures", [])
-    )
-    if figure_names:
-        parts.append(
-            "\n## Available Figure References\n"
-            "Copy a reference exactly when selecting a figure. Do not add a "
-            "file extension or reconstruct a reference from a file path.\n"
-            + "\n".join(f"[[FIGURE:{name}]]" for name in figure_names)
-        )
-    parts.append("\n## Agent Results")
-    for agent_name, result in agent_results.items():
-        if "error" in result and not result.get("findings"):
-            parts.append(f"\n### {agent_name.upper()} Agent: ERROR\n{result['error']}")
-            execution_context = _build_execution_context(
-                result,
-                include_code=include_execution_code,
-                include_output=include_execution_output,
-                include_figure_attempts=include_figure_attempts,
-                evidence_scale=evidence_scale,
-            )
-            if execution_context:
-                parts.append(execution_context)
-        else:
-            is_literature = str(agent_name).lower() == "literature"
-            summary = result.get("synthesis", result.get("report", result.get("summary", "")))
-            if isinstance(summary, dict):
-                summary = json.dumps(summary, ensure_ascii=False, indent=2)
-            findings = result.get("findings", [])
-            if isinstance(findings, list) and findings:
-                findings_text = "\n".join(f"- {f}" for f in findings[:20])
-            else:
-                findings_text = str(findings) if findings else ""
-            agent_text = ""
-            if summary:
-                agent_text += (
-                    "Summary:\n"
-                    + _synthesis_evidence_text(
-                        str(summary),
-                        limit=_scaled_evidence_limit(
-                            24000 if is_literature else 6000, evidence_scale,
-                        ),
-                    )
-                    + "\n"
-                )
-            if findings_text:
-                agent_text += f"Key Findings:\n{findings_text}\n"
-            if is_literature:
-                agent_text += _literature_reference_lines(result.get("references"))
-            execution_context = _build_execution_context(
-                result,
-                include_code=include_execution_code,
-                include_output=include_execution_output,
-                include_figure_attempts=include_figure_attempts,
-                evidence_scale=evidence_scale,
-            )
-            if execution_context:
-                agent_text += f"\n{execution_context}\n"
-            if not agent_text:
-                agent_text = json.dumps(result, ensure_ascii=False, indent=2)[:4000]
-            parts.append(f"\n### {agent_name.upper()} Agent\n{agent_text}")
-
-    parts.append(_SYNTHESIS_INSTRUCTIONS)
-    if delegation.get("synthesis_instruction"):
-        parts.append(f"Additional guidance: {delegation['synthesis_instruction']}")
-    return "\n".join(parts)
+    return _render_execution_context(_build_execution_model(result))
 
 
 def _fit_prompt_to_budget(prompt: str, char_budget: int) -> str:
@@ -950,23 +813,20 @@ def _build_synthesis_prompt(
     char_budget: Optional[int] = None,
 ) -> str:
     """Build the PI synthesis prompt, optionally bounded by a character budget."""
-    if char_budget is None:
-        return _build_synthesis_prompt_with_options(
-            user_message, delegation, agent_results,
-        )
     return _build_bounded_synthesis_prompt(
-        user_message, delegation, agent_results, char_budget,
+        user_message,
+        delegation,
+        agent_results,
+        _UNBOUNDED_PROMPT_CHARS if char_budget is None else char_budget,
     )
 
 
 __all__ = [
     "_build_execution_context",
     "_build_synthesis_prompt",
-    "_build_synthesis_prompt_with_options",
     "_execution_record",
     "_fit_prompt_to_budget",
     "_literature_reference_lines",
-    "_scaled_evidence_limit",
     "_select_execution_records",
     "_synthesis_evidence_text",
 ]

@@ -147,7 +147,7 @@ class PainterAgent(BaseAgent):
         # Call image generation via OpenRouter
         image_base64 = await self._generate_image(prompt)
         if not isinstance(image_base64, ValidatedImageBase64):
-            decode_image_base64(image_base64)
+            await asyncio.to_thread(decode_image_base64, image_base64)
 
         graphic_abstract = GraphicAbstract(
             prompt=prompt,
@@ -251,7 +251,7 @@ class PainterAgent(BaseAgent):
                     total_timeout=_REVISION_TOTAL_TIMEOUT,
                 )
                 if not isinstance(new_image, ValidatedImageBase64):
-                    decode_image_base64(new_image)
+                    await asyncio.to_thread(decode_image_base64, new_image)
             logger.info(f"[{self.session_id}][Painter] Graphic abstract revision successful")
             return new_image
         except PainterPromptBudgetError:

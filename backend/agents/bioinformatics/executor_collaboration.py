@@ -12,20 +12,8 @@ from ...models.schemas import AnalysisState
 
 
 def cell_annotation_applies(state: AnalysisState) -> bool:
-    """Whether this session can run the cell annotation workflow.
-
-    Cell annotation needs single-cell observations.  A session with bulk
-    RNA-seq and no single-cell data (or loom input) has no cells to annotate,
-    so the exploration-phase step does not apply to it.
-    """
-    if state.has_scrnaseq():
-        return True
-    if any(
-        f.data_type == "loom"
-        for f in state.get_files_by_section("sequencing")
-    ):
-        return True
-    return not state.has_bulk_rnaseq()
+    """Whether this session can run the cell annotation workflow."""
+    return state.cell_annotation_applies()
 
 
 def bind_facade(facade) -> None:

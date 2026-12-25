@@ -144,8 +144,10 @@ async def _send_restore_state_sync(websocket, state, session_id: str) -> None:
         "restore_resume_gate": getattr(state, "restore_resume_gate", None),
         "restore_branch_id": branch_id,
         "restore_branch_label": getattr(state, "restore_branch_label", None) or "",
-        "gate_deadline_at": format_gate_deadline(
-            getattr(state, "gate_deadline_at", None)
+        "gate_deadline_at": (
+            format_gate_deadline(getattr(state, "gate_deadline_at", None))
+            if session_id in bindings.workflows
+            else None
         ),
     }
     try:

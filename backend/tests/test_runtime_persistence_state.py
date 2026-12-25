@@ -16,6 +16,46 @@ from backend.utils.sandbox import (
 )
 
 
+def test_commit_uses_supplied_staged_digest(monkeypatch, tmp_path):
+    from backend.utils.sandbox_parts import regular_save
+
+    states = tmp_path / "states"
+    integrity = tmp_path / "integrity"
+    states.mkdir()
+    live = states / "supplied_digest.pkl"
+    staged = states / "supplied_digest.pkl.tmp"
+    staged.write_bytes(b"new-generation")
+    journal = live.with_name(f"{live.name}.regular-save.json")
+    real_sha256_file = regular_save._sha256_file
+    calls = []
+
+    def spy(path, *args, **kwargs):
+        calls.append(Path(path))
+        return real_sha256_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(regular_save, "_sha256_file", spy)
+
+    class _LeaveJournal(BaseException):
+        pass
+
+    def stop_before_apply(point):
+        if point == "journal_applying":
+            raise _LeaveJournal
+
+    with pytest.raises(_LeaveJournal):
+        _commit_pkl_transaction(
+            staged,
+            live,
+            integrity,
+            lambda: None,
+            staged_digest="supplied-digest",
+            fault_hook=stop_before_apply,
+        )
+
+    assert staged not in calls
+    assert json.loads(journal.read_text())["target_digest"] == "supplied-digest"
+
+
 @pytest.mark.asyncio
 async def test_preflight_budget_blocks_before_kernel_serialization(tmp_path):
     from backend.utils.runtime_budget import (

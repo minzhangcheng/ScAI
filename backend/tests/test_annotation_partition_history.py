@@ -102,6 +102,25 @@ def test_build_annotation_record_falls_back_to_unconfirmed_active_partition():
     assert [cluster.cluster_id for cluster in record.clusters] == ["0"]
 
 
+def test_annotation_record_counts_confirmed_partition_without_clusters():
+    """A confirmed partition with no cluster rows still changes the labels."""
+    with_clusters = _ann("a", "ctrl")
+    without_clusters = AnnotationConfirmationState(
+        confirmed=True,
+        annotation_source={"partition_digest": "b", "adata_var": "ko"},
+    )
+    state = AnalysisState(
+        user_id="u",
+        annotation_history=[with_clusters],
+        annotation_state=without_clusters,
+    )
+
+    record = build_annotation_record(state, auto_confirmed=False)
+
+    assert [cluster.cluster_id for cluster in record.clusters] == ["0"]
+    assert [cluster.partition for cluster in record.clusters] == ["ctrl"]
+
+
 def test_prepare_annotation_partition_archives_previous_confirmation():
     first = _ann("a", "ctrl")
     second = _ann("b", "ko")

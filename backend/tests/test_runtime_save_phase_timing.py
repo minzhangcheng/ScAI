@@ -13,7 +13,7 @@ from backend.utils.sandbox_parts import runtime_save
 
 
 @pytest.mark.asyncio
-async def test_execute_save_times_digest_once(monkeypatch, tmp_path):
+async def test_execute_save_times_digest_once(monkeypatch, tmp_path, caplog):
     session_path = tmp_path / "runtime" / "phase-timing.pkl"
     session_path.parent.mkdir(parents=True)
     staged_path = Path(str(session_path) + ".tmp")
@@ -46,6 +46,7 @@ async def test_execute_save_times_digest_once(monkeypatch, tmp_path):
         return "digest"
 
     def commit(_staged, _live, _integrity, metadata, **kwargs):
+        assert kwargs["staged_digest"] == "digest"
         recorder = kwargs["phase_recorder"]
         started = time.monotonic()
         time.sleep(0.01)
@@ -82,11 +83,16 @@ async def test_execute_save_times_digest_once(monkeypatch, tmp_path):
         lambda _sid: tmp_path / "workspace",
     )
 
-    assert await runtime_save._execute_save(context, "", bindings=bindings) is True
+    with caplog.at_level(logging.INFO):
+        assert await runtime_save._execute_save(context, "", bindings=bindings) is True
 
     assert telemetry, "runtime save telemetry was not published"
     digest_seconds = telemetry[0]["last_save_phases_seconds"][
         "staged_digest_hmac"
     ]
-    assert 0.005 <= digest_seconds < 0.03, digest_seconds
+    assert digest_seconds >= 0.055, digest_seconds
+    assert sum(
+        "Runtime save phase digest started" in record.getMessage()
+        for record in caplog.records
+    ) == 1
     assert sandbox._save_phase == "done"

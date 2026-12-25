@@ -198,16 +198,19 @@ async def test_resume_while_pause_runtime_save_pending_does_not_deadlock(monkeyp
         await _cancel_pause_task(workflow)
 
 
-def test_record_save_phase_tracks_current_phase_without_logging(caplog):
+def test_record_save_phase_tracks_current_phase_and_logs(caplog):
     sandbox = SimpleNamespace(session_id="phase-session")
     recorder = runtime_save.SavePhaseRecorder(sandbox)
     with caplog.at_level(
         logging.INFO, logger="backend.utils.sandbox_parts.runtime_save"
     ):
         recorder.enter_phase("digest")
-    assert sandbox._save_phase == "digest"
+        recorder.enter_phase("commit")
+    assert sandbox._save_phase == "commit"
     assert isinstance(sandbox._save_phase_started, float)
-    assert "Runtime save phase" not in caplog.text
+    assert "[phase-session] Runtime save phase digest started" in caplog.text
+    assert "[phase-session] Runtime save phase digest finished" in caplog.text
+    assert "[phase-session] Runtime save phase commit started" in caplog.text
 
 
 @pytest.mark.asyncio

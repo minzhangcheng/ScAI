@@ -168,9 +168,7 @@ async def released_turn_lock(agent):
 
 def annotation_completed_for(state, analysis_log) -> bool:
     """Whether cell annotation is confirmed, or does not apply to this session."""
-    from .executor_collaboration import cell_annotation_applies
-
-    if not cell_annotation_applies(state):
+    if not state.cell_annotation_applies():
         return True
     return bool(
         analysis_log

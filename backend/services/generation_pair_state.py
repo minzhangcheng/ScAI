@@ -89,11 +89,12 @@ def merge_recover_state(
     merged = paired.model_copy(deep=True)
     for name in _RECOVER_USER_INPUT_FIELDS:
         setattr(merged, name, deepcopy(getattr(current, name)))
-    _carry_chat_plans(merged, current)
     decisions_kept = same_recover_stage(current, paired)
     if decisions_kept:
         for name in _RECOVER_DECISION_FIELDS:
             setattr(merged, name, deepcopy(getattr(current, name)))
+    else:
+        _carry_chat_plans(merged, current)
     rolled_back_steps = roll_back_unexecuted_steps(
         merged, paired, revision=revision,
         # Across stages the restored kernel belongs to an earlier round: the
@@ -130,7 +131,6 @@ def _carry_chat_plans(merged: AnalysisState, current: AnalysisState) -> None:
     for doc in current.plan_docs:
         if doc.stage == "chat" and doc.key not in carried:
             merged.plan_docs.append(deepcopy(doc))
-            carried.add(doc.key)
 
 
 def _read_pair_state(current: AnalysisState, revision: int) -> AnalysisState | None:
@@ -204,7 +204,7 @@ def _ticked_before_save(
 
 
 def roll_back_unexecuted_steps(
-    current: AnalysisState, paired: AnalysisState, *, revision: int,
+    merged: AnalysisState, paired: AnalysisState, *, revision: int,
     saved_at: datetime | None = None,
 ) -> list[dict]:
     """Reopen plan steps that the paired runtime revision never executed.
@@ -233,7 +233,7 @@ def roll_back_unexecuted_steps(
         }
 
     rolled_back: list[dict] = []
-    for doc in current.plan_docs:
+    for doc in merged.plan_docs:
         if doc.status not in ("approved", "executing"):
             continue
         seen = paired_checked.get(doc.key, set())

@@ -111,7 +111,9 @@ def build_annotation_record(
     state: AnalysisState, *, auto_confirmed: bool,
 ) -> AnnotationRecord:
     ann = state.annotation_state
-    partitions = labeled_partitions(state, confirmed_only=True)
+    partitions = labeled_partitions(
+        state, confirmed_only=True, require_clusters=False,
+    )
     if not partitions and ann is not None:
         partitions = [(annotation_partition_label(ann) or "partition 1", ann)]
     multiple = len(partitions) > 1

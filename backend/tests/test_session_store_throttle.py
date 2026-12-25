@@ -210,6 +210,81 @@ async def test_entering_forced_status_saves_immediately_then_throttles(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_forced_status_change_within_forced_set_saves_immediately(monkeypatch):
+    sid = "throttle-forced-transition"
+    ensure_session_dirs(sid)
+    monkeypatch.setattr(session_store, "_MIN_SAVE_INTERVAL", 5.0)
+    state = _make_state(sid, "running")
+    state.status = TaskStatus.RUNNING
+    await session_store.async_save_session(sid, state, force=True)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "running"
+
+    state.name = "generating"
+    state.status = TaskStatus.GENERATING_REPORT
+    await session_store.async_save_session(sid, state)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "generating"
+
+    state.name = "completed"
+    state.status = TaskStatus.COMPLETED
+    await session_store.async_save_session(sid, state)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "completed"
+
+
+@pytest.mark.asyncio
+async def test_reentering_gate_after_throttled_running_saves_immediately(monkeypatch):
+    sid = "throttle-reenter-gate"
+    ensure_session_dirs(sid)
+    monkeypatch.setattr(session_store, "_MIN_SAVE_INTERVAL", 5.0)
+    state = _make_state(sid, "waiting-1")
+    state.status = TaskStatus.WAITING_INPUT
+    await session_store.async_save_session(sid, state)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "waiting-1"
+
+    state.name = "running"
+    state.status = TaskStatus.RUNNING
+    await session_store.async_save_session(sid, state)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "waiting-1"
+
+    state.name = "waiting-2"
+    state.status = TaskStatus.WAITING_INPUT
+    await session_store.async_save_session(sid, state)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "waiting-2"
+
+
+@pytest.mark.asyncio
+async def test_failed_forced_write_retries_force(monkeypatch):
+    sid = "throttle-force-retry"
+    ensure_session_dirs(sid)
+    monkeypatch.setattr(session_store, "_MIN_SAVE_INTERVAL", 5.0)
+    real_run = session_store.run_in_owned_thread
+    attempts = {"count": 0}
+
+    async def flaky_run(fn, _sid, *args, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("disk busy")
+        return await real_run(fn, _sid, *args, **kwargs)
+
+    monkeypatch.setattr(session_store, "run_in_owned_thread", flaky_run)
+    state = _make_state(sid, "waiting")
+    state.status = TaskStatus.WAITING_INPUT
+
+    with pytest.raises(RuntimeError, match="disk busy"):
+        await session_store.async_save_session(sid, state)
+
+    state.name = "waiting-retry"
+    await session_store.async_save_session(sid, state)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "waiting-retry"
+
+
+@pytest.mark.asyncio
 async def test_throttled_saves_merge_latest_state(monkeypatch):
     sid = "throttle-merge-latest"
     ensure_session_dirs(sid)
@@ -291,3 +366,23 @@ async def test_shutdown_flush_refills_pending_state_after_failure(
 
     loaded = session_store.load_session_from_disk(sid)
     assert loaded is not None and loaded.name == "after"
+
+
+@pytest.mark.asyncio
+async def test_flush_after_discard_does_not_recreate_saver():
+    """Deleting a session while its flush is in flight must not revive the saver."""
+    sid = "throttle-flush-after-discard"
+    ensure_session_dirs(sid)
+    last_save_times[sid] = time.monotonic()
+    session_store._saver_for(sid).pending_state = _make_state(sid, "pending")
+
+    flushing = asyncio.create_task(
+        session_store._flush_pending_save(
+            sid, failure_message="Flush failed for %s",
+        )
+    )
+    session_store.discard_session_saver(sid)
+    last_save_times.pop(sid, None)
+    await flushing
+
+    assert sid not in session_store._SESSION_SAVERS

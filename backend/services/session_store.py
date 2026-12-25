@@ -57,26 +57,21 @@ _FORCE_SAVE_STATUSES = frozenset({
 class _SessionSaver:
     """Per-session write state: one pending state and at most one writer task."""
 
-    __slots__ = ("pending_state", "task", "saving", "last_status")
+    __slots__ = ("pending_state", "task", "saving", "last_requested_status")
 
     def __init__(self) -> None:
         self.pending_state: Optional[AnalysisState] = None
         self.task: Optional[asyncio.Task] = None
         self.saving = False
-        self.last_status: Optional[TaskStatus] = None
+        self.last_requested_status: Optional[TaskStatus] = None
 
     def enters_forced_status(self, state: AnalysisState) -> bool:
-        """Whether this state's status would enter a forced-save status."""
+        """Whether this save request enters a new forced-save status."""
         status = getattr(state, "status", None)
         return (
             status in _FORCE_SAVE_STATUSES
-            and self.last_status not in _FORCE_SAVE_STATUSES
+            and status != self.last_requested_status
         )
-
-    def record_status(self, state: AnalysisState) -> None:
-        """Record the status only after its durable write has succeeded."""
-        status = getattr(state, "status", None)
-        self.last_status = status
 
     def refill_pending(self, state: AnalysisState) -> None:
         if self.pending_state is None:
@@ -475,7 +470,7 @@ async def _persist_dump_under_lifecycle(
     saver = _saver_for(session_id)
     async with get_lifecycle_lock(session_id):
         await run_in_owned_thread(_externalize_and_write, session_id, dumped)
-        saver.record_status(state)
+        saver.last_requested_status = getattr(state, "status", None)
         _discard_trailing_save_state(session_id)
 
 
@@ -485,7 +480,7 @@ def save_session_to_disk(session_id: str, state: AnalysisState) -> None:
         session_id,
         _durable_state_dump(state, session_id=session_id),
     )
-    _saver_for(session_id).record_status(state)
+    _saver_for(session_id).last_requested_status = getattr(state, "status", None)
     _discard_trailing_save_state(session_id)
 
 
@@ -501,6 +496,8 @@ async def _async_save_session_under_lifecycle(
     saver = _saver_for(session_id)
     if saver.enters_forced_status(state):
         force = True
+    status = getattr(state, "status", None)
+    saver.last_requested_status = status
     now = time.monotonic()
     if not force:
         last = last_save_times.get(session_id, 0)
@@ -516,8 +513,11 @@ async def _async_save_session_under_lifecycle(
     # model_dump on the event loop (snapshot the mutable model here to avoid
     # racing with in-place mutation); offload the blob writes + JSON write.
     dumped = _durable_state_dump(state, session_id=session_id)
-    await run_in_owned_thread(_externalize_and_write, session_id, dumped)
-    saver.record_status(state)
+    try:
+        await run_in_owned_thread(_externalize_and_write, session_id, dumped)
+    except BaseException:
+        saver.last_requested_status = None
+        raise
     _discard_trailing_save_state(session_id)
 
 
@@ -565,7 +565,9 @@ async def _flush_pending_save(session_id: str, *, failure_message: str) -> None:
     """
     from backend.services.session_lifecycle import get_lifecycle_lock
 
-    saver = _saver_for(session_id)
+    saver = _SESSION_SAVERS.get(session_id)
+    if saver is None:
+        return
     try:
         async with get_lifecycle_lock(session_id):
             # Read the pending state only now that no durable write can

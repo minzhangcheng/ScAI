@@ -43,21 +43,23 @@ def annotation_states(state: Any) -> List[AnnotationConfirmationState]:
 
 
 def labeled_partitions(
-    state: Any, *, confirmed_only: bool = False,
+    state: Any, *, confirmed_only: bool = False, require_clusters: bool = True,
 ) -> List[Tuple[str, AnnotationConfirmationState]]:
-    """Annotation partitions carrying cluster annotations, with display labels.
+    """Annotation partitions, with display labels.
 
-    A partition is an ``annotation_state`` entry with at least one cluster
-    annotation (archived history first, active last); empty entries are
-    skipped.  Each ``(label, annotation)`` pair uses the partition's own label,
-    falling back to ``partition N`` (1-based among the returned entries).
-    ``confirmed_only`` additionally requires ``confirmed`` (interaction
-    records only show confirmed partitions).
+    By default a partition needs at least one cluster annotation (archived
+    history first, active last); empty entries are skipped.
+    ``require_clusters=False`` includes partitions without cluster rows, which
+    keeps the legacy partition count and labels for callers such as the
+    interaction annotation record.  Each ``(label, annotation)`` pair uses the
+    partition's own label, falling back to ``partition N`` (1-based among the
+    returned entries).  ``confirmed_only`` additionally requires ``confirmed``
+    (interaction records only show confirmed partitions).
     """
     partitions = [
         ann
         for ann in annotation_states(state)
-        if _get(ann, "cluster_annotations", None)
+        if (not require_clusters or _get(ann, "cluster_annotations", None))
         and (not confirmed_only or bool(_get(ann, "confirmed", False)))
     ]
     return [

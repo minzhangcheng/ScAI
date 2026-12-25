@@ -46,11 +46,9 @@ from backend.utils.settings_provider import AgentSettingsProvider
 from backend.services.chat_synthesis_prompt import (
     _build_execution_context,
     _build_synthesis_prompt,
-    _build_synthesis_prompt_with_options,
     _execution_scope_note,
     _fit_prompt_to_budget,
     _literature_reference_lines,
-    _scaled_evidence_limit,
     _select_execution_records,
     _synthesis_evidence_text,
 )

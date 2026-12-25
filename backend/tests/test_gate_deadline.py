@@ -300,3 +300,19 @@ async def test_load_session_keeps_gate_deadline_for_live_workflow(monkeypatch):
     assert datetime.fromisoformat(
         payload["gate_deadline_at"].replace("Z", "+00:00"),
     ) == deadline
+
+
+@pytest.mark.asyncio
+async def test_restore_state_sync_omits_deadline_without_workflow(monkeypatch):
+    from backend.routes.websockets import _send_restore_state_sync
+
+    session_id = "restore-sync-no-workflow"
+    monkeypatch.delitem(workflows, session_id, raising=False)
+    state = AnalysisState(user_id="test", session_id=session_id)
+    state.restore_resume_kind = "graph_node"
+    state.gate_deadline_at = datetime(2020, 1, 1, 5, 0, tzinfo=timezone.utc)
+    ws = _FakeWebSocket()
+
+    await _send_restore_state_sync(ws, state, session_id)
+
+    assert ws.sent[0]["content"]["gate_deadline_at"] is None
