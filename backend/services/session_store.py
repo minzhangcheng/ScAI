@@ -510,10 +510,11 @@ async def _async_save_session_under_lifecycle(
             )
             return
     last_save_times[session_id] = now
-    # model_dump on the event loop (snapshot the mutable model here to avoid
-    # racing with in-place mutation); offload the blob writes + JSON write.
-    dumped = _durable_state_dump(state, session_id=session_id)
     try:
+        # model_dump on the event loop (snapshot the mutable model here to
+        # avoid racing with in-place mutation); offload the blob writes + JSON
+        # write.
+        dumped = _durable_state_dump(state, session_id=session_id)
         await run_in_owned_thread(_externalize_and_write, session_id, dumped)
     except BaseException:
         saver.last_requested_status = None

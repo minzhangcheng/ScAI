@@ -285,6 +285,33 @@ async def test_failed_forced_write_retries_force(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_failed_state_dump_retries_force(monkeypatch):
+    sid = "throttle-dump-retry"
+    ensure_session_dirs(sid)
+    monkeypatch.setattr(session_store, "_MIN_SAVE_INTERVAL", 5.0)
+    real_dump = session_store._durable_state_dump
+    attempts = {"count": 0}
+
+    def flaky_dump(state, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("dump failed")
+        return real_dump(state, **kwargs)
+
+    monkeypatch.setattr(session_store, "_durable_state_dump", flaky_dump)
+    state = _make_state(sid, "waiting")
+    state.status = TaskStatus.WAITING_INPUT
+
+    with pytest.raises(RuntimeError, match="dump failed"):
+        await session_store.async_save_session(sid, state)
+
+    state.name = "waiting-retry"
+    await session_store.async_save_session(sid, state)
+    loaded = session_store.load_session_from_disk(sid)
+    assert loaded is not None and loaded.name == "waiting-retry"
+
+
+@pytest.mark.asyncio
 async def test_throttled_saves_merge_latest_state(monkeypatch):
     sid = "throttle-merge-latest"
     ensure_session_dirs(sid)

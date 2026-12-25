@@ -48,9 +48,10 @@ async def test_execute_save_times_digest_once(monkeypatch, tmp_path, caplog):
     def commit(_staged, _live, _integrity, metadata, **kwargs):
         assert kwargs["staged_digest"] == "digest"
         recorder = kwargs["phase_recorder"]
-        started = time.monotonic()
-        time.sleep(0.01)
-        recorder.add("staged_digest_hmac", time.monotonic() - started)
+        if kwargs.get("staged_digest") is None:
+            started = time.monotonic()
+            time.sleep(0.01)
+            recorder.add("staged_digest_hmac", time.monotonic() - started)
         metadata()
 
     async def durable(operation, **_kwargs):
@@ -90,7 +91,7 @@ async def test_execute_save_times_digest_once(monkeypatch, tmp_path, caplog):
     digest_seconds = telemetry[0]["last_save_phases_seconds"][
         "staged_digest_hmac"
     ]
-    assert digest_seconds >= 0.055, digest_seconds
+    assert 0.05 <= digest_seconds < 0.1, digest_seconds
     assert sum(
         "Runtime save phase digest started" in record.getMessage()
         for record in caplog.records
